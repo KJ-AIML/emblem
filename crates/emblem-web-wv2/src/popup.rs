@@ -210,14 +210,16 @@ impl Popups {
         pending.remove(&surface).map(|p| p.view)
     }
 
-    /// Destroys every pending view opened by `opener` (when `opener` closes or crashes).
-    pub(crate) fn drop_of(&self, opener: TabId) {
-        self.drop_where(|p| p.opener == opener);
+    /// Destroys every pending view opened by `opener` (when `opener` closes or crashes), returning
+    /// the dropped surfaces so any pending downloads for them can be cancelled.
+    pub(crate) fn drop_of(&self, opener: TabId) -> Vec<SurfaceId> {
+        self.drop_where(|p| p.opener == opener)
     }
 
-    /// Destroys pending views older than [`PENDING_TTL`] and releases graveyards.
-    pub(crate) fn prune(&self, now: Instant) {
-        self.drop_where(|p| now.saturating_duration_since(p.made) > PENDING_TTL);
+    /// Destroys pending views older than [`PENDING_TTL`] and releases graveyards, returning the
+    /// expired surfaces.
+    pub(crate) fn prune(&self, now: Instant) -> Vec<SurfaceId> {
+        let expired = self.drop_where(|p| now.saturating_duration_since(p.made) > PENDING_TTL);
         let buried = self
             .graveyard
             .try_borrow_mut()
@@ -226,6 +228,7 @@ impl Popups {
         for view in buried {
             view.destroy();
         }
+        expired
     }
 
     /// Destroys every remaining pending and graveyards view (engine teardown).
@@ -248,21 +251,26 @@ impl Popups {
         }
     }
 
-    fn drop_where(&self, doomed: impl Fn(&Pending) -> bool) {
-        let gone: Vec<Pending> = match self.pending.try_borrow_mut() {
+    fn drop_where(&self, doomed: impl Fn(&Pending) -> bool) -> Vec<SurfaceId> {
+        let gone: Vec<(SurfaceId, Pending)> = match self.pending.try_borrow_mut() {
             Ok(mut pending) => {
                 let keys: Vec<SurfaceId> = pending
                     .iter()
                     .filter(|(_, p)| doomed(p))
                     .map(|(s, _)| *s)
                     .collect();
-                keys.iter().filter_map(|s| pending.remove(s)).collect()
+                keys.into_iter()
+                    .filter_map(|s| pending.remove(&s).map(|p| (s, p)))
+                    .collect()
             }
             Err(_) => Vec::new(),
         };
-        for p in gone {
+        let mut surfaces = Vec::with_capacity(gone.len());
+        for (s, p) in gone {
+            surfaces.push(s);
             p.view.destroy();
         }
+        surfaces
     }
 }
 

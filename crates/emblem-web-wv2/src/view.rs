@@ -24,25 +24,27 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
-    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_SCRIPT_DIALOG_KIND,
-    COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT, COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD,
-    COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM, COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND, COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT,
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD, COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM,
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
-    ICoreWebView2, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_15, ICoreWebView2_18,
-    ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_15,
+    ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler,
-    ExecuteScriptCompletedHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
-    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
-    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    WindowCloseRequestedEventHandler, take_pwstr,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
+    SourceChangedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -58,6 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use crate::dialog::{self, Desk, Handler, Once, ScriptKind};
+use crate::download::{Downloads, Source as DownloadSource, TrustTracker};
 use crate::find::{self, FindRequest, FindState};
 use crate::gesture::{self, Ledger, WindowPlan};
 use crate::nav::{self, CrashAction, NavTracker, Scheme};
@@ -105,6 +108,7 @@ pub(crate) enum PendingOp {
         reply: ReplyId,
     },
     FindEnd,
+    StartDownload(SiteUrl),
     KillContent,
 }
 
@@ -126,7 +130,9 @@ pub(crate) struct ViewInner {
     pub(crate) open_pending: OpenPendingCallback,
     pub(crate) desk: Weak<Desk>,
     pub(crate) popups: Weak<Popups>,
+    pub(crate) downloads: Weak<Downloads>,
     pub(crate) ledger: Ledger,
+    pub(crate) download_trust: TrustTracker,
     pub(crate) popup_handoff: Option<PopupHandoff>,
     pub(crate) held_events: Vec<WebEvent>,
     pub(crate) environment: Option<ICoreWebView2Environment>,
@@ -213,6 +219,21 @@ pub(crate) fn rebind_tab(event: WebEvent, tab: TabId) -> WebEvent {
             WebEvent::ExternalScheme { tab, url, gesture }
         }
         WebEvent::IconLinks { page, links, .. } => WebEvent::IconLinks { tab, page, links },
+        WebEvent::DownloadStarted {
+            id,
+            url,
+            name,
+            path,
+            no_pause,
+            ..
+        } => WebEvent::DownloadStarted {
+            tab,
+            id,
+            url,
+            name,
+            path,
+            no_pause,
+        },
         other => other,
     }
 }
@@ -328,6 +349,7 @@ pub(crate) struct ViewParams {
     pub(crate) open_pending: OpenPendingCallback,
     pub(crate) desk: Weak<Desk>,
     pub(crate) popups: Weak<Popups>,
+    pub(crate) downloads: Weak<Downloads>,
 }
 
 impl View {
@@ -350,6 +372,7 @@ impl View {
             open_pending,
             desk,
             popups,
+            downloads,
         } = params;
         ensure_container_class()?;
         // SAFETY: `GetModuleHandleW(None)` returns the current module handle.
@@ -380,6 +403,7 @@ impl View {
             pending.push(PendingOp::Navigate(url));
         }
 
+        let is_popup = tab.is_none();
         let inner = Rc::new(RefCell::new(ViewInner {
             tab,
             surface,
@@ -395,7 +419,9 @@ impl View {
             open_pending,
             desk,
             popups,
+            downloads,
             ledger: Ledger::default(),
+            download_trust: TrustTracker::new(is_popup),
             popup_handoff,
             held_events: Vec::new(),
             environment: None,
@@ -745,11 +771,17 @@ fn register_event_handlers(
                 let mut nav_id = 0_u64;
                 // SAFETY: reads `NavigationId` from live event args.
                 let has_id = unsafe { args.NavigationId(&mut nav_id) }.is_ok();
+                let mut redirected = BOOL(0);
+                // SAFETY: reads redirect flag on live navigation args.
+                let _r = unsafe { args.IsRedirected(&mut redirected) };
                 let target_url = nav::safe_url(&uri);
                 let mut inner = rc.borrow_mut();
                 if inner.destroyed {
                     return;
                 }
+                inner
+                    .download_trust
+                    .on_nav_starting(&uri, redirected.as_bool());
                 if has_id {
                     inner.nav.on_starting(nav_id, target_url);
                 }
@@ -878,6 +910,7 @@ fn register_event_handlers(
                         source_url.clone(),
                     );
                     let committed = if ok && completion.finished {
+                        inner.download_trust.on_page_committed();
                         source_url.and_then(|url| {
                             if inner.last_url.as_ref() != Some(&url) {
                                 inner.last_url = Some(url.clone());
@@ -965,7 +998,12 @@ fn register_event_handlers(
                                 desk.answer_all_of(surface);
                             }
                             if let (Some(popups), Some(tab)) = (popups, tab) {
-                                popups.drop_of(tab);
+                                let dropped = popups.drop_of(tab);
+                                if let Some(downloads) = rc.borrow().downloads.upgrade() {
+                                    for s in dropped {
+                                        downloads.view_rejected(s);
+                                    }
+                                }
                             }
                             let _sent =
                                 emit_or_hold(&rc, WebEvent::ContentCrashed { tab: PENDING_TAB });
@@ -1288,13 +1326,23 @@ fn register_event_handlers(
         let _ok = unsafe { webview.add_ScriptDialogOpening(&handler, &mut token) };
     }
 
-    // 10. PermissionRequested -> deny all (R6: camera, mic, location, notifications stay off)
+    // 10. PermissionRequested -> deny all (R6) except MULTIPLE_AUTOMATIC_DOWNLOADS, which Emblem
+    //     gates itself via `DialogKind::Download` and per-view caps inside `DownloadStarting`.
     {
         let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
             wv::guard(|| {
                 if let Some(args) = args {
-                    // SAFETY: denies web permission request on live args (R6).
-                    let _ok = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                    // SAFETY: reads `PermissionKind` from live `PermissionRequested` args.
+                    let _k = unsafe { args.PermissionKind(&mut kind) };
+                    let state = if kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
+                    {
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                    } else {
+                        COREWEBVIEW2_PERMISSION_STATE_DENY
+                    };
+                    // SAFETY: sets permission decision on live args (R6).
+                    let _ok = unsafe { args.SetState(state) };
                 }
             });
             Ok(())
@@ -1646,6 +1694,70 @@ fn register_event_handlers(
         // SAFETY: registers guarded `AcceleratorKeyPressed` COM event handler on live controller.
         let _ok = unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) };
     }
+
+    // 16. DownloadStarting (ICoreWebView2_4) -> suppress Edge bubble + route to Downloads manager
+    if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
+        let weak = Rc::downgrade(rc);
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let Some(args) = args else { return };
+                let uri = {
+                    // SAFETY: queries download operation URI before taking the view borrow.
+                    unsafe { args.DownloadOperation() }
+                        .ok()
+                        .and_then(|op| {
+                            let mut raw = PWSTR::null();
+                            // SAFETY: `Uri` writes a `CoTaskMemAlloc` string freed by `take_pwstr`.
+                            if unsafe { op.Uri(&mut raw) }.is_ok() && !raw.is_null() {
+                                Some(take_pwstr(raw))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
+                };
+                let (downloads, source) = {
+                    let mut inner = rc.borrow_mut();
+                    if inner.destroyed {
+                        // SAFETY: suppresses and cancels download on an already-destroyed view.
+                        let _h = unsafe { args.SetHandled(true) };
+                        // SAFETY: cancels download on an already-destroyed view.
+                        let _c = unsafe { args.SetCancel(true) };
+                        return;
+                    }
+                    let now = Instant::now();
+                    let gesture_taken = inner.ledger.take(now);
+                    let trusted =
+                        inner
+                            .download_trust
+                            .consume_download_trust(&uri, gesture_taken, now);
+                    let page = inner.last_url.clone().filter(|u| u.host_str().is_some());
+                    let source = DownloadSource {
+                        tab: inner.tab,
+                        surface: inner.surface,
+                        trusted,
+                        private: inner.private,
+                        store: inner.store.clone(),
+                        page,
+                    };
+                    (inner.downloads.upgrade(), source)
+                };
+                if let Some(downloads) = downloads {
+                    downloads.on_starting(source, args);
+                } else {
+                    // SAFETY: engine dropped; suppress and cancel cleanly.
+                    let _h = unsafe { args.SetHandled(true) };
+                    // SAFETY: cancels download when downloads manager is gone.
+                    let _c = unsafe { args.SetCancel(true) };
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `DownloadStarting` COM handler on live `ICoreWebView2_4`.
+        let _ok = unsafe { wv4.add_DownloadStarting(&handler, &mut token) };
+    }
 }
 
 fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
@@ -1688,6 +1800,7 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
 
     match op {
         PendingOp::Navigate(url) => {
+            rc.borrow_mut().download_trust.on_engine_navigate(&url);
             let wide = HSTRING::from(url.as_str());
             // SAFETY: navigates live `ICoreWebView2` to a NUL-terminated `HSTRING` URL.
             if let Err(e) = unsafe { webview.Navigate(PCWSTR::from_raw(wide.as_ptr())) } {
@@ -1696,6 +1809,7 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             }
         }
         PendingOp::Reload => {
+            rc.borrow_mut().download_trust.on_engine_reload();
             // SAFETY: reloads live `ICoreWebView2`.
             if let Err(e) = unsafe { webview.Reload() } {
                 wv::report(&format!("Reload failed: {e}"));
@@ -1802,6 +1916,17 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
         PendingOp::FindEnd => {
             let used_fallback = rc.borrow_mut().find_state.take_end();
             find::end(&webview, used_fallback);
+        }
+        PendingOp::StartDownload(url) => {
+            rc.borrow_mut()
+                .download_trust
+                .expect_start_download(&url, Instant::now());
+            let wide = HSTRING::from(url.as_str());
+            // SAFETY: triggers WebView2 download by navigating live `ICoreWebView2` to the
+            // expected download URL (Plan Effect table: `StartDownload`).
+            if let Err(e) = unsafe { webview.Navigate(PCWSTR::from_raw(wide.as_ptr())) } {
+                wv::report(&format!("StartDownload Navigate failed: {e}"));
+            }
         }
         PendingOp::KillContent => {
             // `Page.crash` terminates the renderer before CDP can reply, so its completion handler

@@ -17,6 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use emblem_domain::{DialogAnswer, popups};
 use emblem_primitives::{DialogId, SiteUrl, SurfaceId};
@@ -28,7 +29,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
     ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral,
-    ICoreWebView2ScriptDialogOpeningEventArgs,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2ScriptDialogOpeningEventArgs,
     ICoreWebView2ServerCertificateErrorDetectedEventArgs,
 };
 use windows::core::{HSTRING, PCWSTR};
@@ -61,6 +62,12 @@ pub(crate) enum Handler {
     Cert {
         args: ICoreWebView2ServerCertificateErrorDetectedEventArgs,
         deferral: ICoreWebView2Deferral,
+    },
+    Download {
+        args: ICoreWebView2DownloadStartingEventArgs,
+        deferral: ICoreWebView2Deferral,
+        on_accept: Box<dyn FnOnce() -> Option<PathBuf>>,
+        on_cancel: Box<dyn FnOnce()>,
     },
     #[cfg(test)]
     Fake(Box<dyn FnOnce(&DialogAnswer)>),
@@ -156,6 +163,35 @@ impl Once {
                 // SAFETY: completes the deferral once.
                 let _done = unsafe { deferral.Complete() };
             }
+            Handler::Download {
+                args,
+                deferral,
+                on_accept,
+                on_cancel,
+            } => {
+                match answer {
+                    DialogAnswer::Accept => {
+                        if let Some(dest) = on_accept() {
+                            let wide = HSTRING::from(dest.as_os_str());
+                            // SAFETY: writes destination path on live download args held by deferral.
+                            let _p =
+                                unsafe { args.SetResultFilePath(PCWSTR::from_raw(wide.as_ptr())) };
+                            // SAFETY: allows the download to proceed after user confirmation.
+                            let _c = unsafe { args.SetCancel(false) };
+                        } else {
+                            // SAFETY: cancels the download when destination placement failed.
+                            let _c = unsafe { args.SetCancel(true) };
+                        }
+                    }
+                    _ => {
+                        on_cancel();
+                        // SAFETY: cancels the unconfirmed download on live args held by deferral.
+                        let _c = unsafe { args.SetCancel(true) };
+                    }
+                }
+                // SAFETY: completes the deferral once so WebView2 proceeds or cancels cleanly.
+                let _done = unsafe { deferral.Complete() };
+            }
             #[cfg(test)]
             Handler::Fake(f) => f(answer),
         }
@@ -176,6 +212,8 @@ struct Entry {
     handlers: Vec<Once>,
     /// For a certificate dialog: `(host:port key, Option<(private, registrable_site)>)`.
     cert: Option<(String, Option<(bool, String)>)>,
+    /// For a download confirmation dialog: `(private, site)` remembered on Accept for this run.
+    download: Option<(bool, String)>,
 }
 
 /// Holds all pending dialog deferrals for one `WvEngine`, keyed by `DialogId`.
@@ -185,6 +223,8 @@ pub(crate) struct Desk {
     held: RefCell<BTreeMap<DialogId, Entry>>,
     /// Run-scoped certificate bypasses ("Visit anyway"), partitioned by `(private, site)`.
     bypass: RefCell<BTreeSet<(bool, String)>>,
+    /// Run-scoped download site allows ("Download"), partitioned by `(private, site)` (R4).
+    download_allows: RefCell<BTreeSet<(bool, String)>>,
     answered: Cell<u64>,
 }
 
@@ -224,9 +264,36 @@ impl Desk {
                 surface,
                 handlers: vec![once],
                 cert,
+                download: None,
             },
         );
         Some(id)
+    }
+
+    /// Holds an unconfirmed download's deferral behind a `DialogKind::Download` question on
+    /// `surface`. Accepting lets `(private, site)` download without asking again for this run.
+    pub(crate) fn hold_download(
+        &self,
+        surface: SurfaceId,
+        once: Once,
+        site: (bool, String),
+    ) -> Option<DialogId> {
+        let id = self.hold(surface, once, None)?;
+        if let Ok(mut held) = self.held.try_borrow_mut()
+            && let Some(entry) = held.get_mut(&id)
+        {
+            entry.download = Some(site);
+        }
+        Some(id)
+    }
+
+    /// Whether `site` was allowed to download this run for tabs of privacy `private` (R4).
+    pub(crate) fn download_allowed(&self, private: bool, site: &str) -> bool {
+        !site.is_empty()
+            && self
+                .download_allows
+                .try_borrow()
+                .is_ok_and(|a| a.contains(&(private, site.to_owned())))
     }
 
     /// Cancels `once` immediately without assigning an id.
@@ -259,6 +326,12 @@ impl Desk {
             && let Ok(mut bypass) = self.bypass.try_borrow_mut()
         {
             bypass.insert(site.clone());
+        }
+        if let (Some(site), DialogAnswer::Accept) = (&entry.download, answer)
+            && !site.1.is_empty()
+            && let Ok(mut allows) = self.download_allows.try_borrow_mut()
+        {
+            allows.insert(site.clone());
         }
         self.settle(entry.handlers, answer);
     }
@@ -501,6 +574,25 @@ mod tests {
         assert_eq!(l2.borrow().as_slice(), &[DialogAnswer::Accept]);
         assert!(desk.bypassed(false, "bad.example"));
         assert!(!desk.bypassed(true, "bad.example"));
+
+        // Download site allow-list is partitioned by privacy (R4) and ignores Cancel.
+        let (d1, dl1) = fake_once();
+        let did1 = desk
+            .hold_download(SurfaceId(3), d1, (false, "files.example".to_owned()))
+            .unwrap();
+        desk.answer(did1, &DialogAnswer::Cancel);
+        assert_eq!(dl1.borrow().as_slice(), &[DialogAnswer::Cancel]);
+        assert!(!desk.download_allowed(false, "files.example"));
+
+        let (d2, dl2) = fake_once();
+        let did2 = desk
+            .hold_download(SurfaceId(3), d2, (false, "files.example".to_owned()))
+            .unwrap();
+        desk.answer(did2, &DialogAnswer::Accept);
+        assert_eq!(dl2.borrow().as_slice(), &[DialogAnswer::Accept]);
+        assert!(desk.download_allowed(false, "files.example"));
+        assert!(!desk.download_allowed(true, "files.example"));
+        assert!(!desk.download_allowed(false, ""));
     }
 
     #[test]
