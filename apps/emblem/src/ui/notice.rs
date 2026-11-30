@@ -51,7 +51,7 @@ use emblem_engine::EngineError;
 use emblem_primitives::{ErrorCode, SiteUrl, TabId};
 use emblem_store::{BookmarksOutcome, CurtainLoad};
 use gpui::{AnyElement, Entity, MouseButton, div, prelude::*, px};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
 use crate::ui::pages::bookmarks::import_note;
@@ -195,6 +195,30 @@ fn update_notice(report: &Value) -> Option<Notice> {
         ))),
         _ => None,
     }
+}
+
+/// What the person is told, once, when a check that nobody asked for (the daily timer's) finds a newer
+/// build: the build it is about, and the notice. `None` when the state is not an offer, when this build
+/// was already told (`announced`), when updates download by themselves (`auto_update`: the download has
+/// its own notice) and when the version the feed wrote is not digits and dots. The sentences are
+/// `update_notice`'s, so a check from the menu and this one say the same words.
+pub fn update_found(
+    rt: &emblem_domain::update::UpdateRuntime,
+    auto_update: bool,
+    announced: Option<u32>,
+) -> Option<(u32, Notice)> {
+    let emblem_domain::update::UpdateState::Offer(offer) = &rt.state else {
+        return None;
+    };
+    if auto_update || announced == Some(offer.build) {
+        return None;
+    }
+    let said = update_notice(&json!({
+        "state": "offer",
+        "version": offer.version,
+        "canInstall": rt.apply_here,
+    }))?;
+    Some((offer.build, said))
 }
 
 /// The most characters of a file name a download notice shows; a longer name keeps its start and its
@@ -2635,5 +2659,89 @@ mod tests {
         let up = watch.follow(&mut board, None);
         assert_eq!(up, Some(board.serial()));
         assert_eq!(board.showing().map(|n| n.text.as_str()), Some("waiting"));
+    }
+    fn offered(
+        version: &str,
+        build: u32,
+        apply_here: bool,
+    ) -> emblem_domain::update::UpdateRuntime {
+        use emblem_domain::update::{Offer, SignedFeed, UpdateRuntime, UpdateState};
+        UpdateRuntime {
+            state: UpdateState::Offer(Box::new(Offer {
+                version: version.to_owned(),
+                build,
+                url: emblem_primitives::SiteUrl::parse(
+                    "https://github.com/o/r/releases/download/v1/E.zip",
+                )
+                .unwrap(),
+                sha256: "0".repeat(64),
+                min_os: "14.0".to_owned(),
+                notes: String::new(),
+                signed: SignedFeed {
+                    feed: String::new(),
+                    sig: String::new(),
+                },
+            })),
+            apply_here,
+            ..UpdateRuntime::default()
+        }
+    }
+
+    /// 0.1.1 backlog: the daily check found a newer build and said nothing, so a person who never opens
+    /// Settings never learned of it. It says it once per build, in the words of the menu's check.
+    #[test]
+    fn a_background_check_that_finds_a_build_says_so_once() {
+        let rt = offered("0.1.1", 1001, true);
+        let (build, said) = update_found(&rt, false, None).unwrap();
+        assert_eq!(build, 1001);
+        assert_eq!(
+            said.text,
+            "Version 0.1.1 is ready. Open Settings to install it."
+        );
+        // Told already: silent. A newer build is news again.
+        assert!(update_found(&rt, false, Some(1001)).is_none());
+        assert!(update_found(&offered("0.1.2", 1002, true), false, Some(1001)).is_some());
+        // Where nothing can be installed it does not send the person to a button that is not there.
+        let (_, here) = update_found(&offered("0.1.1", 1001, false), false, None).unwrap();
+        assert_eq!(
+            here.text,
+            "Version 0.1.1 is ready, but Emblem can't update itself here."
+        );
+        // The same words as the menu's check.
+        assert_eq!(
+            said.text,
+            update_notice(&json!({"state": "offer", "version": "0.1.1", "canInstall": true}))
+                .unwrap()
+                .text
+        );
+    }
+
+    #[test]
+    fn the_background_update_notice_stays_quiet_when_it_would_repeat_or_mislead() {
+        use emblem_domain::update::{UpdateRuntime, UpdateState};
+        // With "Install updates automatically" the download has its own notice.
+        assert!(update_found(&offered("0.1.1", 1001, true), true, None).is_none());
+        // Only an offer is news.
+        for state in [
+            UpdateState::Idle,
+            UpdateState::Checking,
+            UpdateState::UpToDate,
+            UpdateState::Downloading {
+                version: "0.1.1".into(),
+                build: 1001,
+            },
+            UpdateState::Staged {
+                version: "0.1.1".into(),
+                build: 1001,
+            },
+        ] {
+            let rt = UpdateRuntime {
+                state,
+                ..UpdateRuntime::default()
+            };
+            assert!(update_found(&rt, false, None).is_none());
+        }
+        // A version that is not digits and dots (the feed is signed, but the notice takes no free text).
+        assert!(update_found(&offered("0.1.1 <b>x</b>", 1001, true), false, None).is_none());
     }
 }

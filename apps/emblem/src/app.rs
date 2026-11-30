@@ -177,6 +177,9 @@ pub struct Browser {
     /// asked, until its answer is taken (`reap_update`). The engine refuses a second one while it
     /// runs, so there is at most one.
     update_wait: Option<(ReplyId, &'static str)>,
+    /// The build of the newer version the person was last told of by a check nobody asked for (the daily
+    /// timer's), so each build is announced once (`notice::update_found`).
+    announced_update: Option<u32>,
     /// The saves of Export as PDF… and Save Page As… that are out (the reply, the kind, the file's
     /// name), until each answer is taken (`reap_saves`): two saves at once both answer.
     save_waits: Vec<(ReplyId, SaveKind, String)>,
@@ -236,6 +239,7 @@ impl Browser {
             pip_wait: None,
             paste_wait: None,
             update_wait: None,
+            announced_update: None,
             save_waits: Vec::new(),
             vault: None,
         }
@@ -764,6 +768,12 @@ impl Browser {
         if let Some(notice) = notice::for_result(id, &answer) {
             self.show_notice(notice, cx);
         }
+        // The person was just told of an offer by their own check: the timer need not say it again.
+        if let emblem_domain::update::UpdateState::Offer(offer) =
+            &self.engine.snapshot().update.state
+        {
+            self.announced_update = Some(offer.build);
+        }
     }
 
     /// Keeps the reply of a save that is out (`page_tools::save`) until it answers (`reap_saves`).
@@ -932,7 +942,28 @@ impl Browser {
         self.reap_paste(cx);
         self.reap_update(cx);
         self.reap_saves(cx);
+        self.announce_update(cx);
         cx.notify();
+    }
+
+    /// A check the timer ran found a newer build: one notice, once per build. While a check or install
+    /// that the person asked for is out (`update_wait`) its own answer speaks (`reap_update`).
+    fn announce_update(&mut self, cx: &mut Context<Browser>) {
+        if self.update_wait.is_some() {
+            return;
+        }
+        let snapshot = self.engine.snapshot();
+        let Some((build, said)) = notice::update_found(
+            &snapshot.update,
+            snapshot.settings.flags.auto_update,
+            self.announced_update,
+        ) else {
+            return;
+        };
+        self.announced_update = Some(build);
+        if let Some(serial) = self.board.offer(said) {
+            self.start_notice_timer(serial, cx);
+        }
     }
 
     /// What the engine asked of the app about profiles, done in order (`wiring::apply_profile_ops`):
