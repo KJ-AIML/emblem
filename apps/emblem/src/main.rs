@@ -42,7 +42,7 @@
 
 #[cfg(any(target_os = "macos", windows))]
 mod app;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod links;
 #[cfg(any(target_os = "macos", windows))]
 mod menu;
@@ -124,6 +124,9 @@ fn main() -> ExitCode {
     };
     let world = args.world;
     let injected = args.update;
+    let initial_links = args.links;
+    #[cfg(not(windows))]
+    let _ = initial_links;
 
     // 2a. On Windows, show the dedicated "WebView2 Runtime missing" window before touching profiles
     // if Microsoft Edge WebView2 Runtime is not installed on this machine (P7 W1).
@@ -191,10 +194,19 @@ fn main() -> ExitCode {
         Ok(profile) => profile,
         Err(OpenError::Locked(dir)) => {
             // The Emblem that holds this world wrote its pid next to the store.
-            let shown = wiring::read_pid_file(&dir).is_some_and(crate::platform::sys::activate_pid);
+            let pid = wiring::read_pid_file(&dir);
+            #[cfg(windows)]
+            let forwarded = pid.is_some_and(|p| {
+                !initial_links.is_empty()
+                    && crate::platform::sys::single_instance::forward_links(p, &initial_links)
+            });
+            #[cfg(not(windows))]
+            let forwarded = false;
+            let shown = pid.is_some_and(crate::platform::sys::activate_pid);
             log(&format!(
-                "Emblem is already running for world {}{}",
+                "Emblem is already running for world {}{}{}",
                 world_name(&world),
+                if forwarded { "; sent link(s)" } else { "" },
                 if shown {
                     "; brought it to the front"
                 } else {
@@ -209,10 +221,18 @@ fn main() -> ExitCode {
         }
     };
 
-    // Links and HTML files other apps open in Emblem (it is a web browser to macOS): the callback has
-    // no app context, so it only queues the text; `links::consume` opens the tabs (macOS).
-    #[cfg(target_os = "macos")]
+    // Links and HTML files other apps open in Emblem (it is a web browser to macOS and Windows):
+    // callbacks have no app context, so they only queue the text; `links::consume` opens the tabs.
     let (links_in, links_out) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    #[cfg(windows)]
+    if !initial_links.is_empty() {
+        let _gone = links_in.unbounded_send(initial_links);
+    }
+    #[cfg(windows)]
+    let _win_link_receiver =
+        crate::platform::sys::single_instance::LinkReceiver::new(move |urls| {
+            let _gone = links_in.unbounded_send(urls);
+        });
     let application = gpui_platform::application().with_assets(ui::icons::Assets);
     #[cfg(target_os = "macos")]
     application.on_open_urls(move |urls| {
@@ -220,11 +240,7 @@ fn main() -> ExitCode {
     });
     application.run(move |cx: &mut App| {
         trampoline::guard(|| {
-            #[cfg(target_os = "macos")]
-            let links = Some(links_out);
-            #[cfg(not(target_os = "macos"))]
-            let links = None;
-            if let Err(why) = start(&world, profile, injected, links, cx) {
+            if let Err(why) = start(&world, profile, injected, Some(links_out), cx) {
                 log(&format!("cannot start: {why}"));
                 std::process::exit(1);
             }
@@ -253,14 +269,12 @@ fn world_name(world: &World) -> &str {
     }
 }
 
+/// The queue of links other apps asked Emblem to open (`links`).
+#[cfg(any(target_os = "macos", windows))]
+type Links = Option<futures::channel::mpsc::UnboundedReceiver<Vec<String>>>;
+
 /// Steps 6 to 12, and the window.
 #[cfg(any(target_os = "macos", windows))]
-/// The queue of links other apps asked Emblem to open (`links`); only macOS has one.
-#[cfg(target_os = "macos")]
-type Links = Option<futures::channel::mpsc::UnboundedReceiver<Vec<String>>>;
-#[cfg(not(target_os = "macos"))]
-type Links = Option<std::convert::Infallible>;
-
 fn start(
     world: &World,
     profile: Profile,
@@ -429,12 +443,9 @@ fn start(
         Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx).with_vault(vault)
     });
     // Links and HTML files other apps open in Emblem become new tabs as they arrive.
-    #[cfg(target_os = "macos")]
     if let Some(links) = links {
         links::consume(links, &browser, cx);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = links;
 
     #[cfg(windows)]
     {

@@ -20,7 +20,8 @@ param(
     [switch]$NoDesktopShortcut,
     [switch]$NoLaunch,
     [switch]$Quiet,
-    [switch]$SkipWebView2Check
+    [switch]$SkipWebView2Check,
+    [switch]$SkipBrowserRegistration
 )
 
 Set-StrictMode -Version Latest
@@ -277,6 +278,101 @@ New-ItemProperty -Path $UninstallRegPath -Name 'NoRepair' -Value 1 -PropertyType
 New-ItemProperty -Path $UninstallRegPath -Name 'URLInfoAbout' -Value 'https://github.com/KJ-AIML/emblem' -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $UninstallRegPath -Name 'UninstallString' -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallPs1`"" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $UninstallRegPath -Name 'QuietUninstallString' -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallPs1`" -Quiet" -PropertyType String -Force | Out-Null
+
+function Register-DefaultBrowser {
+    param(
+        [string]$ExePath,
+        [string]$AppDir
+    )
+    $openCmd = "`"$ExePath`" -- `"%1`""
+    $iconVal = "$ExePath,0"
+
+    $clientKey = 'HKCU:\Software\Clients\StartMenuInternet\Emblem'
+    New-Item -Path "$clientKey\DefaultIcon" -Force | Out-Null
+    New-Item -Path "$clientKey\shell\open\command" -Force | Out-Null
+    New-Item -Path "$clientKey\Capabilities\Startmenu" -Force | Out-Null
+    New-Item -Path "$clientKey\Capabilities\URLAssociations" -Force | Out-Null
+    New-Item -Path "$clientKey\Capabilities\FileAssociations" -Force | Out-Null
+
+    Set-ItemProperty -Path $clientKey -Name '(Default)' -Value 'Emblem'
+    Set-ItemProperty -Path "$clientKey\DefaultIcon" -Name '(Default)' -Value $iconVal
+    Set-ItemProperty -Path "$clientKey\shell\open\command" -Name '(Default)' -Value "`"$ExePath`""
+    New-ItemProperty -Path "$clientKey\Capabilities" -Name 'ApplicationName' -Value 'Emblem' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$clientKey\Capabilities" -Name 'ApplicationDescription' -Value 'A light, fast desktop browser' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$clientKey\Capabilities" -Name 'ApplicationIcon' -Value $iconVal -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$clientKey\Capabilities\Startmenu" -Name 'StartMenuInternet' -Value 'Emblem' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$clientKey\Capabilities\URLAssociations" -Name 'http' -Value 'EmblemURL' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$clientKey\Capabilities\URLAssociations" -Name 'https' -Value 'EmblemURL' -PropertyType String -Force | Out-Null
+    foreach ($ext in @('.htm', '.html', '.xhtml', '.xht')) {
+        New-ItemProperty -Path "$clientKey\Capabilities\FileAssociations" -Name $ext -Value 'EmblemHTML' -PropertyType String -Force | Out-Null
+    }
+
+    $urlKey = 'HKCU:\Software\Classes\EmblemURL'
+    New-Item -Path "$urlKey\DefaultIcon" -Force | Out-Null
+    New-Item -Path "$urlKey\Application" -Force | Out-Null
+    New-Item -Path "$urlKey\shell\open\command" -Force | Out-Null
+    Set-ItemProperty -Path $urlKey -Name '(Default)' -Value 'Emblem Web Link'
+    New-ItemProperty -Path $urlKey -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $urlKey -Name 'FriendlyTypeName' -Value 'Emblem Web Link' -PropertyType String -Force | Out-Null
+    Set-ItemProperty -Path "$urlKey\DefaultIcon" -Name '(Default)' -Value $iconVal
+    New-ItemProperty -Path "$urlKey\Application" -Name 'ApplicationName' -Value 'Emblem' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$urlKey\Application" -Name 'ApplicationDescription' -Value 'A light, fast desktop browser' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$urlKey\Application" -Name 'ApplicationIcon' -Value $iconVal -PropertyType String -Force | Out-Null
+    Set-ItemProperty -Path "$urlKey\shell\open\command" -Name '(Default)' -Value $openCmd
+
+    $htmlKey = 'HKCU:\Software\Classes\EmblemHTML'
+    New-Item -Path "$htmlKey\DefaultIcon" -Force | Out-Null
+    New-Item -Path "$htmlKey\Application" -Force | Out-Null
+    New-Item -Path "$htmlKey\shell\open\command" -Force | Out-Null
+    Set-ItemProperty -Path $htmlKey -Name '(Default)' -Value 'Emblem HTML Document'
+    New-ItemProperty -Path $htmlKey -Name 'FriendlyTypeName' -Value 'Emblem HTML Document' -PropertyType String -Force | Out-Null
+    Set-ItemProperty -Path "$htmlKey\DefaultIcon" -Name '(Default)' -Value $iconVal
+    New-ItemProperty -Path "$htmlKey\Application" -Name 'ApplicationName' -Value 'Emblem' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$htmlKey\Application" -Name 'ApplicationDescription' -Value 'A light, fast desktop browser' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path "$htmlKey\Application" -Name 'ApplicationIcon' -Value $iconVal -PropertyType String -Force | Out-Null
+    Set-ItemProperty -Path "$htmlKey\shell\open\command" -Name '(Default)' -Value $openCmd
+
+    foreach ($ext in @('.htm', '.html', '.xhtml', '.xht')) {
+        $openWithKey = "HKCU:\Software\Classes\$ext\OpenWithProgids"
+        New-Item -Path $openWithKey -Force | Out-Null
+        New-ItemProperty -Path $openWithKey -Name 'EmblemHTML' -Value '' -PropertyType String -Force | Out-Null
+    }
+
+    $appKey = 'HKCU:\Software\Classes\Applications\emblem.exe'
+    New-Item -Path "$appKey\SupportedTypes" -Force | Out-Null
+    New-Item -Path "$appKey\shell\open\command" -Force | Out-Null
+    New-ItemProperty -Path $appKey -Name 'FriendlyAppName' -Value 'Emblem' -PropertyType String -Force | Out-Null
+    foreach ($ext in @('.htm', '.html', '.xhtml', '.xht')) {
+        New-ItemProperty -Path "$appKey\SupportedTypes" -Name $ext -Value '' -PropertyType String -Force | Out-Null
+    }
+    Set-ItemProperty -Path "$appKey\shell\open\command" -Name '(Default)' -Value $openCmd
+
+    $appPathsKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\emblem.exe'
+    New-Item -Path $appPathsKey -Force | Out-Null
+    Set-ItemProperty -Path $appPathsKey -Name '(Default)' -Value $ExePath
+    New-ItemProperty -Path $appPathsKey -Name 'Path' -Value $AppDir -PropertyType String -Force | Out-Null
+
+    $regAppsKey = 'HKCU:\Software\RegisteredApplications'
+    New-Item -Path $regAppsKey -Force | Out-Null
+    New-ItemProperty -Path $regAppsKey -Name 'Emblem' -Value 'Software\Clients\StartMenuInternet\Emblem\Capabilities' -PropertyType String -Force | Out-Null
+
+    if (-not ('EmblemShellNotify' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class EmblemShellNotify {
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+'@
+    }
+    [EmblemShellNotify]::SHChangeNotify([uint32]0x08000000, [uint32]0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+}
+
+if (-not $SkipBrowserRegistration) {
+    Register-DefaultBrowser -ExePath $installedExe -AppDir $InstallDir
+    Write-Host 'Default apps     : registered Emblem as a Windows web browser (Settings -> Apps -> Default apps)'
+}
 
 $profileDir = Join-Path $env:LOCALAPPDATA 'Emblem'
 Write-Host ''

@@ -28,6 +28,7 @@ pub mod relaunch;
 pub mod safari;
 pub mod search_import;
 pub mod share;
+pub mod single_instance;
 pub mod staged;
 pub mod time_zone;
 pub mod trampoline;

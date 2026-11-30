@@ -14,7 +14,8 @@ param(
     [string]$StartMenuDir = '',
     [string]$DesktopDir = '',
     [string]$UninstallRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Emblem',
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$SkipBrowserRegistration
 )
 
 Set-StrictMode -Version Latest
@@ -149,6 +150,42 @@ if (-not [string]::IsNullOrWhiteSpace($DesktopDir)) {
 if (Test-Path -LiteralPath $UninstallRegPath) {
     Remove-Item -LiteralPath $UninstallRegPath -Recurse -Force
     Write-Host "Removed registry : $UninstallRegPath"
+}
+
+if (-not $SkipBrowserRegistration) {
+    $regAppsKey = 'HKCU:\Software\RegisteredApplications'
+    if (Test-Path -LiteralPath $regAppsKey) {
+        Remove-ItemProperty -LiteralPath $regAppsKey -Name 'Emblem' -ErrorAction SilentlyContinue
+    }
+    foreach ($ext in @('.htm', '.html', '.xhtml', '.xht')) {
+        $openWithKey = "HKCU:\Software\Classes\$ext\OpenWithProgids"
+        if (Test-Path -LiteralPath $openWithKey) {
+            Remove-ItemProperty -LiteralPath $openWithKey -Name 'EmblemHTML' -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($browserKey in @(
+        'HKCU:\Software\Clients\StartMenuInternet\Emblem',
+        'HKCU:\Software\Classes\EmblemURL',
+        'HKCU:\Software\Classes\EmblemHTML',
+        'HKCU:\Software\Classes\Applications\emblem.exe',
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\emblem.exe'
+    )) {
+        if (Test-Path -LiteralPath $browserKey) {
+            Remove-Item -LiteralPath $browserKey -Recurse -Force
+        }
+    }
+    if (-not ('EmblemShellNotify' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class EmblemShellNotify {
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+'@
+    }
+    [EmblemShellNotify]::SHChangeNotify([uint32]0x08000000, [uint32]0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+    Write-Host 'Removed default-browser registration'
 }
 
 if (Test-Path -LiteralPath $InstallDir) {
