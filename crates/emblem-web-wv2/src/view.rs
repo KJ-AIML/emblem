@@ -653,6 +653,9 @@ fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Con
         let _c = unsafe { settings.SetIsZoomControlEnabled(false) };
         // SAFETY: DevTools stay off until W4 / `web_inspector` flag (R6).
         let _d = unsafe { settings.SetAreDevToolsEnabled(false) };
+        // SAFETY: disables Edge's built-in error page so a failed load keeps the previous page
+        // intact and lets Emblem's `WebEvent::LoadFailed` notice report the error (ADR-001).
+        let _e = unsafe { settings.SetIsBuiltInErrorPageEnabled(false) };
     }
 
     register_event_handlers(rc, &controller, &webview);
@@ -1736,13 +1739,11 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             }
         }
         PendingOp::KillContent => {
+            // `Page.crash` terminates the renderer before CDP can reply, so its completion handler
+            // routinely receives an error when the crash succeeds; keep it guarded and quiet.
             let handler =
-                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|res, _json| {
-                    wv::guard(|| {
-                        if let Err(e) = res {
-                            wv::report(&format!("CDP Page.crash failed: {e}"));
-                        }
-                    });
+                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_res, _json| {
+                    wv::guard(|| {});
                     Ok(())
                 }));
             // SAFETY: calls Chromium DevTools `Page.crash` on a live `ICoreWebView2` in a test

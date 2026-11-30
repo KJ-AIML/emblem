@@ -1,0 +1,1469 @@
+//! Live WebView2 integration tests: a real `WvEngine` driving real `ICoreWebView2` views against
+//! an in-process local loopback HTTP server (`127.0.0.1`, zero external network, R2/R9).
+//!
+//! WebView2 requires an STA UI thread pumping a Win32 message loop, which libtest's worker threads
+//! are not; this target has `harness = false` and mirrors `emblem-web-wk`'s `tests/wk.rs`:
+//! - `cargo test` lists all tests as ignored and exits 0;
+//! - `cargo test -p emblem-web-wv2 --test wv2 -- --ignored` runs every live WebView2 test;
+//! - an extra non-flag argument filters by substring (e.g. `... -- --ignored crash`).
+//!
+//! Without libtest there is no `cfg(test)`, so all deny lints (`unwrap_used`, `expect_used`,
+//! `panic`, `as_conversions`, `undocumented_unsafe_blocks`) apply strictly here too.
+
+#![cfg_attr(windows, allow(unsafe_code))]
+
+#[cfg(not(windows))]
+fn main() {}
+
+#[cfg(windows)]
+fn main() {
+    win::main();
+}
+
+#[cfg(windows)]
+mod win {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use emblem_domain::{DialogAnswer, DialogKind, LoadFailure, Secret};
+    use emblem_engine::{Effect, WebEngine, WebEvent};
+    use emblem_primitives::{
+        DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
+    };
+    use emblem_web_wv2::{DownloadSetup, WvEngine, wv};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOP, MSG,
+        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetWindowPos, ShowWindow,
+        TranslateMessage, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+
+    const TESTS: &[&str] = &[
+        "navigate_commit_title_eval_and_back_forward",
+        "refused_load_emits_load_failed_before_load_finished",
+        "sleep_and_restore_preserves_url_and_blank_ends_load",
+        "private_tab_isolates_cookies_and_writes_nothing_to_disk",
+        "distinct_profiles_isolate_cookies_and_erase_store_cleans_profile",
+        "kill_content_crashes_and_reloads_cleanly",
+        "dialogs_alert_confirm_prompt_and_opaque_frame",
+        "basic_auth_round_trip",
+        "popup_without_gesture_blocked_and_with_gesture_adopted_and_closes",
+        "allowed_site_popup_and_external_mailto_scheme",
+        "warm_new_tab_and_guard_survives_panic",
+    ];
+
+    const T1: TabId = TabId(1);
+    const T2: TabId = TabId(2);
+    const T3: TabId = TabId(3);
+    const MAX_EVAL: usize = 1 << 20;
+
+    /// Private-tab disk-leak sentinel (R4): must never appear anywhere inside `<world>\WebView2\`.
+    const PRIVATE_PATH: &str = "/private-sentinel-948271";
+    const PRIVATE_TITLE: &str = "PRIVATE_SENTINEL_TITLE_948271";
+
+    struct Report {
+        passed: usize,
+        failed: usize,
+    }
+
+    impl Report {
+        fn check(&mut self, ok: bool, label: &str) {
+            if ok {
+                self.passed += 1;
+            } else {
+                self.failed += 1;
+                println!("  FAIL: {label}");
+            }
+        }
+    }
+
+    // ---- local loopback HTTP fixture server ---------------------------------------------------
+
+    fn serve() -> Result<u16, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        std::thread::Builder::new()
+            .name("wv2-fixture-http".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else { continue };
+                    let _spawned = std::thread::spawn(move || handle_http(stream));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(port)
+    }
+
+    fn handle_http(mut stream: TcpStream) {
+        let _t = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let Ok(cloned) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(cloned);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).is_err() {
+            return;
+        }
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .to_owned();
+        let mut cookie = String::new();
+        let mut auth = String::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("cookie") {
+                            cookie = v.trim().to_owned();
+                        } else if k.eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_owned();
+                        }
+                    }
+                }
+            }
+        }
+
+        let (status, extra_headers, body): (&str, &str, String) = match path.as_str() {
+            "/" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Home Page</title></head><body><h1>Home</h1></body></html>"
+                    .to_owned(),
+            ),
+            "/second" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Second Page</title></head><body><h1>Second</h1></body></html>"
+                    .to_owned(),
+            ),
+            "/cookie/set" => (
+                "200 OK",
+                "Set-Cookie: emblem_iso=normal_val; Path=/\r\n",
+                "<!doctype html><html><head><title>Cookie Set</title></head><body>set</body></html>"
+                    .to_owned(),
+            ),
+            "/cookie/set-p2" => (
+                "200 OK",
+                "Set-Cookie: emblem_iso=p2_val; Path=/\r\n",
+                "<!doctype html><html><head><title>Cookie P2</title></head><body>set-p2</body></html>"
+                    .to_owned(),
+            ),
+            "/cookie/read" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><html><head><title>Cookie Read</title></head><body><pre id=\"c\">{cookie}</pre></body></html>"
+                ),
+            ),
+            p if p == PRIVATE_PATH => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><html><head><title>{PRIVATE_TITLE}</title></head><body><p>secret</p></body></html>"
+                ),
+            ),
+            "/dialogs" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Dialogs</title></head><body>\
+                 <script>\
+                 window.runAlert = () => { alert('hello-alert'); window.alertDone = true; };\
+                 window.runConfirm = () => { window.confirmRes = confirm('are-you-sure'); };\
+                 window.runPrompt = () => { window.promptRes = prompt('your-name', 'default-val'); };\
+                 </script></body></html>"
+                    .to_owned(),
+            ),
+            "/opaque-prompt" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Opaque</title></head><body>\
+                 <iframe sandbox=\"allow-scripts allow-modals\" srcdoc=\"<script>prompt('spoof-from-srcdoc');</script>\"></iframe>\
+                 </body></html>"
+                    .to_owned(),
+            ),
+            "/basic-auth" => {
+                // Base64("alice:secret") == "YWxpY2U6c2VjcmV0"
+                if auth == "Basic YWxpY2U6c2VjcmV0" {
+                    (
+                        "200 OK",
+                        "",
+                        "<!doctype html><html><head><title>Auth OK</title></head><body>AUTH_OK</body></html>"
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        "WWW-Authenticate: Basic realm=\"EmblemTest\"\r\n",
+                        "<!doctype html><html><head><title>Denied</title></head><body>401</body></html>"
+                            .to_owned(),
+                    )
+                }
+            }
+            "/popup-onload" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Popup Onload</title></head><body>\
+                 <script>window.open('/popup-child');</script></body></html>"
+                    .to_owned(),
+            ),
+            "/popup-host" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Popup Host</title></head><body>\
+                 <script>\
+                 window.openChild = () => { window.childWin = window.open('/popup-child'); return !!window.childWin; };\
+                 window.openMail = () => { window.open('mailto:hello@example.com'); };\
+                 </script></body></html>"
+                    .to_owned(),
+            ),
+            "/popup-child" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Popup Child</title></head><body>\
+                 <script>window.closeSelf = () => { window.close(); };</script></body></html>"
+                    .to_owned(),
+            ),
+            _ => (
+                "404 Not Found",
+                "",
+                "<!doctype html><html><head><title>Not Found</title></head><body>404</body></html>"
+                    .to_owned(),
+            ),
+        };
+
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _w = stream.write_all(response.as_bytes());
+    }
+
+    // ---- Win32 hidden host HWND + STA message pump harness ------------------------------------
+
+    static HOST_CLASS: OnceLock<bool> = OnceLock::new();
+
+    // SAFETY: Win32 `WNDPROC` ABI; body starts with `wv::guard`.
+    unsafe extern "system" fn host_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        wv::guard(|| {
+            // SAFETY: delegates all messages to default Win32 window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        })
+    }
+
+    fn create_host_window() -> Result<HWND, String> {
+        // SAFETY: queries current process `HMODULE`.
+        let hinstance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let registered = *HOST_CLASS.get_or_init(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(host_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: w!("EmblemWv2TestHost"),
+                ..WNDCLASSW::default()
+            };
+            // SAFETY: registers hidden test-host window class with guarded WndProc.
+            unsafe { RegisterClassW(&wc) != 0 }
+        });
+        if !registered {
+            return Err("RegisterClassW failed for test host".to_owned());
+        }
+        // SAFETY: creates an off-screen/hidden top-level host window for WebView2 controllers.
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("EmblemWv2TestHost"),
+                w!("EmblemWv2TestHost"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                -32000,
+                -32000,
+                800,
+                600,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW host failed: {e}"))
+    }
+
+    fn pump_once(wait_ms: u32) {
+        let mut msg = MSG::default();
+        // SAFETY: drains all pending Win32/COM messages on this STA UI thread.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: standard Win32 message translation.
+            let _t = unsafe { TranslateMessage(&msg) };
+            // SAFETY: standard Win32 message dispatch.
+            let _d = unsafe { DispatchMessageW(&msg) };
+        }
+        if wait_ms > 0 {
+            // SAFETY: sleeps until a Win32/COM message arrives or `wait_ms` elapses.
+            let _w = unsafe { MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT) };
+            // SAFETY: drains newly arrived messages immediately.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                // SAFETY: standard Win32 message translation.
+                let _t = unsafe { TranslateMessage(&msg) };
+                // SAFETY: standard Win32 message dispatch.
+                let _d = unsafe { DispatchMessageW(&msg) };
+            }
+        }
+    }
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        profile_dir: std::path::PathBuf,
+        host_hwnd: HWND,
+        engine: WvEngine,
+        events: Rc<RefCell<Vec<WebEvent>>>,
+        next_reply: u64,
+    }
+
+    impl Harness {
+        fn new() -> Result<Self, String> {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let profile_dir = dir.path().to_path_buf();
+            let host_hwnd = create_host_window()?;
+            let events: Rc<RefCell<Vec<WebEvent>>> = Rc::new(RefCell::new(Vec::new()));
+            let sink_events = Rc::clone(&events);
+            let world = World::parse("wv2-test").map_err(|e| e.to_string())?;
+            let engine = WvEngine::new(
+                &world,
+                profile_dir.clone(),
+                None,
+                Box::new(move |ev| sink_events.borrow_mut().push(ev)),
+                DownloadSetup {
+                    dir: profile_dir.join("Downloads"),
+                    first_id: DownloadId(1),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(Self {
+                _dir: dir,
+                profile_dir,
+                host_hwnd,
+                engine,
+                events,
+                next_reply: 1,
+            })
+        }
+
+        fn place(&self, surface: SurfaceId) {
+            if let Some(child) = self.engine.native_view(surface) {
+                // SAFETY: reparents the WebView2 container under our host window and sizes it.
+                let _p = unsafe { SetParent(child, Some(self.host_hwnd)) };
+                // SAFETY: shows and sizes the container to 800x600 without activating it.
+                let _pos = unsafe {
+                    SetWindowPos(
+                        child,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        800,
+                        600,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                };
+                // SAFETY: sends `WM_SHOWWINDOW` so WebView2 transitions visibility & memory level.
+                let _sh = unsafe { ShowWindow(child, SW_SHOWNOACTIVATE) };
+            }
+        }
+
+        fn hide(&self, surface: SurfaceId) {
+            if let Some(child) = self.engine.native_view(surface) {
+                // SAFETY: hides the container so WebView2 drops to LOW memory level.
+                let _sh = unsafe { ShowWindow(child, SW_HIDE) };
+            }
+        }
+
+        fn apply(&mut self, effect: &Effect) -> Result<Option<SurfaceId>, String> {
+            self.engine.apply(effect).map_err(|e| e.to_string())
+        }
+
+        fn take_events(&self) -> Vec<WebEvent> {
+            std::mem::take(&mut *self.events.borrow_mut())
+        }
+
+        fn wait_for(
+            &self,
+            timeout_ms: u64,
+            mut pred: impl FnMut(&WebEvent) -> bool,
+        ) -> Option<WebEvent> {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                {
+                    let mut q = self.events.borrow_mut();
+                    if let Some(idx) = q.iter().position(&mut pred) {
+                        return Some(q.remove(idx));
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                pump_once(15);
+            }
+        }
+
+        fn pump_for(&self, ms: u64) {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                pump_once(15);
+            }
+        }
+
+        fn eval(&mut self, tab: TabId, script: &str) -> Result<String, String> {
+            let reply = ReplyId(self.next_reply);
+            self.next_reply = self.next_reply.saturating_add(1);
+            self.apply(&Effect::Eval {
+                tab,
+                script: script.to_owned(),
+                reply,
+                max_units: MAX_EVAL,
+            })?;
+            let ev = self
+                .wait_for(
+                    10_000,
+                    |e| matches!(e, WebEvent::EvalResult { reply: r, .. } if *r == reply),
+                )
+                .ok_or_else(|| "EvalResult timed out".to_owned())?;
+            match ev {
+                WebEvent::EvalResult { value, .. } => value,
+                _ => Err("unexpected event".to_owned()),
+            }
+        }
+
+        fn shutdown(self) {
+            // Destroy engine before host HWND so WebView2 controllers close cleanly.
+            drop(self.engine);
+            pump_once(50);
+            // SAFETY: destroys our test-owned host window.
+            let _d = unsafe { DestroyWindow(self.host_hwnd) };
+            pump_once(20);
+        }
+    }
+
+    fn url(port: u16, path: &str) -> SiteUrl {
+        SiteUrl::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap_or_else(|_| {
+            // Fallback unreachable for valid loopback URLs; avoids `unwrap`.
+            SiteUrl::parse("about:blank")
+                .ok()
+                .into_iter()
+                .next()
+                .unwrap_or_else(unreachable_site_url_fallback)
+        })
+    }
+
+    fn unreachable_site_url_fallback() -> SiteUrl {
+        // Parse a guaranteed-valid literal without calling `unwrap`/`expect`/`panic`.
+        match SiteUrl::parse("http://127.0.0.1/") {
+            Ok(u) => u,
+            Err(_) => std::process::exit(99),
+        }
+    }
+
+    fn create_and_load(
+        h: &mut Harness,
+        tab: TabId,
+        target: SiteUrl,
+        private: bool,
+        store: StoreKey,
+        r: &mut Report,
+    ) -> Option<SurfaceId> {
+        let surf = match h.apply(&Effect::CreateView {
+            tab,
+            url: Some(target),
+            private,
+            share_store_with: None,
+            store,
+        }) {
+            Ok(Some(s)) => s,
+            other => {
+                r.check(false, &format!("CreateView({tab:?}) failed: {other:?}"));
+                return None;
+            }
+        };
+        h.place(surf);
+        let done = h.wait_for(
+            15_000,
+            |e| matches!(e, WebEvent::LoadFinished { tab: t } if *t == tab),
+        );
+        r.check(done.is_some(), &format!("LoadFinished for {tab:?}"));
+        Some(surf)
+    }
+
+    /// Recursively searches every file under `root` for `needles` (ASCII/UTF-8 or UTF-16LE).
+    fn scan_dir_for_needles(root: &Path, needles: &[&str]) -> Vec<String> {
+        let mut hits = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        let utf16_needles: Vec<(String, Vec<u8>)> = needles
+            .iter()
+            .map(|n| {
+                let bytes: Vec<u8> = n.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                ((*n).to_owned(), bytes)
+            })
+            .collect();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() && meta.len() <= 32 * 1024 * 1024 {
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    for &needle in needles {
+                        if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                            hits.push(format!("UTF-8 '{needle}' in {}", path.display()));
+                        }
+                    }
+                    for (label, pat) in &utf16_needles {
+                        if !pat.is_empty() && bytes.windows(pat.len()).any(|w| w == pat.as_slice())
+                        {
+                            hits.push(format!("UTF-16LE '{label}' in {}", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    // ---- individual live tests ----------------------------------------------------------------
+
+    fn run_test(name: &str, port: u16, r: &mut Report) {
+        let mut h = match Harness::new() {
+            Ok(h) => h,
+            Err(e) => {
+                r.check(false, &format!("Harness::new failed: {e}"));
+                return;
+            }
+        };
+
+        match name {
+            "navigate_commit_title_eval_and_back_forward" => {
+                let Some(_s) =
+                    create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                let title = h.eval(T1, "document.title");
+                r.check(
+                    title.as_deref() == Ok("Home Page"),
+                    &format!("home title: {title:?}"),
+                );
+
+                let _ = h.take_events();
+                let nav_ok = h
+                    .apply(&Effect::Navigate {
+                        tab: T1,
+                        url: url(port, "/second"),
+                    })
+                    .is_ok();
+                r.check(nav_ok, "Navigate(/second)");
+                let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(fin.is_some(), "LoadFinished(/second)");
+                let title2 = h.eval(T1, "document.title");
+                r.check(
+                    title2.as_deref() == Ok("Second Page"),
+                    &format!("second title: {title2:?}"),
+                );
+
+                // Back -> Home Page
+                let _ = h.take_events();
+                r.check(h.apply(&Effect::Back { tab: T1 }).is_ok(), "Back");
+                let back_fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(back_fin.is_some(), "Back LoadFinished");
+                let title_back = h.eval(T1, "document.title");
+                r.check(
+                    title_back.as_deref() == Ok("Home Page"),
+                    &format!("back title: {title_back:?}"),
+                );
+
+                // Forward -> Second Page
+                let _ = h.take_events();
+                r.check(h.apply(&Effect::Forward { tab: T1 }).is_ok(), "Forward");
+                let fwd_fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(fwd_fin.is_some(), "Forward LoadFinished");
+                let title_fwd = h.eval(T1, "document.title");
+                r.check(
+                    title_fwd.as_deref() == Ok("Second Page"),
+                    &format!("forward title: {title_fwd:?}"),
+                );
+            }
+
+            "refused_load_emits_load_failed_before_load_finished" => {
+                // Bind and immediately drop a loopback listener to obtain a guaranteed refused port.
+                let closed_port = TcpListener::bind("127.0.0.1:0")
+                    .and_then(|l| l.local_addr().map(|a| a.port()))
+                    .unwrap_or(1);
+                let bad_url = url(closed_port, "/unreachable");
+                let surf = h.apply(&Effect::CreateView {
+                    tab: T1,
+                    url: Some(bad_url.clone()),
+                    private: false,
+                    share_store_with: None,
+                    store: StoreKey::World,
+                });
+                if let Ok(Some(s)) = surf {
+                    h.place(s);
+                } else {
+                    r.check(false, &format!("CreateView failed: {surf:?}"));
+                    h.shutdown();
+                    return;
+                }
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut saw_failed_idx = None;
+                let mut saw_finished_idx = None;
+                let mut seen = Vec::new();
+                while Instant::now() < deadline && saw_finished_idx.is_none() {
+                    pump_once(20);
+                    seen.extend(h.take_events());
+                    for (i, ev) in seen.iter().enumerate() {
+                        if saw_failed_idx.is_none()
+                            && matches!(
+                                ev,
+                                WebEvent::LoadFailed {
+                                    tab: T1,
+                                    why: LoadFailure::Refused | LoadFailure::Other,
+                                    ..
+                                }
+                            )
+                        {
+                            saw_failed_idx = Some(i);
+                        }
+                        if matches!(ev, WebEvent::LoadFinished { tab: T1 }) {
+                            saw_finished_idx = Some(i);
+                        }
+                    }
+                }
+                r.check(
+                    saw_failed_idx.is_some(),
+                    &format!("expected LoadFailed, got {seen:?}"),
+                );
+                r.check(
+                    saw_finished_idx.is_some(),
+                    &format!("expected LoadFinished, got {seen:?}"),
+                );
+                if let (Some(f), Some(fin)) = (saw_failed_idx, saw_finished_idx) {
+                    r.check(
+                        f < fin,
+                        &format!("LoadFailed({f}) must precede LoadFinished({fin})"),
+                    );
+                }
+            }
+
+            "sleep_and_restore_preserves_url_and_blank_ends_load" => {
+                let Some(s1) =
+                    create_and_load(&mut h, T1, url(port, "/second"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                // Hide -> drops to LOW memory target; then sleep with snapshot: true.
+                h.hide(s1);
+                pump_once(50);
+                r.check(
+                    h.apply(&Effect::DestroyView {
+                        tab: T1,
+                        snapshot: true,
+                    })
+                    .is_ok(),
+                    "DestroyView(snapshot: true)",
+                );
+                r.check(h.engine.native_view(s1).is_none(), "slept view removed");
+
+                // Restore -> reloads /second cleanly.
+                let _ = h.take_events();
+                let restored = h.apply(&Effect::RestoreView { tab: T1 });
+                if let Ok(Some(s2)) = restored {
+                    r.check(s2 != s1, "restored view gets a fresh SurfaceId");
+                    h.place(s2);
+                    let fin = h.wait_for(15_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                    r.check(fin.is_some(), "restored tab emits LoadFinished");
+                    let title = h.eval(T1, "document.title");
+                    r.check(
+                        title.as_deref() == Ok("Second Page"),
+                        &format!("restored title: {title:?}"),
+                    );
+                } else {
+                    r.check(false, &format!("RestoreView failed: {restored:?}"));
+                }
+
+                // Blank tab sleep + restore -> emits LoadFinished immediately without hanging.
+                let blank = h.apply(&Effect::CreateView {
+                    tab: T2,
+                    url: None,
+                    private: false,
+                    share_store_with: None,
+                    store: StoreKey::World,
+                });
+                r.check(blank.is_ok(), "CreateView(blank)");
+                r.check(
+                    h.apply(&Effect::DestroyView {
+                        tab: T2,
+                        snapshot: true,
+                    })
+                    .is_ok(),
+                    "DestroyView(blank, snapshot: true)",
+                );
+                let _ = h.take_events();
+                let restored_blank = h.apply(&Effect::RestoreView { tab: T2 });
+                r.check(restored_blank.is_ok(), "RestoreView(blank)");
+                let fin_blank = h.wait_for(2_000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+                r.check(
+                    fin_blank.is_some(),
+                    "blank restore emits LoadFinished immediately",
+                );
+            }
+
+            "private_tab_isolates_cookies_and_writes_nothing_to_disk" => {
+                // 1. Normal tab sets a cookie.
+                let Some(_s1) = create_and_load(
+                    &mut h,
+                    T1,
+                    url(port, "/cookie/set"),
+                    false,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                // 2. Private tab reads cookies -> must NOT see the normal tab's cookie.
+                let Some(_s2) = create_and_load(
+                    &mut h,
+                    T2,
+                    url(port, "/cookie/read"),
+                    true,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                let priv_cookie = h.eval(T2, "document.getElementById('c').textContent");
+                r.check(
+                    priv_cookie
+                        .as_deref()
+                        .is_ok_and(|c| !c.contains("normal_val")),
+                    &format!("private tab saw normal cookie: {priv_cookie:?}"),
+                );
+
+                // 3. Private tab visits unique sentinel URL + title, then closes.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Navigate {
+                        tab: T2,
+                        url: url(port, PRIVATE_PATH),
+                    })
+                    .is_ok(),
+                    "private navigate to sentinel",
+                );
+                let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+                r.check(fin.is_some(), "private sentinel LoadFinished");
+                let title = h.eval(T2, "document.title");
+                r.check(
+                    title.as_deref() == Ok(PRIVATE_TITLE),
+                    &format!("private title loaded: {title:?}"),
+                );
+                r.check(
+                    h.apply(&Effect::DestroyView {
+                        tab: T2,
+                        snapshot: false,
+                    })
+                    .is_ok(),
+                    "close private tab",
+                );
+
+                // Shut down engine completely so WebView2 flushes all disk buffers, then scan the
+                // entire world folder (including `WebView2\`) for zero sentinel bytes (R4).
+                let profile_dir = h.profile_dir.clone();
+                let dir_guard = h._dir;
+                drop(h.engine);
+                pump_once(100);
+                // SAFETY: destroys our test-owned host window.
+                let _d = unsafe { DestroyWindow(h.host_hwnd) };
+                std::thread::sleep(Duration::from_millis(500));
+
+                let hits = scan_dir_for_needles(&profile_dir, &[PRIVATE_PATH, PRIVATE_TITLE]);
+                r.check(
+                    hits.is_empty(),
+                    &format!("R4 leak! private sentinel found on disk: {hits:?}"),
+                );
+                drop(dir_guard);
+                return;
+            }
+
+            "distinct_profiles_isolate_cookies_and_erase_store_cleans_profile" => {
+                let Ok(p2) = ProfileId::parse("p2") else {
+                    r.check(false, "ProfileId::parse failed");
+                    h.shutdown();
+                    return;
+                };
+                let p2_store = StoreKey::Profile(p2);
+
+                // World store sets `normal_val`.
+                let Some(_s1) = create_and_load(
+                    &mut h,
+                    T1,
+                    url(port, "/cookie/set"),
+                    false,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                // Profile p2 reads cookies -> must NOT see `normal_val`, then sets `p2_val`.
+                let Some(_s2) = create_and_load(
+                    &mut h,
+                    T2,
+                    url(port, "/cookie/read"),
+                    false,
+                    p2_store.clone(),
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                let p2_before = h.eval(T2, "document.getElementById('c').textContent");
+                r.check(
+                    p2_before
+                        .as_deref()
+                        .is_ok_and(|c| !c.contains("normal_val")),
+                    &format!("p2 saw world cookie: {p2_before:?}"),
+                );
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Navigate {
+                        tab: T2,
+                        url: url(port, "/cookie/set-p2"),
+                    })
+                    .is_ok(),
+                    "p2 set cookie",
+                );
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T2 })
+                        .is_some(),
+                    "p2 set-p2 LoadFinished",
+                );
+
+                // World tab reads cookies -> sees `normal_val`, NOT `p2_val`.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Navigate {
+                        tab: T1,
+                        url: url(port, "/cookie/read"),
+                    })
+                    .is_ok(),
+                    "world read cookie",
+                );
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 })
+                        .is_some(),
+                    "world read LoadFinished",
+                );
+                let world_cookie = h.eval(T1, "document.getElementById('c').textContent");
+                r.check(
+                    world_cookie
+                        .as_deref()
+                        .is_ok_and(|c| c.contains("normal_val") && !c.contains("p2_val")),
+                    &format!("world cookie isolation: {world_cookie:?}"),
+                );
+
+                // EraseStore(World) must return Err; EraseStore(p2) succeeds.
+                r.check(
+                    h.apply(&Effect::EraseStore {
+                        key: StoreKey::World,
+                    })
+                    .is_err(),
+                    "EraseStore(World) refused",
+                );
+                r.check(
+                    h.apply(&Effect::EraseStore { key: p2_store }).is_ok(),
+                    "EraseStore(p2) succeeds",
+                );
+            }
+
+            "kill_content_crashes_and_reloads_cleanly" => {
+                let Some(_s1) =
+                    create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::KillContentForTest { tab: T1 }).is_ok(),
+                    "KillContentForTest",
+                );
+                let crashed = h.wait_for(10_000, |e| *e == WebEvent::ContentCrashed { tab: T1 });
+                r.check(crashed.is_some(), "Page.crash -> WebEvent::ContentCrashed");
+
+                // Single automatic reload recovers cleanly on the same view (R5).
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Reload { tab: T1 }).is_ok(),
+                    "Reload after crash",
+                );
+                let recovered = h.wait_for(15_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(recovered.is_some(), "Reload after crash emits LoadFinished");
+                let title = h.eval(T1, "document.title");
+                r.check(
+                    title.as_deref() == Ok("Home Page"),
+                    &format!("recovered title: {title:?}"),
+                );
+            }
+
+            "dialogs_alert_confirm_prompt_and_opaque_frame" => {
+                let Some(_s1) =
+                    create_and_load(&mut h, T1, url(port, "/dialogs"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+
+                // 1. alert()
+                let _ = h.take_events();
+                let _ = h.apply(&Effect::Eval {
+                    tab: T1,
+                    script: "setTimeout(() => window.runAlert(), 0); 'ok'".to_owned(),
+                    reply: ReplyId(9001),
+                    max_units: MAX_EVAL,
+                });
+                let alert_ev = h.wait_for(10_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::Dialog {
+                            tab: T1,
+                            kind: DialogKind::Alert { .. },
+                            ..
+                        }
+                    )
+                });
+                if let Some(WebEvent::Dialog {
+                    id,
+                    kind: DialogKind::Alert { message },
+                    ..
+                }) = alert_ev
+                {
+                    r.check(message == "hello-alert", &format!("alert msg: {message}"));
+                    r.check(
+                        h.apply(&Effect::AnswerDialog {
+                            id,
+                            answer: DialogAnswer::Accept,
+                        })
+                        .is_ok(),
+                        "AnswerDialog(alert)",
+                    );
+                } else {
+                    r.check(false, &format!("expected Alert dialog, got {alert_ev:?}"));
+                }
+                let alert_done = h.eval(T1, "String(window.alertDone)");
+                r.check(
+                    alert_done.as_deref() == Ok("true"),
+                    &format!("alertDone: {alert_done:?}"),
+                );
+
+                // 2. confirm() -> Cancel -> false
+                let _ = h.take_events();
+                let _ = h.apply(&Effect::Eval {
+                    tab: T1,
+                    script: "setTimeout(() => window.runConfirm(), 0); 'ok'".to_owned(),
+                    reply: ReplyId(9002),
+                    max_units: MAX_EVAL,
+                });
+                let confirm_ev = h.wait_for(10_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::Dialog {
+                            tab: T1,
+                            kind: DialogKind::Confirm { .. },
+                            ..
+                        }
+                    )
+                });
+                if let Some(WebEvent::Dialog { id, .. }) = confirm_ev {
+                    r.check(
+                        h.apply(&Effect::AnswerDialog {
+                            id,
+                            answer: DialogAnswer::Cancel,
+                        })
+                        .is_ok(),
+                        "AnswerDialog(confirm cancel)",
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected Confirm dialog, got {confirm_ev:?}"),
+                    );
+                }
+                let confirm_res = h.eval(T1, "String(window.confirmRes)");
+                r.check(
+                    confirm_res.as_deref() == Ok("false"),
+                    &format!("confirmRes: {confirm_res:?}"),
+                );
+
+                // 3. prompt() -> Text("emblem-win")
+                let _ = h.take_events();
+                let _ = h.apply(&Effect::Eval {
+                    tab: T1,
+                    script: "setTimeout(() => window.runPrompt(), 0); 'ok'".to_owned(),
+                    reply: ReplyId(9003),
+                    max_units: MAX_EVAL,
+                });
+                let prompt_ev = h.wait_for(10_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::Dialog {
+                            tab: T1,
+                            kind: DialogKind::Prompt { .. },
+                            ..
+                        }
+                    )
+                });
+                if let Some(WebEvent::Dialog {
+                    id,
+                    kind: DialogKind::Prompt { default, .. },
+                    ..
+                }) = prompt_ev
+                {
+                    r.check(
+                        default == "default-val",
+                        &format!("prompt default: {default}"),
+                    );
+                    r.check(
+                        h.apply(&Effect::AnswerDialog {
+                            id,
+                            answer: DialogAnswer::Text("emblem-win".to_owned()),
+                        })
+                        .is_ok(),
+                        "AnswerDialog(prompt)",
+                    );
+                } else {
+                    r.check(false, &format!("expected Prompt dialog, got {prompt_ev:?}"));
+                }
+                let prompt_res = h.eval(T1, "String(window.promptRes)");
+                r.check(
+                    prompt_res.as_deref() == Ok("emblem-win"),
+                    &format!("promptRes: {prompt_res:?}"),
+                );
+
+                // 4. Opaque sandboxed srcdoc iframe -> dialog must NOT be shown.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Navigate {
+                        tab: T1,
+                        url: url(port, "/opaque-prompt"),
+                    })
+                    .is_ok(),
+                    "Navigate(/opaque-prompt)",
+                );
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 })
+                        .is_some(),
+                    "opaque-prompt LoadFinished",
+                );
+                h.pump_for(300);
+                let stray_dialog = h
+                    .take_events()
+                    .into_iter()
+                    .any(|e| matches!(e, WebEvent::Dialog { .. }));
+                r.check(!stray_dialog, "opaque srcdoc iframe never shows Dialog");
+            }
+
+            "basic_auth_round_trip" => {
+                let surf = h.apply(&Effect::CreateView {
+                    tab: T1,
+                    url: Some(url(port, "/basic-auth")),
+                    private: false,
+                    share_store_with: None,
+                    store: StoreKey::World,
+                });
+                if let Ok(Some(s)) = surf {
+                    h.place(s);
+                } else {
+                    r.check(false, &format!("CreateView failed: {surf:?}"));
+                    h.shutdown();
+                    return;
+                }
+                let auth_ev = h.wait_for(15_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::Dialog {
+                            tab: T1,
+                            kind: DialogKind::BasicAuth { .. },
+                            ..
+                        }
+                    )
+                });
+                if let Some(WebEvent::Dialog {
+                    id,
+                    kind: DialogKind::BasicAuth { realm, host },
+                    ..
+                }) = auth_ev
+                {
+                    r.check(realm == "EmblemTest", &format!("realm: {realm}"));
+                    r.check(host == "127.0.0.1", &format!("host: {host}"));
+                    r.check(
+                        h.apply(&Effect::AnswerDialog {
+                            id,
+                            answer: DialogAnswer::Credentials {
+                                user: "alice".to_owned(),
+                                password: Secret::new("secret"),
+                            },
+                        })
+                        .is_ok(),
+                        "AnswerDialog(BasicAuth)",
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected BasicAuth dialog, got {auth_ev:?}"),
+                    );
+                    h.shutdown();
+                    return;
+                }
+                let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(fin.is_some(), "LoadFinished after BasicAuth");
+                let body = h.eval(T1, "document.body.textContent.trim()");
+                r.check(
+                    body.as_deref() == Ok("AUTH_OK"),
+                    &format!("auth body: {body:?}"),
+                );
+            }
+
+            "popup_without_gesture_blocked_and_with_gesture_adopted_and_closes" => {
+                // 1. Page calls `window.open` on load with no user gesture -> surface: None, gesture: false.
+                let surf = h.apply(&Effect::CreateView {
+                    tab: T1,
+                    url: Some(url(port, "/popup-onload")),
+                    private: false,
+                    share_store_with: None,
+                    store: StoreKey::World,
+                });
+                if let Ok(Some(s)) = surf {
+                    h.place(s);
+                } else {
+                    r.check(false, &format!("CreateView failed: {surf:?}"));
+                    h.shutdown();
+                    return;
+                }
+                let blocked =
+                    h.wait_for(15_000, |e| matches!(e, WebEvent::Opened { opener: T1, .. }));
+                r.check(
+                    matches!(
+                        blocked,
+                        Some(WebEvent::Opened {
+                            opener: T1,
+                            surface: None,
+                            gesture: false,
+                            ..
+                        })
+                    ),
+                    &format!("expected blocked popup without gesture, got {blocked:?}"),
+                );
+                let _ = h.wait_for(5_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+
+                // 2. Navigate to `/popup-host`, mark GestureForTest -> pending popup surface + AdoptView + CloseRequested.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Navigate {
+                        tab: T1,
+                        url: url(port, "/popup-host"),
+                    })
+                    .is_ok(),
+                    "Navigate(/popup-host)",
+                );
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 })
+                        .is_some(),
+                    "popup-host LoadFinished",
+                );
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::GestureForTest { tab: T1 }).is_ok(),
+                    "GestureForTest",
+                );
+                let _ = h.eval(T1, "window.openChild()");
+                let opened =
+                    h.wait_for(10_000, |e| matches!(e, WebEvent::Opened { opener: T1, .. }));
+                let Some(WebEvent::Opened {
+                    surface: Some(popup_surface),
+                    gesture: true,
+                    ..
+                }) = opened
+                else {
+                    r.check(
+                        false,
+                        &format!("expected pending popup surface, got {opened:?}"),
+                    );
+                    h.shutdown();
+                    return;
+                };
+                r.check(true, "Opened with pending surface");
+
+                // 3. AdoptView -> child page loads -> window.close() -> CloseRequested.
+                let adopted = h.apply(&Effect::AdoptView {
+                    tab: T2,
+                    surface: popup_surface,
+                });
+                r.check(
+                    adopted == Ok(Some(popup_surface)),
+                    &format!("AdoptView: {adopted:?}"),
+                );
+                h.place(popup_surface);
+                let child_fin = h.wait_for(15_000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+                r.check(child_fin.is_some(), "adopted popup LoadFinished");
+                let child_title = h.eval(T2, "document.title");
+                r.check(
+                    child_title.as_deref() == Ok("Popup Child"),
+                    &format!("popup title: {child_title:?}"),
+                );
+
+                let _ = h.take_events();
+                let _ = h.eval(T2, "window.closeSelf()");
+                let close_req = h.wait_for(10_000, |e| *e == WebEvent::CloseRequested { tab: T2 });
+                r.check(close_req.is_some(), "window.close() -> CloseRequested");
+            }
+
+            "allowed_site_popup_and_external_mailto_scheme" => {
+                // Allow `127.0.0.1` -> gestureless `/popup-onload` gets a live pending surface!
+                let mut sites = BTreeSet::new();
+                sites.insert("127.0.0.1".to_owned());
+                h.engine.set_popup_sites(&sites);
+
+                let surf = h.apply(&Effect::CreateView {
+                    tab: T1,
+                    url: Some(url(port, "/popup-onload")),
+                    private: false,
+                    share_store_with: None,
+                    store: StoreKey::World,
+                });
+                if let Ok(Some(s)) = surf {
+                    h.place(s);
+                } else {
+                    r.check(false, &format!("CreateView failed: {surf:?}"));
+                    h.shutdown();
+                    return;
+                }
+                let opened =
+                    h.wait_for(15_000, |e| matches!(e, WebEvent::Opened { opener: T1, .. }));
+                if let Some(WebEvent::Opened {
+                    surface: Some(surf),
+                    gesture: false,
+                    ..
+                }) = opened
+                {
+                    r.check(true, "allowed site opened pending surface without gesture");
+                    r.check(
+                        h.apply(&Effect::RejectView { surface: surf }).is_ok(),
+                        "RejectView cleans up pending surface",
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("expected allowed-site pending surface, got {opened:?}"),
+                    );
+                }
+                let _ = h.wait_for(5_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+
+                // External mailto: scheme -> ExternalScheme (never navigated inside WebView2).
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Navigate {
+                        tab: T1,
+                        url: url(port, "/popup-host"),
+                    })
+                    .is_ok(),
+                    "Navigate(/popup-host)",
+                );
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 })
+                        .is_some(),
+                    "popup-host LoadFinished",
+                );
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::GestureForTest { tab: T1 }).is_ok(),
+                    "GestureForTest for mailto",
+                );
+                let _ = h.eval(T1, "window.openMail()");
+                let ext = h.wait_for(10_000, |e| {
+                    matches!(e, WebEvent::ExternalScheme { tab: T1, .. })
+                });
+                r.check(
+                    matches!(
+                        ext,
+                        Some(WebEvent::ExternalScheme {
+                            tab: T1,
+                            ref url,
+                            gesture: true
+                        }) if url.scheme() == "mailto"
+                    ),
+                    &format!("expected ExternalScheme(mailto, gesture: true), got {ext:?}"),
+                );
+                // Avoid unused-constant warning on T3 while keeping consistent tab constants.
+                let _ = T3;
+            }
+
+            "warm_new_tab_and_guard_survives_panic" => {
+                // Warm up the shared WebView2 environment with tab 1.
+                let Some(_s1) =
+                    create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                // Measure warm new-tab `CreateView` (sync return) and end-to-end `LoadFinished`.
+                let _ = h.take_events();
+                let t0 = Instant::now();
+                let s2 = h.apply(&Effect::CreateView {
+                    tab: T2,
+                    url: Some(url(port, "/second")),
+                    private: false,
+                    share_store_with: None,
+                    store: StoreKey::World,
+                });
+                let create_us = t0.elapsed().as_micros();
+                if let Ok(Some(surf)) = s2 {
+                    h.place(surf);
+                    let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+                    let total_ms = t0.elapsed().as_millis();
+                    println!(
+                        "  warm new tab: CreateView={create_us} us, LoadFinished={total_ms} ms"
+                    );
+                    r.check(fin.is_some(), "warm new tab LoadFinished");
+                } else {
+                    r.check(false, &format!("warm CreateView failed: {s2:?}"));
+                }
+
+                // Prove R5: `wv::guard` catches an unwinding callback cleanly and the live view
+                // keeps evaluating JS afterwards.
+                let caught: u32 = wv::guard(|| {
+                    std::panic::resume_unwind(Box::new("simulated COM callback panic"));
+                });
+                r.check(caught == 0, "wv::guard caught unwind and returned default");
+                let alive = h.eval(T2, "document.title");
+                r.check(
+                    alive.as_deref() == Ok("Second Page"),
+                    &format!("live WebView2 survived guarded panic: {alive:?}"),
+                );
+            }
+
+            other => {
+                r.check(false, &format!("unknown test {other}"));
+            }
+        }
+
+        h.shutdown();
+    }
+
+    pub(super) fn main() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let filter: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+        let chosen: Vec<&str> = TESTS
+            .iter()
+            .copied()
+            .filter(|t| filter.is_empty() || filter.iter().any(|f| t.contains(f.as_str())))
+            .collect();
+
+        if args.iter().any(|a| a == "--list") {
+            for t in &chosen {
+                println!("{t}: test");
+            }
+            return;
+        }
+        if !args
+            .iter()
+            .any(|a| a == "--ignored" || a == "--include-ignored")
+        {
+            println!("\nrunning {} tests", chosen.len());
+            for t in &chosen {
+                println!("test {t} ... ignored, needs WebView2 UI session");
+            }
+            println!(
+                "\ntest result: ok. 0 passed; 0 failed; {} ignored; 0 measured; 0 filtered out\n",
+                chosen.len()
+            );
+            return;
+        }
+
+        let port = match serve() {
+            Ok(p) => p,
+            Err(e) => {
+                println!("cannot start loopback fixture server: {e}");
+                std::process::exit(1);
+            }
+        };
+        println!(
+            "\nrunning {} tests (WebView2 live, pages on 127.0.0.1:{port})",
+            chosen.len()
+        );
+        let mut failed_tests = 0_usize;
+        let mut total = Report {
+            passed: 0,
+            failed: 0,
+        };
+        for t in &chosen {
+            println!("test {t}");
+            let mut r = Report {
+                passed: 0,
+                failed: 0,
+            };
+            let started = Instant::now();
+            run_test(t, port, &mut r);
+            let ok = r.failed == 0 && r.passed > 0;
+            println!(
+                "test {t} ... {} ({} checks, {} ms)",
+                if ok { "ok" } else { "FAILED" },
+                r.passed + r.failed,
+                started.elapsed().as_millis()
+            );
+            failed_tests += usize::from(!ok);
+            total.passed += r.passed;
+            total.failed += r.failed;
+        }
+        let ok = failed_tests == 0 && total.failed == 0;
+        println!(
+            "\ntest result: {}. {} passed; {} failed; {} checks passed; {} checks failed\n",
+            if ok { "ok" } else { "FAILED" },
+            chosen.len().saturating_sub(failed_tests),
+            failed_tests,
+            total.passed,
+            total.failed
+        );
+        std::process::exit(i32::from(!ok));
+    }
+}

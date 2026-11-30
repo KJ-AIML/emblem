@@ -66,12 +66,17 @@ pub(crate) fn scheme_of(raw: &str) -> Option<String> {
 }
 
 /// Maps a WebView2 `COREWEBVIEW2_WEB_ERROR_STATUS` from a failed main-frame `NavigationCompleted`
-/// to the domain's closed [`LoadFailure`] enum (`None` for cancels, certificate errors which have
-/// their own dialog, and authentication prompts — matching `emblem-web-wk::delegates::load_failure`).
+/// (`IsSuccess == false`) to the domain's closed [`LoadFailure`] enum (`None` for cancels,
+/// certificate errors which have their own dialog, and authentication prompts — matching
+/// `emblem-web-wk::delegates::load_failure`).
+///
+/// Note: WebView2 reports `COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN` (`0`) alongside `IsSuccess ==
+/// false` for Chromium network errors outside the other 17 enum buckets — notably
+/// `net::ERR_CONNECTION_REFUSED` on loopback/refused ports — so `UNKNOWN` maps to `Other` (never
+/// called when `IsSuccess == true`).
 pub(crate) fn load_failure(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<LoadFailure> {
     match status {
-        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
-        | COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
@@ -84,7 +89,8 @@ pub(crate) fn load_failure(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Load
         | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE => Some(LoadFailure::Refused),
         COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => Some(LoadFailure::TimedOut),
         COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => Some(LoadFailure::Offline),
-        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
         | COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE
         | COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED
@@ -230,7 +236,7 @@ mod tests {
     fn every_web_error_status_maps_to_expected_load_failure() {
         use LoadFailure as F;
         let cases: &[(COREWEBVIEW2_WEB_ERROR_STATUS, Option<LoadFailure>)] = &[
-            (COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, None),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, Some(F::Other)),
             (COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, None),
             (
                 COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
