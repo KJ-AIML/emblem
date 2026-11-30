@@ -83,6 +83,17 @@ pub fn webview2_missing() -> bool {
     emblem_web_wv2::env::runtime_version().is_none()
 }
 
+/// Starts WebView2 environment creation early on Windows (before GPUI initializes DirectX/shaders)
+/// and, when `warm_store` is `Some`, kicks off the first WebView2 controller so `msedgewebview2.exe`
+/// boots in parallel with GPUI (Issue #53).
+#[cfg(windows)]
+pub fn prewarm_web_engine(
+    profile_dir: &std::path::Path,
+    warm_store: Option<&emblem_primitives::StoreKey>,
+) {
+    emblem_web_wv2::prewarm_environment(profile_dir, warm_store);
+}
+
 /// The OS-native application-data root (`%LOCALAPPDATA%`) on Windows (P7 `b1`). macOS keeps
 /// opening profiles under the home folder (`wiring::open_profile_current`), so it has no caller
 /// there.

@@ -10,9 +10,10 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use emblem_primitives::SurfaceId;
 use gpui::{Bounds, Pixels};
@@ -20,7 +21,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_OR,
-    SetWindowRgn,
+    SetWindowRgn, ValidateRect,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
@@ -28,14 +29,91 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, IsWindow, IsWindowVisible, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEMOVE, WM_MOVE,
-    WM_NCDESTROY, WM_PARENTNOTIFY, WM_WINDOWPOSCHANGED, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
+    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DESTROY, WM_GETOBJECT, WM_MOUSEMOVE,
+    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_PARENTNOTIFY, WM_WINDOWPOSCHANGED, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_POPUP,
 };
 
 use crate::{SysError, trampoline};
 
 /// Unique subclass id for `HostView`'s hook on the main GPUI window.
 const HOST_SUBCLASS_ID: usize = 0x454D_4248;
+
+/// Duration after any user input, window event, browser notify, or GPUI draw during which every
+/// VSync `WM_PAINT` passes straight through to GPUI at full native refresh rate (Issue #53).
+const PAINT_ACTIVE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Periodic fallback interval while completely idle (4 Hz) so any GPUI-internal timer or deferred
+/// animation still paints promptly while skipping >97% of redundant 180 Hz VSync `WM_PAINT` wakeups.
+const PAINT_IDLE_FALLBACK: Duration = Duration::from_millis(250);
+
+/// Coalesces redundant idle `WM_PAINT` invalidations fired on every monitor VSync by upstream
+/// `gpui_windows::VSyncProvider` (Issue #53). Active windows stay at full native refresh rate.
+struct PaintGate {
+    active_until: Cell<Instant>,
+    last_paint: Cell<Instant>,
+}
+
+thread_local! {
+    /// Active UI-thread `PaintGate` handles so non-Win32 app notifications (e.g. `Browser` state
+    /// updates from WebView2 events or accelerator shortcuts) wake the window to full native
+    /// refresh rate immediately with 0 ms latency (Issue #53).
+    static PAINT_GATES: RefCell<Vec<Weak<PaintGate>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Wakes every attached `HostView` on the UI thread to full native refresh rate for
+/// `PAINT_ACTIVE_WINDOW` (called on `Browser` state updates so async WebView2 events and
+/// accelerators paint on the very next VSync).
+pub fn note_paint_activity() {
+    let now = Instant::now();
+    PAINT_GATES.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.retain(|w| {
+            if let Some(gate) = w.upgrade() {
+                gate.note_activity(now);
+                true
+            } else {
+                false
+            }
+        });
+    });
+}
+
+impl PaintGate {
+    fn new(now: Instant) -> Self {
+        Self {
+            active_until: Cell::new(now + PAINT_ACTIVE_WINDOW),
+            last_paint: Cell::new(now),
+        }
+    }
+
+    fn note_activity(&self, now: Instant) {
+        let next = now + PAINT_ACTIVE_WINDOW;
+        if next > self.active_until.get() {
+            self.active_until.set(next);
+        }
+    }
+
+    /// Returns `true` if `WM_PAINT` should be forwarded to GPUI, or `false` if the window is
+    /// completely idle and `ValidateRect` can satisfy the redundant VSync invalidation cheaply.
+    fn allow_paint(&self, now: Instant) -> bool {
+        if now <= self.active_until.get() {
+            self.last_paint.set(now);
+            return true;
+        }
+        if now.saturating_duration_since(self.last_paint.get()) >= PAINT_IDLE_FALLBACK {
+            self.last_paint.set(now);
+            return true;
+        }
+        false
+    }
+}
+
+/// Returns `true` when `msg` represents real input, window/focus/DPI/theme activity, or a GPUI
+/// internal message rather than a passive VSync `WM_PAINT` or teardown/accessibility probe.
+fn is_activity_message(msg: u32) -> bool {
+    !matches!(msg, WM_PAINT | WM_GETOBJECT | WM_DESTROY | WM_NCDESTROY)
+}
 
 /// Tracked state of one owned overlay so the main window's `WM_MOVE` / `WM_WINDOWPOSCHANGED`
 /// keeps it locked to its logical rect inside the main window.
@@ -74,6 +152,7 @@ struct SubclassState {
     pages: Pages,
     on_click: ClickSlot,
     on_move: MoveSlot,
+    paint_gate: Rc<PaintGate>,
 }
 
 /// One placed page: the container `HWND` owned by `emblem-web-wv2` and its last physical placement.
@@ -92,6 +171,7 @@ pub struct HostView {
     overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>>,
     on_click: ClickSlot,
     on_move: MoveSlot,
+    paint_gate: Rc<PaintGate>,
     subclass_installed: bool,
     subclass_ptr: usize,
     corner_radius: f64,
@@ -180,6 +260,16 @@ unsafe extern "system" fn host_subclass_proc(
             // SAFETY: `ref_data` points to the heap-allocated `SubclassState` owned by `HostView`
             // until `Drop` or `WM_NCDESTROY` removes the subclass.
             let state = unsafe { &*state_ptr };
+            if msg == WM_PAINT {
+                if !state.paint_gate.allow_paint(Instant::now()) {
+                    // SAFETY: validates the redundant idle VSync invalidation so Win32 does not
+                    // immediately re-post `WM_PAINT` in a tight loop.
+                    let _ok = unsafe { ValidateRect(Some(hwnd), None) };
+                    return LRESULT(0);
+                }
+            } else if is_activity_message(msg) {
+                state.paint_gate.note_activity(Instant::now());
+            }
             match msg {
                 WM_MOVE | WM_WINDOWPOSCHANGED => {
                     let tracks: Vec<Rc<OverlayTrack>> = {
@@ -240,6 +330,12 @@ impl HostView {
         let overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>> = Rc::default();
         let on_click: ClickSlot = Rc::default();
         let on_move: MoveSlot = Rc::default();
+        let paint_gate = Rc::new(PaintGate::new(Instant::now()));
+        PAINT_GATES.with(|slot| {
+            let mut list = slot.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Rc::downgrade(&paint_gate));
+        });
 
         let state = Box::new(SubclassState {
             hwnd,
@@ -247,6 +343,7 @@ impl HostView {
             pages: Rc::clone(&pages),
             on_click: Rc::clone(&on_click),
             on_move: Rc::clone(&on_move),
+            paint_gate: Rc::clone(&paint_gate),
         });
         let raw = Box::into_raw(state);
         let subclass_ptr = raw.expose_provenance();
@@ -273,6 +370,7 @@ impl HostView {
             overlays,
             on_click,
             on_move,
+            paint_gate,
             subclass_installed: installed,
             subclass_ptr: if installed { subclass_ptr } else { 0 },
             corner_radius: 0.0,
@@ -298,8 +396,14 @@ impl HostView {
         list.push(Rc::downgrade(track));
     }
 
+    /// Keeps GPUI's `WM_PAINT` gate at full native refresh rate after a browser/UI update.
+    fn note_activity(&self) {
+        self.paint_gate.note_activity(Instant::now());
+    }
+
     /// Reparents and positions `view` (owned by `emblem-web-wv2`) for `surface` at `bounds`.
     pub fn place(&mut self, surface: SurfaceId, view: HWND, bounds: Bounds<Pixels>) {
+        self.note_activity();
         // SAFETY: `IsWindow` safely validates `view` on the UI thread.
         if !unsafe { IsWindow(Some(view)).as_bool() } {
             return;
@@ -332,18 +436,10 @@ impl HostView {
 
         if let Some(page) = pages.get_mut(&surface) {
             if page.last_rect != Some(rect) {
+                // Position/resize without `SWP_SHOWWINDOW` so `ShowWindow` below always delivers
+                // `WM_SHOWWINDOW` to `emblem-web-wv2` when a hidden container first becomes visible.
                 // SAFETY: `view` is a live child window of `self.hwnd` on the UI thread.
-                let _ok = unsafe {
-                    SetWindowPos(
-                        view,
-                        Some(HWND_TOP),
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    )
-                };
+                let _ok = unsafe { SetWindowPos(view, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE) };
                 page.last_rect = Some(rect);
             }
             let radius_px = px_i32(self.corner_radius * f64::from(scale)).max(0);
@@ -400,6 +496,7 @@ impl HostView {
 
     /// Hides `surface`'s container child window (stays placed until removed or pruned).
     pub fn hide(&mut self, surface: SurfaceId) {
+        self.note_activity();
         if let Some(page) = self.pages.borrow().get(&surface) {
             hide_if_valid(page.hwnd);
         }
@@ -407,6 +504,7 @@ impl HostView {
 
     /// Removes `surface` from the host and hides its container `HWND`.
     pub fn remove(&mut self, surface: SurfaceId) {
+        self.note_activity();
         if let Some(page) = self.pages.borrow_mut().remove(&surface) {
             hide_if_valid(page.hwnd);
         }
@@ -414,6 +512,7 @@ impl HostView {
 
     /// Removes every placed page whose surface is not in `live`.
     pub fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
+        self.note_activity();
         let gone: Vec<HWND> = {
             let mut pages = self.pages.borrow_mut();
             let dead: Vec<SurfaceId> = pages
@@ -438,12 +537,14 @@ impl HostView {
 
     /// Moves Win32 keyboard focus back to GPUI's main window (for Ctrl+L, field click, etc.).
     pub fn focus_gpui(&self) -> bool {
+        self.note_activity();
         // SAFETY: `SetFocus` on a live top-level GPUI window on the UI thread.
         unsafe { SetFocus(Some(self.hwnd)).is_ok() }
     }
 
     /// Moves Win32 keyboard focus into `surface`'s WebView2 container.
     pub fn focus_page(&self, surface: SurfaceId) -> bool {
+        self.note_activity();
         let hwnd = self.pages.borrow().get(&surface).map(|p| p.hwnd);
         let Some(hwnd) = hwnd else {
             return false;
@@ -478,6 +579,7 @@ impl HostView {
 
     /// Called by the app when WebView2 reports `GotFocus` for `surface` (Plan Decision 8).
     pub fn notify_page_focus(&self, surface: SurfaceId) {
+        self.note_activity();
         if let Ok(cb) = self.on_click.try_borrow()
             && let Some(on_click) = cb.as_ref()
         {
@@ -625,5 +727,56 @@ mod tests {
         for odd in [-1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(sane_radius(odd).to_bits(), 0.0_f64.to_bits(), "{odd}");
         }
+    }
+
+    #[test]
+    fn paint_gate_passes_all_active_frames_and_coalesces_idle_vsync() {
+        let t0 = Instant::now();
+        let gate = PaintGate::new(t0);
+
+        // During the active window (<= 500 ms), every 180 Hz frame passes through.
+        for frame in 0..90 {
+            let t = t0 + Duration::from_millis(frame * 5);
+            assert!(gate.allow_paint(t), "active frame {frame} must pass");
+        }
+
+        // Once past the active window, redundant 180 Hz VSyncs are suppressed until the 250 ms
+        // fallback interval elapses.
+        let idle_start = t0 + PAINT_ACTIVE_WINDOW + Duration::from_millis(10);
+        assert!(
+            !gate.allow_paint(idle_start),
+            "immediate idle VSync should be coalesced"
+        );
+        let fallback_t = t0 + Duration::from_millis(445) + PAINT_IDLE_FALLBACK;
+        assert!(
+            gate.allow_paint(fallback_t),
+            "250 ms fallback heartbeat should pass"
+        );
+        assert!(
+            !gate.allow_paint(fallback_t + Duration::from_millis(5)),
+            "next 180 Hz tick after fallback should coalesce"
+        );
+
+        // Any activity immediately re-arms full native refresh rate.
+        let wake = fallback_t + Duration::from_millis(20);
+        gate.note_activity(wake);
+        assert!(gate.allow_paint(wake + Duration::from_millis(5)));
+        assert!(gate.allow_paint(wake + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn activity_message_filter_keeps_inputs_active_and_ignores_passive_paint() {
+        assert!(!is_activity_message(WM_PAINT));
+        assert!(!is_activity_message(WM_GETOBJECT));
+        assert!(!is_activity_message(WM_DESTROY));
+        assert!(!is_activity_message(WM_NCDESTROY));
+
+        assert!(is_activity_message(WM_MOUSEMOVE));
+        assert!(is_activity_message(WM_MOVE));
+        assert!(is_activity_message(WM_WINDOWPOSCHANGED));
+        assert!(is_activity_message(WM_PARENTNOTIFY));
+        // DirectManipulation (`DM_POINTERHITTEST = 0x0250`) and GPUI internal `WM_USER + N`.
+        assert!(is_activity_message(0x0250));
+        assert!(is_activity_message(0x0405));
     }
 }

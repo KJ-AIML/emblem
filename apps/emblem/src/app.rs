@@ -1075,6 +1075,8 @@ impl Browser {
             vault.with(crate::vault::effects::Keeper::on_quit);
         }
         self.host.shutdown();
+        #[cfg(windows)]
+        self.web.page.shutdown();
     }
 
     /// The quit path: the writer first, then the app.

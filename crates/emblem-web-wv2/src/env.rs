@@ -14,7 +14,7 @@ use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler, take_pwstr,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
+use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use crate::wv;
 
@@ -90,6 +90,11 @@ pub(crate) fn create_environment(
 
     let options: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions =
         CoreWebView2EnvironmentOptions::default().into();
+    // Disable Edge's background Chromium component updater (R2: Emblem manages its own lists and
+    // updates; Windows updates the Evergreen WebView2 Runtime itself). Also eliminates the
+    // intermittent ~5 s first-controller startup stall tracked in MicrosoftEdge/WebView2Feedback#5796.
+    // SAFETY: `options` is a valid `ICoreWebView2EnvironmentOptions` created above.
+    let _args = unsafe { options.SetAdditionalBrowserArguments(w!("--disable-component-update")) };
     let user_data = HSTRING::from(data_dir.as_os_str());
     let mut done = Some(on_ready);
 

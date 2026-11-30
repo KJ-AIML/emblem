@@ -125,8 +125,6 @@ fn main() -> ExitCode {
     let world = args.world;
     let injected = args.update;
     let initial_links = args.links;
-    #[cfg(not(windows))]
-    let _ = initial_links;
 
     // 2a. On Windows, show the dedicated "WebView2 Runtime missing" window before touching profiles
     // if Microsoft Edge WebView2 Runtime is not installed on this machine (P7 W1).
@@ -221,13 +219,23 @@ fn main() -> ExitCode {
         }
     };
 
+    // Start WebView2 environment creation (and, when launch opens a web page, its first controller)
+    // before GPUI initializes DirectX/shaders so `msedgewebview2.exe` boots in parallel with GPUI
+    // startup (Issue #53). Blank / Welcome / internal launches pass `None` (R1: zero web views).
+    #[cfg(windows)]
+    {
+        let warm_store = wiring::startup_warm_store(
+            &profile.settings,
+            &profile.profiles,
+            &profile.part,
+            !links::openable(&initial_links).is_empty(),
+        );
+        crate::platform::prewarm_web_engine(&profile.dir, warm_store.as_ref());
+    }
+
     // Links and HTML files other apps open in Emblem (it is a web browser to macOS and Windows):
     // callbacks have no app context, so they only queue the text; `links::consume` opens the tabs.
     let (links_in, links_out) = futures::channel::mpsc::unbounded::<Vec<String>>();
-    #[cfg(windows)]
-    if !initial_links.is_empty() {
-        let _gone = links_in.unbounded_send(initial_links);
-    }
     #[cfg(windows)]
     let _win_link_receiver =
         crate::platform::sys::single_instance::LinkReceiver::new(move |urls| {
@@ -240,7 +248,14 @@ fn main() -> ExitCode {
     });
     application.run(move |cx: &mut App| {
         trampoline::guard(|| {
-            if let Err(why) = start(&world, profile, injected, Some(links_out), cx) {
+            if let Err(why) = start(
+                &world,
+                profile,
+                injected,
+                initial_links,
+                Some(links_out),
+                cx,
+            ) {
                 log(&format!("cannot start: {why}"));
                 std::process::exit(1);
             }
@@ -279,9 +294,12 @@ fn start(
     world: &World,
     profile: Profile,
     injected: Option<world_args::UpdateInjection>,
+    initial_links: Vec<String>,
     links: Links,
     cx: &mut App,
 ) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = initial_links;
     // Read before the profile is taken apart into the state and the host (`wiring::launch`).
     let startup_notice = ui::notice::with_profile_fallback(
         ui::notice::startup_with_curtain(
@@ -453,6 +471,7 @@ fn start(
         let flags_write = std::rc::Rc::clone(&win_flags);
         cx.observe(&browser, move |b, cx| {
             trampoline::guard(|| {
+                crate::platform::sys::host_view::note_paint_activity();
                 *flags_write.borrow_mut() = b.read(cx).state().settings.flags.clone();
             });
         })
@@ -504,6 +523,10 @@ fn start(
             ));
         }
     });
+    #[cfg(windows)]
+    if !initial_links.is_empty() {
+        links::open_initial(&initial_links, &browser, cx);
+    }
 
     // 10 to 12.
     app::install_keys_and_menus(&browser, cx);
