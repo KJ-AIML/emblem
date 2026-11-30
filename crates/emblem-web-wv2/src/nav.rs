@@ -155,6 +155,10 @@ pub(crate) struct NavTracker {
     current_id: Option<u64>,
     pending_url: Option<SiteUrl>,
     crashed: bool,
+    /// Set when `BasicAuthenticationRequested` is answered with credentials so the intermediate
+    /// `NavigationCompleted(VALID_AUTHENTICATION_CREDENTIALS_REQUIRED)` of the challenged request
+    /// does not emit a premature `LoadFinished` before Chromium's credential retry starts.
+    auth_retrying: bool,
 }
 
 impl NavTracker {
@@ -163,6 +167,13 @@ impl NavTracker {
         self.current_id = Some(nav_id);
         self.pending_url = url;
         self.crashed = false;
+        self.auth_retrying = false;
+    }
+
+    /// Marks that HTTP Basic Auth credentials were submitted for the in-flight navigation and
+    /// Chromium will follow with a retry navigation.
+    pub(crate) fn on_auth_retrying(&mut self) {
+        self.auth_retrying = true;
     }
 
     /// Marks the view's content process as crashed. Returns `true` the first time (preventing
@@ -174,6 +185,7 @@ impl NavTracker {
         self.crashed = true;
         self.current_id = None;
         self.pending_url = None;
+        self.auth_retrying = false;
         true
     }
 
@@ -210,6 +222,24 @@ impl NavTracker {
                 finished: false,
             };
         }
+        // When Basic Auth credentials were submitted, WebView2 may fire `NavigationCompleted` for
+        // the challenged 401 request *before* `NavigationStarting` for the authenticated retry.
+        // Swallow that intermediate completion so `tab.wait` waits for the real retried page.
+        if !is_success
+            && self.auth_retrying
+            && matches!(
+                status,
+                COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED
+                    | COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED
+            )
+        {
+            self.auth_retrying = false;
+            return NavCompletion {
+                failed: None,
+                finished: false,
+            };
+        }
+        self.auth_retrying = false;
         let target_url = self.pending_url.take().or(fallback_url);
         self.current_id = None;
         let failed = if is_success {
@@ -353,6 +383,60 @@ mod tests {
             NavCompletion {
                 failed: None,
                 finished: false
+            }
+        );
+    }
+
+    #[test]
+    fn nav_tracker_suppresses_intermediate_basic_auth_completion_only_when_retrying() {
+        let mut tracker = NavTracker::default();
+        let auth_url = safe_url("https://auth.example/secret").unwrap();
+
+        // Case 1: credentials submitted -> intermediate 401 completion arriving before retry
+        // NavigationStarting emits nothing; retry completion emits LoadFinished once.
+        tracker.on_starting(2, Some(auth_url.clone()));
+        tracker.on_auth_retrying();
+        let intermediate = tracker.on_completed(
+            Some(2),
+            false,
+            COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
+            Some(auth_url.clone()),
+        );
+        assert_eq!(
+            intermediate,
+            NavCompletion {
+                failed: None,
+                finished: false
+            }
+        );
+        tracker.on_starting(3, Some(auth_url.clone()));
+        let retried = tracker.on_completed(
+            Some(3),
+            true,
+            COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
+            Some(auth_url.clone()),
+        );
+        assert_eq!(
+            retried,
+            NavCompletion {
+                failed: None,
+                finished: true
+            }
+        );
+
+        // Case 2: BasicAuth cancelled (not retrying) -> completion still finishes the load.
+        tracker.on_starting(4, Some(auth_url.clone()));
+        let cancelled = tracker.on_completed(
+            Some(4),
+            false,
+            COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
+            Some(auth_url),
+        );
+        assert_eq!(
+            cancelled,
+            NavCompletion {
+                failed: None,
+                finished: true
             }
         );
     }

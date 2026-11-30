@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use emblem_domain::dialogs::cert_excused;
 use emblem_domain::popups::{self, ExternalUrl};
-use emblem_domain::{DialogKind, IconLink};
+use emblem_domain::{DialogKind, FindQuery, FindStep, IconLink};
 use emblem_engine::{WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -58,6 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use crate::dialog::{self, Desk, Handler, Once, ScriptKind};
+use crate::find::{self, FindRequest, FindState};
 use crate::gesture::{self, Ledger, WindowPlan};
 use crate::nav::{self, CrashAction, NavTracker, Scheme};
 use crate::popup::{PopupHandoff, Popups};
@@ -96,6 +97,14 @@ pub(crate) enum PendingOp {
         reply: ReplyId,
     },
     SetZoom(u16),
+    Find {
+        query: FindQuery,
+        case: bool,
+        word: bool,
+        step: FindStep,
+        reply: ReplyId,
+    },
+    FindEnd,
     KillContent,
 }
 
@@ -120,8 +129,10 @@ pub(crate) struct ViewInner {
     pub(crate) ledger: Ledger,
     pub(crate) popup_handoff: Option<PopupHandoff>,
     pub(crate) held_events: Vec<WebEvent>,
+    pub(crate) environment: Option<ICoreWebView2Environment>,
     pub(crate) controller: Option<ICoreWebView2Controller>,
     pub(crate) webview: Option<ICoreWebView2>,
+    pub(crate) find_state: FindState,
     pub(crate) pending: Vec<PendingOp>,
     pub(crate) last_url: Option<SiteUrl>,
     pub(crate) last_title: Option<String>,
@@ -387,8 +398,10 @@ impl View {
             ledger: Ledger::default(),
             popup_handoff,
             held_events: Vec::new(),
+            environment: None,
             controller: None,
             webview: None,
+            find_state: FindState::default(),
             pending,
             last_url: seeded_url,
             last_title: None,
@@ -446,6 +459,12 @@ impl View {
         self.inner.borrow().ledger.mark(now);
     }
 
+    /// Marks that Basic Auth credentials were submitted for this view so the intermediate 401
+    /// `NavigationCompleted` does not prematurely emit `LoadFinished` before Chromium retries.
+    pub(crate) fn mark_auth_retrying(&self) {
+        self.inner.borrow_mut().nav.on_auth_retrying();
+    }
+
     /// Resets a dead WebView2 controller/webview (after `BROWSER_PROCESS_EXITED`) on the existing
     /// container `HWND` so the tab can reload cleanly on a freshly started environment.
     pub(crate) fn reset_for_new_environment(&self, new_generation: u64) {
@@ -453,7 +472,9 @@ impl View {
         let (old_controller, desk, surface) = {
             let mut inner = self.inner.borrow_mut();
             inner.env_generation = new_generation;
+            inner.environment = None;
             inner.webview = None;
+            inner.find_state.clear();
             inner.nav = NavTracker::default();
             inner.pending.clear();
             if let Some(url) = target_url {
@@ -498,6 +519,7 @@ impl View {
             if inner.destroyed {
                 return false;
             }
+            inner.find_state.clear();
             (inner.nav.on_crashed(), inner.desk.upgrade(), inner.surface)
         };
         if emitted && let Some(desk) = desk {
@@ -529,7 +551,9 @@ impl View {
             inner.destroyed = true;
             inner.pending.clear();
             inner.held_events.clear();
+            inner.environment = None;
             inner.webview = None;
+            inner.find_state.clear();
             (
                 inner.controller.take(),
                 inner.hwnd,
@@ -559,7 +583,10 @@ impl View {
 /// back to `CreateCoreWebView2Controller` on older runtimes.
 pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebView2Environment) {
     let (hwnd, private, store, destroyed) = {
-        let guard = inner.borrow();
+        let mut guard = inner.borrow_mut();
+        if !guard.destroyed {
+            guard.environment = Some(env.clone());
+        }
         (
             guard.hwnd,
             guard.private,
@@ -742,18 +769,22 @@ fn register_event_handlers(
                 let Some(rc) = weak.upgrade() else { return };
                 let Some(wv) = sender else { return };
                 if let Some(url) = read_source_url(&wv) {
-                    let (changed, desk, surface) = {
+                    let (changed, used_fallback, desk, surface) = {
                         let mut inner = rc.borrow_mut();
                         if inner.destroyed || inner.nav.is_crashed() {
                             return;
                         }
                         let changed = inner.last_url.as_ref() != Some(&url);
-                        if changed {
+                        let used_fallback = if changed {
                             inner.last_url = Some(url.clone());
-                        }
-                        (changed, inner.desk.upgrade(), inner.surface)
+                            inner.find_state.take_end()
+                        } else {
+                            false
+                        };
+                        (changed, used_fallback, inner.desk.upgrade(), inner.surface)
                     };
                     if changed {
+                        find::end(&wv, used_fallback);
                         if let Some(desk) = desk {
                             desk.answer_all_of(surface);
                         }
@@ -919,6 +950,7 @@ fn register_event_handlers(
                             if inner.destroyed || !inner.nav.on_crashed() {
                                 (false, None, None, None, inner.surface)
                             } else {
+                                inner.find_state.clear();
                                 (
                                     true,
                                     inner.desk.upgrade(),
@@ -1628,7 +1660,7 @@ fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
 
 /// Runs an operation against a live WebView2 controller/webview.
 fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
-    let (webview, controller, events, profile_dir, desk, surface) = {
+    let (webview, controller, environment, events, profile_dir, desk, surface) = {
         let inner = rc.borrow();
         if inner.destroyed {
             return;
@@ -1636,6 +1668,7 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
         (
             inner.webview.clone(),
             inner.controller.clone(),
+            inner.environment.clone(),
             Rc::clone(&inner.events),
             inner.profile_dir.clone(),
             inner.desk.upgrade(),
@@ -1737,6 +1770,38 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                 // SAFETY: sets zoom factor on live `ICoreWebView2Controller`.
                 let _ok = unsafe { ctrl.SetZoomFactor(factor) };
             }
+        }
+        PendingOp::Find {
+            query,
+            case,
+            word,
+            step,
+            reply,
+        } => {
+            let can_step_native =
+                rc.borrow()
+                    .find_state
+                    .can_step_native(query.as_str(), case, word);
+            let mode = find::run(
+                &webview,
+                environment.as_ref(),
+                can_step_native,
+                FindRequest {
+                    query: &query,
+                    case,
+                    word,
+                    step,
+                    reply,
+                },
+                events,
+            );
+            rc.borrow_mut()
+                .find_state
+                .apply_mode(query.as_str(), case, word, mode);
+        }
+        PendingOp::FindEnd => {
+            let used_fallback = rc.borrow_mut().find_state.take_end();
+            find::end(&webview, used_fallback);
         }
         PendingOp::KillContent => {
             // `Page.crash` terminates the renderer before CDP can reply, so its completion handler

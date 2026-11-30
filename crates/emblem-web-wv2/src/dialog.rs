@@ -234,6 +234,17 @@ impl Desk {
         self.settle(vec![once], &DialogAnswer::Cancel);
     }
 
+    /// Returns the owning `SurfaceId` if `id` is a held HTTP Basic Auth dialog.
+    pub(crate) fn basic_auth_surface(&self, id: DialogId) -> Option<SurfaceId> {
+        let held = self.held.try_borrow().ok()?;
+        let entry = held.get(&id)?;
+        entry
+            .handlers
+            .iter()
+            .any(|o| matches!(o.0, Some(Handler::BasicAuth { .. })))
+            .then_some(entry.surface)
+    }
+
     /// Answers dialog `id` (`Effect::AnswerDialog`). Unknown/already-answered ids are no-ops.
     pub(crate) fn answer(&self, id: DialogId, answer: &DialogAnswer) {
         let entry = self

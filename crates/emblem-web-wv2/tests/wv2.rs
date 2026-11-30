@@ -31,7 +31,9 @@ mod win {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
-    use emblem_domain::{DialogAnswer, DialogKind, LoadFailure, Secret};
+    use emblem_domain::{
+        DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, LoadFailure, Secret,
+    };
     use emblem_engine::{Effect, WebEngine, WebEvent};
     use emblem_primitives::{
         DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
@@ -59,6 +61,8 @@ mod win {
         "popup_without_gesture_blocked_and_with_gesture_adopted_and_closes",
         "allowed_site_popup_and_external_mailto_scheme",
         "warm_new_tab_and_guard_survives_panic",
+        "find_on_page_counts_steps_modes_and_clears",
+        "page_zoom_scales_and_resets_factor",
     ];
 
     const T1: TabId = TabId(1);
@@ -238,6 +242,13 @@ mod win {
                 "",
                 "<!doctype html><html><head><title>Popup Child</title></head><body>\
                  <script>window.closeSelf = () => { window.close(); };</script></body></html>"
+                    .to_owned(),
+            ),
+            "/find-page" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Find Page</title></head><body>\
+                 <p>alpha beta Alpha gamma alphabet alpha-one ALPHA</p></body></html>"
                     .to_owned(),
             ),
             _ => (
@@ -449,6 +460,39 @@ mod win {
                 .ok_or_else(|| "EvalResult timed out".to_owned())?;
             match ev {
                 WebEvent::EvalResult { value, .. } => value,
+                _ => Err("unexpected event".to_owned()),
+            }
+        }
+
+        fn find(
+            &mut self,
+            tab: TabId,
+            text: &str,
+            case: bool,
+            word: bool,
+            step: FindStep,
+        ) -> Result<FindStatus, String> {
+            let query = FindQuery::parse(text)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "empty find query".to_owned())?;
+            let reply = ReplyId(self.next_reply);
+            self.next_reply = self.next_reply.saturating_add(1);
+            self.apply(&Effect::Find {
+                tab,
+                query,
+                case,
+                word,
+                step,
+                reply,
+            })?;
+            let ev = self
+                .wait_for(
+                    10_000,
+                    |e| matches!(e, WebEvent::FindResult { reply: r, .. } if *r == reply),
+                )
+                .ok_or_else(|| "FindResult timed out".to_owned())?;
+            match ev {
+                WebEvent::FindResult { value, .. } => value,
                 _ => Err("unexpected event".to_owned()),
             }
         }
@@ -1136,6 +1180,7 @@ mod win {
                 {
                     r.check(realm == "EmblemTest", &format!("realm: {realm}"));
                     r.check(host == "127.0.0.1", &format!("host: {host}"));
+                    let _ = h.take_events();
                     r.check(
                         h.apply(&Effect::AnswerDialog {
                             id,
@@ -1158,10 +1203,16 @@ mod win {
                 let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
                 r.check(fin.is_some(), "LoadFinished after BasicAuth");
                 let body = h.eval(T1, "document.body.textContent.trim()");
-                r.check(
-                    body.as_deref() == Ok("AUTH_OK"),
-                    &format!("auth body: {body:?}"),
-                );
+                if body.as_deref() != Ok("AUTH_OK") {
+                    let href = h.eval(T1, "location.href");
+                    let rest = h.take_events();
+                    r.check(
+                        false,
+                        &format!("auth body: {body:?}, href={href:?}, events={rest:?}"),
+                    );
+                } else {
+                    r.check(true, "auth body == AUTH_OK");
+                }
             }
 
             "popup_without_gesture_blocked_and_with_gesture_adopted_and_closes" => {
@@ -1379,6 +1430,272 @@ mod win {
                 r.check(
                     alive.as_deref() == Ok("Second Page"),
                     &format!("live WebView2 survived guarded panic: {alive:?}"),
+                );
+            }
+
+            "find_on_page_counts_steps_modes_and_clears" => {
+                let Some(_s1) = create_and_load(
+                    &mut h,
+                    T1,
+                    url(port, "/find-page"),
+                    false,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+
+                // 1. Plain case-insensitive substring search: 5 matches (`alpha`, `Alpha`,
+                //    `alphabet`, `alpha-one`, `ALPHA`).
+                let s0 = h.find(T1, "alpha", false, false, FindStep::Start);
+                r.check(
+                    s0 == Ok(FindStatus {
+                        index: 1,
+                        total: 5,
+                        capped: false,
+                    }),
+                    &format!("find Start('alpha'): {s0:?}"),
+                );
+                let s1 = h.find(T1, "alpha", false, false, FindStep::Next);
+                r.check(
+                    s1 == Ok(FindStatus {
+                        index: 2,
+                        total: 5,
+                        capped: false,
+                    }),
+                    &format!("find Next -> 2/5: {s1:?}"),
+                );
+                let s2 = h.find(T1, "alpha", false, false, FindStep::Next);
+                r.check(
+                    s2 == Ok(FindStatus {
+                        index: 3,
+                        total: 5,
+                        capped: false,
+                    }),
+                    &format!("find Next -> 3/5: {s2:?}"),
+                );
+                let s_prev = h.find(T1, "alpha", false, false, FindStep::Prev);
+                r.check(
+                    s_prev
+                        == Ok(FindStatus {
+                            index: 2,
+                            total: 5,
+                            capped: false,
+                        }),
+                    &format!("find Prev -> 2/5: {s_prev:?}"),
+                );
+
+                // 2. Case-sensitive: 3 matches (`alpha`, `alphabet`, `alpha-one`).
+                let cs = h.find(T1, "alpha", true, false, FindStep::Start);
+                r.check(
+                    cs == Ok(FindStatus {
+                        index: 1,
+                        total: 3,
+                        capped: false,
+                    }),
+                    &format!("find case-sensitive: {cs:?}"),
+                );
+
+                // 3. Whole-word (case-insensitive): 4 matches (`alpha`, `Alpha`, `alpha-one`, `ALPHA`).
+                let ww = h.find(T1, "alpha", false, true, FindStep::Start);
+                r.check(
+                    ww == Ok(FindStatus {
+                        index: 1,
+                        total: 4,
+                        capped: false,
+                    }),
+                    &format!("find whole-word: {ww:?}"),
+                );
+
+                // 4. Case-sensitive + whole-word: 2 matches (`alpha`, `alpha-one`), plus wrap-around.
+                let both = h.find(T1, "alpha", true, true, FindStep::Start);
+                r.check(
+                    both == Ok(FindStatus {
+                        index: 1,
+                        total: 2,
+                        capped: false,
+                    }),
+                    &format!("find case+word: {both:?}"),
+                );
+                let both_2 = h.find(T1, "alpha", true, true, FindStep::Next);
+                r.check(
+                    both_2
+                        == Ok(FindStatus {
+                            index: 2,
+                            total: 2,
+                            capped: false,
+                        }),
+                    &format!("find case+word Next -> 2/2: {both_2:?}"),
+                );
+                let both_wrap = h.find(T1, "alpha", true, true, FindStep::Next);
+                r.check(
+                    both_wrap
+                        == Ok(FindStatus {
+                            index: 1,
+                            total: 2,
+                            capped: false,
+                        }),
+                    &format!("find case+word wrap -> 1/2: {both_wrap:?}"),
+                );
+
+                // 5. No match -> FindStatus::NONE.
+                let miss = h.find(T1, "no-such-term-xyz", false, false, FindStep::Start);
+                r.check(
+                    miss == Ok(FindStatus::NONE),
+                    &format!("find miss -> NONE: {miss:?}"),
+                );
+
+                // 6. FindEnd clears active search cleanly and a fresh search works afterwards.
+                r.check(
+                    h.apply(&Effect::FindEnd { tab: T1 }).is_ok(),
+                    "Effect::FindEnd succeeds",
+                );
+                let beta = h.find(T1, "beta", false, false, FindStep::Start);
+                r.check(
+                    beta == Ok(FindStatus {
+                        index: 1,
+                        total: 1,
+                        capped: false,
+                    }),
+                    &format!("find after FindEnd ('beta'): {beta:?}"),
+                );
+                // Stepping on a single-match query must reply promptly with 1/1 without hanging.
+                let beta_next = h.find(T1, "beta", false, false, FindStep::Next);
+                r.check(
+                    beta_next
+                        == Ok(FindStatus {
+                            index: 1,
+                            total: 1,
+                            capped: false,
+                        }),
+                    &format!("find Next on single match ('beta'): {beta_next:?}"),
+                );
+
+                // 7. Cross-document navigation clears previous find state cleanly.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::Navigate {
+                        tab: T1,
+                        url: url(port, "/second"),
+                    })
+                    .is_ok(),
+                    "Navigate(/second) during find",
+                );
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 })
+                        .is_some(),
+                    "LoadFinished(/second)",
+                );
+                let on_second_miss = h.find(T1, "alpha", false, false, FindStep::Start);
+                r.check(
+                    on_second_miss == Ok(FindStatus::NONE),
+                    &format!("find 'alpha' on /second -> NONE: {on_second_miss:?}"),
+                );
+                let on_second_hit = h.find(T1, "Second", true, true, FindStep::Start);
+                r.check(
+                    on_second_hit
+                        == Ok(FindStatus {
+                            index: 1,
+                            total: 1,
+                            capped: false,
+                        }),
+                    &format!("find 'Second' on /second -> 1/1: {on_second_hit:?}"),
+                );
+                r.check(
+                    h.apply(&Effect::FindEnd { tab: T1 }).is_ok(),
+                    "final FindEnd succeeds",
+                );
+            }
+
+            "page_zoom_scales_and_resets_factor" => {
+                let Some(_s1) =
+                    create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+
+                let base_w: f64 = h
+                    .eval(T1, "String(window.innerWidth)")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                let base_dpr: f64 = h
+                    .eval(T1, "String(window.devicePixelRatio)")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                r.check(base_w > 100.0, &format!("baseline innerWidth={base_w}"));
+                r.check(base_dpr > 0.0, &format!("baseline dpr={base_dpr}"));
+
+                // 200% zoom -> CSS viewport width halves, DPR doubles.
+                r.check(
+                    h.apply(&Effect::SetPageZoom {
+                        tab: T1,
+                        permille: 2000,
+                    })
+                    .is_ok(),
+                    "SetPageZoom(2000)",
+                );
+                h.pump_for(150);
+                let w200: f64 = h
+                    .eval(T1, "String(window.innerWidth)")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                let dpr200: f64 = h
+                    .eval(T1, "String(window.devicePixelRatio)")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                r.check(
+                    w200 > 0.0 && w200 <= base_w * 0.6,
+                    &format!("200% zoom halves innerWidth: base={base_w}, zoomed={w200}"),
+                );
+                r.check(
+                    dpr200 >= base_dpr * 1.8,
+                    &format!("200% zoom doubles dpr: base={base_dpr}, zoomed={dpr200}"),
+                );
+
+                // 50% zoom -> CSS viewport width roughly doubles.
+                r.check(
+                    h.apply(&Effect::SetPageZoom {
+                        tab: T1,
+                        permille: 500,
+                    })
+                    .is_ok(),
+                    "SetPageZoom(500)",
+                );
+                h.pump_for(150);
+                let w50: f64 = h
+                    .eval(T1, "String(window.innerWidth)")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                r.check(
+                    w50 >= base_w * 1.6,
+                    &format!("50% zoom widens innerWidth: base={base_w}, zoomed={w50}"),
+                );
+
+                // Reset to 100% -> matches baseline within 2 px.
+                r.check(
+                    h.apply(&Effect::SetPageZoom {
+                        tab: T1,
+                        permille: 1000,
+                    })
+                    .is_ok(),
+                    "SetPageZoom(1000)",
+                );
+                h.pump_for(150);
+                let w100: f64 = h
+                    .eval(T1, "String(window.innerWidth)")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                r.check(
+                    (w100 - base_w).abs() <= 2.0,
+                    &format!("100% zoom restores baseline: base={base_w}, restored={w100}"),
                 );
             }
 

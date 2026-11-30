@@ -9,6 +9,7 @@
 pub mod dialog;
 pub mod env;
 pub mod erase;
+pub mod find;
 pub mod gesture;
 pub mod nav;
 pub mod popup;
@@ -646,6 +647,16 @@ impl WebEngine for WvEngine {
                 Ok(None)
             }
             Effect::AnswerDialog { id, answer } => {
+                if matches!(answer, emblem_domain::DialogAnswer::Credentials { .. })
+                    && let Some(surface) = self.desk.basic_auth_surface(*id)
+                    && let Some(view) = self
+                        .views
+                        .borrow()
+                        .values()
+                        .find(|v| v.surface() == surface)
+                {
+                    view.mark_auth_retrying();
+                }
                 self.desk.answer(*id, answer);
                 Ok(None)
             }
@@ -691,6 +702,32 @@ impl WebEngine for WvEngine {
             Effect::SetPageZoom { tab, permille } => {
                 if let Some(view) = self.views.borrow().get(tab) {
                     view.run_or_queue(PendingOp::SetZoom(*permille));
+                }
+                Ok(None)
+            }
+            Effect::Find {
+                tab,
+                query,
+                case,
+                word,
+                step,
+                reply,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::Find {
+                        query: query.clone(),
+                        case: *case,
+                        word: *word,
+                        step: *step,
+                        reply: *reply,
+                    },
+                )?;
+                Ok(None)
+            }
+            Effect::FindEnd { tab } => {
+                if let Some(view) = self.views.borrow().get(tab) {
+                    view.run_or_queue(PendingOp::FindEnd);
                 }
                 Ok(None)
             }
@@ -747,18 +784,16 @@ impl WebEngine for WvEngine {
             | Effect::RemoveRules
             | Effect::SetHidden { .. }
             | Effect::EndPick { .. }
-            | Effect::FindEnd { .. }
             | Effect::InspectorOff
             | Effect::WatchDownloads { .. }
             | Effect::PauseMedia { .. }
             | Effect::VaultCheckSignIn { .. }
             | Effect::SetFormsEnabled { .. } => Ok(None),
 
-            // Explicitly unsupported until S3 / W3 / W4 (never a wildcard, never a panic).
+            // Explicitly unsupported until W3 / W4 (never a wildcard, never a panic).
             Effect::CreateReaderView { .. } => {
                 Err(WebError::new("unsupported on Windows: CreateReaderView"))
             }
-            Effect::Find { .. } => Err(WebError::new("unsupported on Windows: Find")),
             Effect::StartDownload { .. } => {
                 Err(WebError::new("unsupported on Windows: StartDownload"))
             }
