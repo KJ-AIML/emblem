@@ -38,6 +38,8 @@
 //!
 //! and then the window (`ui::window`).
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(any(target_os = "macos", windows))]
 mod app;
 #[cfg(target_os = "macos")]
