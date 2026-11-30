@@ -607,6 +607,10 @@ fn a_new_profile_gets_welcome_once_and_a_relaunch_does_not() -> Res<()> {
 /// world folder. Nothing is flushed and no writer stops (a dropped `WriterHandle` writes what waits,
 /// so a drop is a clean end, not a crash): what a writer still holds in its window is lost, as it
 /// would be if the process died here. The copy is a new file, so it opens without the run's lock.
+///
+/// Copies `emblem.redb` while `Store` still holds it open, which relies on POSIX advisory locking
+/// (Windows `LockFileEx` is mandatory and refuses `std::fs::copy` with `ERROR_LOCK_VIOLATION`).
+#[cfg(unix)]
 fn crash_copy(dir: &Path) -> Res<tempfile::TempDir> {
     let copy = tempfile::tempdir()?;
     for file in files_under(dir) {
@@ -622,6 +626,7 @@ fn crash_copy(dir: &Path) -> Res<tempfile::TempDir> {
 /// Review Focus 3: a crash right after the first-run Welcome opens does not show it again. The
 /// marker is written to the file as the page opens, not when the writer's window (1 s) closes.
 #[test]
+#[cfg(unix)]
 fn a_crash_right_after_welcome_opens_does_not_show_it_again() -> Res<()> {
     let dir = tempfile::tempdir()?;
     let mut run = Run::launch(dir.path())?;
@@ -634,6 +639,30 @@ fn a_crash_right_after_welcome_opens_does_not_show_it_again() -> Res<()> {
     assert_eq!(again.welcome()?, None, "Welcome was shown a second time");
     again.finish();
     run.finish();
+    Ok(())
+}
+
+/// Cross-platform check of Review Focus 3 (runs on Windows too, where mandatory `LockFileEx`
+/// prevents `crash_copy` from copying an open `emblem.redb`): opening Welcome for the first time
+/// commits a write transaction to the world's store immediately — before the 1 s debounce window
+/// closes — so a crash right after never shows Welcome a second time.
+#[test]
+fn a_welcome_marker_is_committed_before_the_debounce_window_closes() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let before = run.host.world_write_count();
+    run.welcome()?
+        .ok_or("a new profile was not shown Welcome")?;
+    assert!(
+        run.host.world_write_count() > before,
+        "Welcome marker must commit immediately without waiting for the debounce window"
+    );
+    assert!(run.state().settings.welcome_shown);
+    run.finish();
+    let mut again = Run::launch(dir.path())?;
+    assert!(again.state().settings.welcome_shown);
+    assert_eq!(again.welcome()?, None, "Welcome was shown a second time");
+    again.finish();
     Ok(())
 }
 

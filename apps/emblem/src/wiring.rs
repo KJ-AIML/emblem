@@ -375,6 +375,14 @@ impl AppHost {
         }
     }
 
+    /// How many write transactions the world's writer has committed so far (a test checks that an
+    /// immediate write landed before the debounce window closed, without opening a locked file on
+    /// Windows).
+    #[cfg(test)]
+    pub(crate) fn world_write_count(&self) -> u64 {
+        self.world.as_ref().map_or(0, |w| w.stats().writes())
+    }
+
     /// The window's reply for `id`, taken out (an id the router claimed never waits here).
     pub fn take_reply(&mut self, id: ReplyId) -> Option<Result<Value, EngineError>> {
         self.replies.take(id)
