@@ -4,25 +4,27 @@
     Builds and packages Emblem for Windows x64 into dist/.
 
 .DESCRIPTION
-    1. Reads [workspace.package] version from Cargo.toml.
-    2. Verifies `bench-seed` is NOT enabled in `emblem`'s dependency graph.
-    3. Builds `cargo build --release --locked -p emblem` (unless -SkipBuild is set).
+    1. Verifies the git working tree is clean (unless -AllowDirty is passed) and records HEAD commit provenance.
+    2. Reads [workspace.package] version from Cargo.toml and checks `bench-seed` is NOT enabled.
+    3. Builds `cargo build --release --locked -p emblem` with `--remap-path-prefix` via
+       `CARGO_ENCODED_RUSTFLAGS` (0x1f-separated) so build-machine user/cargo/repo paths are not embedded.
     4. Verifies target\release\emblem.exe has:
        - PE Windows GUI subsystem (no black console window),
        - embedded VERSIONINFO matching Cargo.toml version,
-       - embedded Win32 icon resource.
-    5. Generates dist\Emblem.ico from assets\Emblem.icns.
-    6. Stages dist\Emblem\ and zips dist\Emblem-<version>-win-x64.zip (checking <= 20 MB budget).
+       - embedded Win32 icon resource,
+       - zero `C:\Users\` or build-machine path strings in ASCII or UTF-16LE.
+    5. Generates dist\Emblem.ico from assets\Emblem.icns and stages dist\Emblem\ (UTF-8 without BOM).
+    6. Packages dist\Emblem-<version>-win-x64.zip using System.IO.Compression.ZipArchive with POSIX `/`
+       entry separators (verifying 0 backslashes and <= 20 MiB budget).
     7. If Inno Setup 6 (ISCC.exe) is installed, compiles dist\Emblem-<version>-win-x64-setup.exe.
-    8. Writes dist\SHA256SUMS.txt and dist\RELEASE-NOTES-<tag>.md, and prints the exact
-       human-run `gh release create <tag> ... --prerelease` command (default tag
-       `v<version>-win-preview.1`, so Mac's `v<version>` / `releases/latest` feed is untouched;
-       never publishes releases automatically).
+    8. Writes dist\SHA256SUMS.txt and dist\RELEASE-NOTES-<tag>.md (UTF-8 without BOM, including commit SHA),
+       and prints the exact human-run `gh release create <tag> ... --prerelease` command (never publishes automatically).
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
     [switch]$NoInstaller,
+    [switch]$AllowDirty,
     [string]$OutDir = '',
     [string]$ReleaseTag = ''
 )
@@ -187,6 +189,191 @@ function Find-Iscc {
     return $null
 }
 
+function Write-Utf8NoBom {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $normalized = ($Content -replace "`r`n", "`n").TrimEnd("`n") + "`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $normalized, $utf8NoBom)
+    $head = [System.IO.File]::ReadAllBytes($Path)
+    if ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) {
+        throw "Unexpected UTF-8 BOM written to $Path"
+    }
+}
+
+function Get-GitProvenance {
+    param([switch]$AllowDirty)
+    $statusLines = @(& git status --porcelain 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git status failed:`n$($statusLines -join "`n")"
+    }
+    $dirtyLines = @($statusLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $isDirty = ($dirtyLines.Count -gt 0)
+    if ($isDirty -and -not $AllowDirty) {
+        $preview = ($dirtyLines | Select-Object -First 10) -join "`n  "
+        throw "Working tree is not clean. Commit or stash changes so the release matches the tagged commit (or pass -AllowDirty for local dev tests):`n  $preview"
+    }
+    $full = (& git rev-parse HEAD 2>&1).Trim()
+    if ($LASTEXITCODE -ne 0 -or $full -notmatch '^[0-9a-f]{40}$') {
+        throw "Could not resolve HEAD commit SHA: $full"
+    }
+    $short = (& git rev-parse --short HEAD 2>&1).Trim()
+    $branch = (& git rev-parse --abbrev-ref HEAD 2>&1).Trim()
+    return @{
+        CommitFull  = $full
+        CommitShort = $short
+        Branch      = $branch
+        IsDirty     = $isDirty
+    }
+}
+
+function Get-ReleaseRustFlags {
+    param([string]$RepoRoot)
+
+    $sep = [char]0x1f
+    $flags = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+
+    $addFlag = {
+        param([string]$Flag)
+        if (-not [string]::IsNullOrWhiteSpace($Flag) -and $seen.Add($Flag)) {
+            $flags.Add($Flag)
+        }
+    }
+
+    $addRemap = {
+        param([string]$From, [string]$To)
+        if ([string]::IsNullOrWhiteSpace($From)) { return }
+        $trimmed = $From.TrimEnd('\', '/')
+        if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.Length -lt 4) { return }
+        & $addFlag "--remap-path-prefix=$trimmed=$To"
+        # rustc matches path prefixes case-sensitively on Windows; also add uppercase drive letter variant if needed.
+        if ($trimmed -match '^([a-z]):\\(.*)$') {
+            $upper = $Matches[1].ToUpperInvariant() + ':\' + $Matches[2]
+            & $addFlag "--remap-path-prefix=$upper=$To"
+        }
+    }
+
+    if (-not [string]::IsNullOrEmpty($env:CARGO_ENCODED_RUSTFLAGS)) {
+        foreach ($tok in $env:CARGO_ENCODED_RUSTFLAGS.Split($sep)) {
+            & $addFlag $tok
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+        foreach ($tok in ($env:RUSTFLAGS -split '\s+')) {
+            & $addFlag $tok
+        }
+    }
+
+    # rustc evaluates --remap-path-prefix in reverse order (later flags win), so register broader
+    # user roots first and more specific cargo/rustup/repo paths afterwards.
+    $homeDrivePath = "$($env:HOMEDRIVE)$($env:HOMEPATH)"
+    $rawCandidates = @($env:USERPROFILE, $homeDrivePath, $env:CARGO_HOME, $env:RUSTUP_HOME)
+    foreach ($p in $rawCandidates) {
+        if (-not [string]::IsNullOrWhiteSpace($p) -and ($p -match '^([A-Za-z]:\\Users\\[^\\]+)')) {
+            & $addRemap $Matches[1] 'C:\home\user'
+        }
+    }
+
+    & $addRemap $homeDrivePath 'C:\home\user'
+    & $addRemap $env:USERPROFILE 'C:\home\user'
+    & $addRemap $env:CARGO_HOME 'C:\home\user\.cargo'
+    & $addRemap $env:RUSTUP_HOME 'C:\home\user\.rustup'
+    & $addRemap $RepoRoot 'C:\src\emblem'
+
+    return [string]::Join($sep.ToString(), $flags.ToArray())
+}
+
+function Assert-NoLeakedMachinePaths {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [string[]]$ForbiddenPrefixes = @()
+    )
+    $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+    $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+
+    $usersPattern = '(?i)[A-Z]:[\\/]Users[\\/]'
+    $asciiUsers = [regex]::Matches($ascii, $usersPattern).Count
+    $utf16Users = [regex]::Matches($utf16, $usersPattern).Count
+    if ($asciiUsers -gt 0 -or $utf16Users -gt 0) {
+        throw "Leaked Windows user path in ${ExePath}: found $asciiUsers ASCII and $utf16Users UTF-16LE matches for '[A-Z]:\Users\'"
+    }
+
+    foreach ($raw in $ForbiddenPrefixes) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        $trimmed = $raw.TrimEnd('\', '/')
+        if ($trimmed.Length -lt 4) { continue }
+        foreach ($variant in @($trimmed, ($trimmed -replace '\\', '/'))) {
+            if ($ascii.IndexOf($variant, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Leaked build-machine path in ${ExePath} (ASCII): matched '$variant'"
+            }
+            if ($utf16.IndexOf($variant, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Leaked build-machine path in ${ExePath} (UTF-16LE): matched '$variant'"
+            }
+        }
+    }
+}
+
+function New-PosixZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$RootPrefix,
+        [Parameter(Mandatory = $true)][string]$ZipPath
+    )
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    $sourceFull = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\', '/')
+    $prefix = $RootPrefix.Trim('\', '/')
+    if (Test-Path -LiteralPath $ZipPath) {
+        Remove-Item -LiteralPath $ZipPath -Force
+    }
+
+    $files = @(Get-ChildItem -LiteralPath $sourceFull -Recurse -File | Sort-Object -Property FullName)
+    if ($files.Count -eq 0) {
+        throw "No files found under $sourceFull to archive"
+    }
+
+    $archive = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in $files) {
+            $rel = $f.FullName.Substring($sourceFull.Length).TrimStart('\', '/')
+            $entryName = ($prefix + '/' + ($rel -replace '\\', '/'))
+            if ($entryName.Contains('\')) {
+                throw "ZIP entry name contains backslash: $entryName"
+            }
+            $null = [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive,
+                $f.FullName,
+                $entryName,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            )
+        }
+    } finally {
+        $archive.Dispose()
+    }
+
+    $check = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        if ($check.Entries.Count -ne $files.Count) {
+            throw "ZIP entry count mismatch: expected $($files.Count), found $($check.Entries.Count)"
+        }
+        foreach ($e in $check.Entries) {
+            if ($e.FullName.Contains('\')) {
+                throw "Verified ZIP still contains backslash entry: $($e.FullName)"
+            }
+            if (-not $e.FullName.StartsWith("$prefix/")) {
+                throw "Verified ZIP entry missing '$prefix/' prefix: $($e.FullName)"
+            }
+        }
+        return $check.Entries.Count
+    } finally {
+        $check.Dispose()
+    }
+}
+
 $version = Get-WorkspaceVersion -CargoTomlPath (Join-Path $repoRoot 'Cargo.toml')
 if ([string]::IsNullOrWhiteSpace($ReleaseTag)) {
     $ReleaseTag = "v$version-win-preview.1"
@@ -196,8 +383,14 @@ Write-Host "=== Building Emblem $version ($ReleaseTag) for Windows x64 ===" -For
 
 Push-Location $repoRoot
 try {
-    # 1. Verify bench-seed is NOT enabled in the shipped app.
-    Write-Host '1/6 Checking dependency graph (no bench-seed)...'
+    # 1. Verify git working tree is clean (provenance) and capture commit SHA.
+    Write-Host '1/7 Checking git working tree provenance...'
+    $prov = Get-GitProvenance -AllowDirty:$AllowDirty
+    $dirtyNote = if ($prov.IsDirty) { ' (DIRTY — -AllowDirty)' } else { ' (clean)' }
+    Write-Host "    commit $($prov.CommitShort) ($($prov.CommitFull)) on $($prov.Branch)$dirtyNote" -ForegroundColor Green
+
+    # 2. Verify bench-seed is NOT enabled in the shipped app.
+    Write-Host '2/7 Checking dependency graph (no bench-seed)...'
     $treeOut = & cargo tree --locked -e features -p emblem 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "cargo tree failed:`n$($treeOut -join "`n")"
@@ -210,24 +403,36 @@ try {
         throw 'Shipped app must not enable bench-seed feature'
     }
 
-    # 2. Build release binary.
+    # 3. Build release binary with --remap-path-prefix via CARGO_ENCODED_RUSTFLAGS (0x1f-separated).
     $exePath = Join-Path $repoRoot 'target\release\emblem.exe'
     if (-not $SkipBuild) {
-        Write-Host '2/6 Running cargo build --release --locked -p emblem...'
-        & cargo build --release --locked -p emblem
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed (exit $LASTEXITCODE)"
+        $releaseRustFlags = Get-ReleaseRustFlags -RepoRoot $repoRoot
+        Write-Host '3/7 Running cargo build --release --locked -p emblem (with --remap-path-prefix)...'
+        $prevEncoded = [System.Environment]::GetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', 'Process')
+        $prevPlain = [System.Environment]::GetEnvironmentVariable('RUSTFLAGS', 'Process')
+        try {
+            $env:CARGO_ENCODED_RUSTFLAGS = $releaseRustFlags
+            if ($null -ne $prevPlain) {
+                Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
+            }
+            & cargo build --release --locked -p emblem
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build --release failed (exit $LASTEXITCODE)"
+            }
+        } finally {
+            [System.Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', $prevEncoded, 'Process')
+            [System.Environment]::SetEnvironmentVariable('RUSTFLAGS', $prevPlain, 'Process')
         }
     } else {
-        Write-Host '2/6 Skipping cargo build (-SkipBuild)...'
+        Write-Host '3/7 Skipping cargo build (-SkipBuild)...'
     }
 
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "Release binary not found at $exePath"
     }
 
-    # 3. Verify PE subsystem, version info, and embedded icon.
-    Write-Host '3/6 Verifying PE subsystem, version metadata, and embedded icon...'
+    # 4. Verify PE subsystem, version info, embedded icon, and zero leaked build-machine paths.
+    Write-Host '4/7 Verifying PE subsystem, version metadata, embedded icon, and path redaction...'
     $subsystem = Get-PeSubsystem -ExePath $exePath
     if ($subsystem -ne 2) {
         throw "Expected IMAGE_SUBSYSTEM_WINDOWS_GUI (2) for release emblem.exe, found $subsystem (would open a console window)"
@@ -246,11 +451,21 @@ try {
     }
     $icoSizeText = "$($ico.Width)x$($ico.Height)"
     $ico.Dispose()
-    $exeSizeMb = [Math]::Round(((Get-Item -LiteralPath $exePath).Length / 1MB), 2)
-    Write-Host "    emblem.exe : $exeSizeMb MiB | GUI subsystem=2 | ProductVersion=$($verInfo.ProductVersion) | Icon=$icoSizeText" -ForegroundColor Green
 
-    # 4. Stage dist\Emblem\ and generate dist\Emblem.ico.
-    Write-Host '4/6 Staging dist\Emblem\ and generating dist\Emblem.ico...'
+    $forbiddenPaths = @(
+        $env:USERPROFILE,
+        "$($env:HOMEDRIVE)$($env:HOMEPATH)",
+        $env:CARGO_HOME,
+        $env:RUSTUP_HOME,
+        $repoRoot
+    )
+    Assert-NoLeakedMachinePaths -ExePath $exePath -ForbiddenPrefixes $forbiddenPaths
+
+    $exeSizeMb = [Math]::Round(((Get-Item -LiteralPath $exePath).Length / 1MB), 2)
+    Write-Host "    emblem.exe : $exeSizeMb MiB | GUI subsystem=2 | ProductVersion=$($verInfo.ProductVersion) | Icon=$icoSizeText | 0 leaked paths" -ForegroundColor Green
+
+    # 5. Stage dist\Emblem\ and generate dist\Emblem.ico.
+    Write-Host '5/7 Staging dist\Emblem\ and generating dist\Emblem.ico...'
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $stageDir = Join-Path $OutDir 'Emblem'
     if (Test-Path -LiteralPath $stageDir) {
@@ -274,6 +489,7 @@ Emblem $version (Windows x64)
 =============================
 
 A light, fast desktop browser written in Rust (GPUI + WebView2).
+Built from commit $($prov.CommitShort) ($($prov.CommitFull)).
 
 Quick Install (Recommended, no admin rights required)
 -----------------------------------------------------
@@ -306,22 +522,13 @@ Uninstall
 Use Windows Settings -> Installed apps -> Emblem, or run Uninstall-Emblem.cmd.
 Your profile data in %LOCALAPPDATA%\Emblem is preserved automatically.
 "@
-    Set-Content -LiteralPath (Join-Path $stageDir 'README.txt') -Value $readmeText -Encoding UTF8
+    Write-Utf8NoBom -Path (Join-Path $stageDir 'README.txt') -Content $readmeText
 
-    # 5. Package portable ZIP with top-level Emblem\ folder.
-    Write-Host '5/6 Creating portable ZIP archive...'
+    # 6. Package portable ZIP with POSIX '/' entry separators and top-level Emblem/ folder.
+    Write-Host '6/7 Creating portable ZIP archive (POSIX / separators)...'
     $zipName = "Emblem-$version-win-x64.zip"
     $zipPath = Join-Path $OutDir $zipName
-    if (Test-Path -LiteralPath $zipPath) {
-        Remove-Item -LiteralPath $zipPath -Force
-    }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $stageDir,
-        $zipPath,
-        [System.IO.Compression.CompressionLevel]::Optimal,
-        $true
-    )
+    $zipEntryCount = New-PosixZip -SourceDir $stageDir -RootPrefix 'Emblem' -ZipPath $zipPath
 
     $zipBytes = (Get-Item -LiteralPath $zipPath).Length
     $zipMiB = [Math]::Round(($zipBytes / 1MB), 2)
@@ -329,7 +536,7 @@ Your profile data in %LOCALAPPDATA%\Emblem is preserved automatically.
     if ($zipBytes -gt $budgetBytes) {
         throw "Portable ZIP size $zipMiB MiB exceeds 20 MiB budget!"
     }
-    Write-Host "    $zipName : $zipMiB MiB <= 20 MiB budget (OK)" -ForegroundColor Green
+    Write-Host "    $zipName : $zipMiB MiB <= 20 MiB budget | $zipEntryCount entries, all '/' separators (OK)" -ForegroundColor Green
 
     $artifacts = New-Object System.Collections.ArrayList
     $null = $artifacts.Add($zipPath)
@@ -356,8 +563,8 @@ Your profile data in %LOCALAPPDATA%\Emblem is preserved automatically.
         }
     }
 
-    # 6. Compute SHA256SUMS.txt and draft release notes.
-    Write-Host '6/6 Writing SHA256SUMS.txt and RELEASE-NOTES...'
+    # 7. Compute SHA256SUMS.txt and draft release notes (UTF-8 without BOM).
+    Write-Host '7/7 Writing SHA256SUMS.txt and RELEASE-NOTES (UTF-8 without BOM)...'
     $sumLines = New-Object System.Collections.ArrayList
     foreach ($art in $artifacts) {
         $hash = (Get-FileHash -LiteralPath $art -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -365,7 +572,7 @@ Your profile data in %LOCALAPPDATA%\Emblem is preserved automatically.
         $null = $sumLines.Add("$hash  $name")
     }
     $sumsPath = Join-Path $OutDir 'SHA256SUMS.txt'
-    Set-Content -LiteralPath $sumsPath -Value ($sumLines -join "`n") -Encoding ASCII
+    Write-Utf8NoBom -Path $sumsPath -Content ($sumLines -join "`n")
 
     $setupBullet = if ($null -ne $setupPath) {
         "- **Installer (recommended):** download ``Emblem-$version-win-x64-setup.exe`` and run the setup wizard (per-user install to ``%LOCALAPPDATA%\Programs\Emblem``, no admin rights needed)."
@@ -373,11 +580,19 @@ Your profile data in %LOCALAPPDATA%\Emblem is preserved automatically.
         "- **Setup script (included in ZIP):** extract ``$zipName`` and double-click ``Install-Emblem.cmd`` (per-user install to ``%LOCALAPPDATA%\Programs\Emblem``, Start Menu + Desktop shortcuts, Windows Apps & Features uninstall entry, no admin rights needed)."
     }
 
+    $commitDisplay = if ($prov.IsDirty) {
+        "``$($prov.CommitShort)`` (``$($prov.CommitFull)``, dirty working tree)"
+    } else {
+        "``$($prov.CommitShort)`` (``$($prov.CommitFull)``)"
+    }
+
     $notesPath = Join-Path $OutDir "RELEASE-NOTES-$ReleaseTag.md"
     $notesTemplate = @'
 # Emblem {{TAG}} (Windows Preview)
 
 Windows x64 preview pre-release of **Emblem {{VERSION}}** — a light, fast desktop browser built in Rust with GPUI and Microsoft Edge WebView2.
+
+- **Built from commit:** {{COMMIT}}
 
 > **Pre-release notice:** Published under `{{TAG}}` as a GitHub pre-release so macOS `v{{VERSION}}` (`releases/latest`) and the macOS update feed are unaffected.
 
@@ -418,13 +633,15 @@ Windows x64 preview pre-release of **Emblem {{VERSION}}** — a light, fast desk
     $notesText = $notesTemplate.
         Replace('{{TAG}}', $ReleaseTag).
         Replace('{{VERSION}}', $version).
+        Replace('{{COMMIT}}', $commitDisplay).
         Replace('{{SETUP_BULLET}}', $setupBullet).
         Replace('{{ZIP_NAME}}', $zipName).
         Replace('{{CHECKSUMS}}', ($sumLines -join "`n"))
-    Set-Content -LiteralPath $notesPath -Value $notesText -Encoding UTF8
+    Write-Utf8NoBom -Path $notesPath -Content $notesText
 
     Write-Host ''
     Write-Host '=== Release artifacts ready in dist\ ===' -ForegroundColor Green
+    Write-Host "  Commit: $($prov.CommitShort) ($($prov.CommitFull))$dirtyNote"
     foreach ($line in $sumLines) {
         Write-Host "  $line"
     }
@@ -433,7 +650,7 @@ Windows x64 preview pre-release of **Emblem {{VERSION}}** — a light, fast desk
 
     $uploadArgs = ($artifacts | ForEach-Object { "`"$_`"" }) -join ' '
     Write-Host 'Owner command to publish on GitHub (human-only step; pre-release keeps Mac releases/latest untouched):' -ForegroundColor Cyan
-    Write-Host "  gh release create $ReleaseTag $uploadArgs `"$sumsPath`" --prerelease --title `"Emblem $ReleaseTag (Windows Preview)`" --notes-file `"$notesPath`""
+    Write-Host "  gh release create $ReleaseTag $uploadArgs `"$sumsPath`" --target $($prov.CommitFull) --prerelease --title `"Emblem $ReleaseTag (Windows Preview)`" --notes-file `"$notesPath`""
     Write-Host ''
 } finally {
     Pop-Location
