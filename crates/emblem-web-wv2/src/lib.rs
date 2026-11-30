@@ -6,17 +6,21 @@
 //! L5 crates never depend on each other; `emblem-web-wv2` shares only `windows::Win32::Foundation::HWND`
 //! with `emblem-sys-win` through `apps/emblem`.
 
+pub mod dialog;
 pub mod env;
 pub mod erase;
+pub mod gesture;
 pub mod nav;
+pub mod popup;
 pub mod snapshot;
 mod view;
 pub mod wv;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 use emblem_domain::vault::Site;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
@@ -26,8 +30,13 @@ use emblem_primitives::{
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::Win32::Foundation::HWND;
 
+use crate::dialog::Desk;
 use crate::erase::Erasures;
-use crate::view::{BrowserExitCallback, PendingOp, View, ViewInner, ViewParams, attach_controller};
+use crate::popup::{PopupHandoff, Popups};
+use crate::view::{
+    BrowserExitCallback, OpenPendingCallback, PendingOp, View, ViewInner, ViewParams,
+    attach_controller,
+};
 
 /// Where the web engine sends its events (called on the UI thread).
 pub type EventSink = Box<dyn Fn(WebEvent)>;
@@ -78,7 +87,7 @@ enum EnvState {
         generation: u64,
         env: ICoreWebView2Environment,
     },
-    /// Browser process exited; the next `CreateView` recreates the environment once.
+    /// Browser process exited; the next `CreateView` / `Reload` recreates the environment once.
     NeedsRestart {
         next_generation: u64,
     },
@@ -154,10 +163,12 @@ pub struct WvEngine {
     views: Rc<RefCell<BTreeMap<TabId, View>>>,
     naps: BTreeMap<TabId, Nap>,
     erasures: Erasures,
-    next_surface: u64,
+    desk: Rc<Desk>,
+    popups: Rc<Popups>,
     on_accel: AcceleratorSlot,
     on_focus: FocusSlot,
     on_browser_exit: BrowserExitCallback,
+    open_pending: OpenPendingCallback,
     caps: Capabilities,
 }
 
@@ -184,18 +195,27 @@ impl WvEngine {
 
         let events: Events = Rc::from(events);
         let views: Rc<RefCell<BTreeMap<TabId, View>>> = Rc::new(RefCell::new(BTreeMap::new()));
+        let desk = Rc::new(Desk::default());
+        let popups = Rc::new(Popups::new());
+        let on_accel: AcceleratorSlot = Rc::default();
+        let on_focus: FocusSlot = Rc::default();
+
         let env_state = Rc::new(RefCell::new(EnvState::Creating {
             generation: 1,
             waiting: Vec::new(),
         }));
         start_environment(&profile_dir, &env_state, 1)?;
 
-        let env_for_exit = Rc::clone(&env_state);
-        let views_for_exit = Rc::clone(&views);
+        let env_for_exit = Rc::downgrade(&env_state);
+        let views_for_exit = Rc::downgrade(&views);
+        let popups_for_exit = Rc::downgrade(&popups);
         let events_for_exit = Rc::clone(&events);
         let on_browser_exit: BrowserExitCallback = Rc::new(move |failed_gen: u64| {
+            let Some(env_rc) = env_for_exit.upgrade() else {
+                return;
+            };
             let transitioned = {
-                let mut state = env_for_exit.borrow_mut();
+                let mut state = env_rc.borrow_mut();
                 match *state {
                     EnvState::Ready { generation, .. } | EnvState::Creating { generation, .. }
                         if generation == failed_gen =>
@@ -211,17 +231,77 @@ impl WvEngine {
             if !transitioned {
                 return;
             }
+            if let Some(popups_rc) = popups_for_exit.upgrade() {
+                popups_rc.clear_all();
+            }
             let crashed_tabs: Vec<TabId> = views_for_exit
-                .borrow()
-                .iter()
-                .filter_map(|(&tab, view)| {
-                    (view.env_generation() == failed_gen && view.mark_crashed()).then_some(tab)
+                .upgrade()
+                .map(|views_rc| {
+                    views_rc
+                        .borrow()
+                        .iter()
+                        .filter_map(|(&tab, view)| {
+                            (view.env_generation() == failed_gen && view.mark_crashed())
+                                .then_some(tab)
+                        })
+                        .collect()
                 })
-                .collect();
+                .unwrap_or_default();
             for tab in crashed_tabs {
                 events_for_exit(WebEvent::ContentCrashed { tab });
             }
         });
+
+        // Weak-capturing factory for `NewWindowRequested` to allocate a pending popup view on the
+        // live shared WebView2 environment without holding strong `Rc` cycles.
+        let open_pending: OpenPendingCallback = {
+            let env_weak = Rc::downgrade(&env_state);
+            let desk_weak = Rc::downgrade(&desk);
+            let popups_weak = Rc::downgrade(&popups);
+            let events_cb = Rc::clone(&events);
+            let on_accel_cb = Rc::clone(&on_accel);
+            let on_focus_cb = Rc::clone(&on_focus);
+            let on_exit_cb = Rc::clone(&on_browser_exit);
+            let profile_dir_cb = profile_dir.clone();
+            let noop_pending: OpenPendingCallback = Rc::new(|_, _, _, _| None);
+            Rc::new(
+                move |opener: TabId,
+                      private: bool,
+                      store: StoreKey,
+                      handoff: PopupHandoff|
+                      -> Option<SurfaceId> {
+                    let env_rc = env_weak.upgrade()?;
+                    let popups_rc = popups_weak.upgrade()?;
+                    let (generation, ready_env) = match &*env_rc.borrow() {
+                        EnvState::Ready { generation, env } => (*generation, env.clone()),
+                        _ => return None,
+                    };
+                    let surface = popups_rc.new_surface();
+                    let view = View::new(ViewParams {
+                        tab: None,
+                        surface,
+                        private,
+                        store,
+                        env_generation: generation,
+                        initial_url: None,
+                        popup_handoff: Some(handoff),
+                        profile_dir: profile_dir_cb.clone(),
+                        events: Rc::clone(&events_cb),
+                        on_accel: Rc::clone(&on_accel_cb),
+                        on_focus: Rc::clone(&on_focus_cb),
+                        on_browser_exit: Rc::clone(&on_exit_cb),
+                        open_pending: Rc::clone(&noop_pending),
+                        desk: desk_weak.clone(),
+                        popups: popups_weak.clone(),
+                    })
+                    .ok()?;
+                    view.attach_environment(&ready_env);
+                    popups_rc
+                        .insert_pending(surface, opener, view)
+                        .then_some(surface)
+                },
+            )
+        };
 
         // Full struct literal (never `..Default::default()`, per P7 plan): any capability added on
         // the Mac line fails to compile here until explicitly decided.
@@ -247,10 +327,12 @@ impl WvEngine {
             views,
             naps: BTreeMap::new(),
             erasures,
-            next_surface: 1,
-            on_accel: Rc::default(),
-            on_focus: Rc::default(),
+            desk,
+            popups,
+            on_accel,
+            on_focus,
             on_browser_exit,
+            open_pending,
             caps,
         })
     }
@@ -265,6 +347,12 @@ impl WvEngine {
         *self.on_focus.borrow_mut() = Some(handler);
     }
 
+    /// Updates the set of sites (registrable domains) allowed to open pop-ups without a gesture
+    /// (`Settings::popup_sites`, mirroring `WkEngine::set_popup_sites`).
+    pub fn set_popup_sites(&mut self, sites: &BTreeSet<String>) {
+        let _changed = self.popups.set_allowed(sites);
+    }
+
     /// The container `HWND` of `surface`, for `HostView::place` (`None` once destroyed).
     pub fn native_view(&self, surface: SurfaceId) -> Option<HWND> {
         self.views
@@ -272,6 +360,7 @@ impl WvEngine {
             .values()
             .find(|v| v.surface() == surface)
             .map(View::hwnd)
+            .or_else(|| self.popups.native_view(surface))
     }
 
     /// The world's profile folder.
@@ -304,12 +393,6 @@ impl WvEngine {
     ) -> Result<(), WebError> {
         done(false);
         Ok(())
-    }
-
-    fn alloc_surface(&mut self) -> SurfaceId {
-        let id = SurfaceId(self.next_surface);
-        self.next_surface = self.next_surface.saturating_add(1);
-        id
     }
 
     fn ensure_environment_running(&mut self) -> Result<(), WebError> {
@@ -379,6 +462,7 @@ impl WvEngine {
         if let Some(old) = self.views.borrow_mut().remove(&tab) {
             old.destroy();
         }
+        self.popups.drop_of(tab);
         self.naps.remove(&tab);
         if !private {
             self.erasures.cancel(&store);
@@ -388,19 +472,23 @@ impl WvEngine {
         self.ensure_environment_running()?;
 
         let env_generation = self.env.borrow().current_generation();
-        let surface = self.alloc_surface();
+        let surface = self.popups.new_surface();
         let view = View::new(ViewParams {
-            tab,
+            tab: Some(tab),
             surface,
             private,
             store,
             env_generation,
             initial_url: url,
+            popup_handoff: None,
             profile_dir: self.profile_dir.clone(),
             events: Rc::clone(&self.events),
             on_accel: Rc::clone(&self.on_accel),
             on_focus: Rc::clone(&self.on_focus),
             on_browser_exit: Rc::clone(&self.on_browser_exit),
+            open_pending: Rc::clone(&self.open_pending),
+            desk: Rc::downgrade(&self.desk),
+            popups: Rc::downgrade(&self.popups),
         })?;
 
         let ready_env = {
@@ -422,6 +510,27 @@ impl WvEngine {
         Ok(surface)
     }
 
+    fn adopt_view(&mut self, tab: TabId, surface: SurfaceId) -> Result<SurfaceId, WebError> {
+        if self.popups.take_closed(surface) {
+            return Err(WebError::closed_by_page("the page closed its own window"));
+        }
+        let Some(view) = self.popups.take(surface) else {
+            return Err(WebError::new(format!(
+                "no pending view for surface {}",
+                surface.0
+            )));
+        };
+        if let Some(old) = self.views.borrow_mut().remove(&tab) {
+            old.destroy();
+        }
+        self.naps.remove(&tab);
+        let view_inner = Rc::clone(&view.inner);
+        self.views.borrow_mut().insert(tab, view);
+        // Replay buffered events after inserting `view` and dropping the `self.views` borrow.
+        View { inner: view_inner }.adopt(tab);
+        Ok(surface)
+    }
+
     fn sleep_view(&mut self, tab: TabId) {
         if let Some(view) = self.views.borrow_mut().remove(&tab) {
             let nap = Nap {
@@ -436,6 +545,7 @@ impl WvEngine {
 
     fn forget_view(&mut self, tab: TabId) {
         self.naps.remove(&tab);
+        self.popups.drop_of(tab);
         if let Some(view) = self.views.borrow_mut().remove(&tab) {
             view.destroy();
         }
@@ -467,6 +577,7 @@ impl WvEngine {
 
 impl Drop for WvEngine {
     fn drop(&mut self) {
+        self.popups.clear_all();
         let views = std::mem::take(&mut *self.views.borrow_mut());
         for view in views.into_values() {
             view.destroy();
@@ -480,8 +591,9 @@ impl WebEngine for WvEngine {
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
-        // Retry any profile erasures that were previously blocked by an open handle.
+        // Retry locked profile erasures and prune expired/closed pending popups (zero timers).
         self.erasures.sweep();
+        self.popups.prune(Instant::now());
 
         // Explicit arm for every Effect variant (no `_ =>` wildcard, per P7 plan).
         match e {
@@ -494,6 +606,14 @@ impl WebEngine for WvEngine {
             } => self
                 .create_view_for(*tab, url.clone(), *private, store.clone())
                 .map(Some),
+            Effect::AdoptView { tab, surface } => self.adopt_view(*tab, *surface).map(Some),
+            Effect::RejectView { surface } => {
+                let _was_closed = self.popups.take_closed(*surface);
+                if let Some(view) = self.popups.take(*surface) {
+                    view.destroy();
+                }
+                Ok(None)
+            }
             Effect::DestroyView { tab, snapshot } => {
                 if *snapshot {
                     self.sleep_view(*tab);
@@ -523,6 +643,23 @@ impl WebEngine for WvEngine {
                 if let Some(view) = self.views.borrow().get(tab) {
                     view.run_or_queue(PendingOp::Stop);
                 }
+                Ok(None)
+            }
+            Effect::AnswerDialog { id, answer } => {
+                self.desk.answer(*id, answer);
+                Ok(None)
+            }
+            Effect::GestureForTest { tab } => {
+                if !self.world.is_test() {
+                    return Err(WebError::new(
+                        "simulating a gesture is for test worlds only",
+                    ));
+                }
+                let views = self.views.borrow();
+                let view = views
+                    .get(tab)
+                    .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))?;
+                view.mark_gesture(Instant::now());
                 Ok(None)
             }
             Effect::Eval {
@@ -617,17 +754,9 @@ impl WebEngine for WvEngine {
             | Effect::VaultCheckSignIn { .. }
             | Effect::SetFormsEnabled { .. } => Ok(None),
 
-            // Explicitly unsupported until W2-B / W3 / W4 (never a wildcard, never a panic).
+            // Explicitly unsupported until S3 / W3 / W4 (never a wildcard, never a panic).
             Effect::CreateReaderView { .. } => {
                 Err(WebError::new("unsupported on Windows: CreateReaderView"))
-            }
-            Effect::AdoptView { .. } => Err(WebError::new("unsupported on Windows: AdoptView")),
-            Effect::RejectView { .. } => Err(WebError::new("unsupported on Windows: RejectView")),
-            Effect::AnswerDialog { .. } => {
-                Err(WebError::new("unsupported on Windows: AnswerDialog"))
-            }
-            Effect::GestureForTest { .. } => {
-                Err(WebError::new("unsupported on Windows: GestureForTest"))
             }
             Effect::Find { .. } => Err(WebError::new("unsupported on Windows: Find")),
             Effect::StartDownload { .. } => {
