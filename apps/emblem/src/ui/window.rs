@@ -1050,6 +1050,27 @@ impl WindowView {
         #[cfg(windows)]
         {
             let host = self.host.clone();
+            let host_fs = self.host.clone();
+            let weak_fs = cx.entity().downgrade();
+            let async_fs = window.to_async(cx);
+            let browser_fs = self.browser.downgrade();
+            let async_exit = window.to_async(cx);
+            if let Ok(mut h) = self.host.try_borrow_mut()
+                && let Some(h) = h.as_mut()
+            {
+                h.on_fullscreen_exit(move |surface| {
+                    let browser_fs = browser_fs.clone();
+                    async_exit
+                        .spawn(async move |cx: &mut AsyncWindowContext| {
+                            trampoline::guard(|| {
+                                let _gone = browser_fs.read_with(cx, |b, _| {
+                                    b.wk().exit_fullscreen(surface);
+                                });
+                            });
+                        })
+                        .detach();
+                });
+            }
             self.browser.update(cx, |b, _| {
                 b.wk_mut().set_focus_handler(Box::new(move |surface| {
                     if let Ok(h) = host.try_borrow()
@@ -1058,6 +1079,27 @@ impl WindowView {
                         h.notify_page_focus(surface);
                     }
                 }));
+                b.wk_mut()
+                    .set_fullscreen_handler(Box::new(move |surface, active| {
+                        let changed = host_fs
+                            .try_borrow()
+                            .ok()
+                            .and_then(|h| {
+                                h.as_ref()
+                                    .map(|h| h.set_element_fullscreen(surface, active))
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            let weak_fs = weak_fs.clone();
+                            async_fs
+                                .spawn(async move |cx: &mut AsyncWindowContext| {
+                                    trampoline::guard(|| {
+                                        let _gone = weak_fs.update(cx, |_, cx| cx.notify());
+                                    });
+                                })
+                                .detach();
+                        }
+                    }));
             });
         }
         let browser = self.browser.clone();
