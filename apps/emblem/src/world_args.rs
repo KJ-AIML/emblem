@@ -41,6 +41,9 @@ pub struct Args {
     pub world: World,
     /// A test world's own update feed; always `None` for the real world and for a release build.
     pub update: Option<UpdateInjection>,
+    /// Positional URL or local file arguments passed on the command line (used on Windows when
+    /// another app opens a link or HTML file in Emblem via the shell; macOS uses `on_open_urls`).
+    pub links: Vec<String>,
 }
 
 /// Why the command line was refused.
@@ -178,8 +181,18 @@ where
 {
     let mut named: Option<World> = None;
     let mut update = UpdateFlags::default();
+    let mut links = Vec::new();
+    let mut literal_only = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        if literal_only {
+            links.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            literal_only = true;
+            continue;
+        }
         if update.take(&arg, &mut args)? {
             continue;
         }
@@ -193,6 +206,10 @@ where
                 return Err(ArgsError::WorldTwice);
             }
             named = Some(World::parse(&name)?);
+            continue;
+        }
+        if !arg.starts_with('-') {
+            links.push(arg);
         }
     }
     let was_named = named.is_some();
@@ -204,7 +221,11 @@ where
     // The flags are for a world the person named: the `dev` world a debug build falls back to is
     // not one (nothing asked for it), and neither is the real one.
     let update = update.finish(was_named, debug)?;
-    Ok(Args { world, update })
+    Ok(Args {
+        world,
+        update,
+        links,
+    })
 }
 
 #[cfg(test)]
@@ -488,6 +509,37 @@ mod tests {
         assert_eq!(
             args(&line(&["--update-key"]), true),
             Err(ArgsError::MissingUpdateValue("--update-key"))
+        );
+    }
+
+    #[test]
+    fn positional_links_and_double_dash_separator_prevent_flag_injection() {
+        let plain = args(
+            &[
+                "--world",
+                "t1",
+                "https://example.com/a",
+                r"C:\Users\me\page.html",
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(plain.world, World::parse("t1").unwrap());
+        assert_eq!(
+            plain.links,
+            vec![
+                "https://example.com/a".to_owned(),
+                r"C:\Users\me\page.html".to_owned(),
+            ]
+        );
+
+        // Windows shell opens URLs/files via `"emblem.exe" -- "%1"`: anything after `--` is a
+        // literal link/path argument and can never inject `--world` or `--update-*` flags.
+        let escaped = args(&["--", "--world", "https://safe.example/"], false).unwrap();
+        assert_eq!(escaped.world, World::Real);
+        assert_eq!(
+            escaped.links,
+            vec!["--world".to_owned(), "https://safe.example/".to_owned()]
         );
     }
 }

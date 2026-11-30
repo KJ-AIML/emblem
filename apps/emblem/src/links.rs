@@ -41,13 +41,73 @@ pub fn openable(urls: &[String]) -> Vec<String> {
 
 /// `text` as the address to open, or `None` when Emblem does not open it.
 fn openable_one(text: &str) -> Option<String> {
-    let url = SiteUrl::parse(text).ok()?;
+    let candidate = windows_path_to_file_url(text);
+    let raw = candidate.as_deref().unwrap_or(text);
+    let url = SiteUrl::parse(raw).ok()?;
     match url.scheme() {
         "http" | "https" => Some(url.as_str().to_owned()),
         "file" if on_this_machine(url.host_str()) && is_html_file(url.as_str()) => {
             Some(url.as_str().to_owned())
         }
         _ => None,
+    }
+}
+
+/// Converts a local absolute Windows drive path (`C:\dir\page.html`, `D:/dir/page.htm`, or
+/// `\\?\C:\dir\page.html`) into a `file:///C:/...` URL so Windows Explorer "Open with" and default
+/// browser shell launches pass through the same `file:` and HTML-extension checks as macOS.
+/// Refuses UNC shares (`\\server\share\...`), drive-relative paths (`C:page.html`), and control
+/// characters.
+fn windows_path_to_file_url(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    if stripped.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let drive = char::from(bytes[0]).to_ascii_uppercase();
+    let rest = stripped.get(3..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut encoded = String::with_capacity(rest.len().saturating_add(16));
+    encoded.push_str("file:///");
+    encoded.push(drive);
+    encoded.push_str(":/");
+    for ch in rest.chars() {
+        if ch == '\\' {
+            encoded.push('/');
+        } else if matches!(
+            ch,
+            '%' | ' ' | '#' | '?' | '[' | ']' | '<' | '>' | '"' | '^' | '`' | '{' | '}' | '|'
+        ) {
+            let mut buf = [0_u8; 4];
+            for b in ch.encode_utf8(&mut buf).as_bytes() {
+                encoded.push('%');
+                let hi = (b >> 4) & 0x0f;
+                let lo = b & 0x0f;
+                encoded.push(hex_upper(hi));
+                encoded.push(hex_upper(lo));
+            }
+        } else {
+            encoded.push(ch);
+        }
+    }
+    Some(encoded)
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => char::from(b'0' + nibble),
+        10..=15 => char::from(b'A' + (nibble - 10)),
+        _ => '0',
     }
 }
 
@@ -183,5 +243,36 @@ mod tests {
         let opened = openable(&many);
         assert_eq!(opened.len(), MAX_PER_REQUEST);
         assert_eq!(opened[0], "https://h0.test/", "the first ones, in order");
+    }
+
+    #[test]
+    fn windows_local_html_paths_convert_and_unsafe_paths_are_refused() {
+        assert_eq!(
+            all(&[
+                r"C:\Users\me\my page.html",
+                r"d:\docs\index.HTM",
+                r"\\?\C:\dir\x#1.xhtml",
+                "E:/web/doc.xht",
+            ]),
+            [
+                "file:///C:/Users/me/my%20page.html",
+                "file:///D:/docs/index.HTM",
+                "file:///C:/dir/x%231.xhtml",
+                "file:///E:/web/doc.xht",
+            ]
+        );
+        for refused in [
+            r"C:\Windows\win.ini",
+            r"C:\Users\me\notes.txt",
+            r"C:\Users\me\page.html.exe",
+            r"C:\Users\me\.html",
+            r"C:relative.html",
+            r"\\server\share\page.html",
+            r"\\?\UNC\server\share\page.html",
+            "page.html",
+            "YES",
+        ] {
+            assert!(all(&[refused]).is_empty(), "{refused:?}");
+        }
     }
 }

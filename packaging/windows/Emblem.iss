@@ -41,6 +41,7 @@ WizardStyle=modern
 CloseApplications=yes
 CloseApplicationsFilter=emblem.exe
 RestartApplications=no
+ChangesAssociations=yes
 LicenseFile={#StageDir}\LICENSE
 
 [Languages]
@@ -58,6 +59,58 @@ Source: "{#StageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\Emblem"; Filename: "{app}\emblem.exe"; Comment: "Emblem Browser"
 Name: "{autodesktop}\Emblem"; Filename: "{app}\emblem.exe"; Comment: "Emblem Browser"; Tasks: desktopicon
+
+[Registry]
+; Register Emblem as a per-user Windows web browser so it appears in Settings -> Apps -> Default apps
+; and "Open with -> Emblem" for HTML files without taking over existing user defaults.
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Emblem"; ValueData: "Software\Clients\StartMenuInternet\Emblem\Capabilities"; Flags: uninsdeletevalue
+
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem"; ValueType: string; ValueName: ""; ValueData: "Emblem"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\emblem.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\emblem.exe"""; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Emblem"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "A light, fast desktop browser"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\emblem.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities\Startmenu"; ValueType: string; ValueName: "StartMenuInternet"; ValueData: "Emblem"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "EmblemURL"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "EmblemURL"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "EmblemHTML"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "EmblemHTML"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities\FileAssociations"; ValueType: string; ValueName: ".xhtml"; ValueData: "EmblemHTML"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Emblem\Capabilities\FileAssociations"; ValueType: string; ValueName: ".xht"; ValueData: "EmblemHTML"; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Classes\EmblemURL"; ValueType: string; ValueName: ""; ValueData: "Emblem Web Link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemURL"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemURL"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "Emblem Web Link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemURL\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\emblem.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemURL\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Emblem"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemURL\Application"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "A light, fast desktop browser"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemURL\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\emblem.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemURL\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\emblem.exe"" -- ""%1"""; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Classes\EmblemHTML"; ValueType: string; ValueName: ""; ValueData: "Emblem HTML Document"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemHTML"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "Emblem HTML Document"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\emblem.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemHTML\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Emblem"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemHTML\Application"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "A light, fast desktop browser"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemHTML\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\emblem.exe,0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\EmblemHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\emblem.exe"" -- ""%1"""; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Classes\.htm\OpenWithProgids"; ValueType: string; ValueName: "EmblemHTML"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.html\OpenWithProgids"; ValueType: string; ValueName: "EmblemHTML"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.xhtml\OpenWithProgids"; ValueType: string; ValueName: "EmblemHTML"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.xht\OpenWithProgids"; ValueType: string; ValueName: "EmblemHTML"; ValueData: ""; Flags: uninsdeletevalue
+
+Root: HKCU; Subkey: "Software\Classes\Applications\emblem.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Emblem"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\emblem.exe\SupportedTypes"; ValueType: string; ValueName: ".htm"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\emblem.exe\SupportedTypes"; ValueType: string; ValueName: ".html"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\emblem.exe\SupportedTypes"; ValueType: string; ValueName: ".xhtml"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\emblem.exe\SupportedTypes"; ValueType: string; ValueName: ".xht"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\emblem.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\emblem.exe"" -- ""%1"""; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\emblem.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\emblem.exe"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\emblem.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\emblem.exe"; Description: "{cm:LaunchProgram,Emblem}"; Flags: nowait postinstall skipifsilent
