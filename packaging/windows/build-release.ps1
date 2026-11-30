@@ -14,14 +14,17 @@
     5. Generates dist\Emblem.ico from assets\Emblem.icns.
     6. Stages dist\Emblem\ and zips dist\Emblem-<version>-win-x64.zip (checking <= 20 MB budget).
     7. If Inno Setup 6 (ISCC.exe) is installed, compiles dist\Emblem-<version>-win-x64-setup.exe.
-    8. Writes dist\SHA256SUMS.txt and dist\RELEASE-NOTES-v<version>.md, and prints the exact
-       human-run `gh release create` command (never publishes releases automatically).
+    8. Writes dist\SHA256SUMS.txt and dist\RELEASE-NOTES-<tag>.md, and prints the exact
+       human-run `gh release create <tag> ... --prerelease` command (default tag
+       `v<version>-win-preview.1`, so Mac's `v<version>` / `releases/latest` feed is untouched;
+       never publishes releases automatically).
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
     [switch]$NoInstaller,
-    [string]$OutDir = ''
+    [string]$OutDir = '',
+    [string]$ReleaseTag = ''
 )
 
 Set-StrictMode -Version Latest
@@ -159,19 +162,37 @@ function Find-Iscc {
     $candidates = @(
         (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
         (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+        (Join-Path $env:USERPROFILE 'AppData\Local\Programs\Inno Setup 6\ISCC.exe')
     )
     foreach ($c in $candidates) {
         if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path -LiteralPath $c -PathType Leaf)) {
             return $c
         }
     }
+    $regRoots = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    $inno = Get-ItemProperty $regRoots -ErrorAction SilentlyContinue |
+        Where-Object { ($_.PSObject.Properties['DisplayName']) -and $_.DisplayName -like '*Inno Setup*' -and ($_.PSObject.Properties['InstallLocation']) -and -not [string]::IsNullOrWhiteSpace($_.InstallLocation) } |
+        Select-Object -First 1
+    if ($null -ne $inno) {
+        $regCandidate = Join-Path $inno.InstallLocation 'ISCC.exe'
+        if (Test-Path -LiteralPath $regCandidate -PathType Leaf) {
+            return $regCandidate
+        }
+    }
     return $null
 }
 
 $version = Get-WorkspaceVersion -CargoTomlPath (Join-Path $repoRoot 'Cargo.toml')
+if ([string]::IsNullOrWhiteSpace($ReleaseTag)) {
+    $ReleaseTag = "v$version-win-preview.1"
+}
 Write-Host ''
-Write-Host "=== Building Emblem v$version for Windows x64 ===" -ForegroundColor Cyan
+Write-Host "=== Building Emblem $version ($ReleaseTag) for Windows x64 ===" -ForegroundColor Cyan
 
 Push-Location $repoRoot
 try {
@@ -352,17 +373,13 @@ Your profile data in %LOCALAPPDATA%\Emblem is preserved automatically.
         "- **Setup script (included in ZIP):** extract ``$zipName`` and double-click ``Install-Emblem.cmd`` (per-user install to ``%LOCALAPPDATA%\Programs\Emblem``, Start Menu + Desktop shortcuts, Windows Apps & Features uninstall entry, no admin rights needed)."
     }
 
-    $notesPath = Join-Path $OutDir "RELEASE-NOTES-v$version.md"
+    $notesPath = Join-Path $OutDir "RELEASE-NOTES-$ReleaseTag.md"
     $notesTemplate = @'
-# Emblem v{{VERSION}} (Windows Preview)
+# Emblem {{TAG}} (Windows Preview)
 
-First Windows x64 preview release of **Emblem** — a light, fast desktop browser built in Rust with GPUI and Microsoft Edge WebView2.
+Windows x64 preview pre-release of **Emblem {{VERSION}}** — a light, fast desktop browser built in Rust with GPUI and Microsoft Edge WebView2.
 
-## What's included
-- Native Windows GPUI window with custom Minimize / Maximize (Windows 11 Snap Layouts) / Close controls and rounded page card
-- Live WebView2 browsing with Back / Forward / Reload, address bar + owned suggestions overlay, and `Ctrl+L` focus bridge while pages are focused
-- Per-monitor DPI scaling, taskbar & Alt+Tab icon, embedded Explorer icon & version metadata, and WebView2-missing fallback screen
-- Isolated profile storage under `%LOCALAPPDATA%\Emblem`
+> **Pre-release notice:** Published under `{{TAG}}` as a GitHub pre-release so macOS `v{{VERSION}}` (`releases/latest`) and the macOS update feed are unaffected.
 
 ## Installation (Windows 10 22H2+ / Windows 11 x64)
 {{SETUP_BULLET}}
@@ -371,8 +388,12 @@ First Windows x64 preview release of **Emblem** — a light, fast desktop browse
 > **SmartScreen note:** This preview binary is unsigned. Windows SmartScreen may show *"Windows protected your PC"* — choose **More info -> Run anyway**.
 > **WebView2 requirement:** Preinstalled on Windows 11. If missing on Windows 10, Emblem displays a built-in prompt linking to Microsoft's official Evergreen WebView2 Runtime installer.
 
-## Known preview limitations (P7 W1)
-- Core browsing (W1) is live; Windows named-pipe scripting (W1b), tab sleep & memory bench (W2), Shield ad blocking (W3), page tools/downloads (W4), password vault (W5), and auto-updater swap (W6) are tracked in upcoming milestones.
+## What's NOT included in this Windows preview yet
+- Shield ad/tracker blocking (W3, #23)
+- Password vault & Windows Hello autofill (W5, #25)
+- Page tools beyond find & zoom (W4, #24)
+- Split view / multi-window, browser extensions, and Windows auto-updater (W6 part 2, #26)
+- Windows code-signing certificate (SmartScreen warning is expected)
 
 ## SHA-256 Checksums
 ```text
@@ -380,6 +401,7 @@ First Windows x64 preview release of **Emblem** — a light, fast desktop browse
 ```
 '@
     $notesText = $notesTemplate.
+        Replace('{{TAG}}', $ReleaseTag).
         Replace('{{VERSION}}', $version).
         Replace('{{SETUP_BULLET}}', $setupBullet).
         Replace('{{ZIP_NAME}}', $zipName).
@@ -395,8 +417,8 @@ First Windows x64 preview release of **Emblem** — a light, fast desktop browse
     Write-Host ''
 
     $uploadArgs = ($artifacts | ForEach-Object { "`"$_`"" }) -join ' '
-    Write-Host 'Owner command to publish on GitHub (human-only step):' -ForegroundColor Cyan
-    Write-Host "  gh release create v$version $uploadArgs `"$sumsPath`" --title `"Emblem v$version (Windows Preview)`" --notes-file `"$notesPath`" --prerelease"
+    Write-Host 'Owner command to publish on GitHub (human-only step; pre-release keeps Mac releases/latest untouched):' -ForegroundColor Cyan
+    Write-Host "  gh release create $ReleaseTag $uploadArgs `"$sumsPath`" --prerelease --title `"Emblem $ReleaseTag (Windows Preview)`" --notes-file `"$notesPath`""
     Write-Host ''
 } finally {
     Pop-Location

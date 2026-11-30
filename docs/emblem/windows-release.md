@@ -22,6 +22,7 @@ Options:
 - `-SkipBuild`: reuse an existing `target\release\emblem.exe` without rebuilding.
 - `-NoInstaller`: skip Inno Setup even if `ISCC.exe` is installed.
 - `-OutDir <path>`: write artifacts somewhere other than `dist\`.
+- `-ReleaseTag <tag>`: GitHub pre-release tag used in release notes and the printed `gh release create` command (defaults to `v<version>-win-preview.1`, e.g. `v0.1.0-win-preview.1`).
 
 The script performs these checks before producing output:
 1. Confirms `cargo tree --locked -e features -p emblem` does not enable `bench-seed`.
@@ -29,7 +30,7 @@ The script performs these checks before producing output:
 3. Verifies the PE subsystem is `2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`), `ProductName` is `Emblem`, `ProductVersion` matches `Cargo.toml`, and the embedded icon extracts cleanly.
 4. Packages `dist\Emblem-<version>-win-x64.zip` (top-level `Emblem\` folder containing `emblem.exe`, `Install-Emblem.cmd/.ps1`, `Uninstall-Emblem.cmd/.ps1`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.txt`) and enforces the `<= 20 MiB` ZIP size budget.
 5. If **Inno Setup 6** (`ISCC.exe`) is installed (`winget install JRSoftware.InnoSetup`), compiles a single-file per-user native setup wizard `dist\Emblem-<version>-win-x64-setup.exe` from `packaging\windows\Emblem.iss`.
-6. Generates `dist\SHA256SUMS.txt` and `dist\RELEASE-NOTES-v<version>.md`.
+6. Generates `dist\SHA256SUMS.txt` and `dist\RELEASE-NOTES-<tag>.md`.
 
 ## End-user installation options
 
@@ -42,16 +43,19 @@ The script performs these checks before producing output:
 
 ## Publishing a GitHub Release (owner-only)
 
-Production releases, tags, and signing keys are human-only actions (`AGENTS.md`). After running `packaging\windows\build-release.ps1` and verifying the binary locally:
+Production releases, tags, and signing keys are human-only actions (`AGENTS.md`). Because `v0.1.0` is taken by the macOS release, Windows previews use a pre-release tag (`v0.1.0-win-preview.1` with `--prerelease`); GitHub's `releases/latest` skips pre-releases, so the macOS update feed is never touched.
+
+After running `packaging\windows\build-release.ps1` and verifying the binary locally:
 
 ```powershell
-# Example printed at the end of build-release.ps1 (drop --prerelease for a full release):
-gh release create v0.1.0 ^
-  "dist\Emblem-0.1.0-win-x64.zip" ^
-  "dist\SHA256SUMS.txt" ^
-  --title "Emblem v0.1.0 (Windows Preview)" ^
-  --notes-file "dist\RELEASE-NOTES-v0.1.0.md" ^
-  --prerelease
+# Example printed at the end of build-release.ps1:
+gh release create v0.1.0-win-preview.1 `
+  "dist\Emblem-0.1.0-win-x64.zip" `
+  "dist\Emblem-0.1.0-win-x64-setup.exe" `
+  "dist\SHA256SUMS.txt" `
+  --prerelease `
+  --title "Emblem v0.1.0-win-preview.1 (Windows Preview)" `
+  --notes-file "dist\RELEASE-NOTES-v0.1.0-win-preview.1.md"
 ```
 
 ## SmartScreen & code signing
