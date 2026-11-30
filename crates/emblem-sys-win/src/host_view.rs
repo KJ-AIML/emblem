@@ -18,21 +18,25 @@ use std::time::{Duration, Instant};
 use emblem_primitives::SurfaceId;
 use gpui::{Bounds, Pixels};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HRGN, RGN_OR,
-    SetWindowRgn, ValidateRect,
+    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
+    HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_OR, SetWindowRgn,
+    ValidateRect,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, IsWindow, IsWindowVisible, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DESTROY, WM_GETOBJECT, WM_MOUSEMOVE,
-    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_PARENTNOTIFY, WM_WINDOWPOSCHANGED, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_POPUP,
+    GWL_STYLE, GetClientRect, GetPropW, GetWindowLongPtrW, GetWindowPlacement, HWND_TOP, IsChild,
+    IsWindow, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetParent, SetPropW,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_GETOBJECT, WM_MOUSEMOVE, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_PARENTNOTIFY,
+    WM_SIZE, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_MAXIMIZE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
+use windows::core::w;
 
 use crate::{SysError, trampoline};
 
@@ -144,6 +148,51 @@ impl OverlayTrack {
 
 type ClickSlot = Rc<RefCell<Option<Box<dyn Fn(SurfaceId)>>>>;
 type MoveSlot = Rc<RefCell<Option<Box<dyn Fn(crate::Pointer)>>>>;
+type FullscreenExitSlot = Rc<RefCell<Option<Box<dyn Fn(SurfaceId)>>>>;
+
+/// Style bits stripped when entering Win32 borderless HTML5 fullscreen (matches `gpui_windows`
+/// plus `WS_MAXIMIZE` so maximized windows cleanly expand over the Windows Taskbar).
+const FULLSCREEN_STRIP_BITS: u32 = WS_CAPTION.0
+    | WS_THICKFRAME.0
+    | WS_MINIMIZEBOX.0
+    | WS_MAXIMIZEBOX.0
+    | WS_SYSMENU.0
+    | WS_MAXIMIZE.0;
+
+/// Computes the borderless fullscreen `GWL_STYLE` bits from `saved_style`.
+fn fullscreen_style(saved_style: u32) -> u32 {
+    saved_style & !FULLSCREEN_STRIP_BITS
+}
+
+/// Computes the `GWL_STYLE` bits to apply before `SetWindowPlacement` on fullscreen exit: keeps
+/// frame/caption styles while clearing `WS_MAXIMIZE` so `SetWindowPlacement` cleanly recalculates
+/// the maximized work area above the Windows Taskbar.
+fn restore_style_before_placement(saved_style: u32) -> u32 {
+    saved_style & !WS_MAXIMIZE.0
+}
+
+/// Returns `true` when the main window is already in borderless window fullscreen (e.g. GPUI
+/// fullscreen) so HTML5 element fullscreen only expands the child `HWND` and never un-fullscreens
+/// the outer window on exit.
+fn is_already_borderless_fullscreen(style: u32, has_non_rude: bool) -> bool {
+    let has_frame = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0;
+    !has_frame && !has_non_rude
+}
+
+/// Saved Win32 window frame/placement captured before entering HTML5 element fullscreen.
+struct SavedWindowFrame {
+    style: isize,
+    placement: WINDOWPLACEMENT,
+    had_non_rude: bool,
+}
+
+/// Active HTML5 element fullscreen state owned by [`HostView`].
+struct ElementFullscreen {
+    surface: SurfaceId,
+    saved_window: Option<SavedWindowFrame>,
+}
+
+type FullscreenSlot = Rc<RefCell<Option<ElementFullscreen>>>;
 
 /// Shared state read by `host_subclass_proc` on the UI thread.
 struct SubclassState {
@@ -153,6 +202,7 @@ struct SubclassState {
     on_click: ClickSlot,
     on_move: MoveSlot,
     paint_gate: Rc<PaintGate>,
+    element_fullscreen: FullscreenSlot,
 }
 
 /// One placed page: the container `HWND` owned by `emblem-web-wv2` and its last physical placement.
@@ -171,7 +221,9 @@ pub struct HostView {
     overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>>,
     on_click: ClickSlot,
     on_move: MoveSlot,
+    on_fullscreen_exit: FullscreenExitSlot,
     paint_gate: Rc<PaintGate>,
+    element_fullscreen: FullscreenSlot,
     subclass_installed: bool,
     subclass_ptr: usize,
     corner_radius: f64,
@@ -282,10 +334,25 @@ unsafe extern "system" fn host_subclass_proc(
                     }
                 }
                 WM_MOUSEMOVE => {
-                    if let Ok(cb) = state.on_move.try_borrow()
+                    let in_fs = state
+                        .element_fullscreen
+                        .try_borrow()
+                        .is_ok_and(|fs| fs.is_some());
+                    if !in_fs
+                        && let Ok(cb) = state.on_move.try_borrow()
                         && let Some(on_move) = cb.as_ref()
                     {
                         on_move(crate::window::pointer_in(state.hwnd));
+                    }
+                }
+                WM_SIZE | WM_DISPLAYCHANGE => {
+                    let fs_surface = state
+                        .element_fullscreen
+                        .try_borrow()
+                        .ok()
+                        .and_then(|fs| fs.as_ref().map(|e| e.surface));
+                    if let Some(surface) = fs_surface {
+                        sync_fullscreen_child(state.hwnd, &state.pages, surface);
                     }
                 }
                 WM_PARENTNOTIFY => {
@@ -330,6 +397,8 @@ impl HostView {
         let overlays: Rc<RefCell<Vec<Weak<OverlayTrack>>>> = Rc::default();
         let on_click: ClickSlot = Rc::default();
         let on_move: MoveSlot = Rc::default();
+        let on_fullscreen_exit: FullscreenExitSlot = Rc::default();
+        let element_fullscreen: FullscreenSlot = Rc::default();
         let paint_gate = Rc::new(PaintGate::new(Instant::now()));
         PAINT_GATES.with(|slot| {
             let mut list = slot.borrow_mut();
@@ -344,6 +413,7 @@ impl HostView {
             on_click: Rc::clone(&on_click),
             on_move: Rc::clone(&on_move),
             paint_gate: Rc::clone(&paint_gate),
+            element_fullscreen: Rc::clone(&element_fullscreen),
         });
         let raw = Box::into_raw(state);
         let subclass_ptr = raw.expose_provenance();
@@ -370,7 +440,9 @@ impl HostView {
             overlays,
             on_click,
             on_move,
+            on_fullscreen_exit,
             paint_gate,
+            element_fullscreen,
             subclass_installed: installed,
             subclass_ptr: if installed { subclass_ptr } else { 0 },
             corner_radius: 0.0,
@@ -408,6 +480,18 @@ impl HostView {
         if !unsafe { IsWindow(Some(view)).as_bool() } {
             return;
         }
+        // Switching to a different tab exits any active HTML5 element fullscreen cleanly.
+        let fs_surface = self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .map(|fs| fs.surface);
+        if let Some(active_fs) = fs_surface
+            && active_fs != surface
+        {
+            self.exit_element_fullscreen(true);
+        }
+
         let scale = dpi_scale(self.hwnd);
         let rect = physical_rect(bounds, scale);
         let (x, y, w, h) = rect;
@@ -432,6 +516,19 @@ impl HostView {
                     last_rgn: None,
                 },
             );
+        }
+
+        // While this surface is in HTML5 element fullscreen, keep it covering 100% of the
+        // window's client area (over sidebar, toolbar, and borders) with square corners.
+        let is_this_fs = self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .is_some_and(|fs| fs.surface == surface);
+        if is_this_fs {
+            drop(pages);
+            sync_fullscreen_child(self.hwnd, &self.pages, surface);
+            return;
         }
 
         if let Some(page) = pages.get_mut(&surface) {
@@ -463,9 +560,17 @@ impl HostView {
             return;
         }
         self.corner_radius = radius;
+        let fs_surface = self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .map(|fs| fs.surface);
         let scale = dpi_scale(self.hwnd);
         let radius_px = px_i32(radius * f64::from(scale)).max(0);
-        for page in self.pages.borrow_mut().values_mut() {
+        for (&surface, page) in self.pages.borrow_mut().iter_mut() {
+            if Some(surface) == fs_surface {
+                continue;
+            }
             if let Some((_, _, w, h)) = page.last_rect {
                 apply_corner_rgn(page.hwnd, w, h, radius_px, self.round_top);
                 page.last_rgn = Some((w, h, radius_px, self.round_top));
@@ -479,9 +584,17 @@ impl HostView {
             return;
         }
         self.round_top = top;
+        let fs_surface = self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .map(|fs| fs.surface);
         let scale = dpi_scale(self.hwnd);
         let radius_px = px_i32(self.corner_radius * f64::from(scale)).max(0);
-        for page in self.pages.borrow_mut().values_mut() {
+        for (&surface, page) in self.pages.borrow_mut().iter_mut() {
+            if Some(surface) == fs_surface {
+                continue;
+            }
             if let Some((_, _, w, h)) = page.last_rect {
                 apply_corner_rgn(page.hwnd, w, h, radius_px, top);
                 page.last_rgn = Some((w, h, radius_px, top));
@@ -497,6 +610,14 @@ impl HostView {
     /// Hides `surface`'s container child window (stays placed until removed or pruned).
     pub fn hide(&mut self, surface: SurfaceId) {
         self.note_activity();
+        if self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .is_some_and(|fs| fs.surface == surface)
+        {
+            self.exit_element_fullscreen(true);
+        }
         if let Some(page) = self.pages.borrow().get(&surface) {
             hide_if_valid(page.hwnd);
         }
@@ -505,6 +626,14 @@ impl HostView {
     /// Removes `surface` from the host and hides its container `HWND`.
     pub fn remove(&mut self, surface: SurfaceId) {
         self.note_activity();
+        if self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .is_some_and(|fs| fs.surface == surface)
+        {
+            self.exit_element_fullscreen(true);
+        }
         if let Some(page) = self.pages.borrow_mut().remove(&surface) {
             hide_if_valid(page.hwnd);
         }
@@ -513,6 +642,14 @@ impl HostView {
     /// Removes every placed page whose surface is not in `live`.
     pub fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
         self.note_activity();
+        if self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .is_some_and(|fs| !live.contains(&fs.surface))
+        {
+            self.exit_element_fullscreen(true);
+        }
         let gone: Vec<HWND> = {
             let mut pages = self.pages.borrow_mut();
             let dead: Vec<SurfaceId> = pages
@@ -538,6 +675,11 @@ impl HostView {
     /// Moves Win32 keyboard focus back to GPUI's main window (for Ctrl+L, field click, etc.).
     pub fn focus_gpui(&self) -> bool {
         self.note_activity();
+        // Focusing GPUI chrome (e.g. Ctrl+L address bar) exits HTML5 video fullscreen so chrome
+        // is immediately visible.
+        if self.element_fullscreen.borrow().is_some() {
+            self.exit_element_fullscreen(true);
+        }
         // SAFETY: `SetFocus` on a live top-level GPUI window on the UI thread.
         unsafe { SetFocus(Some(self.hwnd)).is_ok() }
     }
@@ -591,10 +733,206 @@ impl HostView {
     pub fn on_pointer_move(&mut self, on: impl Fn(crate::Pointer) + 'static) {
         *self.on_move.borrow_mut() = Some(Box::new(on));
     }
+
+    /// Registers a callback invoked when `HostView` exits HTML5 element fullscreen due to host
+    /// actions (tab switch, tab close, or `focus_gpui`) so `emblem-web-wv2` can call
+    /// `document.exitFullscreen()` and keep page controls in sync.
+    pub fn on_fullscreen_exit(&mut self, on: impl Fn(SurfaceId) + 'static) {
+        *self.on_fullscreen_exit.borrow_mut() = Some(Box::new(on));
+    }
+
+    /// Enters (`active = true`) or exits (`active = false`) borderless monitor-wide HTML5 element
+    /// fullscreen for `surface` (hiding the Windows Taskbar, Emblem sidebar, and top toolbar so
+    /// fullscreen video fills 100% of the monitor). Returns `true` when fullscreen state changed.
+    pub fn set_element_fullscreen(&self, surface: SurfaceId, active: bool) -> bool {
+        self.note_activity();
+        if !active {
+            let matches = self
+                .element_fullscreen
+                .borrow()
+                .as_ref()
+                .is_some_and(|fs| fs.surface == surface);
+            if matches {
+                return self.exit_element_fullscreen(false);
+            }
+            return false;
+        }
+
+        // Only allow a currently placed, visible surface to enter fullscreen.
+        let child_hwnd = self.pages.borrow().get(&surface).map(|p| p.hwnd);
+        let Some(child_hwnd) = child_hwnd else {
+            return false;
+        };
+        // SAFETY: checks whether `child_hwnd` is live and visible on the UI thread.
+        let visible = unsafe {
+            IsWindow(Some(child_hwnd)).as_bool() && IsWindowVisible(child_hwnd).as_bool()
+        };
+        if !visible {
+            return false;
+        }
+
+        // Hide any owned overlays (peek sidebar, autocomplete dropdown, menus) over the video.
+        let tracks: Vec<Rc<OverlayTrack>> = {
+            let mut list = self.overlays.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        for track in tracks {
+            hide_if_valid(track.hwnd);
+        }
+
+        let already_same = self
+            .element_fullscreen
+            .borrow()
+            .as_ref()
+            .is_some_and(|fs| fs.surface == surface);
+        if already_same {
+            sync_fullscreen_child(self.hwnd, &self.pages, surface);
+            return false;
+        }
+
+        let saved_window = if let Some(prev) = self.element_fullscreen.borrow_mut().take() {
+            prev.saved_window
+        } else {
+            // SAFETY: reads current window style and `NonRudeHWND` property on live `self.hwnd`.
+            let saved_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) };
+            let style_u32 = u32::try_from(saved_style.cast_unsigned()).unwrap_or(0);
+            // SAFETY: checks whether `gpui_windows` installed `NonRudeHWND` on `self.hwnd`.
+            let had_non_rude = !unsafe { GetPropW(self.hwnd, w!("NonRudeHWND")) }.is_invalid();
+            if is_already_borderless_fullscreen(style_u32, had_non_rude) {
+                None
+            } else {
+                let mut placement = WINDOWPLACEMENT {
+                    length: u32::try_from(std::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(44),
+                    ..WINDOWPLACEMENT::default()
+                };
+                // SAFETY: reads current window placement (including maximized state & normal rect).
+                let _ok = unsafe { GetWindowPlacement(self.hwnd, &mut placement) };
+                if had_non_rude {
+                    // SAFETY: temporarily removes `gpui_windows`'s `NonRudeHWND` so Windows Shell
+                    // lets our borderless fullscreen window cover the Taskbar.
+                    let _rm = unsafe { RemovePropW(self.hwnd, w!("NonRudeHWND")) };
+                }
+                let fs_bits = fullscreen_style(style_u32);
+                let fs_style = usize::try_from(fs_bits).unwrap_or(0).cast_signed();
+                // SAFETY: switches `self.hwnd` to borderless fullscreen style.
+                let _prev = unsafe { SetWindowLongPtrW(self.hwnd, GWL_STYLE, fs_style) };
+
+                // SAFETY: queries the full monitor bounds (including taskbar area) for `self.hwnd`.
+                let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(40),
+                    ..MONITORINFO::default()
+                };
+                // SAFETY: fills `mi.rcMonitor` for the monitor hosting `self.hwnd`.
+                if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+                    let x = mi.rcMonitor.left;
+                    let y = mi.rcMonitor.top;
+                    let w = mi.rcMonitor.right.saturating_sub(mi.rcMonitor.left).max(1);
+                    let h = mi.rcMonitor.bottom.saturating_sub(mi.rcMonitor.top).max(1);
+                    // SAFETY: sizes `self.hwnd` edge-to-edge over the full monitor rect.
+                    let _pos = unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            Some(HWND_TOP),
+                            x,
+                            y,
+                            w,
+                            h,
+                            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                        )
+                    };
+                }
+                crate::dock::mark_fullscreen(self.hwnd, true);
+                Some(SavedWindowFrame {
+                    style: saved_style,
+                    placement,
+                    had_non_rude,
+                })
+            }
+        };
+
+        *self.element_fullscreen.borrow_mut() = Some(ElementFullscreen {
+            surface,
+            saved_window,
+        });
+        sync_fullscreen_child(self.hwnd, &self.pages, surface);
+        true
+    }
+
+    /// Exits active HTML5 element fullscreen, restoring the main window frame, placement, taskbar
+    /// state, and resetting page rects so GPUI's next frame snaps the page back into `page_slot`.
+    fn exit_element_fullscreen(&self, notify_page: bool) -> bool {
+        let Some(fs) = self.element_fullscreen.borrow_mut().take() else {
+            return false;
+        };
+        if let Some(saved) = fs.saved_window {
+            crate::dock::mark_fullscreen(self.hwnd, false);
+            if saved.had_non_rude {
+                let one = HANDLE(std::ptr::with_exposed_provenance_mut(1));
+                // SAFETY: restores `gpui_windows`'s `NonRudeHWND` property on `self.hwnd`.
+                let _ok = unsafe { SetPropW(self.hwnd, w!("NonRudeHWND"), Some(one)) };
+            }
+            let saved_u32 = u32::try_from(saved.style.cast_unsigned()).unwrap_or(0);
+            let pre_bits = restore_style_before_placement(saved_u32);
+            let pre_style = usize::try_from(pre_bits).unwrap_or(0).cast_signed();
+            // SAFETY: restores window frame/caption style before `SetWindowPlacement`.
+            let _prev = unsafe { SetWindowLongPtrW(self.hwnd, GWL_STYLE, pre_style) };
+            // SAFETY: refreshes frame metrics after style restore.
+            let _f1 = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED
+                        | SWP_NOACTIVATE,
+                )
+            };
+            // SAFETY: restores normal or maximized placement cleanly inside the monitor work area.
+            let _pl = unsafe { SetWindowPlacement(self.hwnd, &saved.placement) };
+            // SAFETY: applies final frame change after placement restore.
+            let _f2 = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED
+                        | SWP_NOACTIVATE,
+                )
+            };
+        }
+        for page in self.pages.borrow_mut().values_mut() {
+            page.last_rect = None;
+            page.last_rgn = None;
+        }
+        self.note_activity();
+        if notify_page
+            && let Ok(cb) = self.on_fullscreen_exit.try_borrow()
+            && let Some(on_exit) = cb.as_ref()
+        {
+            on_exit(fs.surface);
+        }
+        true
+    }
 }
 
 impl Drop for HostView {
     fn drop(&mut self) {
+        let _exited = self.exit_element_fullscreen(false);
         crate::dock::unregister_main_window(self.hwnd);
         if self.subclass_installed {
             // SAFETY: removes the subclass installed in `attach`; safe even if `WM_NCDESTROY`
@@ -614,6 +952,41 @@ impl Drop for HostView {
         for page in pages.values() {
             hide_if_valid(page.hwnd);
         }
+    }
+}
+
+/// Expands `surface`'s container child window to fill 100% of `parent_hwnd`'s client area with
+/// square corners (covering GPUI sidebar, toolbar, and borders during HTML5 element fullscreen).
+fn sync_fullscreen_child(parent_hwnd: HWND, pages: &Pages, surface: SurfaceId) {
+    let mut rc = RECT::default();
+    // SAFETY: reads the current physical client rect of `parent_hwnd`.
+    if unsafe { GetClientRect(parent_hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    let w = rc.right.saturating_sub(rc.left).max(1);
+    let h = rc.bottom.saturating_sub(rc.top).max(1);
+    let mut guard = pages.borrow_mut();
+    let Some(page) = guard.get_mut(&surface) else {
+        return;
+    };
+    // SAFETY: validates `page.hwnd` on the UI thread.
+    if !unsafe { IsWindow(Some(page.hwnd)).as_bool() } {
+        return;
+    }
+    if page.last_rgn.is_some() {
+        apply_corner_rgn(page.hwnd, w, h, 0, true);
+        page.last_rgn = None;
+    }
+    let full_rect = (0, 0, w, h);
+    if page.last_rect != Some(full_rect) {
+        // SAFETY: expands `page.hwnd` edge-to-edge on top of GPUI chrome.
+        let _ok = unsafe { SetWindowPos(page.hwnd, Some(HWND_TOP), 0, 0, w, h, SWP_NOACTIVATE) };
+        page.last_rect = Some(full_rect);
+    }
+    // SAFETY: ensures the fullscreen child window is visible.
+    if !unsafe { IsWindowVisible(page.hwnd).as_bool() } {
+        // SAFETY: `page.hwnd` is live on the UI thread.
+        let _was = unsafe { ShowWindow(page.hwnd, SW_SHOWNOACTIVATE) };
     }
 }
 
@@ -778,5 +1151,29 @@ mod tests {
         // DirectManipulation (`DM_POINTERHITTEST = 0x0250`) and GPUI internal `WM_USER + N`.
         assert!(is_activity_message(0x0250));
         assert!(is_activity_message(0x0405));
+    }
+
+    #[test]
+    fn element_fullscreen_style_helpers_preserve_window_and_maximize_state() {
+        let normal = WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_SYSMENU.0
+            | WS_CLIPSIBLINGS.0;
+        let maximized = normal | WS_MAXIMIZE.0;
+
+        let fs = fullscreen_style(maximized);
+        assert_eq!(fs & FULLSCREEN_STRIP_BITS, 0);
+        assert_ne!(fs & WS_CLIPSIBLINGS.0, 0);
+
+        let restore = restore_style_before_placement(maximized);
+        assert_eq!(restore & WS_MAXIMIZE.0, 0);
+        assert_ne!(restore & WS_CAPTION.0, 0);
+        assert_ne!(restore & WS_THICKFRAME.0, 0);
+
+        assert!(!is_already_borderless_fullscreen(normal, true));
+        assert!(!is_already_borderless_fullscreen(fs, true));
+        assert!(is_already_borderless_fullscreen(fs, false));
     }
 }

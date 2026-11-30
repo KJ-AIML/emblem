@@ -34,7 +34,7 @@ mod win {
     use emblem_domain::{
         DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, LoadFailure, Secret,
     };
-    use emblem_engine::{Effect, WebEngine, WebEvent};
+    use emblem_engine::{Effect, PipAnswer, WebEngine, WebEvent};
     use emblem_primitives::{
         DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
     };
@@ -67,6 +67,7 @@ mod win {
         "downloads_untrusted_dialog_allow_privacy_and_gesture",
         "downloads_progress_pause_resume_cancel_and_erase_store",
         "prewarm_warm_spare_adopts_and_shutdown_unlocks",
+        "html5_fullscreen_and_picture_in_picture",
     ];
 
     const T1: TabId = TabId(1);
@@ -237,6 +238,23 @@ mod win {
                 "200 OK",
                 "",
                 "<!doctype html><html><head><title>Second Page</title></head><body><h1>Second</h1></body></html>"
+                    .to_owned(),
+            ),
+            "/media" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Media Page</title></head><body>\
+                 <canvas id=\"c\" width=\"320\" height=\"180\"></canvas>\
+                 <video id=\"v\" autoplay muted playsinline width=\"320\" height=\"180\"></video>\
+                 <script>\
+                 const c = document.getElementById('c');\
+                 const ctx = c.getContext('2d');\
+                 let tick = 0;\
+                 setInterval(() => { ctx.fillStyle = (tick++ % 2 === 0) ? '#09f' : '#f90'; ctx.fillRect(0, 0, 320, 180); }, 100);\
+                 const v = document.getElementById('v');\
+                 v.srcObject = c.captureStream(10);\
+                 v.play().catch(() => {});\
+                 </script></body></html>"
                     .to_owned(),
             ),
             "/cookie/set" => (
@@ -2415,6 +2433,295 @@ mod win {
                     );
                 }
                 let _ = h.apply(&Effect::WatchDownloads { on: false });
+            }
+
+            "html5_fullscreen_and_picture_in_picture" => {
+                let fs_events: Rc<RefCell<Vec<(SurfaceId, bool)>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let fs_cb = Rc::clone(&fs_events);
+                h.engine.set_fullscreen_handler(Box::new(move |s, on| {
+                    fs_cb.borrow_mut().push((s, on));
+                }));
+
+                // 0. Capability check + NoVideo on a plain page.
+                r.check(
+                    h.engine.capabilities().pip,
+                    "Capabilities::pip is true on Windows",
+                );
+                if create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r).is_none()
+                {
+                    h.shutdown();
+                    return;
+                }
+                let reply0 = ReplyId(h.next_reply);
+                h.next_reply = h.next_reply.saturating_add(1);
+                let _ = h.apply(&Effect::PictureInPicture {
+                    tab: T1,
+                    only_start: false,
+                    reply: reply0,
+                });
+                let no_vid = h.wait_for(
+                    5_000,
+                    |e| matches!(e, WebEvent::PipResult { reply, .. } if *reply == reply0),
+                );
+                r.check(
+                    matches!(
+                        no_vid,
+                        Some(WebEvent::PipResult {
+                            answer: PipAnswer::NoVideo,
+                            ..
+                        })
+                    ),
+                    &format!("PiP on page without video returns NoVideo: {no_vid:?}"),
+                );
+                r.check(
+                    h.engine.pip_active(T1) == Some(false),
+                    &format!(
+                        "pip_active false with no video: {:?}",
+                        h.engine.pip_active(T1)
+                    ),
+                );
+
+                // 1. Load `/media` with a live playing `<video>` and test PiP start, isolation,
+                //    forged-leave immunity, toggle stop, and real page-exit leave notification.
+                let Some(surface) =
+                    create_and_load(&mut h, T1, url(port, "/media"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                h.pump_for(400);
+
+                let reply1 = ReplyId(h.next_reply);
+                h.next_reply = h.next_reply.saturating_add(1);
+                let _ = h.apply(&Effect::PictureInPicture {
+                    tab: T1,
+                    only_start: false,
+                    reply: reply1,
+                });
+                let pip_res1 = h.wait_for(
+                    5_000,
+                    |e| matches!(e, WebEvent::PipResult { reply, .. } if *reply == reply1),
+                );
+                r.check(
+                    matches!(
+                        pip_res1,
+                        Some(WebEvent::PipResult {
+                            answer: PipAnswer::Started,
+                            ..
+                        })
+                    ),
+                    &format!("PiP started on playing video: {pip_res1:?}"),
+                );
+                r.check(
+                    h.engine.pip_active(T1) == Some(true),
+                    &format!(
+                        "pip_active true while floating: {:?}",
+                        h.engine.pip_active(T1)
+                    ),
+                );
+                let pip_el = h.eval(
+                    T1,
+                    "(() => { const p = document.pictureInPictureElement; return p ? (p.tagName + ':' + typeof window.__emblemPipLeave) : 'null'; })()",
+                );
+                r.check(
+                    pip_el.as_deref() == Ok("VIDEO:undefined"),
+                    &format!("floating video active & binding isolated from page: {pip_el:?}"),
+                );
+
+                // Forged `leavepictureinpicture` while still floating must be ignored.
+                let _ = h.take_events();
+                let _ = h.eval(
+                    T1,
+                    "document.getElementById('v').dispatchEvent(new Event('leavepictureinpicture'))",
+                );
+                h.pump_for(250);
+                let forged = h.take_events().into_iter().any(|e| {
+                    matches!(
+                        e,
+                        WebEvent::PipChanged {
+                            tab: T1,
+                            active: false
+                        }
+                    )
+                });
+                r.check(!forged, "forged leavepictureinpicture event ignored");
+                r.check(
+                    h.engine.pip_active(T1) == Some(true),
+                    "pip_active remains true after forged leave event",
+                );
+
+                // Second toggle stops PiP cleanly.
+                let reply2 = ReplyId(h.next_reply);
+                h.next_reply = h.next_reply.saturating_add(1);
+                let _ = h.apply(&Effect::PictureInPicture {
+                    tab: T1,
+                    only_start: false,
+                    reply: reply2,
+                });
+                let pip_res2 = h.wait_for(
+                    5_000,
+                    |e| matches!(e, WebEvent::PipResult { reply, .. } if *reply == reply2),
+                );
+                r.check(
+                    matches!(
+                        pip_res2,
+                        Some(WebEvent::PipResult {
+                            answer: PipAnswer::Stopped,
+                            ..
+                        })
+                    ),
+                    &format!("PiP stopped on second toggle: {pip_res2:?}"),
+                );
+                r.check(
+                    h.engine.pip_active(T1) == Some(false),
+                    &format!("pip_active false after stop: {:?}", h.engine.pip_active(T1)),
+                );
+
+                // `only_start: true` floats again; exiting from page fires `PipChanged(false)`.
+                let reply3 = ReplyId(h.next_reply);
+                h.next_reply = h.next_reply.saturating_add(1);
+                let _ = h.apply(&Effect::PictureInPicture {
+                    tab: T1,
+                    only_start: true,
+                    reply: reply3,
+                });
+                let pip_res3 = h.wait_for(
+                    5_000,
+                    |e| matches!(e, WebEvent::PipResult { reply, .. } if *reply == reply3),
+                );
+                r.check(
+                    matches!(
+                        pip_res3,
+                        Some(WebEvent::PipResult {
+                            answer: PipAnswer::Started,
+                            ..
+                        })
+                    ),
+                    &format!("PiP only_start floats video: {pip_res3:?}"),
+                );
+                let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+                let left_ev = h.wait_for(3_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::PipChanged {
+                            tab: T1,
+                            active: false
+                        }
+                    )
+                });
+                r.check(
+                    left_ev.is_some(),
+                    &format!("PipChanged(false) received when page exits PiP: {left_ev:?}"),
+                );
+                r.check(
+                    h.engine.pip_active(T1) == Some(false),
+                    &format!(
+                        "pip_active false after leave: {:?}",
+                        h.engine.pip_active(T1)
+                    ),
+                );
+
+                // `float_on_leave` scenario: tab was just hidden (`ShowWindow(SW_HIDE)`) before
+                // `only_start: true` runs.
+                h.hide(surface);
+                h.pump_for(100);
+                let reply4 = ReplyId(h.next_reply);
+                h.next_reply = h.next_reply.saturating_add(1);
+                let _ = h.apply(&Effect::PictureInPicture {
+                    tab: T1,
+                    only_start: true,
+                    reply: reply4,
+                });
+                let pip_bg = h.wait_for(
+                    5_000,
+                    |e| matches!(e, WebEvent::PipResult { reply, .. } if *reply == reply4),
+                );
+                r.check(
+                    matches!(
+                        pip_bg,
+                        Some(WebEvent::PipResult {
+                            answer: PipAnswer::Started,
+                            ..
+                        })
+                    ),
+                    &format!("float_on_leave works on hidden background tab: {pip_bg:?}"),
+                );
+                let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
+                let _ = h.wait_for(2_000, |e| {
+                    matches!(
+                        e,
+                        WebEvent::PipChanged {
+                            tab: T1,
+                            active: false
+                        }
+                    )
+                });
+
+                // 2. HTML5 element fullscreen (`ContainsFullScreenElementChanged` + `exit_fullscreen`).
+                // Make the off-screen (-32000,-32000) test host window visible (`SW_SHOWNOACTIVATE`)
+                // so Blink considers `document.visibilityState === "visible"` and permits
+                // `requestFullscreen()` without flashing anything on the desktop.
+                // SAFETY: `h.host_hwnd` is our test-owned off-screen window on the UI thread.
+                let _shown = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                h.place(surface);
+                h.pump_for(100);
+                fs_events.borrow_mut().clear();
+                h.engine.eval_with_gesture_for_test(
+                    T1,
+                    "document.getElementById('v').requestFullscreen()",
+                );
+                let entered_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < entered_deadline
+                    && !fs_events.borrow().contains(&(surface, true))
+                {
+                    pump_once(20);
+                }
+                r.check(
+                    fs_events.borrow().contains(&(surface, true)),
+                    &format!(
+                        "ContainsFullScreenElementChanged(true) fired: {:?}",
+                        fs_events.borrow()
+                    ),
+                );
+
+                h.engine.exit_fullscreen(surface);
+                let exit_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < exit_deadline
+                    && !fs_events.borrow().contains(&(surface, false))
+                {
+                    pump_once(20);
+                }
+                r.check(
+                    fs_events.borrow().contains(&(surface, false)),
+                    &format!(
+                        "exit_fullscreen triggered ContainsFullScreenElementChanged(false): {:?}",
+                        fs_events.borrow()
+                    ),
+                );
+
+                // 3. Destroying a tab while in HTML5 fullscreen still fires `(surface, false)` so
+                //    the host window never gets stuck in fullscreen.
+                fs_events.borrow_mut().clear();
+                h.engine.eval_with_gesture_for_test(
+                    T1,
+                    "document.getElementById('v').requestFullscreen()",
+                );
+                let enter2 = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < enter2 && !fs_events.borrow().contains(&(surface, true)) {
+                    pump_once(20);
+                }
+                let _ = h.apply(&Effect::DestroyView {
+                    tab: T1,
+                    snapshot: false,
+                });
+                r.check(
+                    fs_events.borrow().last() == Some(&(surface, false)),
+                    &format!(
+                        "DestroyView while fullscreen notifies host exit: {:?}",
+                        fs_events.borrow()
+                    ),
+                );
             }
 
             other => {

@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    ITaskbarList3, ShellExecuteW, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TaskbarList,
+    ITaskbarList2, ITaskbarList3, ShellExecuteW, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL,
+    TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SW_SHOWNORMAL};
 use windows::core::{HSTRING, w};
@@ -26,6 +27,22 @@ pub(crate) fn register_main_window(hwnd: HWND) {
 pub(crate) fn unregister_main_window(hwnd: HWND) {
     let raw = hwnd.0.expose_provenance();
     let _prev = MAIN_HWND.compare_exchange(raw, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// Tells the Windows Shell whether `hwnd` is hosting a fullscreen video (`ITaskbarList2::MarkFullscreenWindow`)
+/// so the Windows Taskbar reliably hides behind fullscreen content and returns on exit.
+pub(crate) fn mark_fullscreen(hwnd: HWND, fullscreen: bool) {
+    // SAFETY: instantiates the shell `TaskbarList` COM object on the STA UI thread.
+    let Ok(tb) =
+        (unsafe { CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return;
+    };
+    // SAFETY: `HrInit` must be called before other `ITaskbarList2` methods.
+    if unsafe { tb.HrInit() }.is_ok() {
+        // SAFETY: updates Windows Shell fullscreen state for our live `hwnd`.
+        let _ok = unsafe { tb.MarkFullscreenWindow(hwnd, fullscreen) };
+    }
 }
 
 fn current_main_window() -> Option<HWND> {

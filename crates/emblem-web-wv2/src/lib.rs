@@ -13,6 +13,7 @@ pub mod erase;
 pub mod find;
 pub mod gesture;
 pub mod nav;
+pub mod pip;
 pub mod popup;
 pub mod snapshot;
 mod view;
@@ -67,6 +68,11 @@ pub(crate) type AcceleratorSlot = Rc<RefCell<Option<AcceleratorHandler>>>;
 /// `HostView::on_page_click`).
 pub type FocusHandler = Box<dyn Fn(SurfaceId)>;
 pub(crate) type FocusSlot = Rc<RefCell<Option<FocusHandler>>>;
+
+/// Callback invoked when an HTML element inside a WebView2 surface enters (`true`) or leaves
+/// (`false`) DOM fullscreen (`ICoreWebView2::add_ContainsFullScreenElementChanged`).
+pub type FullscreenHandler = Box<dyn Fn(SurfaceId, bool)>;
+pub(crate) type FullscreenSlot = Rc<RefCell<Option<FullscreenHandler>>>;
 
 /// Download setup handed in at launch (mirrors `emblem_web_wk::DownloadSetup`).
 #[derive(Debug, Clone)]
@@ -368,6 +374,7 @@ pub struct WvEngine {
     popups: Rc<Popups>,
     on_accel: AcceleratorSlot,
     on_focus: FocusSlot,
+    on_fullscreen: FullscreenSlot,
     on_browser_exit: BrowserExitCallback,
     open_pending: OpenPendingCallback,
     caps: Capabilities,
@@ -415,6 +422,7 @@ impl WvEngine {
         let downloads = Downloads::new(downloads, Rc::clone(&events), Rc::downgrade(&desk));
         let on_accel: AcceleratorSlot = Rc::default();
         let on_focus: FocusSlot = Rc::default();
+        let on_fullscreen: FullscreenSlot = Rc::default();
 
         let env_for_exit = Rc::downgrade(&env_state);
         let spare_for_exit = Rc::downgrade(&spare);
@@ -476,6 +484,7 @@ impl WvEngine {
             let events_cb = Rc::clone(&events);
             let on_accel_cb = Rc::clone(&on_accel);
             let on_focus_cb = Rc::clone(&on_focus);
+            let on_fullscreen_cb = Rc::clone(&on_fullscreen);
             let on_exit_cb = Rc::clone(&on_browser_exit);
             let profile_dir_cb = profile_dir.clone();
             let noop_pending: OpenPendingCallback = Rc::new(|_, _, _, _| None);
@@ -504,6 +513,7 @@ impl WvEngine {
                         events: Rc::clone(&events_cb),
                         on_accel: Rc::clone(&on_accel_cb),
                         on_focus: Rc::clone(&on_focus_cb),
+                        on_fullscreen: Rc::clone(&on_fullscreen_cb),
                         on_browser_exit: Rc::clone(&on_exit_cb),
                         open_pending: Rc::clone(&noop_pending),
                         desk: desk_weak.clone(),
@@ -528,7 +538,7 @@ impl WvEngine {
             session_state: false,
             kill_for_test: true,
             host_style_sheets: false,
-            pip: false,
+            pip: true,
             inspector: false,
             sign_in_forms: false,
             passkeys: false,
@@ -548,6 +558,7 @@ impl WvEngine {
             popups,
             on_accel,
             on_focus,
+            on_fullscreen,
             on_browser_exit,
             open_pending,
             caps,
@@ -562,6 +573,25 @@ impl WvEngine {
     /// Registers the handler called when a WebView2 page takes keyboard focus.
     pub fn set_focus_handler(&mut self, handler: FocusHandler) {
         *self.on_focus.borrow_mut() = Some(handler);
+    }
+
+    /// Registers the handler called when an HTML element enters (`true`) or leaves (`false`)
+    /// fullscreen inside a WebView2 surface.
+    pub fn set_fullscreen_handler(&mut self, handler: FullscreenHandler) {
+        *self.on_fullscreen.borrow_mut() = Some(handler);
+    }
+
+    /// Asks `surface`'s document to exit HTML5 fullscreen (used when switching/closing tabs or
+    /// focusing chrome while a video is fullscreen so the page does not stay in DOM fullscreen).
+    pub fn exit_fullscreen(&self, surface: SurfaceId) {
+        if let Some(view) = self
+            .views
+            .borrow()
+            .values()
+            .find(|v| v.surface() == surface)
+        {
+            view.exit_fullscreen();
+        }
     }
 
     /// Updates the set of sites (registrable domains) allowed to open pop-ups without a gesture
@@ -620,6 +650,19 @@ impl WvEngine {
     #[doc(hidden)]
     pub fn downloads_refused(&self) -> u64 {
         self.downloads.refused()
+    }
+
+    /// Evaluates `script` via CDP `Runtime.evaluate` with `userGesture: true` in a test world only
+    /// (R9). Used by live integration tests to exercise user-gesture-gated APIs like HTML5
+    /// `requestFullscreen()` without hijacking the desktop cursor.
+    #[doc(hidden)]
+    pub fn eval_with_gesture_for_test(&self, tab: TabId, script: &str) {
+        if !self.world.is_test() {
+            return;
+        }
+        if let Some(view) = self.views.borrow().get(&tab) {
+            view.eval_with_gesture_for_test(script);
+        }
     }
 
     /// Password forms flag hook (no-op until W5; `Capabilities::sign_in_forms == false`).
@@ -737,6 +780,7 @@ impl WvEngine {
             events: Rc::clone(&self.events),
             on_accel: Rc::clone(&self.on_accel),
             on_focus: Rc::clone(&self.on_focus),
+            on_fullscreen: Rc::clone(&self.on_fullscreen),
             on_browser_exit: Rc::clone(&self.on_browser_exit),
             open_pending: Rc::clone(&self.open_pending),
             desk: Rc::downgrade(&self.desk),
@@ -876,6 +920,10 @@ impl Drop for WvEngine {
 impl WebEngine for WvEngine {
     fn capabilities(&self) -> Capabilities {
         self.caps
+    }
+
+    fn pip_active(&self, tab: TabId) -> Option<bool> {
+        self.views.borrow().get(&tab).map(View::pip_active)
     }
 
     fn seed_download_ids(&mut self, next: u64) {
@@ -1113,8 +1161,19 @@ impl WebEngine for WvEngine {
                 Err(WebError::new("unsupported on Windows: CreateReaderView"))
             }
             Effect::StartPick { .. } => Err(WebError::new("unsupported on Windows: StartPick")),
-            Effect::PictureInPicture { .. } => {
-                Err(WebError::new("unsupported on Windows: PictureInPicture"))
+            Effect::PictureInPicture {
+                tab,
+                only_start,
+                reply,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::PictureInPicture {
+                        only_start: *only_start,
+                        reply: *reply,
+                    },
+                )?;
+                Ok(None)
             }
             Effect::Print { .. } => Err(WebError::new("unsupported on Windows: Print")),
             Effect::SavePage { .. } => Err(WebError::new("unsupported on Windows: SavePage")),

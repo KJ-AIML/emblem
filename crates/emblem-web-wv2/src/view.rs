@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use emblem_domain::dialogs::cert_excused;
 use emblem_domain::popups::{self, ExternalUrl};
 use emblem_domain::{DialogKind, FindQuery, FindStep, IconLink};
-use emblem_engine::{WebError, WebEvent};
+use emblem_engine::{PipAnswer, WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
@@ -38,9 +38,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
-    CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler,
-    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
-    FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    FaviconChangedEventHandler, FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
@@ -66,7 +66,10 @@ use crate::find::{self, FindRequest, FindState};
 use crate::gesture::{self, Ledger, WindowPlan};
 use crate::nav::{self, CrashAction, NavTracker, Scheme};
 use crate::popup::{PopupHandoff, Popups};
-use crate::{AcceleratorKey, AcceleratorSlot, Events, FocusSlot, env, erase, snapshot, wv};
+use crate::{
+    AcceleratorKey, AcceleratorSlot, Events, FocusSlot, FullscreenSlot, env, erase, pip, snapshot,
+    wv,
+};
 
 /// Maximum bytes read from a `CapturePreview` PNG stream (64 MiB safety cap).
 const MAX_SCREENSHOT_BYTES: usize = 64 << 20;
@@ -109,6 +112,10 @@ pub(crate) enum PendingOp {
         reply: ReplyId,
     },
     FindEnd,
+    PictureInPicture {
+        only_start: bool,
+        reply: ReplyId,
+    },
     StartDownload(SiteUrl),
     KillContent,
 }
@@ -127,6 +134,7 @@ pub(crate) struct ViewInner {
     pub(crate) events: Events,
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
+    pub(crate) on_fullscreen: FullscreenSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
     pub(crate) open_pending: OpenPendingCallback,
     pub(crate) desk: Weak<Desk>,
@@ -144,6 +152,8 @@ pub(crate) struct ViewInner {
     pub(crate) last_url: Option<SiteUrl>,
     pub(crate) last_title: Option<String>,
     pub(crate) last_visible: Option<bool>,
+    pub(crate) contains_fullscreen: bool,
+    pub(crate) pip_active: bool,
     pub(crate) nav: NavTracker,
     pub(crate) destroyed: bool,
 }
@@ -336,6 +346,7 @@ pub(crate) fn rebind_tab(event: WebEvent, tab: TabId) -> WebEvent {
             path,
             no_pause,
         },
+        WebEvent::PipChanged { active, .. } => WebEvent::PipChanged { tab, active },
         other => other,
     }
 }
@@ -460,6 +471,7 @@ pub(crate) struct ViewParams {
     pub(crate) events: Events,
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
+    pub(crate) on_fullscreen: FullscreenSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
     pub(crate) open_pending: OpenPendingCallback,
     pub(crate) desk: Weak<Desk>,
@@ -483,6 +495,7 @@ impl View {
             events,
             on_accel,
             on_focus,
+            on_fullscreen,
             on_browser_exit,
             open_pending,
             desk,
@@ -530,6 +543,7 @@ impl View {
             events,
             on_accel,
             on_focus,
+            on_fullscreen,
             on_browser_exit,
             open_pending,
             desk,
@@ -547,6 +561,8 @@ impl View {
             last_url: seeded_url,
             last_title: None,
             last_visible: None,
+            contains_fullscreen: false,
+            pip_active: false,
             nav: NavTracker::default(),
             destroyed: false,
         }));
@@ -607,24 +623,63 @@ impl View {
         self.inner.borrow_mut().nav.on_auth_retrying();
     }
 
+    pub(crate) fn pip_active(&self) -> bool {
+        self.inner.borrow().pip_active
+    }
+
+    /// Asks the page to exit HTML5 DOM fullscreen (`document.exitFullscreen()`), used when the
+    /// user switches/closes tabs or focuses chrome while a video is fullscreen.
+    pub(crate) fn exit_fullscreen(&self) {
+        let webview = self.inner.borrow().webview.clone();
+        if let Some(wv) = webview {
+            let script = w!(
+                "if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }"
+            );
+            // SAFETY: best-effort fire-and-forget `ExecuteScript` on live `ICoreWebView2`.
+            let _ok = unsafe { wv.ExecuteScript(script, None) };
+        }
+    }
+
+    /// Runs `script` via CDP `Runtime.evaluate` with `userGesture: true` (test worlds only, R9).
+    pub(crate) fn eval_with_gesture_for_test(&self, script: &str) {
+        let webview = self.inner.borrow().webview.clone();
+        if let Some(wv) = webview {
+            pip::eval_with_gesture_fire_and_forget(&wv, script);
+        }
+    }
+
     /// Resets a dead WebView2 controller/webview (after `BROWSER_PROCESS_EXITED`) on the existing
     /// container `HWND` so the tab can reload cleanly on a freshly started environment.
     pub(crate) fn reset_for_new_environment(&self, new_generation: u64) {
         let target_url = self.last_url();
-        let (old_controller, desk, surface) = {
+        let (old_controller, desk, surface, was_fs, on_fullscreen) = {
             let mut inner = self.inner.borrow_mut();
             inner.env_generation = new_generation;
             inner.environment = None;
             inner.webview = None;
             inner.last_visible = None;
+            let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
+            inner.pip_active = false;
             inner.find_state.clear();
             inner.nav = NavTracker::default();
             inner.pending.clear();
             if let Some(url) = target_url {
                 inner.pending.push(PendingOp::Navigate(url));
             }
-            (inner.controller.take(), inner.desk.upgrade(), inner.surface)
+            (
+                inner.controller.take(),
+                inner.desk.upgrade(),
+                inner.surface,
+                was_fs,
+                Rc::clone(&inner.on_fullscreen),
+            )
         };
+        if was_fs
+            && let Ok(cb) = on_fullscreen.try_borrow()
+            && let Some(handler) = cb.as_ref()
+        {
+            handler(surface, false);
+        }
         if let Some(desk) = desk {
             desk.answer_all_of(surface);
         }
@@ -657,14 +712,28 @@ impl View {
     /// Marks this view crashed (e.g. after `BROWSER_PROCESS_EXITED`) and returns whether a fresh
     /// `ContentCrashed` event should be emitted for it.
     pub(crate) fn mark_crashed(&self) -> bool {
-        let (emitted, desk, surface) = {
+        let (emitted, desk, surface, was_fs, on_fullscreen) = {
             let mut inner = self.inner.borrow_mut();
             if inner.destroyed {
                 return false;
             }
+            let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
+            inner.pip_active = false;
             inner.find_state.clear();
-            (inner.nav.on_crashed(), inner.desk.upgrade(), inner.surface)
+            (
+                inner.nav.on_crashed(),
+                inner.desk.upgrade(),
+                inner.surface,
+                was_fs,
+                Rc::clone(&inner.on_fullscreen),
+            )
         };
+        if was_fs
+            && let Ok(cb) = on_fullscreen.try_borrow()
+            && let Some(handler) = cb.as_ref()
+        {
+            handler(surface, false);
+        }
         if emitted && let Some(desk) = desk {
             desk.answer_all_of(surface);
         }
@@ -697,7 +766,7 @@ impl View {
     /// Closes the WebView2 controller, cancels held dialogs/deferrals, and destroys the container
     /// `HWND`.
     pub(crate) fn destroy(self) {
-        let (ctrl, hwnd, handoff, desk, surface) = {
+        let (ctrl, hwnd, handoff, desk, surface, was_fs, on_fullscreen) = {
             let mut inner = self.inner.borrow_mut();
             inner.destroyed = true;
             inner.pending.clear();
@@ -705,6 +774,8 @@ impl View {
             inner.environment = None;
             inner.webview = None;
             inner.last_visible = None;
+            let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
+            inner.pip_active = false;
             inner.find_state.clear();
             (
                 inner.controller.take(),
@@ -712,8 +783,16 @@ impl View {
                 inner.popup_handoff.take(),
                 inner.desk.upgrade(),
                 inner.surface,
+                was_fs,
+                Rc::clone(&inner.on_fullscreen),
             )
         };
+        if was_fs
+            && let Ok(cb) = on_fullscreen.try_borrow()
+            && let Some(handler) = cb.as_ref()
+        {
+            handler(surface, false);
+        }
         if let Some(desk) = desk {
             desk.answer_all_of(surface);
         }
@@ -991,6 +1070,7 @@ fn register_event_handlers(
                         let changed = inner.last_url.as_ref() != Some(&url);
                         let used_fallback = if changed {
                             inner.last_url = Some(url.clone());
+                            inner.pip_active = false;
                             inner.find_state.take_end()
                         } else {
                             false
@@ -1940,6 +2020,68 @@ fn register_event_handlers(
         // SAFETY: registers guarded `DownloadStarting` COM handler on live `ICoreWebView2_4`.
         let _ok = unsafe { wv4.add_DownloadStarting(&handler, &mut token) };
     }
+
+    // 14. ContainsFullScreenElementChanged -> host borderless fullscreen & chrome hiding
+    {
+        let weak = Rc::downgrade(rc);
+        let handler =
+            ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _args| {
+                wv::guard(|| {
+                    let Some(rc) = weak.upgrade() else { return };
+                    let Some(wv) = sender else { return };
+                    let mut raw = BOOL(0);
+                    // SAFETY: queries `ContainsFullScreenElement` on live `ICoreWebView2`.
+                    if unsafe { wv.ContainsFullScreenElement(&mut raw) }.is_err() {
+                        return;
+                    }
+                    let active = raw.as_bool();
+                    let (changed, surface, on_fullscreen) = {
+                        let mut inner = rc.borrow_mut();
+                        if inner.destroyed {
+                            return;
+                        }
+                        let changed = inner.contains_fullscreen != active;
+                        inner.contains_fullscreen = active;
+                        (changed, inner.surface, Rc::clone(&inner.on_fullscreen))
+                    };
+                    if changed
+                        && let Ok(cb) = on_fullscreen.try_borrow()
+                        && let Some(handler) = cb.as_ref()
+                    {
+                        handler(surface, active);
+                    }
+                });
+                Ok(())
+            }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `ContainsFullScreenElementChanged` COM handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_ContainsFullScreenElementChanged(&handler, &mut token) };
+    }
+
+    // 15. Picture-in-Picture leave notification from isolated CDP world (`Runtime.bindingCalled`)
+    {
+        let weak = Rc::downgrade(rc);
+        pip::register_leave_receiver(webview, move || {
+            let Some(rc) = weak.upgrade() else { return };
+            let should_emit = {
+                let mut inner = rc.borrow_mut();
+                if inner.destroyed {
+                    return;
+                }
+                inner.pip_active = false;
+                true
+            };
+            if should_emit {
+                let _sent = emit_or_hold(
+                    &rc,
+                    WebEvent::PipChanged {
+                        tab: PENDING_TAB,
+                        active: false,
+                    },
+                );
+            }
+        });
+    }
 }
 
 fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
@@ -2098,6 +2240,24 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
         PendingOp::FindEnd => {
             let used_fallback = rc.borrow_mut().find_state.take_end();
             find::end(&webview, used_fallback);
+        }
+        PendingOp::PictureInPicture { only_start, reply } => {
+            let weak = Rc::downgrade(rc);
+            pip::request(&webview, only_start, move |answer| {
+                if let Some(rc) = weak.upgrade() {
+                    let mut inner = rc.borrow_mut();
+                    if !inner.destroyed {
+                        match answer {
+                            PipAnswer::Started => inner.pip_active = true,
+                            PipAnswer::Stopped | PipAnswer::NoVideo | PipAnswer::Denied => {
+                                inner.pip_active = false;
+                            }
+                            PipAnswer::Error => {}
+                        }
+                    }
+                }
+                events(WebEvent::PipResult { reply, answer });
+            });
         }
         PendingOp::StartDownload(url) => {
             rc.borrow_mut()
