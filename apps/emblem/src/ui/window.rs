@@ -91,6 +91,7 @@ use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::{self, FrameColours, Theme};
 use crate::ui::toolbar;
+use crate::ui::win_menu::{self, MenuAction, WinMenuPanel};
 use crate::wiring::log;
 
 pub(super) type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
@@ -149,12 +150,17 @@ fn toolbar_inset(plan: &layout::Plan) -> f32 {
 /// the new-tab page (which has a search box of its own: the toolbar shows buttons only, as in the
 /// references).
 fn field_visible(plan: &layout::Plan, left: bool, new_tab_page: bool) -> bool {
+    let leading_w = if cfg!(windows) && plan.sidebar.is_none() {
+        toolbar::BUTTON + toolbar::BUTTON_GAP
+    } else {
+        0.
+    };
     !left
         || (!new_tab_page
             && plan.toolbar.is_some_and(|t| {
                 toolbar::geometry_with_right(
                     t.w,
-                    toolbar_inset(plan),
+                    toolbar_inset(plan) + leading_w,
                     crate::ui::win_caption::right_reserve(cfg!(windows)),
                 )
                 .pill
@@ -769,6 +775,10 @@ pub struct WindowView {
     window_size: (f32, f32),
     /// The main window's handle (a click in the peek's panel reports to this window).
     main: Option<WindowHandle<WindowView>>,
+    /// Windows App Menu overlay (`Option A`: opened from the sidebar header / folded toolbar button).
+    win_menu_overlay: Option<Overlay<WinMenuPanel>>,
+    win_menu_open: bool,
+    win_menu_closed_at: Option<Instant>,
     clock: Instant,
     _subscriptions: Vec<Subscription>,
 }
@@ -905,6 +915,9 @@ impl WindowView {
                 if let Some(panel) = this.peek_overlay.take() {
                     panel.close(cx);
                 }
+                if let Some(panel) = this.win_menu_overlay.take() {
+                    panel.close(cx);
+                }
                 // A switch in progress ends: its key monitor must not outlive the window.
                 this.switcher.release(cx);
             }),
@@ -944,6 +957,9 @@ impl WindowView {
             foot: None,
             window_size: (1., 1.),
             main: None,
+            win_menu_overlay: None,
+            win_menu_open: false,
+            win_menu_closed_at: None,
             clock: Instant::now(),
             _subscriptions: subscriptions,
         }
@@ -1070,6 +1086,7 @@ impl WindowView {
     /// address edit begins, as Search's ⌘L always opens the address. `Asked::Keep` (a click in the
     /// field, a mode's own begin) keeps an edit already begun, in its mode (`begins_address`).
     fn focus_field(&mut self, asked: Asked, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.close_win_menu(false, None, cx);
         // The edit begins on the selection as it is now. (The engine asks for the field in the same
         // settle that may have changed the selection, ⌘T for one, before `browser_changed` hears of
         // it: that change is not a stale edit.)
@@ -1210,6 +1227,9 @@ impl WindowView {
             });
             return;
         }
+        if self.win_menu_open {
+            self.close_win_menu(false, None, cx);
+        }
         if self.field.read(cx).is_editing() {
             self.leave_field(cx);
             self.focus_page(window, cx);
@@ -1218,8 +1238,126 @@ impl WindowView {
 
     /// A page took the keyboard by a click.
     fn page_clicked(&mut self, _: SurfaceId, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.close_win_menu(false, None, cx);
         self.leave_field(cx);
         window.focus(&self.slot_focus, cx);
+    }
+
+    // ---- Windows App Menu (Option A) -----------------------------------------------------
+
+    /// Opens or closes the Windows App Menu overlay anchored at `(anchor_x, anchor_y)` in window
+    /// coordinates. No-op on macOS (which uses the system menu bar).
+    pub(crate) fn toggle_win_menu(
+        &mut self,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) {
+        if !cfg!(windows) {
+            return;
+        }
+        if self.win_menu_open {
+            self.close_win_menu(true, Some(window), cx);
+            return;
+        }
+        // Pressing the trigger button while the menu overlay has focus dismisses the overlay via
+        // focus-out moments before `on_mouse_down` reaches this button; swallow that toggle press.
+        if self
+            .win_menu_closed_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(200))
+        {
+            return;
+        }
+        self.leave_field(cx);
+        let rows = win_menu::rows_for(self.browser.read(cx).state());
+        let bounds = win_menu::overlay_bounds(anchor_x, anchor_y, &rows, self.window_size);
+        let main = self.main;
+        if self.win_menu_overlay.is_none() {
+            let opened = match self.host.try_borrow() {
+                Ok(host) => host.as_ref().map(|host| {
+                    Overlay::open(cx, host, move |window, cx| {
+                        limit_drawables(window);
+                        cx.new(|cx| WinMenuPanel::new(main, window, cx))
+                    })
+                }),
+                Err(_) => None,
+            };
+            match opened {
+                Some(Ok(panel)) => self.win_menu_overlay = Some(panel),
+                Some(Err(e)) => {
+                    log(&format!("no Windows app menu overlay: {e}"));
+                    return;
+                }
+                None => return,
+            }
+        }
+        let Some(overlay) = self.win_menu_overlay.as_ref() else {
+            return;
+        };
+        let handle = overlay.handle();
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        let _gone = handle.update(cx, |panel, window, cx| {
+            panel.set_menu(rows, w, h, window, cx);
+        });
+        overlay.show_at(bounds);
+        overlay.make_key();
+        self.win_menu_open = true;
+        cx.notify();
+    }
+
+    /// Closes the Windows App Menu overlay if open.
+    pub(crate) fn close_win_menu(
+        &mut self,
+        return_focus_to_page: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<WindowView>,
+    ) {
+        if !self.win_menu_open {
+            return;
+        }
+        self.win_menu_open = false;
+        self.win_menu_closed_at = Some(Instant::now());
+        if let Some(overlay) = self.win_menu_overlay.as_ref() {
+            overlay.give_key_back();
+            overlay.hide();
+            let handle = overlay.handle();
+            cx.defer(move |cx| {
+                let _gone = handle.update(cx, |panel, _, cx| panel.clear(cx));
+            });
+        }
+        if return_focus_to_page && let Some(window) = window {
+            self.focus_page(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Executes an item picked from the Windows App Menu overlay.
+    pub(crate) fn run_win_menu_action(
+        &mut self,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) {
+        self.close_win_menu(false, Some(window), cx);
+        match action {
+            MenuAction::Command { id, params } => {
+                with_browser(&self.browser, cx, |b, cx| b.ui(id, params, cx));
+                if id != "field.focus" {
+                    self.focus_page(window, cx);
+                }
+            }
+            MenuAction::FindOpen => {
+                with_browser(&self.browser, cx, |b, cx| b.find_open(cx));
+            }
+            MenuAction::OpenCard(kind) => {
+                self.open_space_card(kind, window, cx);
+            }
+            MenuAction::Quit => {
+                Browser::quit(&self.browser, cx);
+            }
+        }
     }
 
     // ---- the field and its suggestions ---------------------------------------------------
@@ -1987,6 +2125,16 @@ impl Render for WindowView {
             let top_strip = top_drag_height(&plan, window_size, left);
             let is_card = edge_width(plan.radius) > 0.;
             let weak = cx.weak_entity();
+            let folded_menu = (cfg!(windows) && plan.sidebar.is_none()).then(|| {
+                let weak_menu = weak.clone();
+                let ax = gaps.left + 6.;
+                let ay = gaps.top + layout::TOOLBAR_H + 4.;
+                win_menu::compact_button(self.win_menu_open, theme, move |window, cx| {
+                    let _gone = weak_menu.update(cx, |root, cx| {
+                        root.toggle_win_menu(ax, ay, window, cx);
+                    });
+                })
+            });
             let bar = plan.toolbar.map(|t| {
                 toolbar::toolbar(
                     &self.browser,
@@ -2000,7 +2148,10 @@ impl Render for WindowView {
                         drags: !full_screen,
                         maximized: window.is_maximized(),
                     },
-                    pill.shown.then(|| field.into_any_element()),
+                    toolbar::Slots {
+                        leading: folded_menu,
+                        field: pill.shown.then(|| field.into_any_element()),
+                    },
                 )
             });
             let card = div()
@@ -2041,6 +2192,20 @@ impl Render for WindowView {
                     &self.pin_scroll,
                 );
                 parts.foot = foot::part(&foot);
+                if cfg!(windows) {
+                    let weak_menu = weak.clone();
+                    let label = win_menu::header_label(state);
+                    parts.header = Some(win_menu::header_button(
+                        label,
+                        self.win_menu_open,
+                        theme,
+                        move |window, cx| {
+                            let _gone = weak_menu.update(cx, |root, cx| {
+                                root.toggle_win_menu(6., win_menu::HEADER_ROW_H + 4., window, cx);
+                            });
+                        },
+                    ));
+                }
                 sidebar::sidebar(
                     state,
                     theme,
@@ -2194,12 +2359,36 @@ impl Render for WindowView {
                 cx.weak_entity(),
                 &mut self.icons.borrow_mut(),
             );
-            let room = (!cfg!(windows))
-                .then(|| {
-                    plan.traffic_room
-                        .map(|r| drag_area().flex_none().w(px(r.w)).h(px(TOP_HEIGHT)))
+            let room = if cfg!(windows) {
+                let weak_menu = cx.weak_entity();
+                Some(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(TOP_HEIGHT))
+                        .pl(px(6.))
+                        .pr(px(2.))
+                        .child(win_menu::compact_button(
+                            self.win_menu_open,
+                            theme,
+                            move |window, cx| {
+                                let _gone = weak_menu.update(cx, |root, cx| {
+                                    root.toggle_win_menu(6., TOP_HEIGHT + 2., window, cx);
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                )
+            } else {
+                plan.traffic_room.map(|r| {
+                    drag_area()
+                        .flex_none()
+                        .w(px(r.w))
+                        .h(px(TOP_HEIGHT))
+                        .into_any_element()
                 })
-                .flatten();
+            };
             let captions = crate::ui::win_caption::controls(theme, window.is_maximized());
             let toolbar = div()
                 .flex()

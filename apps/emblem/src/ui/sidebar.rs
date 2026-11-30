@@ -180,6 +180,9 @@ fn usable_width(width: f32) -> f32 {
 
 /// The elements of the tabs and of the "+ New Tab" row, for the state as it is now.
 pub struct Parts {
+    /// Optional custom top-row header button (used on Windows in place of the empty macOS
+    /// traffic-light space to open the Windows App Menu).
+    pub header: Option<AnyElement>,
     /// One element per row of pinned tiles.
     pub pins: Vec<AnyElement>,
     /// The list of the other tabs: the rows in view only.
@@ -242,6 +245,7 @@ pub fn parts(
         })
         .collect();
     Parts {
+        header: None,
         pins,
         list: rows(list, theme, browser, root, icons, scroll),
         new_tab: new_tab_row(theme, browser, root),
@@ -355,6 +359,7 @@ pub struct Frame {
 /// (`top_label`).
 pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -> AnyElement {
     let Parts {
+        header,
         pins,
         list,
         new_tab,
@@ -369,36 +374,54 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         top_row,
     } = frame;
     let (room_w, row_h) = traffic_row_size(traffic_room);
-    let label = top_label(state).map(|name| {
-        div()
-            .min_w(px(0.))
-            .truncate()
-            .text_size(px(LABEL_SIZE))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.ink)
-            .child(name.to_owned())
-    });
+    let new_tab_pad_t = if header.is_some() {
+        crate::ui::win_menu::WIN_NEW_TAB_PAD_T
+    } else {
+        NEW_TAB_PAD_T
+    };
     let top = top_row.then(|| {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .w_full()
-            .h(px(row_h))
-            // The window moves by what is left empty here: the room of its buttons, and the rest of
-            // the row around the name.
-            .child(grab(drags).flex_none().w(px(room_w)).h_full())
-            .child(
-                grab(drags)
-                    .flex()
-                    .flex_1()
-                    .items_center()
+        if let Some(header_btn) = header {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .w_full()
+                .h(px(crate::ui::win_menu::HEADER_ROW_H))
+                .pl(px(LIST_INSET_X))
+                .pr(px(8.))
+                .child(header_btn)
+                .child(grab(drags).flex_1().h_full())
+        } else {
+            let label = top_label(state).map(|name| {
+                div()
                     .min_w(px(0.))
-                    .h_full()
-                    .pl(px(4.))
-                    .pr(px(8.))
-                    .children(label),
-            )
+                    .truncate()
+                    .text_size(px(LABEL_SIZE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.ink)
+                    .child(name.to_owned())
+            });
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .w_full()
+                .h(px(row_h))
+                // The window moves by what is left empty here: the room of its buttons, and the rest of
+                // the row around the name.
+                .child(grab(drags).flex_none().w(px(room_w)).h_full())
+                .child(
+                    grab(drags)
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .min_w(px(0.))
+                        .h_full()
+                        .pl(px(4.))
+                        .pr(px(8.))
+                        .children(label),
+                )
+        }
     });
     let pins = (!pins.is_empty()).then(|| {
         div()
@@ -420,8 +443,8 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .flex_none()
         .w_full()
         .px(px(LIST_INSET_X))
-        .pt(px(NEW_TAB_PAD_T))
-        .h(px(NEW_TAB_PAD_T + SIDE_ROW_H))
+        .pt(px(new_tab_pad_t))
+        .h(px(new_tab_pad_t + SIDE_ROW_H))
         .child(new_tab);
     // The foot has a height of its own; the list takes what is left, so the row maths above hold
     // whether there is a foot or not.
