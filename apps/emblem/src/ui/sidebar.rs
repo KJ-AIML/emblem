@@ -24,7 +24,7 @@ use std::rc::Rc;
 use emblem_domain::{BrowserState, Strip};
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, Entity, FontWeight, MouseButton, MouseDownEvent, ScrollHandle,
+    AnyElement, Entity, FontWeight, MouseButton, MouseDownEvent, NavigationDirection, ScrollHandle,
     UniformListScrollHandle, WeakEntity, div, prelude::*, px, uniform_list,
 };
 use serde_json::json;
@@ -178,6 +178,21 @@ fn usable_width(width: f32) -> f32 {
     }
 }
 
+/// Which space-switching command a mouse Back/Forward side button (Mouse 4 / Mouse 5) on the
+/// sidebar runs while `spaces` is enabled (R6: `None` while the flag is off).
+pub fn space_nav_command(
+    direction: NavigationDirection,
+    spaces_enabled: bool,
+) -> Option<&'static str> {
+    if !spaces_enabled {
+        return None;
+    }
+    match direction {
+        NavigationDirection::Back => Some("space.prev"),
+        NavigationDirection::Forward => Some("space.next"),
+    }
+}
+
 /// The elements of the tabs and of the "+ New Tab" row, for the state as it is now.
 pub struct Parts {
     /// Optional custom top-row header button (used on Windows in place of the empty macOS
@@ -194,6 +209,9 @@ pub struct Parts {
     pub foot: Option<AnyElement>,
     /// The pin block's scroll state (it shows three rows).
     pub pin_scroll: ScrollHandle,
+    /// Browser and window handles used by sidebar-wide navigation buttons (Mouse 4 / Mouse 5).
+    browser: Entity<Browser>,
+    root: WeakEntity<WindowView>,
 }
 
 /// A part of the traffic row that moves the window (`drag_area`), or a plain one where the sidebar
@@ -251,6 +269,8 @@ pub fn parts(
         new_tab: new_tab_row(theme, browser, root),
         foot: None,
         pin_scroll: pin_scroll.clone(),
+        browser: browser.clone(),
+        root: root.clone(),
     }
 }
 
@@ -365,6 +385,8 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         new_tab,
         foot,
         pin_scroll,
+        browser,
+        root,
     } = parts;
     let Frame {
         width,
@@ -446,6 +468,10 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .pt(px(new_tab_pad_t))
         .h(px(new_tab_pad_t + SIDE_ROW_H))
         .child(new_tab);
+    let browser_back = browser.clone();
+    let root_back = root.clone();
+    let browser_fwd = browser;
+    let root_fwd = root;
     // The foot has a height of its own; the list takes what is left, so the row maths above hold
     // whether there is a foot or not.
     div()
@@ -459,6 +485,26 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .rounded_bl(px(corner))
         .text_size(px(12.))
         .text_color(theme.ink)
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Back),
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                let spaces_on = browser_back.read(cx).state().settings.flags.spaces;
+                if let Some(cmd) = space_nav_command(NavigationDirection::Back, spaces_on) {
+                    cx.stop_propagation();
+                    run(&browser_back, &root_back, cmd, json!({}), window, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Navigate(NavigationDirection::Forward),
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                let spaces_on = browser_fwd.read(cx).state().settings.flags.spaces;
+                if let Some(cmd) = space_nav_command(NavigationDirection::Forward, spaces_on) {
+                    cx.stop_propagation();
+                    run(&browser_fwd, &root_fwd, cmd, json!({}), window, cx);
+                }
+            }),
+        )
         .children(top)
         .child(new_tab)
         .children(pins)
@@ -898,5 +944,19 @@ mod tests {
         assert_eq!(usable_width(f32::NEG_INFINITY), FALLBACK_WIDTH);
         assert_eq!(usable_width(0.), 1.);
         assert_eq!(usable_width(-30.), 1.);
+    }
+
+    #[test]
+    fn mouse_navigate_buttons_switch_spaces_only_when_spaces_flag_is_on() {
+        assert_eq!(space_nav_command(NavigationDirection::Back, false), None);
+        assert_eq!(space_nav_command(NavigationDirection::Forward, false), None);
+        assert_eq!(
+            space_nav_command(NavigationDirection::Back, true),
+            Some("space.prev")
+        );
+        assert_eq!(
+            space_nav_command(NavigationDirection::Forward, true),
+            Some("space.next")
+        );
     }
 }
