@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "emblem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-blueprint",
  "emblem-domain",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-primitives",
  "emblem-store",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-blueprint"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "emblem-blueprint",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-blueprint",
  "emblem-domain",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "emblem-domain",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-primitives",
  "sha2 0.11.1",
@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-primitives"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-blueprint",
  "emblem-domain",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-sys-mac"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-sys-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-domain",
  "emblem-primitives",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-domain",
  "emblem-engine",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-web-wk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "emblem-web-wv2"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-domain",
  "emblem-engine",
@@ -6467,7 +6467,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emblem-blueprint",
  "emblem-engine",

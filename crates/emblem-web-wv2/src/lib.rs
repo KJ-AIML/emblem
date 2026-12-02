@@ -40,9 +40,9 @@ use crate::download::Downloads;
 use crate::erase::Erasures;
 use crate::popup::{PopupHandoff, Popups};
 use crate::view::{
-    BrowserExitCallback, OpenPendingCallback, PendingOp, View, ViewInner, ViewParams,
-    adopt_ready_controller, attach_controller, close_controller, create_controller_on_parking,
-    pump_messages_until,
+    BrowserExitCallback, ControllerFailedCallback, OpenPendingCallback, PendingOp, View, ViewInner,
+    ViewParams, adopt_ready_controller, attach_controller, close_controller,
+    create_controller_on_parking, pump_messages_until,
 };
 
 /// Where the web engine sends its events (called on the UI thread).
@@ -376,6 +376,7 @@ pub struct WvEngine {
     on_focus: FocusSlot,
     on_fullscreen: FullscreenSlot,
     on_browser_exit: BrowserExitCallback,
+    on_controller_failed: ControllerFailedCallback,
     open_pending: OpenPendingCallback,
     caps: Capabilities,
 }
@@ -474,6 +475,84 @@ impl WvEngine {
             }
         });
 
+        let on_controller_failed: ControllerFailedCallback = {
+            let env_for_fail = Rc::downgrade(&env_state);
+            let spare_for_fail = Rc::downgrade(&spare);
+            let profile_dir_fail = profile_dir.clone();
+            Rc::new(
+                move |failed_gen: u64, weak_view: Weak<RefCell<ViewInner>>| {
+                    let Some(env_rc) = env_for_fail.upgrade() else {
+                        return;
+                    };
+                    let Some(view_rc) = weak_view.upgrade() else {
+                        return;
+                    };
+                    if view_rc.borrow().destroyed {
+                        return;
+                    }
+                    enum Next {
+                        Start(u64),
+                        Attach(u64, ICoreWebView2Environment),
+                        Wait(u64),
+                        None,
+                    }
+                    let next = {
+                        let mut state = env_rc.borrow_mut();
+                        match &mut *state {
+                            EnvState::Ready { generation, .. } if *generation == failed_gen => {
+                                let next_gen = generation.saturating_add(1);
+                                *state = EnvState::Creating {
+                                    generation: next_gen,
+                                    waiting: vec![weak_view],
+                                };
+                                Next::Start(next_gen)
+                            }
+                            EnvState::NeedsRestart { next_generation } => {
+                                let next_gen = *next_generation;
+                                *state = EnvState::Creating {
+                                    generation: next_gen,
+                                    waiting: vec![weak_view],
+                                };
+                                Next::Start(next_gen)
+                            }
+                            EnvState::Creating {
+                                generation,
+                                waiting,
+                            } => {
+                                let g = *generation;
+                                waiting.push(weak_view);
+                                Next::Wait(g)
+                            }
+                            EnvState::Ready { generation, env } => {
+                                Next::Attach(*generation, env.clone())
+                            }
+                            EnvState::Failed(_) => Next::None,
+                        }
+                    };
+                    match next {
+                        Next::Start(next_gen) => {
+                            if let Some(spare_rc) = spare_for_fail.upgrade() {
+                                discard_warm_spare(&spare_rc);
+                            }
+                            view_rc.borrow_mut().env_generation = next_gen;
+                            if let Err(e) = start_environment(&profile_dir_fail, &env_rc, next_gen)
+                            {
+                                wv::report(&format!("environment restart failed: {e}"));
+                            }
+                        }
+                        Next::Attach(next_gen, env) => {
+                            view_rc.borrow_mut().env_generation = next_gen;
+                            attach_controller(&view_rc, &env);
+                        }
+                        Next::Wait(next_gen) => {
+                            view_rc.borrow_mut().env_generation = next_gen;
+                        }
+                        Next::None => {}
+                    }
+                },
+            )
+        };
+
         // Weak-capturing factory for `NewWindowRequested` to allocate a pending popup view on the
         // live shared WebView2 environment without holding strong `Rc` cycles.
         let open_pending: OpenPendingCallback = {
@@ -486,6 +565,7 @@ impl WvEngine {
             let on_focus_cb = Rc::clone(&on_focus);
             let on_fullscreen_cb = Rc::clone(&on_fullscreen);
             let on_exit_cb = Rc::clone(&on_browser_exit);
+            let on_ctrl_fail_cb = Rc::clone(&on_controller_failed);
             let profile_dir_cb = profile_dir.clone();
             let noop_pending: OpenPendingCallback = Rc::new(|_, _, _, _| None);
             Rc::new(
@@ -508,6 +588,7 @@ impl WvEngine {
                         store,
                         env_generation: generation,
                         initial_url: None,
+                        is_restore: false,
                         popup_handoff: Some(handoff),
                         profile_dir: profile_dir_cb.clone(),
                         events: Rc::clone(&events_cb),
@@ -515,6 +596,7 @@ impl WvEngine {
                         on_focus: Rc::clone(&on_focus_cb),
                         on_fullscreen: Rc::clone(&on_fullscreen_cb),
                         on_browser_exit: Rc::clone(&on_exit_cb),
+                        on_controller_failed: Rc::clone(&on_ctrl_fail_cb),
                         open_pending: Rc::clone(&noop_pending),
                         desk: desk_weak.clone(),
                         popups: popups_weak.clone(),
@@ -560,6 +642,7 @@ impl WvEngine {
             on_focus,
             on_fullscreen,
             on_browser_exit,
+            on_controller_failed,
             open_pending,
             caps,
         })
@@ -750,6 +833,7 @@ impl WvEngine {
         url: Option<SiteUrl>,
         private: bool,
         store: StoreKey,
+        is_restore: bool,
     ) -> Result<SurfaceId, WebError> {
         if let Some(old) = self.views.borrow_mut().remove(&tab) {
             old.destroy();
@@ -775,6 +859,7 @@ impl WvEngine {
             store,
             env_generation,
             initial_url: url,
+            is_restore,
             popup_handoff: None,
             profile_dir: self.profile_dir.clone(),
             events: Rc::clone(&self.events),
@@ -782,6 +867,7 @@ impl WvEngine {
             on_focus: Rc::clone(&self.on_focus),
             on_fullscreen: Rc::clone(&self.on_fullscreen),
             on_browser_exit: Rc::clone(&self.on_browser_exit),
+            on_controller_failed: Rc::clone(&self.on_controller_failed),
             open_pending: Rc::clone(&self.open_pending),
             desk: Rc::downgrade(&self.desk),
             popups: Rc::downgrade(&self.popups),
@@ -892,7 +978,7 @@ impl WvEngine {
             return Err(WebError::new(format!("tab {} has no sleep state", tab.0)));
         };
         let has_url = nap.url.is_some();
-        let surface = self.create_view_for(tab, nap.url, nap.private, nap.store)?;
+        let surface = self.create_view_for(tab, nap.url, nap.private, nap.store, has_url)?;
         if !has_url {
             // A sleeping tab with no URL (blank or failed first load) starts no navigation; finish
             // immediately so `tab.wait` never hangs (matches `emblem-web-wk`).
@@ -946,7 +1032,7 @@ impl WebEngine for WvEngine {
                 share_store_with: _,
                 store,
             } => self
-                .create_view_for(*tab, url.clone(), *private, store.clone())
+                .create_view_for(*tab, url.clone(), *private, store.clone(), false)
                 .map(Some),
             Effect::AdoptView { tab, surface } => self.adopt_view(*tab, *surface).map(Some),
             Effect::RejectView { surface } => {
@@ -1175,7 +1261,14 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
-            Effect::Print { .. } => Err(WebError::new("unsupported on Windows: Print")),
+            Effect::Print { tab } => {
+                let views = self.views.borrow();
+                let view = views
+                    .get(tab)
+                    .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))?;
+                view.print_page()?;
+                Ok(None)
+            }
             Effect::SavePage { .. } => Err(WebError::new("unsupported on Windows: SavePage")),
             Effect::Inspect { .. } => Err(WebError::new("unsupported on Windows: Inspect")),
             Effect::ReloadFromOrigin { .. } => {

@@ -68,6 +68,7 @@ mod win {
         "downloads_progress_pause_resume_cancel_and_erase_store",
         "prewarm_warm_spare_adopts_and_shutdown_unlocks",
         "html5_fullscreen_and_picture_in_picture",
+        "print_ui_and_http_error_no_false_load_failed",
     ];
 
     const T1: TabId = TabId(1);
@@ -238,6 +239,12 @@ mod win {
                 "200 OK",
                 "",
                 "<!doctype html><html><head><title>Second Page</title></head><body><h1>Second</h1></body></html>"
+                    .to_owned(),
+            ),
+            "/not-found" => (
+                "404 Not Found",
+                "",
+                "<!doctype html><html><head><title>Missing Page</title></head><body><h1>404</h1></body></html>"
                     .to_owned(),
             ),
             "/media" => (
@@ -950,6 +957,17 @@ mod win {
                     h.place(s2);
                     let fin = h.wait_for(15_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
                     r.check(fin.is_some(), "restored tab emits LoadFinished");
+                    let saw_commit = h.take_events().iter().any(|e| {
+                        matches!(
+                            e,
+                            WebEvent::Committed { tab, url: u }
+                                if *tab == T1 && u.as_str().ends_with("/second")
+                        )
+                    });
+                    r.check(
+                        saw_commit,
+                        "restored tab emits Committed for its restored URL (clears stale failures)",
+                    );
                     let title = h.eval(T1, "document.title");
                     r.check(
                         title.as_deref() == Ok("Second Page"),
@@ -2722,6 +2740,55 @@ mod win {
                         fs_events.borrow()
                     ),
                 );
+            }
+
+            "print_ui_and_http_error_no_false_load_failed" => {
+                // 1. Effect::Print on a missing tab returns Err cleanly.
+                let missing = h.apply(&Effect::Print { tab: T2 });
+                r.check(
+                    missing.is_err(),
+                    &format!("Print on tab without view must fail: {missing:?}"),
+                );
+
+                // 2. HTTP 404 server response emits LoadFinished and ZERO bogus LoadFailed.
+                let Some(_s404) = create_and_load(
+                    &mut h,
+                    T1,
+                    url(port, "/not-found"),
+                    false,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                let seen_404 = h.take_events();
+                let bogus_fail = seen_404
+                    .iter()
+                    .find(|e| matches!(e, WebEvent::LoadFailed { .. }));
+                r.check(
+                    bogus_fail.is_none(),
+                    &format!("HTTP 404 must not emit LoadFailed: {bogus_fail:?}"),
+                );
+                let title_404 = h.eval(T1, "document.title");
+                r.check(
+                    title_404.as_deref() == Ok("Missing Page"),
+                    &format!("HTTP 404 body rendered: {title_404:?}"),
+                );
+
+                // 3. Effect::Print on a live visible view succeeds via non-blocking ShowPrintUI.
+                let _ = h.apply(&Effect::Navigate {
+                    tab: T1,
+                    url: url(port, "/"),
+                });
+                let fin_home = h.wait_for(15_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(fin_home.is_some(), "home loaded before Print");
+                let printed = h.apply(&Effect::Print { tab: T1 });
+                r.check(
+                    printed == Ok(None),
+                    &format!("Effect::Print on live view succeeds: {printed:?}"),
+                );
+                pump_once(150);
             }
 
             other => {

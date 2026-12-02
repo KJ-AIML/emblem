@@ -316,6 +316,11 @@ impl AppHost {
         &self.current
     }
 
+    /// The world's folder on disk (`None` in unit-test hosts built without a world folder).
+    pub fn world_dir(&self) -> Option<&Path> {
+        self.world_dir.as_deref()
+    }
+
     /// From now on the answers of the ids the script router claims (`claim_outcome`) go to `sink`.
     #[cfg(any(unix, test))]
     pub fn deliver_claimed_replies(&mut self, sink: Sink) {

@@ -429,6 +429,9 @@ impl Keymap {
     /// Converts a Mac-first keymap to Windows/PC bindings (P7 audit `b6`):
     ///
     /// - replaces the `cmd` modifier with `ctrl` (deduplicating if `ctrl` was already present);
+    /// - moves `space.enterIndex` (`ctrl-1`..`ctrl-9`) to `alt-1`..`alt-9` so it does not collide
+    ///   with `tab.selectIndex` (`cmd-1`..`cmd-9` -> `ctrl-1`..`ctrl-9`), and adds `ctrl-alt-left` /
+    ///   `ctrl-alt-right` for `space.prev` / `space.next`;
     /// - drops macOS-only system actions (`Hide`, `HideOthers`, `Minimize`);
     /// - maps `SystemAction::Quit` (`cmd-q`) to `ctrl-shift-q` (Chrome/Edge convention);
     /// - keeps `cmd-,` Settings as `ctrl-,`;
@@ -440,13 +443,28 @@ impl Keymap {
         let mut claimed: Vec<(&'static str, Option<&'static str>, Option<&'static str>)> =
             Vec::new();
 
-        let mut bindings = Vec::with_capacity(self.bindings.len());
+        let mut bindings = Vec::with_capacity(self.bindings.len().saturating_add(2));
         for b in &self.bindings {
-            let Some(accel) = pc_accel(b.accel) else {
+            let accel = if b.id == "space.enterIndex" {
+                pc_space_index_accel(b.accel).or_else(|| pc_accel(b.accel))
+            } else {
+                pc_accel(b.accel)
+            };
+            let Some(accel) = accel else {
                 continue;
             };
             if claim_accel(&mut claimed, accel, b.flag, b.unless) {
                 bindings.push(KeyBinding { accel, ..*b });
+            }
+        }
+        if self.bindings.iter().any(|b| b.id == "space.enterIndex") {
+            for extra in [
+                key("space.prev", "ctrl-alt-left"),
+                key("space.next", "ctrl-alt-right"),
+            ] {
+                if claim_accel(&mut claimed, extra.accel, extra.flag, extra.unless) {
+                    bindings.push(extra);
+                }
             }
         }
 
@@ -513,6 +531,23 @@ fn claim_accel(
     }
     claimed.push((accel, flag, unless));
     true
+}
+
+/// Translates `space.enterIndex`'s Mac `ctrl-1`..`ctrl-9` chords to Windows/PC `alt-1`..`alt-9`
+/// so they do not collide with `tab.selectIndex` (`ctrl-1`..`ctrl-9`).
+fn pc_space_index_accel(accel: &'static str) -> Option<&'static str> {
+    Some(match accel {
+        "ctrl-1" => "alt-1",
+        "ctrl-2" => "alt-2",
+        "ctrl-3" => "alt-3",
+        "ctrl-4" => "alt-4",
+        "ctrl-5" => "alt-5",
+        "ctrl-6" => "alt-6",
+        "ctrl-7" => "alt-7",
+        "ctrl-8" => "alt-8",
+        "ctrl-9" => "alt-9",
+        _ => return None,
+    })
 }
 
 /// Translates a Mac accelerator's leading `cmd-` modifier to `ctrl-`, returning `&'static str`
@@ -1278,21 +1313,27 @@ mod tests {
     }
 
     #[test]
-    fn pc_keymap_collision_keeps_first_owner_and_drops_loser() {
-        // In the default keymap, `tab.selectIndex` (`cmd-1`..`cmd-9` -> `ctrl-1`..`ctrl-9`)
-        // comes before `space.enterIndex` (`ctrl-1`..`ctrl-9`). First owner wins, so the nine
-        // `space.enterIndex` bindings are the exact collision losers.
+    fn pc_keymap_maps_spaces_to_alt_digits_and_ctrl_alt_arrows_and_resolves_collisions() {
+        // In the default keymap, `tab.selectIndex` (`cmd-1`..`cmd-9` -> `ctrl-1`..`ctrl-9`) keeps
+        // Ctrl+digits while `space.enterIndex` moves to `alt-1`..`alt-9`, plus `ctrl-alt-left` /
+        // `ctrl-alt-right` for `space.prev` / `space.next`.
         let mac = Keymap::default();
         let pc = Keymap::for_pc(&mac);
-        assert_eq!(pc.bindings().len(), mac.bindings().len() - 9);
+        assert_eq!(pc.bindings().len(), mac.bindings().len() + 2);
         for n in 1..=9 {
             assert_eq!(
                 pc.command_for(&format!("ctrl-{n}")),
                 Some("tab.selectIndex"),
                 "ctrl-{n}"
             );
+            assert_eq!(
+                pc.command_for(&format!("alt-{n}")),
+                Some("space.enterIndex"),
+                "alt-{n}"
+            );
         }
-        assert!(pc.bindings().iter().all(|b| b.id != "space.enterIndex"));
+        assert_eq!(pc.command_for("ctrl-alt-left"), Some("space.prev"));
+        assert_eq!(pc.command_for("ctrl-alt-right"), Some("space.next"));
 
         // Synthetic collision: an earlier `ctrl-tab` keeps ownership when a later `cmd-tab`
         // translates to `ctrl-tab`, and a later window/system key colliding with a binding is

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use emblem_domain::dialogs::cert_excused;
 use emblem_domain::popups::{self, ExternalUrl};
-use emblem_domain::{DialogKind, FindQuery, FindStep, IconLink};
+use emblem_domain::{DialogKind, FindQuery, FindStep, IconLink, LoadFailure};
 use emblem_engine::{PipAnswer, WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -26,14 +26,15 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
     COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_SCRIPT_DIALOG_KIND, COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT,
-    COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD, COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM,
-    COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_SCRIPT_DIALOG_KIND,
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT, COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD,
+    COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM, COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
     ICoreWebView2, ICoreWebView2_4, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_15,
-    ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2_16, ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2NavigationCompletedEventArgs2,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
@@ -83,6 +84,11 @@ const PENDING_TAB: TabId = TabId(0);
 /// Callback invoked when WebView2 reports `BROWSER_PROCESS_EXITED` for an environment generation.
 pub(crate) type BrowserExitCallback = Rc<dyn Fn(u64)>;
 
+/// Callback invoked when `CreateCoreWebView2Controller` fails for a live view (e.g. after all
+/// prior controllers closed and the shared browser process exited), requesting a one-shot
+/// environment restart and re-attach.
+pub(crate) type ControllerFailedCallback = Rc<dyn Fn(u64, Weak<RefCell<ViewInner>>)>;
+
 /// Callback invoked by `NewWindowRequested` to allocate and attach a pending popup view.
 pub(crate) type OpenPendingCallback =
     Rc<dyn Fn(TabId, bool, StoreKey, PopupHandoff) -> Option<SurfaceId>>;
@@ -116,6 +122,7 @@ pub(crate) enum PendingOp {
         only_start: bool,
         reply: ReplyId,
     },
+    Print,
     StartDownload(SiteUrl),
     KillContent,
 }
@@ -136,6 +143,7 @@ pub(crate) struct ViewInner {
     pub(crate) on_focus: FocusSlot,
     pub(crate) on_fullscreen: FullscreenSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
+    pub(crate) on_controller_failed: ControllerFailedCallback,
     pub(crate) open_pending: OpenPendingCallback,
     pub(crate) desk: Weak<Desk>,
     pub(crate) popups: Weak<Popups>,
@@ -149,11 +157,17 @@ pub(crate) struct ViewInner {
     pub(crate) webview: Option<ICoreWebView2>,
     pub(crate) find_state: FindState,
     pub(crate) pending: Vec<PendingOp>,
+    /// Initial URL requested at view creation (used as sleep fallback before first commit, kept
+    /// distinct from `last_url` so the first commit and post-failure retries always emit
+    /// `WebEvent::Committed`).
+    pub(crate) seeded_url: Option<SiteUrl>,
+    /// Last URL actually committed by WebView2 in this view.
     pub(crate) last_url: Option<SiteUrl>,
     pub(crate) last_title: Option<String>,
     pub(crate) last_visible: Option<bool>,
     pub(crate) contains_fullscreen: bool,
     pub(crate) pip_active: bool,
+    pub(crate) env_restart_attempted: bool,
     pub(crate) nav: NavTracker,
     pub(crate) destroyed: bool,
 }
@@ -466,6 +480,7 @@ pub(crate) struct ViewParams {
     pub(crate) store: StoreKey,
     pub(crate) env_generation: u64,
     pub(crate) initial_url: Option<SiteUrl>,
+    pub(crate) is_restore: bool,
     pub(crate) popup_handoff: Option<PopupHandoff>,
     pub(crate) profile_dir: PathBuf,
     pub(crate) events: Events,
@@ -473,6 +488,7 @@ pub(crate) struct ViewParams {
     pub(crate) on_focus: FocusSlot,
     pub(crate) on_fullscreen: FullscreenSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
+    pub(crate) on_controller_failed: ControllerFailedCallback,
     pub(crate) open_pending: OpenPendingCallback,
     pub(crate) desk: Weak<Desk>,
     pub(crate) popups: Weak<Popups>,
@@ -490,6 +506,7 @@ impl View {
             store,
             env_generation,
             initial_url,
+            is_restore,
             popup_handoff,
             profile_dir,
             events,
@@ -497,6 +514,7 @@ impl View {
             on_focus,
             on_fullscreen,
             on_browser_exit,
+            on_controller_failed,
             open_pending,
             desk,
             popups,
@@ -531,6 +549,11 @@ impl View {
             pending.push(PendingOp::Navigate(url));
         }
 
+        let mut nav = NavTracker::default();
+        if is_restore && seeded_url.is_some() {
+            nav.arm_restore_retry();
+        }
+
         let is_popup = tab.is_none();
         let inner = Rc::new(RefCell::new(ViewInner {
             tab,
@@ -545,6 +568,7 @@ impl View {
             on_focus,
             on_fullscreen,
             on_browser_exit,
+            on_controller_failed,
             open_pending,
             desk,
             popups,
@@ -558,12 +582,14 @@ impl View {
             webview: None,
             find_state: FindState::default(),
             pending,
-            last_url: seeded_url,
+            seeded_url,
+            last_url: None,
             last_title: None,
             last_visible: None,
             contains_fullscreen: false,
             pip_active: false,
-            nav: NavTracker::default(),
+            env_restart_attempted: false,
+            nav,
             destroyed: false,
         }));
 
@@ -595,6 +621,7 @@ impl View {
                     _ => None,
                 })
             })
+            .or_else(|| inner.seeded_url.clone())
     }
 
     /// Assigns `tab` to a pending popup view and replays any buffered events under `tab`.
@@ -763,6 +790,24 @@ impl View {
         }
     }
 
+    /// Opens WebView2's non-blocking browser print preview UI (`ICoreWebView2_16::ShowPrintUI`),
+    /// queueing until the controller is ready when still initializing.
+    pub(crate) fn print_page(&self) -> Result<(), WebError> {
+        let webview = {
+            let inner = self.inner.borrow();
+            if inner.destroyed {
+                return Err(WebError::new("view was destroyed"));
+            }
+            inner.webview.clone()
+        };
+        if let Some(wv) = webview {
+            show_print_ui(&wv)
+        } else {
+            self.inner.borrow_mut().pending.push(PendingOp::Print);
+            Ok(())
+        }
+    }
+
     /// Closes the WebView2 controller, cancels held dialogs/deferrals, and destroys the container
     /// `HWND`.
     pub(crate) fn destroy(self) {
@@ -920,13 +965,65 @@ pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebVi
                 (Ok(()), Some(ctrl)) => on_controller_ready(&rc, ctrl),
                 (Err(e), _) => {
                     wv::report(&format!("CreateCoreWebView2Controller failed: {e}"));
+                    handle_controller_create_failure(&rc);
                 }
                 (Ok(()), None) => {
                     wv::report("CreateCoreWebView2Controller returned null");
+                    handle_controller_create_failure(&rc);
                 }
             }
         },
     );
+}
+
+/// Recovers a live view whose `CreateCoreWebView2Controller` failed (e.g. after all prior
+/// controllers closed and `msedgewebview2.exe` exited): requests a one-shot environment restart
+/// and re-attach; if the second attempt also fails, ends the load cleanly instead of hanging.
+fn handle_controller_create_failure(rc: &Rc<RefCell<ViewInner>>) {
+    enum Action {
+        Retry(u64, ControllerFailedCallback),
+        Fail(Option<SiteUrl>),
+        None,
+    }
+    let action = {
+        let mut inner = rc.borrow_mut();
+        if inner.destroyed {
+            Action::None
+        } else if !inner.env_restart_attempted {
+            inner.env_restart_attempted = true;
+            Action::Retry(inner.env_generation, Rc::clone(&inner.on_controller_failed))
+        } else {
+            let url = inner
+                .last_url
+                .clone()
+                .or_else(|| inner.nav.pending_url())
+                .or_else(|| {
+                    inner.pending.iter().rev().find_map(|op| match op {
+                        PendingOp::Navigate(u) => Some(u.clone()),
+                        _ => None,
+                    })
+                })
+                .or_else(|| inner.seeded_url.clone());
+            Action::Fail(url)
+        }
+    };
+    match action {
+        Action::Retry(gen_id, cb) => cb(gen_id, Rc::downgrade(rc)),
+        Action::Fail(url) => {
+            if url.is_some() {
+                let _sent = emit_or_hold(
+                    rc,
+                    WebEvent::LoadFailed {
+                        tab: PENDING_TAB,
+                        url,
+                        why: LoadFailure::Other,
+                    },
+                );
+            }
+            let _fin = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+        }
+        Action::None => {}
+    }
 }
 
 /// Finishes configuring a newly created `ICoreWebView2Controller`, completes any popup handoff,
@@ -1067,6 +1164,17 @@ fn register_event_handlers(
                         if inner.destroyed || inner.nav.is_crashed() {
                             return;
                         }
+                        // Ignore a fresh WebView2 controller's initial synthetic `about:blank`
+                        // before its queued real URL has committed.
+                        if url.as_str() == "about:blank"
+                            && inner.last_url.is_none()
+                            && inner
+                                .seeded_url
+                                .as_ref()
+                                .is_some_and(|u| u.as_str() != "about:blank")
+                        {
+                            return;
+                        }
                         let changed = inner.last_url.as_ref() != Some(&url);
                         let used_fallback = if changed {
                             inner.last_url = Some(url.clone());
@@ -1148,6 +1256,7 @@ fn register_event_handlers(
                 let Some(rc) = weak.upgrade() else { return };
                 let mut is_success = BOOL(1);
                 let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                let mut http_status = 0_i32;
                 let mut nav_id_raw = 0_u64;
                 let mut has_id = false;
                 if let Some(a) = args.as_ref() {
@@ -1157,6 +1266,10 @@ fn register_event_handlers(
                     let _w = unsafe { a.WebErrorStatus(&mut status) };
                     // SAFETY: reads `NavigationId` from live args.
                     has_id = unsafe { a.NavigationId(&mut nav_id_raw) }.is_ok();
+                    if let Ok(a2) = a.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                        // SAFETY: reads `HttpStatusCode` from live `NavigationCompletedEventArgs2`.
+                        let _h = unsafe { a2.HttpStatusCode(&mut http_status) };
+                    }
                 }
                 let ok = is_success.as_bool();
                 let source_url = sender.as_ref().and_then(read_source_url);
@@ -1169,9 +1282,10 @@ fn register_event_handlers(
                         has_id.then_some(nav_id_raw),
                         ok,
                         status,
+                        http_status,
                         source_url.clone(),
                     );
-                    let committed = if ok && completion.finished {
+                    let committed = if (ok || http_status >= 100) && completion.finished {
                         inner.download_trust.on_page_committed();
                         source_url.and_then(|url| {
                             if inner.last_url.as_ref() != Some(&url) {
@@ -1186,6 +1300,10 @@ fn register_event_handlers(
                     };
                     (committed, completion)
                 };
+                if let Some(retry_url) = completion.retry_url {
+                    execute_op(&rc, PendingOp::Navigate(retry_url));
+                    return;
+                }
                 if let Some(url) = committed {
                     let _sent = emit_or_hold(
                         &rc,
@@ -2259,6 +2377,11 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                 events(WebEvent::PipResult { reply, answer });
             });
         }
+        PendingOp::Print => {
+            if let Err(e) = show_print_ui(&webview) {
+                wv::report(&format!("queued print failed: {e}"));
+            }
+        }
         PendingOp::StartDownload(url) => {
             rc.borrow_mut()
                 .download_trust
@@ -2289,6 +2412,16 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             }
         }
     }
+}
+
+/// Opens WebView2's non-blocking browser print preview UI on `webview` (`Ctrl+P` / `page.print`).
+fn show_print_ui(webview: &ICoreWebView2) -> Result<(), WebError> {
+    let wv16 = webview
+        .cast::<ICoreWebView2_16>()
+        .map_err(|e| WebError::new(format!("ICoreWebView2_16 unavailable for print: {e}")))?;
+    // SAFETY: invokes non-blocking browser print preview UI on a live `ICoreWebView2_16`.
+    unsafe { wv16.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER) }
+        .map_err(|e| WebError::new(format!("ShowPrintUI failed: {e}")))
 }
 
 /// Decodes WebView2's JSON-encoded `ExecuteScript` result and enforces `max_units`.

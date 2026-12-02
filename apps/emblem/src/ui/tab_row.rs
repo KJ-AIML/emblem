@@ -1296,6 +1296,8 @@ mod tests {
                         "MouseButton::Left,",
                         "MouseButton::Middle,",
                         "MouseButton::Right,",
+                        "MouseButton::Navigate(NavigationDirection::Back),",
+                        "MouseButton::Navigate(NavigationDirection::Forward),",
                     ]
                     .iter()
                     .find_map(|b| rest.strip_prefix(b))

@@ -65,19 +65,31 @@ pub(crate) fn scheme_of(raw: &str) -> Option<String> {
     Some(scheme.to_ascii_lowercase())
 }
 
-/// Maps a WebView2 `COREWEBVIEW2_WEB_ERROR_STATUS` from a failed main-frame `NavigationCompleted`
-/// (`IsSuccess == false`) to the domain's closed [`LoadFailure`] enum (`None` for cancels,
-/// certificate errors which have their own dialog, and authentication prompts — matching
+/// Maps a WebView2 `COREWEBVIEW2_WEB_ERROR_STATUS` and optional `HttpStatusCode` (from
+/// `ICoreWebView2NavigationCompletedEventArgs2`) on a failed main-frame `NavigationCompleted`
+/// (`IsSuccess == false`) to the domain's closed [`LoadFailure`] enum (`None` for HTTP responses,
+/// cancels, certificate errors which have their own dialog, and authentication prompts — matching
 /// `emblem-web-wk::delegates::load_failure`).
 ///
-/// Note: WebView2 reports `COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN` (`0`) alongside `IsSuccess ==
-/// false` for Chromium network errors outside the other 17 enum buckets — notably
-/// `net::ERR_CONNECTION_REFUSED` on loopback/refused ports — so `UNKNOWN` maps to `Other` (never
-/// called when `IsSuccess == true`). Conversely, `COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED`
-/// (`9`) is what WebView2 reports for `net::ERR_ABORTED` when Chromium aborts a navigation that
-/// converted into a download (mirroring WebKit's `WebKitErrorFrameLoadInterruptedByPolicyChange`),
-/// so it maps to `None` alongside `OPERATION_CANCELED`.
-pub(crate) fn load_failure(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<LoadFailure> {
+/// Note:
+/// - WebView2 sets `IsSuccess == false` and `WebErrorStatus == UNKNOWN (0)` alongside
+///   `HttpStatusCode >= 400` whenever a server answers with an HTTP 4xx/5xx error page. Because an
+///   HTTP status means the network connection succeeded and the server returned a document (unlike
+///   a provisional transport failure), any `http_status >= 100` maps to `None` (matching WebKit).
+/// - When `http_status == 0` (no HTTP response received), WebView2 reports
+///   `COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN` (`0`) for Chromium transport errors outside the other
+///   17 enum buckets — notably `net::ERR_CONNECTION_REFUSED` on loopback/refused ports — so
+///   `UNKNOWN` with `http_status == 0` maps to `Other`.
+/// - `COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED` (`9`) is what WebView2 reports for
+///   `net::ERR_ABORTED` when Chromium aborts a navigation that converted into a download, so it
+///   maps to `None` alongside `OPERATION_CANCELED`.
+pub(crate) fn load_failure(
+    status: COREWEBVIEW2_WEB_ERROR_STATUS,
+    http_status: i32,
+) -> Option<LoadFailure> {
+    if http_status >= 100 {
+        return None;
+    }
     match status {
         COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
@@ -100,6 +112,22 @@ pub(crate) fn load_failure(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Load
         | COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR => Some(LoadFailure::Other),
         _ => Some(LoadFailure::Other),
     }
+}
+
+/// Whether a transport failure (`http_status < 100`) on a sleeping tab's initial wake navigation
+/// is a transient socket/network-change drop (`ERR_NETWORK_CHANGED`, `ERR_CONNECTION_RESET`,
+/// `ERR_EMPTY_RESPONSE`) eligible for a single automatic retry.
+pub(crate) fn is_transient_wake_error(
+    status: COREWEBVIEW2_WEB_ERROR_STATUS,
+    http_status: i32,
+) -> bool {
+    http_status < 100
+        && matches!(
+            status,
+            COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
+                | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
+                | COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE
+        )
 }
 
 /// Parses `raw` into a [`SiteUrl`] with any `user:pass@` credentials stripped (matches macOS
@@ -147,12 +175,16 @@ pub(crate) struct NavCompletion {
     pub(crate) failed: Option<(Option<SiteUrl>, LoadFailure)>,
     /// Emit `WebEvent::LoadFinished { tab }`.
     pub(crate) finished: bool,
+    /// When set, the caller should re-issue `Navigate(url)` once instead of failing the load
+    /// (transient disconnect/reset on a sleeping tab's initial restore navigation).
+    pub(crate) retry_url: Option<SiteUrl>,
 }
 
 /// Per-view navigation state matching the `tab.wait` contract ("every load ends once"):
 /// - superseded older navigations do not emit stale `LoadFailed` / `LoadFinished`;
 /// - a crash ends any in-flight navigation so later completion callbacks emit nothing;
-/// - the failing URL from `NavigationStarting` is remembered for `WebEvent::LoadFailed`.
+/// - the failing URL from `NavigationStarting` is remembered for `WebEvent::LoadFailed`;
+/// - a sleeping tab's initial restore navigation may retry once on a transient socket/network drop.
 #[derive(Debug, Default)]
 pub(crate) struct NavTracker {
     current_id: Option<u64>,
@@ -162,9 +194,17 @@ pub(crate) struct NavTracker {
     /// `NavigationCompleted(VALID_AUTHENTICATION_CREDENTIALS_REQUIRED)` of the challenged request
     /// does not emit a premature `LoadFinished` before Chromium's credential retry starts.
     auth_retrying: bool,
+    /// One-shot retry budget armed only for `Effect::RestoreView` (spent on first completion).
+    restore_retry_budget: bool,
 }
 
 impl NavTracker {
+    /// Arms a single automatic retry for the initial navigation of a waking sleeping tab
+    /// (`Effect::RestoreView`). Disarmed on the first completion or crash so it can never loop.
+    pub(crate) fn arm_restore_retry(&mut self) {
+        self.restore_retry_budget = true;
+    }
+
     /// Records a main-frame navigation starting (`NavigationStarting`).
     pub(crate) fn on_starting(&mut self, nav_id: u64, url: Option<SiteUrl>) {
         self.current_id = Some(nav_id);
@@ -189,6 +229,7 @@ impl NavTracker {
         self.current_id = None;
         self.pending_url = None;
         self.auth_retrying = false;
+        self.restore_retry_budget = false;
         true
     }
 
@@ -208,12 +249,14 @@ impl NavTracker {
         nav_id: Option<u64>,
         is_success: bool,
         status: COREWEBVIEW2_WEB_ERROR_STATUS,
+        http_status: i32,
         fallback_url: Option<SiteUrl>,
     ) -> NavCompletion {
         if self.crashed {
             return NavCompletion {
                 failed: None,
                 finished: false,
+                retry_url: None,
             };
         }
         // Ignore a superseded older navigation if a newer one already started.
@@ -223,6 +266,7 @@ impl NavTracker {
             return NavCompletion {
                 failed: None,
                 finished: false,
+                retry_url: None,
             };
         }
         // When Basic Auth credentials were submitted, WebView2 may fire `NavigationCompleted` for
@@ -240,19 +284,33 @@ impl NavTracker {
             return NavCompletion {
                 failed: None,
                 finished: false,
+                retry_url: None,
             };
         }
         self.auth_retrying = false;
         let target_url = self.pending_url.take().or(fallback_url);
         self.current_id = None;
+        let can_retry = std::mem::replace(&mut self.restore_retry_budget, false);
+        if !is_success
+            && can_retry
+            && is_transient_wake_error(status, http_status)
+            && let Some(url) = target_url
+        {
+            return NavCompletion {
+                failed: None,
+                finished: false,
+                retry_url: Some(url),
+            };
+        }
         let failed = if is_success {
             None
         } else {
-            load_failure(status).map(|why| (target_url, why))
+            load_failure(status, http_status).map(|why| (target_url, why))
         };
         NavCompletion {
             failed,
             finished: true,
+            retry_url: None,
         }
     }
 }
@@ -324,8 +382,118 @@ mod tests {
             (COREWEBVIEW2_WEB_ERROR_STATUS(9999), Some(F::Other)),
         ];
         for &(status, want) in cases {
-            assert_eq!(load_failure(status), want, "status={status:?}");
+            assert_eq!(load_failure(status, 0), want, "status={status:?}");
         }
+    }
+
+    #[test]
+    fn http_error_responses_do_not_emit_load_failure() {
+        for http_status in [400, 401, 403, 404, 429, 500, 502, 503] {
+            assert_eq!(
+                load_failure(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, http_status),
+                None,
+                "HTTP {http_status} is a server response, not a transport failure"
+            );
+            assert_eq!(
+                load_failure(COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR, http_status),
+                None,
+                "HTTP {http_status}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_retry_fires_at_most_once_for_transient_wake_errors() {
+        let url = safe_url("https://wake.example/page").unwrap();
+
+        // Armed for sleeping-tab wake: first DISCONNECTED triggers a single retry with no notice.
+        let mut tracker = NavTracker::default();
+        tracker.arm_restore_retry();
+        tracker.on_starting(1, Some(url.clone()));
+        assert_eq!(
+            tracker.on_completed(
+                Some(1),
+                false,
+                COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
+                0,
+                None,
+            ),
+            NavCompletion {
+                failed: None,
+                finished: false,
+                retry_url: Some(url.clone()),
+            }
+        );
+
+        // Second failure (still offline) must NOT loop: emits LoadFailed(Offline) + LoadFinished.
+        tracker.on_starting(2, Some(url.clone()));
+        assert_eq!(
+            tracker.on_completed(
+                Some(2),
+                false,
+                COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
+                0,
+                None,
+            ),
+            NavCompletion {
+                failed: Some((Some(url.clone()), LoadFailure::Offline)),
+                finished: true,
+                retry_url: None,
+            }
+        );
+
+        // Non-transient DNS failure never retries even when armed.
+        let mut dns = NavTracker::default();
+        dns.arm_restore_retry();
+        dns.on_starting(10, Some(url.clone()));
+        assert_eq!(
+            dns.on_completed(
+                Some(10),
+                false,
+                COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+                0,
+                None,
+            ),
+            NavCompletion {
+                failed: Some((Some(url.clone()), LoadFailure::NotFound)),
+                finished: true,
+                retry_url: None,
+            }
+        );
+
+        // A successful initial wake disarms the retry budget for later navigations.
+        let mut ok_then_fail = NavTracker::default();
+        ok_then_fail.arm_restore_retry();
+        ok_then_fail.on_starting(20, Some(url.clone()));
+        assert_eq!(
+            ok_then_fail.on_completed(
+                Some(20),
+                true,
+                COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
+                200,
+                None,
+            ),
+            NavCompletion {
+                failed: None,
+                finished: true,
+                retry_url: None,
+            }
+        );
+        ok_then_fail.on_starting(21, Some(url.clone()));
+        assert_eq!(
+            ok_then_fail.on_completed(
+                Some(21),
+                false,
+                COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET,
+                0,
+                None,
+            ),
+            NavCompletion {
+                failed: Some((Some(url), LoadFailure::Other)),
+                finished: true,
+                retry_url: None,
+            }
+        );
     }
 
     #[test]
@@ -342,13 +510,15 @@ mod tests {
             Some(1),
             false,
             COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+            0,
             None,
         );
         assert_eq!(
             stale,
             NavCompletion {
                 failed: None,
-                finished: false
+                finished: false,
+                retry_url: None,
             }
         );
 
@@ -357,13 +527,15 @@ mod tests {
             Some(2),
             false,
             COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+            0,
             None,
         );
         assert_eq!(
             done,
             NavCompletion {
                 failed: Some((Some(second), LoadFailure::NotFound)),
-                finished: true
+                finished: true,
+                retry_url: None,
             }
         );
 
@@ -375,11 +547,13 @@ mod tests {
                 Some(20),
                 false,
                 COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
+                0,
                 Some(dl),
             ),
             NavCompletion {
                 failed: None,
-                finished: true
+                finished: true,
+                retry_url: None,
             }
         );
 
@@ -392,13 +566,15 @@ mod tests {
             Some(3),
             false,
             COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR,
+            0,
             None,
         );
         assert_eq!(
             after_crash,
             NavCompletion {
                 failed: None,
-                finished: false
+                finished: false,
+                retry_url: None,
             }
         );
     }
@@ -416,13 +592,15 @@ mod tests {
             Some(2),
             false,
             COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
+            401,
             Some(auth_url.clone()),
         );
         assert_eq!(
             intermediate,
             NavCompletion {
                 failed: None,
-                finished: false
+                finished: false,
+                retry_url: None,
             }
         );
         tracker.on_starting(3, Some(auth_url.clone()));
@@ -430,13 +608,15 @@ mod tests {
             Some(3),
             true,
             COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
+            200,
             Some(auth_url.clone()),
         );
         assert_eq!(
             retried,
             NavCompletion {
                 failed: None,
-                finished: true
+                finished: true,
+                retry_url: None,
             }
         );
 
@@ -446,13 +626,15 @@ mod tests {
             Some(4),
             false,
             COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
+            401,
             Some(auth_url),
         );
         assert_eq!(
             cancelled,
             NavCompletion {
                 failed: None,
-                finished: true
+                finished: true,
+                retry_url: None,
             }
         );
     }

@@ -9,6 +9,7 @@ mod budgets;
 mod fields;
 mod flags;
 mod keymap;
+mod newtab;
 mod settings;
 mod updates;
 
@@ -16,6 +17,12 @@ pub use budgets::Budgets;
 pub use fields::{FLAG_PREFIX, FieldKind, FieldMeta, HOST_SET_MAX, Section, Status, duration_text};
 pub use flags::{FlagGetter, Flags};
 pub use keymap::{KeyBinding, Keymap, SystemAction, SystemKey, WindowAction, WindowKey};
+pub use newtab::{
+    NEWTAB_MAX_HIDDEN, NEWTAB_MAX_LABEL_CHARS, NEWTAB_MAX_PINS, NEWTAB_MAX_WALLPAPER_NAME,
+    NEWTAB_SCRIM_DEFAULT, NEWTAB_SCRIM_MAX, NewTabCanvas, NewTabSettings, NewTabShortcut,
+    TileSource, WallpaperPreset, clamp_newtab_scrim, is_safe_wallpaper_filename,
+    normalize_site_key, sanitize_shortcut, site_key_from_url,
+};
 pub use settings::{
     SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, SearchEngine, Settings,
     TabsPosition, clamp_sidebar_width,
