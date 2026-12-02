@@ -1963,6 +1963,7 @@ mod tests {
             "the Settings page, by design: never a key press mid-session",
         ),
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
+        ("window.setNewTab", "the new-tab page's Customize drawer"),
     ];
 
     /// P5's: the space and profile commands that no menu item runs. Each is a window command (S1

@@ -17,6 +17,7 @@ pub mod downloads;
 pub mod hidden;
 pub mod history;
 pub mod newtab;
+mod newtab_canvas;
 pub mod passwords;
 pub mod settings;
 pub mod welcome;

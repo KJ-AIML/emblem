@@ -3,6 +3,7 @@
 
 use crate::Flags;
 use crate::fields::{FieldKind, FieldMeta, Section};
+use crate::newtab::NewTabSettings;
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -114,6 +115,10 @@ pub struct Settings {
     /// it again). The launch shows the page only to a new profile without this marker. Not on the
     /// Settings page: Emblem > Welcome… is its way back.
     pub welcome_shown: bool,
+    /// Appearance and shortcut preferences for blank new-tab pages (Atelier Drawer). Written by
+    /// `window.setNewTab` directly from the new-tab page's Customize drawer; not on the Settings
+    /// page.
+    pub new_tab: NewTabSettings,
     /// One switch per add-on, all off until turned on (R6). The Settings page lists them from
     /// the schema, so a flag cannot exist without its switch.
     pub flags: Flags,
@@ -133,6 +138,7 @@ impl Default for Settings {
             popup_sites: BTreeSet::new(),
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             welcome_shown: false,
+            new_tab: NewTabSettings::default(),
             flags: Flags::default(),
         }
     }
@@ -293,6 +299,8 @@ struct Stored {
     #[serde(deserialize_with = "tolerant")]
     welcome_shown: Option<bool>,
     #[serde(deserialize_with = "tolerant")]
+    new_tab: Option<NewTabSettings>,
+    #[serde(deserialize_with = "tolerant")]
     flags: Option<Flags>,
 }
 
@@ -317,6 +325,7 @@ impl From<Stored> for Settings {
                 .sidebar_width
                 .map_or(default.sidebar_width, clamp_sidebar_width),
             welcome_shown: stored.welcome_shown.unwrap_or(default.welcome_shown),
+            new_tab: stored.new_tab.unwrap_or(default.new_tab).sanitized(),
             flags: stored.flags.unwrap_or(default.flags),
         }
     }
@@ -508,6 +517,20 @@ mod tests {
     }
 
     #[test]
+    fn old_settings_and_malformed_new_tab_load_tolerantly() {
+        let old: Settings = serde_json::from_str(r#"{"shield":false}"#).unwrap();
+        assert_eq!(old.new_tab, NewTabSettings::default());
+        assert!(!old.shield);
+
+        for bad in ["42", r#""bloom""#, "null", "true", "[]"] {
+            let text = format!(r#"{{"new_tab":{bad},"shield":false}}"#);
+            let s: Settings = serde_json::from_str(&text).unwrap();
+            assert_eq!(s.new_tab, NewTabSettings::default(), "{bad}");
+            assert!(!s.shield, "{bad}");
+        }
+    }
+
+    #[test]
     fn sidebar_width_defaults_to_200() {
         assert_eq!(Settings::default().sidebar_width, 200);
         assert_eq!(Settings::default().sidebar_width, SIDEBAR_WIDTH_DEFAULT);
@@ -599,6 +622,8 @@ mod tests {
         // The first-run marker: set by `page.open {page: "welcome"}` when the Welcome page opens,
         // never by a person (Emblem > Welcome… opens the page again whatever it says).
         "welcome_shown",
+        // Customised directly on the new-tab page via its Atelier Drawer (`window.setNewTab`).
+        "new_tab",
     ];
 
     #[test]
@@ -629,6 +654,20 @@ mod tests {
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),
             sidebar_width: 300,
             welcome_shown: true,
+            new_tab: NewTabSettings {
+                canvas: crate::NewTabCanvas::Wallpaper,
+                wallpaper_preset: crate::WallpaperPreset::Nordic,
+                wallpaper_file: Some("custom-1.png".to_owned()),
+                scrim: 45,
+                tile_source: crate::TileSource::Pinned,
+                show_titles: false,
+                compact_tiles: true,
+                pinned_shortcuts: vec![crate::NewTabShortcut {
+                    label: "GitHub".to_owned(),
+                    url: "https://github.com/".to_owned(),
+                }],
+                hidden_hosts: BTreeSet::from(["accounts.google.com".to_owned()]),
+            },
             flags: Flags {
                 search_suggest: true,
                 bookmarks_bar: true,
