@@ -8,7 +8,9 @@
 //! (`give_field_the_keyboard`) leaves the fold as it is. The sidebar's width is a setting (`Settings::sidebar_width`, saved
 //! through `SettingsChanged`): dragging its edge ends in one `window.setSidebarWidth`.
 
-use emblem_blueprint::{TabsPosition, clamp_sidebar_width};
+use emblem_blueprint::{
+    NewTabCanvas, NewTabSettings, TabsPosition, TileSource, clamp_sidebar_width,
+};
 use emblem_domain::vault::PageRect;
 use emblem_domain::{BrowserState, Event, IconKey, Life};
 use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, TabId};
@@ -26,6 +28,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<WindowToggleTabsPosition>(),
         spec::<WindowToggleSidebar>(),
         spec::<WindowSetSidebarWidth>(),
+        spec::<WindowSetNewTab>(),
         spec::<WindowProbe>(),
         spec::<WindowResizeForTest>(),
     ]
@@ -126,6 +129,59 @@ impl Command for WindowSetSidebarWidth {
             ctx.emit(Event::SettingsChanged(settings));
         }
         Ok(Outcome::Ready(width))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewTabParams {
+    /// The new-tab appearance and shortcut preferences to keep (clamped and sanitised).
+    pub settings: NewTabSettings,
+}
+
+/// `window.setNewTab {settings}`, UI only: saves the new-tab page's Atelier Drawer preferences
+/// (`Settings::new_tab`) via `SettingsChanged`, after clamping and sanitising (`NewTabSettings::sanitized`).
+/// A no-op writes nothing. Answers the sanitised `NewTabSettings` kept.
+pub(crate) struct WindowSetNewTab;
+
+impl Command for WindowSetNewTab {
+    const ID: &'static str = "window.setNewTab";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = NewTabParams;
+    type Output = NewTabSettings;
+
+    fn examples() -> Vec<Example<NewTabParams>> {
+        vec![
+            Example::ok(
+                NewTabParams {
+                    settings: NewTabSettings {
+                        canvas: NewTabCanvas::Bloom,
+                        tile_source: TileSource::Pinned,
+                        compact_tiles: true,
+                        ..NewTabSettings::default()
+                    },
+                },
+                "switch the new-tab canvas to Soft Bloom and pinned-only compact tiles",
+            ),
+            Example::ok(
+                NewTabParams {
+                    settings: NewTabSettings::default(),
+                },
+                "reset the new-tab page to its defaults",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: NewTabParams) -> Result<Outcome<NewTabSettings>, CmdError> {
+        let clean = p.settings.sanitized();
+        let mut settings = ctx.state().settings.clone();
+        if settings.new_tab != clean {
+            settings.new_tab = clean.clone();
+            ctx.emit(Event::SettingsChanged(settings));
+        }
+        Ok(Outcome::Ready(clean))
     }
 }
 

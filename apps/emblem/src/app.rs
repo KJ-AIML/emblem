@@ -490,6 +490,12 @@ impl Browser {
         self.engine.snapshot()
     }
 
+    /// The active world's folder on disk (for local profile assets such as user-chosen wallpapers;
+    /// isolated per world under R9).
+    pub fn world_dir(&self) -> Option<&std::path::Path> {
+        self.host.world_dir()
+    }
+
     /// "Pin or Unpin Tab" (the Tabs menu): `tab.pin` for the selected tab, with the opposite of
     /// what it is now. With no tab selected nothing happens.
     pub fn toggle_pin(&mut self, cx: &mut Context<Browser>) {

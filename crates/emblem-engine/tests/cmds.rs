@@ -10,7 +10,10 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::Arc;
 
-use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SearchEngine, Settings};
+use emblem_blueprint::{
+    NEWTAB_SCRIM_MAX, NewTabCanvas, NewTabSettings, NewTabShortcut, SIDEBAR_WIDTH_DEFAULT,
+    SearchEngine, Settings, TileSource, WallpaperPreset,
+};
 use emblem_domain::shield::{content_rules_hash, rule_list_id};
 use emblem_domain::{
     BrowserState, DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, IconKey, IconLink,
@@ -1987,6 +1990,98 @@ fn set_sidebar_width_is_ui_only_and_refuses_what_is_no_width() -> Res<()> {
         ErrorCode::BadParams
     );
     assert_eq!(w.state().settings.sidebar_width, SIDEBAR_WIDTH_DEFAULT);
+    Ok(())
+}
+
+// ---- new-tab customization (window.setNewTab) -------------------------------------------------
+
+fn written_new_tab(w: &World) -> Option<NewTabSettings> {
+    w.host.persisted.iter().rev().find_map(|r| match r {
+        Record::Settings(s) => Some(s.new_tab.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn set_new_tab_sanitizes_saves_and_skips_no_op_writes() -> Res<()> {
+    let mut w = World::new()?;
+    assert_eq!(w.state().settings.new_tab, NewTabSettings::default());
+
+    let asked = NewTabSettings {
+        canvas: NewTabCanvas::Wallpaper,
+        wallpaper_preset: WallpaperPreset::Nordic,
+        wallpaper_file: Some("../escape.png".to_owned()),
+        scrim: 95,
+        tile_source: TileSource::Pinned,
+        show_titles: false,
+        compact_tiles: true,
+        pinned_shortcuts: vec![
+            NewTabShortcut {
+                label: "  GitHub ".to_owned(),
+                url: "github.com".to_owned(),
+            },
+            NewTabShortcut {
+                label: "Bad".to_owned(),
+                url: "javascript:alert(1)".to_owned(),
+            },
+        ],
+        hidden_hosts: BTreeSet::from(["WWW.Accounts.Google.com.".to_owned()]),
+    };
+    let answer = w.ui("window.setNewTab", json!({ "settings": asked }))?;
+    let expected = NewTabSettings {
+        canvas: NewTabCanvas::Wallpaper,
+        wallpaper_preset: WallpaperPreset::Nordic,
+        wallpaper_file: None,
+        scrim: NEWTAB_SCRIM_MAX,
+        tile_source: TileSource::Pinned,
+        show_titles: false,
+        compact_tiles: true,
+        pinned_shortcuts: vec![NewTabShortcut {
+            label: "GitHub".to_owned(),
+            url: "https://github.com/".to_owned(),
+        }],
+        hidden_hosts: BTreeSet::from(["accounts.google.com".to_owned()]),
+    };
+    assert_eq!(answer, serde_json::to_value(&expected)?);
+    assert_eq!(w.state().settings.new_tab, expected);
+    assert_eq!(written_new_tab(&w), Some(expected.clone()));
+
+    // A no-op emits no extra SettingsChanged write.
+    let written = w.host.persisted.len();
+    w.ui("window.setNewTab", json!({ "settings": expected }))?;
+    assert_eq!(w.host.persisted.len(), written);
+    Ok(())
+}
+
+#[test]
+fn set_new_tab_is_ui_only_and_refuses_bad_params() -> Res<()> {
+    let mut w = World::new()?;
+    let ok_params = json!({ "settings": NewTabSettings::default() });
+    assert_eq!(
+        code(w.script("window.setNewTab", ok_params.clone()))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(
+        code(w.internal("window.setNewTab", ok_params))?,
+        ErrorCode::SurfaceDenied
+    );
+    for params in [
+        json!({}),
+        json!({ "settings": null }),
+        json!({ "settings": 42 }),
+        json!({ "settings": [] }),
+        json!({ "settings": {}, "extra": true }),
+    ] {
+        assert_eq!(
+            code(w.ui("window.setNewTab", params.clone()))?,
+            ErrorCode::BadParams,
+            "{params}"
+        );
+    }
+    assert_eq!(
+        code(w.ui("settings.set", json!({ "key": "new_tab", "value": {} })))?,
+        ErrorCode::BadParams
+    );
     Ok(())
 }
 
@@ -4266,6 +4361,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("window.toggleTabsPosition", &[Surface::Ui]),
     ("window.toggleSidebar", &[Surface::Ui]),
     ("window.setSidebarWidth", &[Surface::Ui]),
+    ("window.setNewTab", &[Surface::Ui]),
     ("window.probe", &[Surface::Script]),
     ("window.resizeForTest", &[Surface::Script]),
     ("session.restore", &[Surface::Internal]),
@@ -4403,7 +4499,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 128);
+    assert_eq!(registry.len(), 129);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
