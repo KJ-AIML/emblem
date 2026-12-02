@@ -30,9 +30,21 @@ use crate::ui::space_forms::{
     profiles_full_line,
 };
 
-/// The hint of the space at `index` of the list: the key that enters it, for the first nine.
+/// The hint of the space at `index` of the list: `⌃1`..`⌃9` on macOS and `Alt+1`..`Alt+9` on
+/// Windows/PC (`Keymap::for_pc`), for the first nine spaces.
+pub(crate) fn key_hint_for(index: usize, pc: bool) -> Option<String> {
+    (index < 9).then(|| {
+        if pc {
+            format!("Alt+{}", index + 1)
+        } else {
+            format!("\u{2303}{}", index + 1)
+        }
+    })
+}
+
+/// The hint of the space at `index` of the list for the current platform.
 fn key_hint(index: usize) -> Option<String> {
-    (index < 9).then(|| format!("\u{2303}{}", index + 1))
+    key_hint_for(index, cfg!(windows))
 }
 
 /// The rows of the space menu for a menu about `about` (the current space when it is gone). The
@@ -262,8 +274,21 @@ mod tests {
         );
         assert_eq!(spaces[1].lead, Some(Lead::Emoji("\u{1f4bc}".to_owned())));
         let hints: Vec<Option<&str>> = spaces.iter().map(|r| r.hint.as_deref()).collect();
-        assert_eq!(
-            hints,
+        let expected: [Option<&str>; 11] = if cfg!(windows) {
+            [
+                Some("Alt+1"),
+                Some("Alt+2"),
+                Some("Alt+3"),
+                Some("Alt+4"),
+                Some("Alt+5"),
+                Some("Alt+6"),
+                Some("Alt+7"),
+                Some("Alt+8"),
+                Some("Alt+9"),
+                None,
+                None,
+            ]
+        } else {
             [
                 Some("\u{2303}1"),
                 Some("\u{2303}2"),
@@ -275,9 +300,17 @@ mod tests {
                 Some("\u{2303}8"),
                 Some("\u{2303}9"),
                 None,
-                None
+                None,
             ]
-        );
+        };
+        assert_eq!(hints, expected);
+        // Both platform hint formats stay covered on every OS.
+        assert_eq!(key_hint_for(0, false).as_deref(), Some("\u{2303}1"));
+        assert_eq!(key_hint_for(8, false).as_deref(), Some("\u{2303}9"));
+        assert_eq!(key_hint_for(9, false), None);
+        assert_eq!(key_hint_for(0, true).as_deref(), Some("Alt+1"));
+        assert_eq!(key_hint_for(8, true).as_deref(), Some("Alt+9"));
+        assert_eq!(key_hint_for(9, true), None);
         // Each asks to enter its own space.
         assert_eq!(spaces[4].action, Some(Action::Enter(SpaceId::from_raw(5))));
     }

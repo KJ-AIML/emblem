@@ -2177,6 +2177,48 @@ mod tests {
         assert!(off.contains(&"ctrl-tab"));
     }
 
+    #[test]
+    fn pc_keymap_space_shortcuts_follow_spaces_flag_and_parse_in_gpui() {
+        let registry = Registry::build(cmds::all()).unwrap();
+        let pc = Keymap::default().for_pc();
+        for (accel, cmd) in keymap_commands(&pc) {
+            let spec = registry
+                .get(cmd.id)
+                .unwrap_or_else(|| panic!("{accel}: missing command `{}`", cmd.id));
+            assert!(
+                spec.check_params(&cmd.params()).is_ok(),
+                "{accel}: {} {}",
+                cmd.id,
+                cmd.params()
+            );
+            assert!(
+                gpui::Keystroke::parse(accel).is_ok(),
+                "{accel} is not a valid GPUI keystroke"
+            );
+        }
+        let off: Vec<&str> = global_bindings_for(&pc, &spaces(false))
+            .iter()
+            .map(|(a, _)| *a)
+            .collect();
+        let on: Vec<&str> = global_bindings_for(&pc, &spaces(true))
+            .iter()
+            .map(|(a, _)| *a)
+            .collect();
+        for n in 1..=9 {
+            let chord = format!("alt-{n}");
+            assert!(
+                !off.contains(&chord.as_str()),
+                "{chord} bound with flag off"
+            );
+            assert!(on.contains(&chord.as_str()), "{chord} missing with flag on");
+        }
+        for chord in ["ctrl-alt-left", "ctrl-alt-right"] {
+            assert!(!off.contains(&chord), "{chord} bound with flag off");
+            assert!(on.contains(&chord), "{chord} missing with flag on");
+        }
+        assert_eq!(on.len(), off.len() + 11);
+    }
+
     /// QA F-D: only Close Tab asks whether a native panel (the About panel) has the keyboard, and
     /// when one took it the tab is not closed; when the browser has it the tab closes.
     #[test]

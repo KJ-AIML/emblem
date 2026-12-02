@@ -112,6 +112,7 @@ pub fn rows_for(state: &BrowserState) -> Vec<Row<MenuAction>> {
         .hint("Ctrl+Shift+J"),
         Row::rule(),
         Row::item("Find on Page\u{2026}", MenuAction::FindOpen).hint("Ctrl+F"),
+        Row::item("Print\u{2026}", MenuAction::cmd("page.print")).hint("Ctrl+P"),
         Row::item(
             "Zoom In",
             MenuAction::cmd_with("page.zoom", json!({ "step": "in" })),
@@ -558,6 +559,14 @@ mod tests {
                 }
             }
             assert!(cmd_count >= 10, "expected core commands in Windows menu");
+            assert!(
+                rows.iter().any(|r| {
+                    r.label == "Print\u{2026}"
+                        && r.hint.as_deref() == Some("Ctrl+P")
+                        && r.action == Some(MenuAction::cmd("page.print"))
+                }),
+                "Windows menu must include Print… (Ctrl+P)"
+            );
         }
     }
 

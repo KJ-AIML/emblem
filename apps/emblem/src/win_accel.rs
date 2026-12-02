@@ -231,6 +231,13 @@ mod tests {
             Some(AccelAction::Window(WindowAction::FindOpen))
         );
         assert_eq!(
+            match_key(&km, &flags, 0x50, true, false, false),
+            Some(AccelAction::Command {
+                id: "page.print",
+                params: None,
+            })
+        );
+        assert_eq!(
             match_key(&km, &flags, 0x33, true, false, false),
             Some(AccelAction::Command {
                 id: "tab.selectIndex",
@@ -359,6 +366,52 @@ mod tests {
             Some(AccelAction::Command {
                 id: "page.zoom",
                 params: Some(r#"{"step":"reset"}"#),
+            })
+        );
+    }
+
+    #[test]
+    fn pc_space_shortcuts_alt_digits_and_ctrl_alt_arrows_respect_spaces_flag() {
+        let km = pc();
+        let off = Flags::default();
+        let on = Flags {
+            spaces: true,
+            ..Flags::default()
+        };
+        // With `spaces` off (R6), Alt+1..9 and Ctrl+Alt+Left/Right pass through to the page.
+        for vk in 0x31_u32..=0x39 {
+            assert_eq!(match_key(&km, &off, vk, false, true, false), None);
+        }
+        assert_eq!(match_key(&km, &off, 0x25, true, true, false), None);
+        assert_eq!(match_key(&km, &off, 0x27, true, true, false), None);
+
+        // With `spaces` on, Alt+1..9 select spaces 1..9 and Ctrl+Alt+Left/Right step prev/next.
+        for (idx, vk) in (1_u8..=9).zip(0x31_u32..=0x39) {
+            let expected_params = format!(r#"{{"index":{idx}}}"#);
+            let got = match_key(&km, &on, vk, false, true, false);
+            assert!(
+                matches!(
+                    got,
+                    Some(AccelAction::Command {
+                        id: "space.enterIndex",
+                        params: Some(p),
+                    }) if p == expected_params
+                ),
+                "Alt+{idx}: got {got:?}"
+            );
+        }
+        assert_eq!(
+            match_key(&km, &on, 0x25, true, true, false),
+            Some(AccelAction::Command {
+                id: "space.prev",
+                params: None,
+            })
+        );
+        assert_eq!(
+            match_key(&km, &on, 0x27, true, true, false),
+            Some(AccelAction::Command {
+                id: "space.next",
+                params: None,
             })
         );
     }
