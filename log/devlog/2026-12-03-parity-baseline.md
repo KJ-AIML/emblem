@@ -25,3 +25,8 @@ The owner saw that the Mac and Windows windows differ (the sidebar's top row) an
 - Nothing yet compares the two layout plans (B-05) or ties the Windows menu hints to the keymap (B-04).
 - CI on GitHub fails on both OSes on the wall-clock test `rank_perf` (#64), so a red `ci-ok` is not yet a signal; the gates run locally (`scripts/ci-local.sh`) are.
 - Branch protection (a required check on `parity`) waits for the repository to be public.
+
+## First item of #65 closed: B-03, the Bookmarks page's Import… and Export… (Windows)
+- The audit said controls shown on Windows do nothing. Each was read before it was fixed: the Bookmarks page showed Import… and Export… on Windows, where the OS file panels answer "cancelled" at once (`emblem_sys_win::panels`), so they did nothing. They are now shown only where `platform::CAN_PICK_FILE` is true (the Mac). The registry's B-03 was narrowed to what was read (Share and Hide-part-of-a-page were not controls Windows shows).
+- Mac: the page was opened in a test world with the built binary: New folder, Import… and Export… are all there, as before. Windows: not run (no Windows machine); the change uses a constant that exists on both and adds no `cfg`.
+- `[decided-by-agent]` Hide the two buttons rather than say "not on Windows yet": the Welcome page already hides the same step with the same constant.

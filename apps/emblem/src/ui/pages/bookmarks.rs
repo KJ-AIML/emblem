@@ -9,7 +9,8 @@
 //! - **New folder** asks for a name and makes it in the root. **Import…** and **Export…** show the
 //!   open and save panels of macOS (`emblem_sys_mac::panels`: at most 4 MiB is read, and the file is
 //!   written where the person says); the text goes to `bookmark.import` and comes from
-//!   `bookmark.export`. An import goes into a new folder, "Imported".
+//!   `bookmark.export`. An import goes into a new folder, "Imported". Where the OS has no file
+//!   panels yet (`platform::CAN_PICK_FILE`: Windows until W4) the two buttons are not shown.
 //! - The search field filters with `BookmarkTree::find` (every word in a title or an address) and
 //!   lists the matches flat, each with the folder it is in.
 //!
@@ -960,24 +961,28 @@ impl Render for BookmarksPage {
                             this.start_new_folder(window, cx);
                         },
                     ))
-                    .child(self.button(
-                        "bookmarks-import",
-                        "Import\u{2026}",
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.import(cx);
-                        },
-                    ))
-                    .child(self.button(
-                        "bookmarks-export",
-                        "Export\u{2026}",
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.export(cx);
-                        },
-                    )),
+                    // The OS's file panels: where there are none (Windows until W4) the two buttons
+                    // would do nothing, so they are not offered (`platform::CAN_PICK_FILE`).
+                    .when(crate::platform::CAN_PICK_FILE, |row| {
+                        row.child(self.button(
+                            "bookmarks-import",
+                            "Import\u{2026}",
+                            theme,
+                            cx,
+                            |this, _, cx| {
+                                this.import(cx);
+                            },
+                        ))
+                        .child(self.button(
+                            "bookmarks-export",
+                            "Export\u{2026}",
+                            theme,
+                            cx,
+                            |this, _, cx| {
+                                this.export(cx);
+                            },
+                        ))
+                    }),
             );
         let mut list = div().flex().flex_col().w_full();
         match listing.empty {
