@@ -40,8 +40,8 @@ use block2::RcBlock;
 use emblem_primitives::SurfaceId;
 use gpui::{Bounds, Pixels};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSResponder, NSView, NSWindow,
 };
@@ -153,6 +153,26 @@ pub(crate) fn flipped_rect(view: &NSView, bounds: Bounds<Pixels>) -> NSRect {
     )
 }
 
+/// Whether `view`, a page view the web engine placed, is held by WebKit and must be left where it
+/// is: in a window other than `ours` (the full-screen window that WebKit's element fullscreen makes,
+/// a Space of its own), or in the middle of going there or coming back
+/// (`-[WKWebView _isInFullscreen]`, asked only when the view answers it; true from the request until
+/// the exit is done). `HostView::place` runs on every GPUI frame, and without this it put the view
+/// back in its container each time: the page kept playing in the window while the full-screen window
+/// stayed black (the owner's report, 2026-12-02).
+fn held_by_webkit(view: &NSView, ours: &NSWindow) -> bool {
+    if view.window().is_some_and(|w| !std::ptr::eq(&*w, ours)) {
+        return true;
+    }
+    if !view.respondsToSelector(sel!(_isInFullscreen)) {
+        return false;
+    }
+    // SAFETY: `-[WKWebView _isInFullscreen]` takes no argument and answers a BOOL; the view
+    // answered `respondsToSelector:` for it just above, on the main thread.
+    let on: Bool = unsafe { msg_send![view, _isInFullscreen] };
+    on.as_bool()
+}
+
 impl HostView {
     /// Finds GPUI's AppKit view and window. Call it inside the `open_window` build closure or
     /// later: the view is already in its window then.
@@ -208,6 +228,11 @@ impl HostView {
         }
         if page.container.frame() != frame {
             page.container.setFrame(frame);
+        }
+        // Element fullscreen: WebKit has taken the view into a window of its own (or is about to).
+        // It is not ours to put back until WebKit gives it back.
+        if held_by_webkit(&view, &self.window) {
+            return;
         }
         let inside = page.container.bounds();
         let in_container = view.isDescendantOf(&page.container);
