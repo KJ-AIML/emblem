@@ -1,0 +1,56 @@
+name: Bug
+description: Something does not work the way it should
+title: "[bug] "
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what you expected
+      description: One or two sentences. A screenshot helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it
+    validations:
+      required: true
+  - type: dropdown
+    id: seen_on
+    attributes:
+      label: Where you saw it
+      options:
+        - macOS
+        - Windows
+        - Both
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: other
+    attributes:
+      label: The other platform
+      description: Emblem is one app on two platforms. Does the other one have the same problem? (Shared code usually does.)
+      options:
+        - Checked, it has it too
+        - Checked, it does not (say why in the box below)
+        - Not checked yet
+        - Cannot be there (the feature is on one platform only)
+    validations:
+      required: true
+  - type: textarea
+    id: how_checked
+    attributes:
+      label: How the other platform was checked
+      description: The steps, the test, or the code you read. Leave empty only if "Not checked yet".
+  - type: input
+    id: version
+    attributes:
+      label: Emblem version and build
+      placeholder: "0.1.1 (build 1001), or v0.1.0-win-preview.4"
+  - type: input
+    id: registry
+    attributes:
+      label: Registry entry
+      description: The id in docs/emblem/parity-mac-windows.md (D-, G- or B-) if it is already listed.
+      placeholder: "B-02"

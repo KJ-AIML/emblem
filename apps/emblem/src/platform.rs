@@ -66,13 +66,15 @@ pub fn close_tab_in_native_panel() -> bool {
     false
 }
 
-/// The OS's open panel is in, so a page can ask the person for a file. The Welcome page offers
-/// "Bring your bookmarks" only then (`welcome::light_layout`).
+/// The OS's file panels are in, so a page can ask the person for a file. The Welcome page offers
+/// "Bring your bookmarks" only then (`welcome::light_layout`), and the Bookmarks page offers
+/// "Import…" and "Export…" only then.
 #[cfg(target_os = "macos")]
 pub const CAN_PICK_FILE: bool = true;
 
 /// Windows: `emblem_sys_win::panels` answer "cancelled" at once until W4, so a "Choose file…"
-/// would do nothing: the Welcome page does not offer the step.
+/// would do nothing: the Welcome page does not offer the step, and the Bookmarks page does not
+/// show "Import…" and "Export…".
 #[cfg(windows)]
 pub const CAN_PICK_FILE: bool = false;
 

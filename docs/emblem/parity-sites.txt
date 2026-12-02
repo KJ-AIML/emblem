@@ -1,0 +1,37 @@
+# Every file of the shared code (apps/ and crates/, not the four platform crates) that branches on
+# the operating system: its path, how many places (`cfg(windows)`, `cfg!(windows)`, `cfg(unix)`,
+# `cfg(target_os = ..)`), and the registry ids of docs/emblem/parity-mac-windows.md that say what
+# each OS does there and why. `cargo xtask verify` (gate `parity`) keeps this file equal to the code:
+# add or remove a branch and the count changes, and the row and its registry entry must follow.
+# Format: path  count  id...
+apps/emblem-bench/src/main.rs                   34  G-05
+apps/emblem-mcp/src/main.rs                     17  G-05
+apps/emblem-mcp/src/world.rs                     1  G-05
+apps/emblem-mcp/tests/live.rs                    1  D-19 G-05
+apps/emblem-mcp/tests/stdio.rs                   1  G-05
+apps/emblem/src/app.rs                          15  D-06 D-09 D-19 G-05
+apps/emblem/src/links.rs                         7  D-15 D-19
+apps/emblem/src/main.rs                         47  D-06 D-15 D-19 G-04 G-05
+apps/emblem/src/platform.rs                     18  D-06 D-08 D-09 D-16 G-02
+apps/emblem/src/profile_tests.rs                 9  D-19
+apps/emblem/src/replies.rs                       4  G-05
+apps/emblem/src/script.rs                       49  G-05
+apps/emblem/src/ui/field.rs                      4  D-07
+apps/emblem/src/ui/foot.rs                       2  D-05
+apps/emblem/src/ui/mod.rs                        1  D-08
+apps/emblem/src/ui/offer_list.rs                 1  G-05
+apps/emblem/src/ui/pages/welcome.rs              1  D-19
+apps/emblem/src/ui/save_prompt.rs                3  G-05
+apps/emblem/src/ui/space_menu.rs                 2  D-06
+apps/emblem/src/ui/toolbar.rs                    1  D-02
+apps/emblem/src/ui/win_caption.rs                1  D-02
+apps/emblem/src/ui/window.rs                    12  D-01 D-02 D-04 D-10 D-19
+apps/emblem/src/ui/wv2_missing.rs                7  D-08
+apps/emblem/src/updater.rs                       2  G-04 D-19
+apps/emblem/src/wiring.rs                        9  D-09 D-16 G-05
+apps/emblem/src/world_args.rs                    1  D-19
+crates/emblem-net/src/fetch.rs                   1  D-18
+crates/emblem-net/tests/file.rs                  2  D-18
+crates/emblem-store/src/lib.rs                   1  G-05
+crates/emblem-store/src/socket.rs                8  G-05
+crates/emblem-store/tests/profile_files.rs       1  D-18

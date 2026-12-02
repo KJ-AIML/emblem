@@ -1,0 +1,33 @@
+name: Task or feature
+description: Work to be done
+title: "[task] "
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What, and why
+    validations:
+      required: true
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: Platforms in scope
+      options:
+        - label: macOS
+        - label: Windows
+  - type: textarea
+    id: other
+    attributes:
+      label: What the other platform does
+      description: >-
+        If it is shared code, say so. If it is on one platform only, say what the other platform has
+        or gets instead, or why nothing (this becomes a D-, G- or B- entry in docs/emblem/parity-mac-windows.md).
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done means
+      description: What is true on each platform when this is finished, and the test that shows it.
+    validations:
+      required: true

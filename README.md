@@ -132,7 +132,7 @@ Five of the rules in [ADR-001](docs/decisions/ADR-001-emblem-design.md) section 
 ```sh
 cargo build --workspace
 cargo test --workspace
-cargo xtask verify        # the repo's gates: layers, never-abort, purity, unsafe, tests, commands-complete
+cargo xtask verify        # the repo's gates: layers, never-abort, parity, purity, unsafe, tests, commands-complete
 cargo xtask bundle        # release build, writes dist/Emblem.app (signed ad-hoc), checks the 20 MB budget
 ```
 

@@ -3,7 +3,9 @@
 //! Usage:
 //!   cargo xtask verify [--only <gate>]
 //!       all gates in order: layers (dependency layering, restricted dependencies), never-abort
-//!       (no Cargo profile or config sets `panic = "abort"`), purity (L0-L2 use no I/O, clock,
+//!       (no Cargo profile or config sets `panic = "abort"`), parity (every place the shared code
+//!       branches on the OS has a row in `docs/emblem/parity-sites.txt` and an entry in
+//!       `docs/emblem/parity-mac-windows.md`), purity (L0-L2 use no I/O, clock,
 //!       thread, async or OS crate; engine commands use no store item but `Persisted` and
 //!       `Record`), unsafe (allow-list, SAFETY lines, FFI
 //!       guard, lint tables), tests (`cargo test --workspace`), commands-complete (every command
@@ -37,6 +39,7 @@ mod icon;
 mod layers;
 mod lex;
 mod never_abort;
+mod parity;
 mod purity;
 #[cfg(target_os = "macos")]
 mod sign_setup;
@@ -54,7 +57,7 @@ const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
-  verify [--only <gate>]   run the gates: layers, never-abort, purity, unsafe, tests,
+  verify [--only <gate>]   run the gates: layers, never-abort, parity, purity, unsafe, tests,
                            commands-complete
   bench <demo-local|demo>  the memory bench (`cargo xtask bench help`)
   bundle [--identity NAME] [--out DIR] [--smoke]
@@ -193,6 +196,34 @@ fn gate_never_abort(root: &Path) -> Result<Outcome, String> {
     ))
 }
 
+/// `parity`: the places the shared code branches on the OS, against `parity-sites.txt` and the
+/// registry (`parity`).
+fn gate_parity(root: &Path) -> Result<Outcome, String> {
+    let mut files = Vec::new();
+    for dir in ["apps", "crates"] {
+        for (path, src) in rust_files(root, &root.join(dir))? {
+            let rel = slashes(&path.display().to_string());
+            if parity::in_scope(&rel) {
+                files.push((rel, parity::count_sites(&src)));
+            }
+        }
+    }
+    let read =
+        |p: &str| std::fs::read_to_string(root.join(p)).map_err(|e| format!("read {p}: {e}"));
+    let rows = parity::parse_table(&read(parity::TABLE)?)?;
+    let ids = parity::registry_ids(&read(parity::REGISTRY)?);
+    let findings = parity::check(&files, &rows, &ids);
+    if !findings.is_empty() {
+        return Ok(Outcome::Findings(findings));
+    }
+    let branches: usize = files.iter().map(|(_, n)| n).sum();
+    Ok(Outcome::PassWith(format!(
+        "{branches} OS branches in {} files, {} registry entries",
+        rows.len(),
+        ids.len()
+    )))
+}
+
 fn gate_purity(root: &Path) -> Result<Outcome, String> {
     let model = load_model(root)?;
     let mut files = Vec::new();
@@ -296,6 +327,7 @@ fn run_gate(root: &Path, name: &str) -> Result<Outcome, String> {
     match name {
         "layers" => gate_layers(root),
         "never-abort" => gate_never_abort(root),
+        "parity" => gate_parity(root),
         "purity" => gate_purity(root),
         "unsafe" => gate_unsafe(root),
         "tests" => gate_tests(root),
