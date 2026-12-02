@@ -7,6 +7,7 @@
 pub const GATES: &[&str] = &[
     "layers",
     "never-abort",
+    "parity",
     "purity",
     "unsafe",
     "tests",
@@ -123,6 +124,7 @@ mod tests {
             [
                 "layers",
                 "never-abort",
+                "parity",
                 "purity",
                 "unsafe",
                 "tests",
@@ -131,7 +133,7 @@ mod tests {
         );
         assert_eq!(
             gate_names(),
-            "layers, never-abort, purity, unsafe, tests, commands-complete"
+            "layers, never-abort, parity, purity, unsafe, tests, commands-complete"
         );
     }
 
@@ -145,7 +147,7 @@ mod tests {
         assert!(parse_args(&s(&["--skip-db"])).is_err());
         let e = parse_args(&s(&["--only", "nope"])).unwrap_err();
         assert!(
-            e.contains("layers, never-abort, purity, unsafe, tests, commands-complete"),
+            e.contains("layers, never-abort, parity, purity, unsafe, tests, commands-complete"),
             "{e}"
         );
     }

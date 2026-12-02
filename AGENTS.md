@@ -4,7 +4,7 @@ Emblem is a light, fast macOS browser in Rust: GPUI draws the window, WKWebView 
 
 ## 1. Agent loop (in this order, every task)
 1. Read this file and the "Still open" section of the latest entry in `log/devlog/` (files are `YYYY-MM-DD-<slug>.md`; the latest sorts last by name).
-2. Read the task you were given and the ADR-001 section it cites.
+2. Read the task you were given and the ADR-001 section it cites. For any change to shared code or to a feature that exists on both platforms, read `docs/emblem/parity-mac-windows.md`: its rules apply to every issue and PR (say what the other platform does; a new difference gets a registry entry; an OS branch in shared code gets a row in `docs/emblem/parity-sites.txt`, which the `parity` gate checks).
 3. Write the test first, then the code. The tree must build at every step.
 4. Run `cargo xtask verify` and fix what it reports.
 5. Before you finish: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo xtask verify`.

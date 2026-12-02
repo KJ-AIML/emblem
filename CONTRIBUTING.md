@@ -21,7 +21,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
-cargo xtask verify                 # the gates: layers, never-abort, purity, unsafe, tests, commands-complete
+cargo xtask verify                 # the gates: layers, never-abort, parity, purity, unsafe, tests, commands-complete
 cargo xtask verify --only layers   # one gate
 scripts/ci-local.sh                # everything CI runs (fmt, clippy, verify, cargo deny, notices)
 cargo xtask bundle [--smoke]       # release build to dist/Emblem.app, signed ad-hoc, 20 MB budget check
@@ -96,6 +96,7 @@ These files are the checks. Nobody but the owner changes them, and never to make
 - **A devlog entry per task.** A new file `log/devlog/YYYY-MM-DD-<slug>.md`: what landed, numbers (tests, bench), `[decided-by-agent]` or `[decided]` calls with the reason, and "Still open". One file per entry; never rewrite another entry.
 - **Commits.** Small, each building. Subject `type(scope): what changed`, with `type` one of `feat`, `fix`, `test`, `docs`, `chore`, `merge`, and the scope the phase or area (`P4`, `P7-W1`, `release`). AI-assisted commits end with a `Co-Authored-By:` trailer naming the model.
 - **Branches and PRs.** One topic per branch and per PR, into `main`. Before you ask for review: `cargo fmt --all`, clippy with `-D warnings`, `cargo xtask verify` (or `scripts/ci-local.sh`), and the devlog entry. The owner merges.
+- **Two platforms, one browser.** Every issue and PR says what the other platform does (the templates in `.github/` ask); a difference between the Mac and Windows is an entry in `docs/emblem/parity-mac-windows.md`, and a `cfg(windows)` / `cfg(unix)` / `cfg(target_os)` in shared code is a row in `docs/emblem/parity-sites.txt` (`cargo xtask verify` has a `parity` gate). The rules are in the first section of that file.
 - **Decisions.** When you must choose and the plan does not say, choose, write it down as `[decided-by-agent]` (or your name) with the reason, and keep going. A design change gets a new ADR file in `docs/decisions/` with status **Proposed**; never edit an Accepted ADR. Things only the owner can do (accept an ADR, approve a gate change, add a dependency, sign a release) go in the issue as "Owner items".
 - **Dependencies.** A new crate needs a reason in `Cargo.toml`, a licence that `deny.toml` allows, the right layer (see CODEMAP), and a regenerated `THIRD_PARTY_NOTICES.md`.
 
