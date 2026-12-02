@@ -1258,6 +1258,67 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         h.remove(kept_page);
     }
 
+    // ---- element fullscreen: WebKit moves the page view into a window of its own ----
+    // A video's full-screen button makes `WKFullScreenWindowController` take the web view out of its
+    // container and put it in a full-screen window (a Space of its own). The slot places the page
+    // again on every GPUI frame: if that put the view back in the container, the page would stay
+    // in the window and the full-screen window would stay black (the owner's report, 2026-12-02).
+    let fs_surface = SurfaceId(6);
+    let fs_page = KeyProbe::new_view(mtm);
+    let fs_bounds = Bounds::new(point(px(0.0), px(BAR)), size(px(200.0), px(200.0)));
+    // Any other window will do for WebKit's (a panel: its initialiser is the safe one here).
+    let fs_window = NSPanel::initWithContentRect_styleMask_backing_defer(
+        mtm.alloc::<NSPanel>(),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 300.0)),
+        NSWindowStyleMask::Borderless,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    let fs_ns: &NSWindow = &fs_window;
+    let fs_container = host.borrow_mut().as_mut().and_then(|h| {
+        h.place(fs_surface, fs_page.clone(), fs_bounds);
+        h.container(fs_surface)
+    });
+    // WebKit: the view leaves the container for the full-screen window's content view.
+    if let Some(content) = fs_window.contentView() {
+        content.addSubview(&fs_page);
+    }
+    for _ in 0..3 {
+        if let Some(h) = host.borrow_mut().as_mut() {
+            h.place(fs_surface, fs_page.clone(), fs_bounds);
+        }
+    }
+    let in_fs_window = fs_page.window().is_some_and(|w| std::ptr::eq(&*w, fs_ns));
+    let in_container = fs_container
+        .as_ref()
+        .is_some_and(|c| fs_page.isDescendantOf(c));
+    r.check(
+        "element fullscreen: place leaves a view that WebKit put in its own window there",
+        in_fs_window && !in_container,
+        format!("in the full-screen window {in_fs_window}, back in the container {in_container}"),
+    );
+    // WebKit's exit puts the view back in the container; place then fits it to the slot again.
+    if let Some(c) = &fs_container {
+        c.addSubview(&fs_page);
+    }
+    fs_page.setFrame(NSRect::new(NSPoint::new(1.0, 2.0), NSSize::new(30.0, 40.0)));
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.place(fs_surface, fs_page.clone(), fs_bounds);
+    }
+    let fits = fs_container.as_ref().is_some_and(|c| {
+        fs_page.isDescendantOf(c)
+            && fs_page.window().is_some_and(|w| !std::ptr::eq(&*w, fs_ns))
+            && fs_page.frame() == c.bounds()
+    });
+    r.check(
+        "element fullscreen: after the exit the view is in its container and fills it again",
+        fits,
+        format!("{:?}", fs_page.frame()),
+    );
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.remove(fs_surface);
+    }
+
     // ---- overlay ----
     let renders: Rc<Cell<usize>> = Rc::default();
     let clicks: Rc<Cell<usize>> = Rc::default();
