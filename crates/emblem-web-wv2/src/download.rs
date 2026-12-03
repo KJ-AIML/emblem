@@ -205,14 +205,20 @@ impl TrustTracker {
 
     /// Marks `url` as an expected download from `Effect::StartDownload`.
     pub(crate) fn expect_start_download(&mut self, url: &SiteUrl, now: Instant) {
+        self.expect_url_only(url, now);
+        self.engine_nav_url = Some(url.as_str().to_owned());
+        self.nav_trusted = true;
+    }
+
+    /// Pre-authorizes `url` alone (e.g., from a right-click context menu where the person might
+    /// choose Save) without trusting unrelated script-driven navigations.
+    pub(crate) fn expect_url_only(&mut self, url: &SiteUrl, now: Instant) {
         self.prune_expected(now);
         let text = url.as_str().to_owned();
         if self.expected_downloads.len() >= MAX_EXPECTED_DOWNLOADS {
             self.expected_downloads.remove(0);
         }
-        self.expected_downloads.push((text.clone(), now));
-        self.engine_nav_url = Some(text);
-        self.nav_trusted = true;
+        self.expected_downloads.push((text, now));
     }
 
     /// Records an engine-initiated `Effect::Navigate(url)`.
@@ -1205,6 +1211,12 @@ mod tests {
 
         // 4. Effect::StartDownload -> trusted (even directly or across redirect).
         tr.expect_start_download(&file, t0);
+        assert!(tr.consume_download_trust(file.as_str(), false, t0));
+
+        // 4b. Context-menu URL pre-authorization trusts ONLY that exact URL, never an unrelated one.
+        let other = SiteUrl::parse("http://127.0.0.1:8080/other.exe").unwrap();
+        tr.expect_url_only(&file, t0);
+        assert!(!tr.consume_download_trust(other.as_str(), false, t0));
         assert!(tr.consume_download_trust(file.as_str(), false, t0));
 
         // 5. Popup's first navigation is trusted, but later drive-by after commit is not.
