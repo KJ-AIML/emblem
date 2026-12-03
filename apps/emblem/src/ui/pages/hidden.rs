@@ -23,9 +23,21 @@ use crate::ui::pages::history::day_label;
 use crate::ui::theme::Theme;
 use crate::wiring::SystemClock;
 
-/// What the page says with nothing hidden.
+/// What the page says with nothing hidden (macOS copy; see `empty_text` for OS-aware wording).
 pub const EMPTY: &str =
     "Nothing is hidden. Press \u{21e7}\u{2318}H on a page, then click what you want to hide.";
+
+/// What the page says with nothing hidden on macOS (`pc == false`) or Windows (`pc == true`,
+/// parity `D-20`, `B-01`). When the web engine lacks host style sheets (`sheets_missing`), says so
+/// instead of offering a shortcut that would be refused.
+pub const fn empty_text(sheets_missing: bool, pc: bool) -> &'static str {
+    let copy = crate::ui::os_copy::for_pc(pc);
+    if sheets_missing {
+        copy.hidden_unavailable
+    } else {
+        copy.hidden_empty
+    }
+}
 
 /// How many characters of an element's words the picker keeps in a label (`MAX_LABEL` of
 /// `emblem-web-wk`'s picker script): words of exactly this length were most likely cut.
@@ -204,7 +216,10 @@ pub fn page(state: &BrowserState, theme: Theme, browser: &Entity<Browser>) -> An
                 .py(px(24.))
                 .text_size(px(13.))
                 .text_color(theme.ink_dim)
-                .child(EMPTY),
+                .child(empty_text(
+                    state.sheets_missing,
+                    crate::ui::os_copy::IS_WINDOWS,
+                )),
         );
     }
     let mut key = 0_u64;
@@ -371,6 +386,11 @@ mod tests {
         assert!(groups(&state, Millis(0), 0).is_empty());
         assert!(EMPTY.contains("Nothing is hidden"));
         assert!(EMPTY.contains('\u{21e7}'));
+        assert_eq!(empty_text(false, false), EMPTY);
+        assert!(empty_text(false, true).contains("Ctrl+Shift+H"));
+        assert!(!empty_text(false, true).contains('\u{2318}'));
+        assert!(empty_text(true, false).contains("macOS"));
+        assert!(empty_text(true, true).contains("Windows"));
     }
 
     #[test]

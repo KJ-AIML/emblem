@@ -59,12 +59,21 @@ unsafe extern "system" fn find_window_for_pid(hwnd: HWND, lparam: LPARAM) -> BOO
     })
 }
 
+/// Returns `true` when `name` matches Emblem's executable filename (`emblem.exe`), ignoring ASCII
+/// case. Used by [`activate_pid`] so a stale/recycled PID can never activate an unrelated process.
+fn is_emblem_executable(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n.eq_ignore_ascii_case(EXECUTABLE_NAME))
+}
+
 /// Brings an already-running Emblem process (`pid`) to the foreground.
 pub fn activate_pid(pid: i32) -> bool {
     let Ok(target_pid) = u32::try_from(pid) else {
         return false;
     };
     if target_pid == 0 || target_pid == std::process::id() {
+        return false;
+    }
+    if !is_emblem_executable(crate::proc::process_name(pid).as_deref()) {
         return false;
     }
     // SAFETY: allows the existing instance to take foreground focus.
@@ -164,6 +173,32 @@ mod tests {
         if let Ok(self_pid) = i32::try_from(std::process::id()) {
             assert!(!activate_pid(self_pid));
         }
+    }
+
+    #[test]
+    fn is_emblem_executable_checks_image_name_case_insensitively() {
+        assert!(is_emblem_executable(Some("emblem.exe")));
+        assert!(is_emblem_executable(Some("Emblem.EXE")));
+        assert!(!is_emblem_executable(Some("notepad.exe")));
+        assert!(!is_emblem_executable(Some("emblem-bench.exe")));
+        assert!(!is_emblem_executable(None));
+    }
+
+    #[test]
+    fn activate_pid_refuses_non_emblem_process() {
+        let Ok(mut child) = std::process::Command::new("ping.exe")
+            .args(["-n", "6", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let child_pid = i32::try_from(child.id()).unwrap_or(-1);
+        let activated = activate_pid(child_pid);
+        let _killed = child.kill();
+        let _waited = child.wait();
+        assert!(!activated, "must refuse activating a non-Emblem process");
     }
 
     #[test]

@@ -75,6 +75,18 @@ use crate::{
 /// Maximum bytes read from a `CapturePreview` PNG stream (64 MiB safety cap).
 const MAX_SCREENSHOT_BYTES: usize = 64 << 20;
 
+/// Maximum page title length kept, in characters (matches `emblem_web_wk::text::MAX_TITLE_CHARS`).
+pub(crate) const MAX_TITLE_CHARS: usize = 1_000;
+
+/// Clips a page title to at most [`MAX_TITLE_CHARS`] characters, appending `"…"` when truncated
+/// (matching `emblem_web_wk::text::text_clip`, B-07).
+pub(crate) fn clip_title(raw: &str) -> String {
+    match raw.char_indices().nth(MAX_TITLE_CHARS) {
+        Some((at, _)) => format!("{}\u{2026}", &raw[..at]),
+        None => raw.to_owned(),
+    }
+}
+
 /// Maximum events buffered on a pending view before `Effect::AdoptView` claims it.
 const HELD_CAP: usize = 64;
 
@@ -97,6 +109,7 @@ pub(crate) type OpenPendingCallback =
 pub(crate) enum PendingOp {
     Navigate(SiteUrl),
     Reload,
+    ReloadFromOrigin,
     Back,
     Forward,
     Stop,
@@ -1217,7 +1230,7 @@ fn register_event_handlers(
                 let mut raw = PWSTR::null();
                 // SAFETY: `DocumentTitle` writes a `CoTaskMemAlloc` string freed by `take_pwstr`.
                 if unsafe { wv.DocumentTitle(&mut raw) }.is_ok() && !raw.is_null() {
-                    let title = take_pwstr(raw);
+                    let title = clip_title(&take_pwstr(raw));
                     let emit = {
                         let mut inner = rc.borrow_mut();
                         if inner.destroyed
@@ -2234,7 +2247,11 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
     // Cancel held dialogs before starting a navigation so an `alert` never blocks leaving the page.
     if matches!(
         op,
-        PendingOp::Navigate(_) | PendingOp::Reload | PendingOp::Back | PendingOp::Forward
+        PendingOp::Navigate(_)
+            | PendingOp::Reload
+            | PendingOp::ReloadFromOrigin
+            | PendingOp::Back
+            | PendingOp::Forward
     ) && let Some(desk) = desk
     {
         desk.answer_all_of(surface);
@@ -2256,6 +2273,48 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             if let Err(e) = unsafe { webview.Reload() } {
                 wv::report(&format!("Reload failed: {e}"));
                 let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+            }
+        }
+        PendingOp::ReloadFromOrigin => {
+            rc.borrow_mut().download_trust.on_engine_reload();
+            let wv_fallback = webview.clone();
+            let weak = Rc::downgrade(rc);
+            let handler =
+                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, _json| {
+                    wv::guard(|| {
+                        if res.is_err() {
+                            // SAFETY: fallback to plain reload if CDP `Page.reload` fails.
+                            if let Err(e) = unsafe { wv_fallback.Reload() } {
+                                wv::report(&format!("ReloadFromOrigin fallback failed: {e}"));
+                                if let Some(rc) = weak.upgrade() {
+                                    let _sent = emit_or_hold(
+                                        &rc,
+                                        WebEvent::LoadFinished { tab: PENDING_TAB },
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    Ok(())
+                }));
+            // SAFETY: calls Chromium DevTools `Page.reload({"ignoreCache":true})` on a live
+            // `ICoreWebView2` with a `wv::guard`-wrapped handler.
+            let res = unsafe {
+                webview.CallDevToolsProtocolMethod(
+                    w!("Page.reload"),
+                    w!(r#"{"ignoreCache":true}"#),
+                    &handler,
+                )
+            };
+            if let Err(e) = res {
+                wv::report(&format!(
+                    "CallDevToolsProtocolMethod(Page.reload) failed: {e}; falling back to Reload"
+                ));
+                // SAFETY: fallback reload on live `ICoreWebView2`.
+                if let Err(e2) = unsafe { webview.Reload() } {
+                    wv::report(&format!("ReloadFromOrigin fallback failed: {e2}"));
+                    let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+                }
             }
         }
         PendingOp::Back => {
@@ -2334,14 +2393,20 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             step,
             reply,
         } => {
-            let can_step_native =
-                rc.borrow()
-                    .find_state
-                    .can_step_native(query.as_str(), case, word);
+            let (can_step_native, fallback_cursor) = {
+                let inner = rc.borrow();
+                (
+                    inner.find_state.can_step_native(query.as_str(), case, word),
+                    inner
+                        .find_state
+                        .prepare_fallback(query.as_str(), case, word, step),
+                )
+            };
             let mode = find::run(
                 &webview,
                 environment.as_ref(),
                 can_step_native,
+                fallback_cursor,
                 FindRequest {
                     query: &query,
                     case,
@@ -2520,6 +2585,30 @@ mod tests {
         assert_eq!(decode_eval_json("null", 16), Ok(String::new()));
         assert_eq!(decode_eval_json("42", 16), Ok("42".to_owned()));
         assert!(decode_eval_json(r#""too long""#, 4).is_err());
+    }
+
+    #[test]
+    fn clip_title_caps_at_1000_chars_matching_mac() {
+        assert_eq!(clip_title(""), "");
+        assert_eq!(clip_title("Emblem"), "Emblem");
+        let exact = "a".repeat(MAX_TITLE_CHARS);
+        assert_eq!(clip_title(&exact), exact);
+
+        let over = "a".repeat(MAX_TITLE_CHARS + 50);
+        let clipped = clip_title(&over);
+        assert_eq!(clipped.chars().count(), MAX_TITLE_CHARS + 1);
+        assert!(clipped.ends_with("a\u{2026}"));
+
+        // Multi-byte UTF-8 (Thai and emoji) clips cleanly by char count.
+        let thai = "\u{0e01}".repeat(MAX_TITLE_CHARS + 5);
+        let clipped_thai = clip_title(&thai);
+        assert_eq!(clipped_thai.chars().count(), MAX_TITLE_CHARS + 1);
+        assert!(clipped_thai.ends_with('\u{2026}'));
+
+        let emoji = "\u{1f600}".repeat(MAX_TITLE_CHARS + 2);
+        let clipped_emoji = clip_title(&emoji);
+        assert_eq!(clipped_emoji.chars().count(), MAX_TITLE_CHARS + 1);
+        assert!(clipped_emoji.ends_with('\u{2026}'));
     }
 
     #[test]

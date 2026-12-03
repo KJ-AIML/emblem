@@ -75,10 +75,15 @@ pub(super) fn all() -> Vec<CommandSpec> {
     ]
 }
 
+/// Why `curtain.pick` is off when the web engine cannot hide by sheet (`BrowserState::sheets_missing`).
+/// Exported so the window's notice bar can recognise this capability refusal and word it for the OS
+/// (`os_copy::current().curtain_unavailable`, parity `B-01`).
+pub const NO_SHEETS_MESSAGE: &str = "this version of macOS cannot hide parts of a page";
+
 /// Why `curtain.pick` is off when the web engine cannot hide by sheet.
 const NO_SHEETS: DisabledReason = DisabledReason {
     code: ErrorCode::Unavailable,
-    message: "this version of macOS cannot hide parts of a page",
+    message: NO_SHEETS_MESSAGE,
 };
 
 /// How long a pick waits for a click: a minute. The timer exists only while a pick is pending.

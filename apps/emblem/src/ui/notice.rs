@@ -169,7 +169,7 @@ pub const UPDATE_DOWNLOADING: &str = "Downloading the update\u{2026}";
 
 /// The notice after `update.checkNow` or `update.install` answered `report` (a `UpdateReport`'s
 /// JSON): fixed sentences, and the version only as the signed feed wrote it (digits and dots).
-fn update_notice(report: &Value) -> Option<Notice> {
+fn update_notice_for(report: &Value, pc: bool) -> Option<Notice> {
     let version = report
         .get("version")
         .and_then(Value::as_str)
@@ -188,13 +188,19 @@ fn update_notice(report: &Value) -> Option<Notice> {
         (Some("offer"), Some(v)) => Some(Notice::info(format!(
             "Version {v} is ready. Open Settings to install it."
         ))),
-        (Some("needsNewerMacOs"), _) => Some(Notice::info(UPDATE_NEEDS_MACOS)),
+        (Some("needsNewerMacOs"), _) => {
+            Some(Notice::info(crate::ui::os_copy::for_pc(pc).update_needs_os))
+        }
         (Some("downloading"), _) => Some(Notice::info(UPDATE_DOWNLOADING)),
         (Some("staged"), Some(v)) => Some(Notice::info(format!(
             "Version {v} will be installed the next time you open Emblem."
         ))),
         _ => None,
     }
+}
+
+fn update_notice(report: &Value) -> Option<Notice> {
+    update_notice_for(report, crate::ui::os_copy::IS_WINDOWS)
 }
 
 /// What the person is told, once, when a check that nobody asked for (the daily timer's) finds a newer
@@ -350,9 +356,9 @@ fn reason(message: &str) -> &str {
     message.trim().trim_end_matches('.')
 }
 
-/// What the person is told when `command` (run from the window) failed with `code`, `message`.
-/// `None` for a command that never speaks.
-pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<String> {
+/// `error_text` worded for macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`, `B-01`).
+pub fn error_text_for(command: &str, code: ErrorCode, message: &str, pc: bool) -> Option<String> {
+    let copy = crate::ui::os_copy::for_pc(pc);
     if QUIET.contains(&command) {
         return None;
     }
@@ -362,6 +368,9 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
             ErrorCode::NotFound => None,
             ErrorCode::WebEngine => {
                 Some("Emblem could not pick an element on this page.".to_owned())
+            }
+            ErrorCode::Unavailable if message == emblem_engine::cmds::NO_SHEETS_MESSAGE => {
+                Some(copy.curtain_no_os.to_owned())
             }
             // The engine's reasons are fixed sentences about the request, never the page's words.
             _ => Some(format!("Can't hide that: {}.", reason(message))),
@@ -376,7 +385,7 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
             // The engine's refusals are two fixed sentences; the words are ours, never the
             // message's (nothing of it is echoed).
             ErrorCode::Unavailable if message == emblem_engine::cmds::NO_PIP_MESSAGE => {
-                Some(PIP_NO_MACOS.to_owned())
+                Some(copy.pip_no_os.to_owned())
             }
             ErrorCode::Unavailable => Some(PIP_NO_PAGE.to_owned()),
             _ => Some(generic(code).to_owned()),
@@ -397,6 +406,9 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
         return match code {
             // The page moved on, or went, before it answered: the person is elsewhere already.
             ErrorCode::NotFound => None,
+            ErrorCode::Unavailable if message == emblem_engine::cmds::NO_READER_MESSAGE => {
+                Some(copy.reader_not_on_os.to_owned())
+            }
             _ => Some(READER_UNAVAILABLE.to_owned()),
         };
     }
@@ -413,7 +425,7 @@ pub fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<Strin
         && code == ErrorCode::Unavailable
         && message.starts_with("reader:")
     {
-        return Some(READER_BY_ADDRESS.to_owned());
+        return Some(copy.reader_by_address.to_owned());
     }
     // A profile switch (or a new profile, or deleting the current one) while a private tab is open:
     // the engine's one fixed sentence, which is ours to show (no word of a page is in it).
@@ -498,6 +510,16 @@ pub fn moved_to(name: &str) -> String {
 /// What the person is told of an answer to a command the window ran (see the module docs); `None`
 /// when there is nothing to say (most successes).
 pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<Notice> {
+    for_result_for(command, result, crate::ui::os_copy::IS_WINDOWS)
+}
+
+/// `for_result` worded for macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`, `B-01`).
+pub fn for_result_for(
+    command: &str,
+    result: &Result<Value, EngineError>,
+    pc: bool,
+) -> Option<Notice> {
+    let copy = crate::ui::os_copy::for_pc(pc);
     match (command, result) {
         ("bookmark.add", Ok(answer)) => Some(Notice::info(
             if answer.get("created").and_then(Value::as_bool) == Some(false) {
@@ -512,7 +534,7 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
         }),
         ("curtain.pick", Ok(answer)) => (answer.get("outcome").and_then(Value::as_str)
             == Some("hidden"))
-        .then(|| Notice::info(HIDDEN)),
+        .then(|| Notice::info(copy.curtain_hidden)),
         // Picture in picture: only the words above, chosen by the engine's own fixed answer.
         ("tab.closeOthers", Ok(answer)) => {
             let count = |key: &str| answer.get(key).and_then(Value::as_u64).unwrap_or(0);
@@ -548,14 +570,14 @@ pub fn for_result(command: &str, result: &Result<Value, EngineError>) -> Option<
         ("tab.copyCleanLink", Ok(_)) => Some(Notice::info("Clean link copied")),
         ("tab.copyMarkdownLink", Ok(_)) => Some(Notice::info("Link copied")),
         ("tab.stopSound", Ok(_)) => Some(Notice::info("Paused")),
-        ("update.checkNow" | "update.install", Ok(report)) => update_notice(report),
+        ("update.checkNow" | "update.install", Ok(report)) => update_notice_for(report, pc),
         ("pip.toggle", Ok(answer)) => match answer.get("outcome").and_then(Value::as_str) {
             Some("none") => Some(Notice::info(PIP_NO_VIDEO)),
             Some("denied" | "error") => Some(Notice::problem(PIP_FAILED)),
             _ => None,
         },
         (_, Ok(_)) => None,
-        (_, Err(e)) => error_text(command, e.code, &e.message).map(Notice::problem),
+        (_, Err(e)) => error_text_for(command, e.code, &e.message, pc).map(Notice::problem),
     }
 }
 
@@ -890,6 +912,10 @@ pub fn bar(notice: &Notice, theme: Theme, browser: &Entity<Browser>) -> AnyEleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn error_text(command: &str, code: ErrorCode, message: &str) -> Option<String> {
+        error_text_for(command, code, message, crate::ui::os_copy::IS_WINDOWS)
+    }
     use serde_json::json;
 
     mod downloads {
@@ -1197,13 +1223,25 @@ mod tests {
             assert_eq!(text(&failed(code)).as_deref(), Some(PIP_FAILED), "{code:?}");
         }
         // A refusal: the capability's sentence for the engine's own words, the page's for the rest.
-        let no_macos = text(&Err(EngineError::new(
+        let no_pip = Err(EngineError::new(
             ErrorCode::Unavailable,
             emblem_engine::cmds::NO_PIP_MESSAGE,
-        )));
+        ));
         assert_eq!(
-            no_macos.as_deref(),
+            for_result_for("pip.toggle", &no_pip, false)
+                .map(|n| n.text)
+                .as_deref(),
             Some("Picture in picture is not available on this version of macOS.")
+        );
+        assert_eq!(
+            for_result_for("pip.toggle", &no_pip, true)
+                .map(|n| n.text)
+                .as_deref(),
+            Some("Picture in picture is not available on this version of Windows.")
+        );
+        assert_eq!(
+            text(&no_pip).as_deref(),
+            Some(crate::ui::os_copy::current().pip_no_os)
         );
         let no_page = text(&Err(EngineError::new(
             ErrorCode::Unavailable,
@@ -1378,11 +1416,21 @@ mod tests {
         )
         .unwrap();
         let refused = ui(&mut engine, &mut web, &mut host, "pip.toggle", json!({})).unwrap_err();
-        let said = for_result("pip.toggle", &Err(refused)).unwrap();
+        let refused_err = Err(refused);
+        let said = for_result("pip.toggle", &refused_err).unwrap();
         assert_eq!(said.kind, NoticeKind::Problem);
+        assert_eq!(said.text, crate::ui::os_copy::current().pip_no_os);
         assert_eq!(
-            said.text,
+            for_result_for("pip.toggle", &refused_err, false)
+                .unwrap()
+                .text,
             "Picture in picture is not available on this version of macOS."
+        );
+        assert_eq!(
+            for_result_for("pip.toggle", &refused_err, true)
+                .unwrap()
+                .text,
+            "Picture in picture is not available on this version of Windows."
         );
         let mut engine = engine_with(BrowserState::default());
         ui(&mut engine, &mut web, &mut host, "tab.new", json!({})).unwrap();
@@ -1478,8 +1526,43 @@ mod tests {
             .text
         };
         for id in ["field.submit", "tab.new", "tab.navigate"] {
-            assert_eq!(typed(id), READER_BY_ADDRESS, "{id}");
+            assert_eq!(
+                typed(id),
+                crate::ui::os_copy::current().reader_by_address,
+                "{id}"
+            );
+            let err = Err(EngineError::new(
+                ErrorCode::Unavailable,
+                "reader: a reading page opens from its page (shift-cmd-r), not from an address",
+            ));
+            assert_eq!(
+                for_result_for(id, &err, false).unwrap().text,
+                READER_BY_ADDRESS,
+                "{id}"
+            );
+            assert_eq!(
+                for_result_for(id, &err, true).unwrap().text,
+                "A reading page opens from its page: press Ctrl+Shift+R.",
+                "{id}"
+            );
         }
+        // Reader capability missing (parity G-13 / B-03): OS-aware unavailable notice.
+        let no_reader = Err(EngineError::new(
+            ErrorCode::Unavailable,
+            emblem_engine::cmds::NO_READER_MESSAGE,
+        ));
+        assert_eq!(
+            for_result_for("reader.toggle", &no_reader, true)
+                .unwrap()
+                .text,
+            "Reading mode is not available on Windows yet."
+        );
+        assert_eq!(
+            for_result_for("reader.toggle", &no_reader, false)
+                .unwrap()
+                .text,
+            "Reading mode is not available on this system."
+        );
         // Any other Unavailable is the generic words.
         let other = for_result("tab.back", &failed(ErrorCode::Unavailable)).unwrap();
         assert_eq!(other.text, generic(ErrorCode::Unavailable));
@@ -1956,9 +2039,22 @@ mod tests {
         );
         let text = |r: &Result<Value, EngineError>| for_result("curtain.pick", r).map(|n| n.text);
         // Hidden says so; Esc, the timeout and a second press say nothing.
+        let hidden_ok = Ok(json!({ "outcome": "hidden", "label": "div Ad" }));
         assert_eq!(
-            text(&Ok(json!({ "outcome": "hidden", "label": "div Ad" }))).as_deref(),
+            text(&hidden_ok).as_deref(),
+            Some(crate::ui::os_copy::current().curtain_hidden)
+        );
+        assert_eq!(
+            for_result_for("curtain.pick", &hidden_ok, false)
+                .map(|n| n.text)
+                .as_deref(),
             Some(HIDDEN)
+        );
+        assert_eq!(
+            for_result_for("curtain.pick", &hidden_ok, true)
+                .map(|n| n.text)
+                .as_deref(),
+            Some("Hidden. Ctrl+Shift+U shows what you have hidden.")
         );
         assert!(HIDDEN.contains('\u{21e7}') && HIDDEN.contains('U'));
         for outcome in ["cancelled", "timedOut"] {
@@ -2153,11 +2249,21 @@ mod tests {
         )
         .unwrap();
         let refused = ui(&mut engine, &mut web, &mut host, "curtain.pick", json!({})).unwrap_err();
-        let said = for_result("curtain.pick", &Err(refused)).unwrap();
+        let refused_err = Err(refused);
+        let said = for_result("curtain.pick", &refused_err).unwrap();
         assert_eq!(said.kind, NoticeKind::Problem);
+        assert_eq!(said.text, crate::ui::os_copy::current().curtain_no_os);
         assert_eq!(
-            said.text,
+            for_result_for("curtain.pick", &refused_err, false)
+                .unwrap()
+                .text,
             "Can't hide that: this version of macOS cannot hide parts of a page."
+        );
+        assert_eq!(
+            for_result_for("curtain.pick", &refused_err, true)
+                .unwrap()
+                .text,
+            "Can't hide that: hiding parts of a page is not available on Windows yet."
         );
     }
 
@@ -2196,9 +2302,22 @@ mod tests {
             .as_deref(),
             Some("Version 0.1.1 is ready, but Emblem can't update itself here.")
         );
+        let needs_os = Ok(json!({"state": "needsNewerMacOs"}));
         assert_eq!(
             ok("update.checkNow", json!({"state": "needsNewerMacOs"})).as_deref(),
+            Some(crate::ui::os_copy::current().update_needs_os)
+        );
+        assert_eq!(
+            for_result_for("update.checkNow", &needs_os, false)
+                .map(|n| n.text)
+                .as_deref(),
             Some("A newer version of Emblem needs a newer macOS.")
+        );
+        assert_eq!(
+            for_result_for("update.checkNow", &needs_os, true)
+                .map(|n| n.text)
+                .as_deref(),
+            Some("A newer version of Emblem needs a newer version of Windows.")
         );
         assert_eq!(
             ok(

@@ -304,12 +304,32 @@ mod tests {
             ]
         };
         assert_eq!(hints, expected);
-        // Both platform hint formats stay covered on every OS.
-        assert_eq!(key_hint_for(0, false).as_deref(), Some("\u{2303}1"));
-        assert_eq!(key_hint_for(8, false).as_deref(), Some("\u{2303}9"));
+        // Both platform hint formats stay covered on every OS and match their Keymap (B-04).
+        let mac_km = emblem_blueprint::Keymap::default();
+        let pc_km = mac_km.for_pc();
+        for idx in 0..9_usize {
+            let expected_params = format!("{{\"index\":{}}}", idx + 1);
+            let mac_b = mac_km
+                .bindings()
+                .iter()
+                .find(|b| b.id == "space.enterIndex" && b.params == Some(expected_params.as_str()))
+                .expect("mac space.enterIndex binding");
+            assert_eq!(mac_b.accel, format!("ctrl-{}", idx + 1));
+            assert_eq!(
+                key_hint_for(idx, false).as_deref(),
+                Some(format!("\u{2303}{}", idx + 1).as_str())
+            );
+            let pc_b = pc_km
+                .bindings()
+                .iter()
+                .find(|b| b.id == "space.enterIndex" && b.params == Some(expected_params.as_str()))
+                .expect("pc space.enterIndex binding");
+            assert_eq!(
+                key_hint_for(idx, true),
+                Some(crate::ui::win_menu::format_pc_accel(pc_b.accel))
+            );
+        }
         assert_eq!(key_hint_for(9, false), None);
-        assert_eq!(key_hint_for(0, true).as_deref(), Some("Alt+1"));
-        assert_eq!(key_hint_for(8, true).as_deref(), Some("Alt+9"));
         assert_eq!(key_hint_for(9, true), None);
         // Each asks to enter its own space.
         assert_eq!(spaces[4].action, Some(Action::Enter(SpaceId::from_raw(5))));

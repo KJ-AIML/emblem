@@ -20,7 +20,7 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -61,11 +61,13 @@ pub(crate) enum DispatchMode {
     Cleared,
 }
 
-/// Per-view find state. R4: `Debug` never reveals the query text.
+/// Per-view find state. R4: `Debug` never reveals the query text, and the fallback match cursor
+/// lives strictly in Rust memory (never in a page-readable `globalThis` property).
 #[derive(Default)]
 pub(crate) struct FindState {
     active_key: Option<(String, bool, bool)>,
     used_fallback: bool,
+    fallback_index: Rc<Cell<u32>>,
 }
 
 impl fmt::Debug for FindState {
@@ -81,11 +83,13 @@ impl FindState {
     /// Clears stored search state (called on `FindEnd`, navigation commit, and crash/reset).
     pub(crate) fn clear(&mut self) {
         self.active_key = None;
+        self.fallback_index.set(0);
     }
 
     /// Clears stored search state and returns whether the fallback DOM script had been used.
     pub(crate) fn take_end(&mut self) -> bool {
         self.active_key = None;
+        self.fallback_index.set(0);
         std::mem::replace(&mut self.used_fallback, false)
     }
 
@@ -95,10 +99,33 @@ impl FindState {
         !self.used_fallback && self.matches_key(query, case, word)
     }
 
+    /// Prepares the Rust-side fallback cursor `(prev_index, slot)` before running `run`: keeps the
+    /// previous match index only when stepping within the same fallback query, otherwise resets it
+    /// to `0`.
+    pub(crate) fn prepare_fallback(
+        &self,
+        query: &str,
+        case: bool,
+        word: bool,
+        step: FindStep,
+    ) -> (u32, Rc<Cell<u32>>) {
+        let same = self.used_fallback && self.matches_key(query, case, word);
+        let prev = if step == FindStep::Start || !same {
+            self.fallback_index.set(0);
+            0
+        } else {
+            self.fallback_index.get()
+        };
+        (prev, Rc::clone(&self.fallback_index))
+    }
+
     /// Updates state after `run` finishes dispatching.
     pub(crate) fn apply_mode(&mut self, query: &str, case: bool, word: bool, mode: DispatchMode) {
         match mode {
-            DispatchMode::Native => self.set_key(query, case, word, false),
+            DispatchMode::Native => {
+                self.fallback_index.set(0);
+                self.set_key(query, case, word, false);
+            }
             DispatchMode::Fallback => self.set_key(query, case, word, true),
             DispatchMode::Cleared => self.clear(),
         }
@@ -266,6 +293,7 @@ pub(crate) fn run(
     webview: &ICoreWebView2,
     environment: Option<&ICoreWebView2Environment>,
     can_step_native: bool,
+    fallback_cursor: (u32, Rc<Cell<u32>>),
     req: FindRequest<'_>,
     events: Events,
 ) -> DispatchMode {
@@ -331,7 +359,7 @@ pub(crate) fn run(
     }
 
     // Fallback for older WebView2 runtimes without `ICoreWebView2_28` / `Environment15`.
-    run_fallback_script(webview, req, events);
+    run_fallback_script(webview, fallback_cursor, req, events);
     DispatchMode::Fallback
 }
 
@@ -356,12 +384,14 @@ pub(crate) fn end(webview: &ICoreWebView2, used_fallback: bool) {
 }
 
 /// Builds the JSON-parameterized fallback search script (query is serialized as a JSON string
-/// literal and matched via plain `indexOf`, never `RegExp`).
+/// literal and matched via plain `indexOf`, never `RegExp`). R4: stores nothing on `globalThis`;
+/// `prev_index` is carried in Rust by [`FindState`].
 pub(crate) fn build_fallback_script(
     query: &FindQuery,
     case: bool,
     word: bool,
     step: FindStep,
+    prev_index: u32,
 ) -> Option<String> {
     let q_json = serde_json::to_string(query.as_str()).ok()?;
     let step_str = match step {
@@ -370,12 +400,18 @@ pub(crate) fn build_fallback_script(
         FindStep::Prev => "prev",
     };
     Some(format!(
-        "((q, cs, word, step) => {{ {FALLBACK_BODY} }})({q_json}, {case}, {word}, \"{step_str}\")"
+        "((q, cs, word, step, prevIndex) => {{ {FALLBACK_BODY} }})({q_json}, {case}, {word}, \"{step_str}\", {prev_index})"
     ))
 }
 
-fn run_fallback_script(webview: &ICoreWebView2, req: FindRequest<'_>, events: Events) {
-    let Some(script) = build_fallback_script(req.query, req.case, req.word, req.step) else {
+fn run_fallback_script(
+    webview: &ICoreWebView2,
+    (prev_index, index_slot): (u32, Rc<Cell<u32>>),
+    req: FindRequest<'_>,
+    events: Events,
+) {
+    let Some(script) = build_fallback_script(req.query, req.case, req.word, req.step, prev_index)
+    else {
         events(WebEvent::FindResult {
             reply: req.reply,
             value: Err("could not encode find query".to_owned()),
@@ -394,6 +430,9 @@ fn run_fallback_script(webview: &ICoreWebView2, req: FindRequest<'_>, events: Ev
                 }),
                 Err(e) => Err(format!("fallback find failed: {e}")),
             };
+            if let Ok(status) = value {
+                index_slot.set(status.index);
+            }
             ev(WebEvent::FindResult { reply, value });
         });
         Ok(())
@@ -412,7 +451,6 @@ const FALLBACK_END_SCRIPT: &str = r#"(() => {
     CSS.highlights.delete('emblem-find');
     CSS.highlights.delete('emblem-find-current');
   }
-  delete globalThis.__emblemFind;
 })();"#;
 
 const FALLBACK_BODY: &str = r#"
@@ -455,15 +493,12 @@ while ((node = tw.nextNode())) {
   if (capped) break;
 }
 const total = matches.length;
-const prev = globalThis.__emblemFind;
-const same = !!prev && prev.q === q && prev.cs === cs && prev.word === word;
 let index = 0;
 if (total > 0) {
-  if (step === 'start' || !same) index = 1;
-  else if (step === 'prev') index = prev.index <= 1 ? total : prev.index - 1;
-  else index = prev.index >= total ? 1 : prev.index + 1;
+  if (step === 'start' || prevIndex <= 0) index = 1;
+  else if (step === 'prev') index = prevIndex <= 1 ? total : prevIndex - 1;
+  else index = prevIndex >= total ? 1 : prevIndex + 1;
 }
-globalThis.__emblemFind = { q, cs, word, index };
 if (typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function') {
   CSS.highlights.delete(ALL);
   CSS.highlights.delete(CURRENT);
@@ -543,11 +578,34 @@ mod tests {
     }
 
     #[test]
-    fn fallback_script_escapes_query_and_never_uses_regexp_on_query() {
+    fn fallback_script_escapes_query_never_uses_regexp_and_leaves_no_global_for_r4() {
         let q = FindQuery::parse("a.*b\"(c)").unwrap().unwrap();
-        let script = build_fallback_script(&q, false, true, FindStep::Next).unwrap();
+        let script = build_fallback_script(&q, false, true, FindStep::Next, 3).unwrap();
         assert!(!script.contains("new RegExp"));
+        assert!(
+            !script.contains("globalThis"),
+            "R4: no page-readable global"
+        );
+        assert!(
+            !script.contains("__emblemFind"),
+            "R4: no page-readable global"
+        );
+        assert!(!FALLBACK_END_SCRIPT.contains("globalThis"));
         assert!(script.contains("hay.indexOf(needle, from)"));
         assert!(script.contains(r#""a.*b\"(c)""#));
+        assert!(script.ends_with(", 3)"));
+
+        // Rust-side cursor keeps index for same fallback query and resets on new query / end.
+        let mut st = FindState::default();
+        let (p0, slot) = st.prepare_fallback("needle", false, false, FindStep::Start);
+        assert_eq!(p0, 0);
+        st.apply_mode("needle", false, false, DispatchMode::Fallback);
+        slot.set(2);
+        let (p1, _) = st.prepare_fallback("needle", false, false, FindStep::Next);
+        assert_eq!(p1, 2);
+        let (p2, _) = st.prepare_fallback("other", false, false, FindStep::Next);
+        assert_eq!(p2, 0);
+        assert!(st.take_end());
+        assert_eq!(slot.get(), 0);
     }
 }

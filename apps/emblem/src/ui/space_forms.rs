@@ -697,10 +697,16 @@ pub struct CardSpec {
     pub link: Option<(&'static str, Card)>,
 }
 
-/// What `card` shows for the state as it is. `None` when what it is about has gone (a space
-/// deleted from a script while the card was being opened) or cannot be asked for (the first space
-/// or Personal cannot be deleted).
+/// What `card` shows for the state as it is on the current OS. `None` when what it is about has
+/// gone (a space deleted from a script while the card was being opened) or cannot be asked for
+/// (the first space or Personal cannot be deleted).
 pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
+    spec_for(card, state, crate::ui::os_copy::IS_WINDOWS)
+}
+
+/// `spec` worded for macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`, `B-01`).
+pub fn spec_for(card: &Card, state: &BrowserState, pc: bool) -> Option<CardSpec> {
+    let copy = crate::ui::os_copy::for_pc(pc);
     let base = |title: String| CardSpec {
         card: card.clone(),
         title,
@@ -765,7 +771,7 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
                     if space.shares_sign_ins {
                         DELETE_SHARED
                     } else {
-                        DELETE_SIGNED_OUT
+                        copy.delete_space_signed_out
                     }
                     .to_owned(),
                 ),
@@ -806,7 +812,7 @@ pub fn spec(card: &Card, state: &BrowserState) -> Option<CardSpec> {
                 .get(&ProfileId::personal())
                 .map_or("Personal", |p| p.name.as_str());
             CardSpec {
-                detail: Some(DELETE_PROFILE.to_owned()),
+                detail: Some(copy.delete_profile.to_owned()),
                 after: Some(delete_profile_switches(home)),
                 confirm: Some("Delete"),
                 ..base(quoted(&profile.name))
@@ -1922,12 +1928,28 @@ mod tests {
     #[test]
     fn the_delete_card_says_exactly_what_is_erased() {
         let st = state(1, &[]);
-        let signed_out = spec(&Card::DeleteSpace(SpaceId::from_raw(3)), &st).unwrap();
-        assert_eq!(signed_out.title, "Delete \u{201c}Banking\u{201d}?");
+        let signed_out_mac =
+            spec_for(&Card::DeleteSpace(SpaceId::from_raw(3)), &st, false).unwrap();
+        assert_eq!(signed_out_mac.title, "Delete \u{201c}Banking\u{201d}?");
         assert_eq!(
-            signed_out.detail.as_deref(),
+            signed_out_mac.detail.as_deref(),
             Some(
                 "Its tabs close, and its cookies and sign-ins are erased from this Mac. History and bookmarks stay."
+            )
+        );
+        let signed_out_win = spec_for(&Card::DeleteSpace(SpaceId::from_raw(3)), &st, true).unwrap();
+        assert_eq!(
+            signed_out_win.detail.as_deref(),
+            Some(
+                "Its tabs close, and its cookies and sign-ins are erased from this PC. History and bookmarks stay."
+            )
+        );
+        assert_eq!(
+            spec(&Card::DeleteSpace(SpaceId::from_raw(3)), &st),
+            spec_for(
+                &Card::DeleteSpace(SpaceId::from_raw(3)),
+                &st,
+                crate::ui::os_copy::IS_WINDOWS
             )
         );
         let shared = spec(&Card::DeleteSpace(SpaceId::from_raw(2)), &st).unwrap();
@@ -1940,7 +1962,7 @@ mod tests {
         // The shared text claims no erase of cookies or sign-ins, and the signed-out one does.
         assert!(!shared.detail.unwrap().contains("cookies"));
         assert!(DELETE_SIGNED_OUT.contains("cookies and sign-ins are erased"));
-        assert_eq!(signed_out.confirm, Some("Delete"));
+        assert_eq!(signed_out_mac.confirm, Some("Delete"));
         // The first space has no delete card.
         assert_eq!(spec(&Card::DeleteSpace(SpaceId::FIRST), &st), None);
     }
@@ -1956,12 +1978,27 @@ mod tests {
         );
         assert_eq!(new.field.unwrap().placeholder, "Work");
         let p2 = ProfileId::parse("p2").unwrap();
-        let delete = spec(&Card::DeleteProfile(p2.clone()), &st).unwrap();
-        assert_eq!(delete.title, "Delete \u{201c}Work\u{201d}?");
+        let delete_mac = spec_for(&Card::DeleteProfile(p2.clone()), &st, false).unwrap();
+        assert_eq!(delete_mac.title, "Delete \u{201c}Work\u{201d}?");
         assert_eq!(
-            delete.detail.as_deref(),
+            delete_mac.detail.as_deref(),
             Some(
                 "Its spaces go with their tabs and pins, and its cookies, sign-ins, history and bookmarks are erased from this Mac."
+            )
+        );
+        let delete_win = spec_for(&Card::DeleteProfile(p2.clone()), &st, true).unwrap();
+        assert_eq!(
+            delete_win.detail.as_deref(),
+            Some(
+                "Its spaces go with their tabs and pins, and its cookies, sign-ins, history and bookmarks are erased from this PC."
+            )
+        );
+        assert_eq!(
+            spec(&Card::DeleteProfile(p2.clone()), &st),
+            spec_for(
+                &Card::DeleteProfile(p2.clone()),
+                &st,
+                crate::ui::os_copy::IS_WINDOWS
             )
         );
         // Personal cannot be deleted, and a profile that is gone has no card.

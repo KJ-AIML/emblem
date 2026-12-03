@@ -1168,3 +1168,47 @@ fn a_reading_view_is_not_duplicated_and_has_no_address_to_copy() -> Res<()> {
     assert!(copy["id"].is_number());
     Ok(())
 }
+
+#[test]
+fn without_isolated_world_reader_toggle_is_refused_up_front() -> Res<()> {
+    // Parity G-13 / B-03: when the web engine declares `isolated_world: false`
+    // (`BrowserState::reader_missing`), `reader.toggle` and `reader.toggleForTest` refuse up front
+    // without emitting `Effect::Eval` or `Effect::Timer`.
+    let mut w = W::with_state(BrowserState {
+        reader_missing: true,
+        ..BrowserState::default()
+    })?;
+    let tab = w.open(PAGE_URL, false)?;
+    let before = w.web.applied.len();
+    let err = w
+        .ui("reader.toggle", json!({ "id": tab.0 }))
+        .err()
+        .ok_or("reader.toggle must be refused when reader_missing is true")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, cmds::NO_READER_MESSAGE);
+    assert_eq!(
+        w.web.applied.len(),
+        before,
+        "no Effect::Eval or Effect::Timer should be emitted when reader is missing"
+    );
+
+    let mut test = W::with_state(BrowserState {
+        reader_missing: true,
+        world_is_test: true,
+        ..BrowserState::default()
+    })?;
+    let tab = test.open(PAGE_URL, false)?;
+    let before = test.web.applied.len();
+    let err = test
+        .exec(
+            "reader.toggleForTest",
+            json!({ "id": tab.0 }),
+            Call::script(),
+        )
+        .err()
+        .ok_or("reader.toggleForTest must be refused when reader_missing is true")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, cmds::NO_READER_MESSAGE);
+    assert_eq!(test.web.applied.len(), before);
+    Ok(())
+}

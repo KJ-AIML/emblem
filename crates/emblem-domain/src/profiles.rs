@@ -272,7 +272,8 @@ impl BrowserState {
     /// - **Kept:** the settings (global, the world's file), the id counters (a tab id is never
     ///   given twice in a run, so a late event of a view the old profile had destroyed names no tab
     ///   of this one), the pressure, the world and engine facts the app set at start (`world_is_test`,
-    ///   `kill_for_test`, `sheets_missing`, `pip_missing`, `has_inspector`, `has_sign_in_forms`, `shield_test_extra`), the updater, the
+    ///   `kill_for_test`, `sheets_missing`, `pip_missing`, `has_inspector`, `has_sign_in_forms`,
+    ///   `reader_missing`, `content_rules_missing`, `shield_test_extra`), the updater, the
     ///   sidebar fold, the count of failed loads, the profiles registry (with its current profile) and the world's vault (its
     ///   index, Never sites and last import; P4).
     /// - **Replaced by `parts`:** the spaces, the history, the icons and their order, the
@@ -304,6 +305,8 @@ impl BrowserState {
             pip_missing,
             has_inspector,
             has_sign_in_forms,
+            reader_missing,
+            content_rules_missing,
             shield_test_extra,
             icons: _,
             icon_recency: _,
@@ -349,6 +352,8 @@ impl BrowserState {
             pip_missing,
             has_inspector,
             has_sign_in_forms,
+            reader_missing,
+            content_rules_missing,
             shield_test_extra,
             // What the store gave back is on disk already.
             icons_persisted: icons.keys().cloned().collect(),

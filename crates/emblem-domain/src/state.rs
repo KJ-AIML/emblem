@@ -80,6 +80,16 @@ pub struct BrowserState {
     /// The web engine can run the forms script in a world of its own (`Capabilities::sign_in_forms`,
     /// P4): without it `vault.fill` is `Unavailable`. False by default; the app sets it.
     pub has_sign_in_forms: bool,
+    /// True when the web engine cannot run reading mode in an isolated world
+    /// (`Capabilities::isolated_world` is false: WebView2 on Windows, parity `G-13`). The app sets
+    /// it before the engine starts; `reader.toggle` reads it, so a press is refused up front
+    /// instead of emitting an `Effect::Eval` that fails silently. False by default.
+    pub reader_missing: bool,
+    /// True when the web engine cannot install Shield content-blocking rule lists
+    /// (`Capabilities::content_rules` is false: WebView2 on Windows, parity `G-01`/`G-13`). The app
+    /// sets it before the engine starts; the Settings page reads it to dim Shield controls. False
+    /// by default.
+    pub content_rules_missing: bool,
     /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
     /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
     /// The app sets it only in a test world, and the Shield commands ignore it unless
@@ -179,6 +189,8 @@ impl Default for BrowserState {
             pip_missing: false,
             has_inspector: false,
             has_sign_in_forms: false,
+            reader_missing: false,
+            content_rules_missing: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icon_recency: IconRecency::default(),
@@ -1214,6 +1226,8 @@ mod tests {
         assert!(!st.kill_for_test);
         assert!(!st.sheets_missing);
         assert!(!st.pip_missing);
+        assert!(!st.reader_missing);
+        assert!(!st.content_rules_missing);
         assert!(st.shield_test_extra.is_empty());
         let mut st = st;
         assert_eq!(st.ids.next_tab(), TabId(1));

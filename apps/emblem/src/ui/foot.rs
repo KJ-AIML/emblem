@@ -187,6 +187,29 @@ pub struct Layout {
     pub chevron: bool,
 }
 
+/// Extra horizontal width taken on the left of the foot on Windows for the Settings gear button
+/// beside Downloads (D-05, B-05).
+pub const SETTINGS_GEAR_EXTRA: f32 = BTN + 2.;
+
+/// Platform-aware foot bar layout (D-05, B-05): adds the Windows Settings gear beside Downloads
+/// and reserves its width before laying out the Space dots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarLayout {
+    pub downloads: bool,
+    pub settings: bool,
+    pub dots: Vec<Slot>,
+    pub chevron: bool,
+    pub dots_w: f32,
+    pub extra_left: f32,
+}
+
+impl BarLayout {
+    /// Center x of slot `index` from the sidebar's left edge, accounting for the Windows gear.
+    pub fn dot_center_x(&self, index: usize) -> f32 {
+        slot_center_x(self.dots_w, &self.dots, index) + self.extra_left / 2.
+    }
+}
+
 impl FootModel {
     /// A bar that shows nothing.
     fn hidden() -> FootModel {
@@ -238,6 +261,26 @@ impl FootModel {
                 Vec::new()
             },
             chevron: self.visible && self.spaces_on,
+        }
+    }
+
+    /// The full bar layout for a sidebar `width` wide, with (`has_settings_gear: true`, Windows,
+    /// D-05) or without (macOS) the Settings gear beside Downloads.
+    pub fn bar_layout(&self, width: f32, has_settings_gear: bool) -> BarLayout {
+        let extra_left = if has_settings_gear {
+            SETTINGS_GEAR_EXTRA
+        } else {
+            0.
+        };
+        let dots_w = (usable(width) - extra_left).max(0.);
+        let inner = self.layout(dots_w);
+        BarLayout {
+            downloads: inner.downloads,
+            settings: has_settings_gear && inner.downloads,
+            dots: inner.dots,
+            chevron: inner.chevron,
+            dots_w,
+            extra_left,
         }
     }
 }
@@ -358,12 +401,17 @@ pub enum ChipNeeds {
 }
 
 impl ChipNeeds {
-    /// What the notice says.
-    pub const fn text(self) -> &'static str {
+    /// What the notice says on macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`).
+    pub const fn text_for(self, pc: bool) -> &'static str {
         match self {
-            ChipNeeds::Folded => CHIP_NEEDS_SIDEBAR,
+            ChipNeeds::Folded => crate::ui::os_copy::for_pc(pc).chip_needs_sidebar,
             ChipNeeds::Squeezed => CHIP_NEEDS_WIDER,
         }
+    }
+
+    /// What the notice says on the current OS.
+    pub const fn text(self) -> &'static str {
+        self.text_for(crate::ui::os_copy::IS_WINDOWS)
     }
 }
 
@@ -1336,12 +1384,10 @@ impl Render for Foot {
         let theme = Theme::for_appearance(window.appearance());
         let model = self.model(cx);
         let width = self.sidebar_w();
-        let extra_left = if cfg!(windows) { BTN + 2. } else { 0. };
-        let dots_w = (width - extra_left).max(0.);
-        let layout = model.layout(dots_w);
+        let bar = model.bar_layout(width, cfg!(windows));
         let dim = Hsla::from(theme.ink_dim);
         let open_from = self.pop.anchor().and(self.anchor).map(|(a, _)| a);
-        let downloads = layout.downloads.then(|| {
+        let downloads = bar.downloads.then(|| {
             Foot::button("foot-downloads", false, theme)
                 .child(icon(Icon::Download, px(ICON), dim))
                 .on_mouse_down(
@@ -1356,7 +1402,7 @@ impl Render for Foot {
                     )),
                 )
         });
-        let settings = (cfg!(windows) && layout.downloads).then(|| {
+        let settings = bar.settings.then(|| {
             Foot::button("foot-settings", false, theme)
                 .child(icon(Icon::Settings, px(ICON), dim))
                 .on_mouse_down(
@@ -1371,16 +1417,16 @@ impl Render for Foot {
                     )),
                 )
         });
-        let dots: Vec<AnyElement> = layout
+        let dots: Vec<AnyElement> = bar
             .dots
             .iter()
             .enumerate()
             .map(|(i, slot)| {
-                let x = slot_center_x(dots_w, &layout.dots, i) + extra_left / 2.;
+                let x = bar.dot_center_x(i);
                 self.dot_cell(i, *slot, &model.spaces, x, theme, cx)
             })
             .collect();
-        let chevron = layout.chevron.then(|| {
+        let chevron = bar.chevron.then(|| {
             let x = chevron_center_x(width);
             let on = matches!(open_from, Some(Anchor::Chevron));
             Foot::button("foot-chevron", on, theme)
@@ -2002,6 +2048,46 @@ mod tests {
         assert!(spec.check_params(&command.params).is_ok());
     }
 
+    /// D-05, B-05: on Windows the Settings gear sits beside Downloads, reserves `SETTINGS_GEAR_EXTRA`,
+    /// reduces the dot region cleanly, and shifts dot anchor x without overlapping the buttons.
+    #[test]
+    fn windows_foot_gear_reserves_space_and_shifts_dots_cleanly() {
+        let mut st = BrowserState::default();
+        st.settings.flags.spaces = true;
+        let spaces: Vec<emblem_domain::Space> = (1..=9)
+            .map(|i| emblem_domain::Space {
+                id: SpaceId::from_raw(i),
+                name: format!("S{i}"),
+                icon: "\u{1f3e0}".to_owned(),
+                shares_sign_ins: true,
+                accent: 0,
+            })
+            .collect();
+        st.spaces = emblem_domain::Spaces::from_parts(spaces, SpaceId::from_raw(1));
+        let model = FootModel::of(&st);
+
+        let mac = model.bar_layout(200., false);
+        let win = model.bar_layout(200., true);
+        assert!(mac.downloads && !mac.settings && mac.chevron);
+        assert!(win.downloads && win.settings && win.chevron);
+        assert_eq!(mac.extra_left, 0.);
+        assert_eq!(win.extra_left, SETTINGS_GEAR_EXTRA);
+        assert!(win.dots.len() <= mac.dots.len());
+        // With 9 spaces at 200 pt sidebar, Windows fits fewer dots because of the Settings gear.
+        assert!(win.dots.len() < mac.dots.len());
+        // Dots remain centred strictly inside the region between Downloads+Gear and Chevron.
+        let win_x0 = win.dot_center_x(0);
+        let mac_x0 = mac.dot_center_x(0);
+        assert!(win_x0 > mac_x0);
+        assert!(win_x0 < chevron_center_x(200.));
+
+        // Hidden bar (Tabs on Top): neither Downloads nor Settings gear shows.
+        let mut top = st;
+        top.settings.tabs_position = TabsPosition::Top;
+        let win_top = FootModel::of(&top).bar_layout(200., true);
+        assert!(!win_top.downloads && !win_top.settings && !win_top.chevron);
+    }
+
     /// The chip's press: nothing right after the press that closed its menu (a second press only
     /// closes), nothing with the flag off, a notice with no sidebar drawn (which one depends on why:
     /// P6 review L5), else the menu.
@@ -2032,19 +2118,34 @@ mod tests {
     /// the window wider and never names the key. The chip reads the person's fold from the state.
     #[test]
     fn the_chips_notice_is_per_case_and_never_offers_a_key_that_does_nothing() {
-        let folded = ChipNeeds::Folded.text();
+        let folded_mac = ChipNeeds::Folded.text_for(false);
         assert!(
-            folded.contains('\u{2318}') && folded.contains("sidebar"),
-            "{folded}"
+            folded_mac.contains('\u{2318}') && folded_mac.contains("sidebar"),
+            "{folded_mac}"
         );
-        assert_eq!(folded, CHIP_NEEDS_SIDEBAR);
+        assert_eq!(folded_mac, CHIP_NEEDS_SIDEBAR);
+        let folded_win = ChipNeeds::Folded.text_for(true);
+        assert!(
+            folded_win.contains("Ctrl+S")
+                && folded_win.contains("sidebar")
+                && !folded_win.contains('\u{2318}'),
+            "{folded_win}"
+        );
+        assert_eq!(
+            ChipNeeds::Folded.text(),
+            ChipNeeds::Folded.text_for(crate::ui::os_copy::IS_WINDOWS)
+        );
         let squeezed = ChipNeeds::Squeezed.text();
         assert!(
             squeezed.contains("narrow") && squeezed.contains("wider"),
             "{squeezed}"
         );
-        assert!(!squeezed.contains('\u{2318}'), "{squeezed}");
-        assert_ne!(folded, squeezed);
+        assert!(
+            !squeezed.contains('\u{2318}') && !squeezed.contains("Ctrl+S"),
+            "{squeezed}"
+        );
+        assert_ne!(folded_mac, squeezed);
+        assert_ne!(folded_win, squeezed);
         // The decision reads the person's fold, and the notice shown is the route's own.
         let source = include_str!("foot.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];

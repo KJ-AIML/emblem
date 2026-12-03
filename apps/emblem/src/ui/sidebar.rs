@@ -75,6 +75,21 @@ pub fn traffic_row_size(room: Option<Rect>) -> (f32, f32) {
     room.map_or((0., TOP_ROW_H), |r| (r.w.max(0.), r.h.max(TOP_ROW_H)))
 }
 
+/// Top-row metrics `(lights_room_w, row_h, new_tab_pad_t)` for macOS traffic-light chrome
+/// (`has_header == false`) vs Windows App Menu header chrome (`has_header == true`, D-01, B-05).
+pub fn top_row_metrics(has_header: bool, room: Option<Rect>) -> (f32, f32, f32) {
+    if has_header {
+        (
+            0.,
+            crate::ui::win_menu::HEADER_ROW_H,
+            crate::ui::win_menu::WIN_NEW_TAB_PAD_T,
+        )
+    } else {
+        let (room_w, row_h) = traffic_row_size(room);
+        (room_w, row_h, NEW_TAB_PAD_T)
+    }
+}
+
 /// The name the top row shows: the current space's, with the `spaces` flag on; nothing with it off
 /// (the one implicit space has no name to show).
 pub fn top_label(state: &BrowserState) -> Option<&str> {
@@ -395,12 +410,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         corner,
         top_row,
     } = frame;
-    let (room_w, row_h) = traffic_row_size(traffic_room);
-    let new_tab_pad_t = if header.is_some() {
-        crate::ui::win_menu::WIN_NEW_TAB_PAD_T
-    } else {
-        NEW_TAB_PAD_T
-    };
+    let (room_w, row_h, new_tab_pad_t) = top_row_metrics(header.is_some(), traffic_room);
     let top = top_row.then(|| {
         if let Some(header_btn) = header {
             div()
@@ -408,7 +418,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                 .flex_none()
                 .items_center()
                 .w_full()
-                .h(px(crate::ui::win_menu::HEADER_ROW_H))
+                .h(px(row_h))
                 .pl(px(LIST_INSET_X))
                 .pr(px(8.))
                 .child(header_btn)
@@ -958,5 +968,21 @@ mod tests {
             space_nav_command(NavigationDirection::Forward, true),
             Some("space.next")
         );
+    }
+
+    /// D-01, B-05: sidebar top-row metrics distinguish macOS traffic lights (38 pt + 14 pt pad),
+    /// macOS full screen (33 pt + 14 pt pad), and Windows App Menu header (36 pt + 6 pt pad).
+    #[test]
+    fn sidebar_top_row_metrics_cover_mac_fullscreen_and_windows_header() {
+        let mac_room = Some(Rect {
+            x: 0.,
+            y: 0.,
+            w: 78.,
+            h: 38.,
+        });
+        assert_eq!(top_row_metrics(false, mac_room), (78., 38., 14.));
+        assert_eq!(top_row_metrics(false, None), (0., TOP_ROW_H, 14.));
+        assert_eq!(top_row_metrics(true, None), (0., 36., 6.));
+        assert_eq!(top_row_metrics(true, mac_room), (0., 36., 6.));
     }
 }

@@ -9,6 +9,40 @@ use emblem_blueprint::{Flags, Keymap, SystemAction, WindowAction};
 
 use crate::app::silent_without_spaces;
 
+/// One Windows-only shortcut added beyond the translated `Keymap::for_pc()` (D-06, B-04).
+/// Shared by both GPUI's key bindings (`app.rs`) and WebView2's accelerator bridge (`win_accel.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraBinding {
+    pub accel: &'static str,
+    pub id: &'static str,
+    pub params: Option<&'static str>,
+}
+
+/// Standard Windows browser extras beyond `Keymap::for_pc()` (one source of truth for GPUI and
+/// WebView2).
+pub const WINDOWS_EXTRAS: [ExtraBinding; 4] = [
+    ExtraBinding {
+        accel: "f5",
+        id: "tab.reload",
+        params: None,
+    },
+    ExtraBinding {
+        accel: "ctrl-f5",
+        id: "tab.reload",
+        params: Some(r#"{"fromOrigin":true}"#),
+    },
+    ExtraBinding {
+        accel: "alt-left",
+        id: "tab.back",
+        params: None,
+    },
+    ExtraBinding {
+        accel: "alt-right",
+        id: "tab.forward",
+        params: None,
+    },
+];
+
 /// What a matched WebView2 accelerator runs on the main thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccelAction {
@@ -118,33 +152,11 @@ pub fn match_key(
     shift: bool,
 ) -> Option<AccelAction> {
     let accel = vk_to_accel(vk, ctrl, alt, shift)?;
-    match accel.as_str() {
-        // Standard Windows browser extras beyond the translated Mac keymap.
-        "f5" => {
-            return Some(AccelAction::Command {
-                id: "tab.reload",
-                params: None,
-            });
-        }
-        "ctrl-f5" => {
-            return Some(AccelAction::Command {
-                id: "tab.reload",
-                params: Some(r#"{"fromOrigin":true}"#),
-            });
-        }
-        "alt-left" => {
-            return Some(AccelAction::Command {
-                id: "tab.back",
-                params: None,
-            });
-        }
-        "alt-right" => {
-            return Some(AccelAction::Command {
-                id: "tab.forward",
-                params: None,
-            });
-        }
-        _ => {}
+    if let Some(extra) = WINDOWS_EXTRAS.iter().find(|e| e.accel == accel) {
+        return Some(AccelAction::Command {
+            id: extra.id,
+            params: extra.params,
+        });
     }
 
     for binding in keymap.active_bindings(flags) {
@@ -414,5 +426,38 @@ mod tests {
                 params: None,
             })
         );
+    }
+
+    #[test]
+    fn windows_extras_pass_command_schemas_parse_in_gpui_and_do_not_collide_with_pc_keymap() {
+        let registry = emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap();
+        let pc = pc();
+        let pc_accels = pc.accelerators();
+        for extra in WINDOWS_EXTRAS {
+            let spec = registry
+                .get(extra.id)
+                .unwrap_or_else(|| panic!("unknown command `{}`", extra.id));
+            let val: serde_json::Value = extra
+                .params
+                .map(|p| serde_json::from_str(p).unwrap())
+                .unwrap_or_else(|| serde_json::json!({}));
+            assert!(
+                spec.check_params(&val).is_ok(),
+                "{}: {} {}",
+                extra.accel,
+                extra.id,
+                val
+            );
+            assert!(
+                gpui::Keystroke::parse(extra.accel).is_ok(),
+                "{} is not a valid GPUI keystroke",
+                extra.accel
+            );
+            assert!(
+                !pc_accels.contains(&extra.accel),
+                "WINDOWS_EXTRAS `{}` collides with Keymap::for_pc()",
+                extra.accel
+            );
+        }
     }
 }

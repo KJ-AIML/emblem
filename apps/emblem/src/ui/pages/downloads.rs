@@ -58,18 +58,24 @@ pub struct Listing {
     pub more: usize,
 }
 
-/// The rows of `state`'s list, newest first, at most `MAX_ROWS`.
-pub fn listing(state: &BrowserState) -> Listing {
+/// The rows of `state`'s list, newest first, at most `MAX_ROWS`, worded for macOS (`pc == false`)
+/// or Windows (`pc == true`, parity `D-20`).
+pub fn listing_for(state: &BrowserState, pc: bool) -> Listing {
     let all = state.downloads.newest_first();
     let more = all.len().saturating_sub(MAX_ROWS);
     Listing {
         rows: all
             .into_iter()
             .take(MAX_ROWS)
-            .map(|(id, d)| row(id, d))
+            .map(|(id, d)| row_for(id, d, pc))
             .collect(),
         more,
     }
+}
+
+/// The rows of `state`'s list, newest first, at most `MAX_ROWS`, worded for the current OS.
+pub fn listing(state: &BrowserState) -> Listing {
+    listing_for(state, crate::ui::os_copy::IS_WINDOWS)
 }
 
 /// The line under the rows when some are not shown.
@@ -82,7 +88,7 @@ fn has_rows_over(state: &BrowserState) -> bool {
     state.downloads.entries.values().any(|d| !d.state.is_live())
 }
 
-fn row(id: DownloadId, d: &DownloadEntry) -> Row {
+fn row_for(id: DownloadId, d: &DownloadEntry, pc: bool) -> Row {
     let site = d
         .from
         .as_ref()
@@ -101,7 +107,10 @@ fn row(id: DownloadId, d: &DownloadEntry) -> Row {
         DownloadState::Running => vec![("Pause", "download.pause"), ("Cancel", "download.cancel")],
         DownloadState::Paused => vec![("Resume", "download.resume"), ("Cancel", "download.cancel")],
         DownloadState::Failed { resumable: true } => vec![("Resume", "download.resume")],
-        DownloadState::Finished => vec![("Show in Finder", "download.reveal")],
+        DownloadState::Finished => vec![(
+            crate::ui::os_copy::for_pc(pc).reveal_download,
+            "download.reveal",
+        )],
         DownloadState::Failed { resumable: false } | DownloadState::Cancelled => vec![],
     };
     buttons.push(("Remove", "download.remove"));
@@ -313,6 +322,10 @@ mod tests {
     use super::*;
     use emblem_primitives::{Millis, SiteUrl};
 
+    fn row(id: DownloadId, d: &DownloadEntry) -> Row {
+        row_for(id, d, crate::ui::os_copy::IS_WINDOWS)
+    }
+
     fn entry(state: DownloadState) -> DownloadEntry {
         DownloadEntry {
             name: "report.pdf".to_owned(),
@@ -384,7 +397,21 @@ mod tests {
         );
         assert!(rows[0].private);
         assert_eq!(rows[0].size, "1.5 MB of 4.0 MB");
-        assert_eq!(rows[1].buttons[0], ("Show in Finder", "download.reveal"));
+        assert_eq!(
+            rows[1].buttons[0],
+            (
+                crate::ui::os_copy::current().reveal_download,
+                "download.reveal"
+            )
+        );
+        assert_eq!(
+            listing_for(&st, false).rows[1].buttons[0],
+            ("Show in Finder", "download.reveal")
+        );
+        assert_eq!(
+            listing_for(&st, true).rows[1].buttons[0],
+            ("Show in Explorer", "download.reveal")
+        );
         assert_eq!(rows[1].site, "example.co.uk");
         assert_eq!(rows[1].size, "4.0 MB");
     }

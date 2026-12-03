@@ -22,6 +22,39 @@ pub const fn right_reserve(is_windows: bool) -> f32 {
     if is_windows { CAPTION_W } else { 0. }
 }
 
+/// Pure descriptor of one Windows caption button (D-02, B-05), tested on every OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptionButton {
+    pub id: &'static str,
+    pub area: WindowControlArea,
+    pub name: &'static str,
+    pub destructive: bool,
+}
+
+/// The three Windows caption buttons in left-to-right order (Minimize, Maximize/Restore, Close).
+pub const fn buttons(maximized: bool) -> [CaptionButton; 3] {
+    [
+        CaptionButton {
+            id: "win-caption-min",
+            area: WindowControlArea::Min,
+            name: "Minimize",
+            destructive: false,
+        },
+        CaptionButton {
+            id: "win-caption-max",
+            area: WindowControlArea::Max,
+            name: if maximized { "Restore" } else { "Maximize" },
+            destructive: false,
+        },
+        CaptionButton {
+            id: "win-caption-close",
+            area: WindowControlArea::Close,
+            name: "Close",
+            destructive: true,
+        },
+    ]
+}
+
 /// The three Windows caption buttons as one non-shrinking flex row (`CAPTION_W` wide, full height
 /// of its bar). Drawn on Windows only; `None` on macOS.
 pub fn controls(theme: Theme, maximized: bool) -> Option<AnyElement> {
@@ -62,9 +95,10 @@ pub fn controls(theme: Theme, maximized: bool) -> Option<AnyElement> {
         div().size(px(9.)).border_1().border_color(ink)
     };
 
+    let specs = buttons(maximized);
     let min_btn = div()
-        .id("win-caption-min")
-        .window_control_area(WindowControlArea::Min)
+        .id(specs[0].id)
+        .window_control_area(specs[0].area)
         .flex()
         .flex_none()
         .items_center()
@@ -75,8 +109,8 @@ pub fn controls(theme: Theme, maximized: bool) -> Option<AnyElement> {
         .child(min_glyph);
 
     let max_btn = div()
-        .id("win-caption-max")
-        .window_control_area(WindowControlArea::Max)
+        .id(specs[1].id)
+        .window_control_area(specs[1].area)
         .flex()
         .flex_none()
         .items_center()
@@ -87,8 +121,8 @@ pub fn controls(theme: Theme, maximized: bool) -> Option<AnyElement> {
         .child(max_glyph);
 
     let close_btn = div()
-        .id("win-caption-close")
-        .window_control_area(WindowControlArea::Close)
+        .id(specs[2].id)
+        .window_control_area(specs[2].area)
         .flex()
         .flex_none()
         .items_center()
@@ -124,5 +158,21 @@ mod tests {
         assert_eq!(CAPTION_W, 108.);
         assert_eq!(right_reserve(true), CAPTION_W);
         assert_eq!(right_reserve(false), 0.);
+    }
+
+    /// D-02, B-05: Windows caption buttons carry Win32 hit-test areas (`Min`, `Max`, `Close`),
+    /// switch Maximize/Restore labels, and only Close has the destructive red hover.
+    #[test]
+    fn caption_buttons_define_hit_areas_and_maximize_restore_states() {
+        let normal = buttons(false);
+        let max = buttons(true);
+        assert_eq!(normal.len(), 3);
+        assert_eq!(BUTTON_W * 3., CAPTION_W);
+        assert_eq!(normal[0].area, WindowControlArea::Min);
+        assert_eq!(normal[1].area, WindowControlArea::Max);
+        assert_eq!(normal[2].area, WindowControlArea::Close);
+        assert_eq!(normal[1].name, "Maximize");
+        assert_eq!(max[1].name, "Restore");
+        assert!(!normal[0].destructive && !normal[1].destructive && normal[2].destructive);
     }
 }
