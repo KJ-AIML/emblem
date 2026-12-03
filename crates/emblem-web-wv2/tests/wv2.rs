@@ -70,6 +70,8 @@ mod win {
         "html5_fullscreen_and_picture_in_picture",
         "print_ui_and_http_error_no_false_load_failed",
         "reload_from_origin_and_long_title_clip",
+        "icon_links_collector_returns_declared_icons_and_skips_private",
+        "sleep_and_restore_preserves_scroll_position",
     ];
 
     const T1: TabId = TabId(1);
@@ -389,6 +391,24 @@ mod win {
                  window.startDriveBy = () => { setTimeout(() => { location.href = '/dl/report.bin'; }, 40); };\
                  window.clickDownload = () => { document.getElementById('get').click(); };\
                  </script></body></html>"
+                    .to_owned(),
+            ),
+            "/icons-multi" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Icons Multi</title>\
+                 <link rel=\"icon\" sizes=\"16x16\" href=\"/icon-16.png\" type=\"image/png\">\
+                 <link rel=\"icon\" sizes=\"64x64\" href=\"/icon-64.png\" type=\"image/png\">\
+                 <link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/apple-180.png\">\
+                 </head><body><h1>Icons</h1></body></html>"
+                    .to_owned(),
+            ),
+            "/tall" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Tall Page</title>\
+                 <style>html { scroll-behavior: smooth; } body { margin: 0; } #box { width: 2400px; height: 4000px; }</style>\
+                 </head><body><div id=\"box\">Tall Content</div></body></html>"
                     .to_owned(),
             ),
             _ => (
@@ -2886,6 +2906,173 @@ mod win {
                         clipped_title.as_ref().map(|t| t.chars().count())
                     ),
                 );
+            }
+
+            "icon_links_collector_returns_declared_icons_and_skips_private" => {
+                // 1. Non-private tab collects all <link rel=icon> and <link rel=apple-touch-icon>
+                //    entries in isolated CDP world without losing high-res candidates (G-11).
+                let Some(_s1) = create_and_load(
+                    &mut h,
+                    T1,
+                    url(port, "/icons-multi"),
+                    false,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                let ev = h.wait_for(10_000, |e| matches!(e, WebEvent::IconLinks { tab: T1, .. }));
+                if let Some(WebEvent::IconLinks { page, links, .. }) = ev {
+                    r.check(
+                        page.as_str().ends_with("/icons-multi"),
+                        &format!("IconLinks page matches /icons-multi: {page:?}"),
+                    );
+                    r.check(
+                        links.len() == 3,
+                        &format!(
+                            "expected 3 declared icon links, got {}: {links:?}",
+                            links.len()
+                        ),
+                    );
+                    r.check(
+                        links.iter().any(|l| {
+                            l.href.as_str().ends_with("/icon-16.png") && l.sizes == "16x16"
+                        }),
+                        &format!("includes 16x16 png icon: {links:?}"),
+                    );
+                    r.check(
+                        links.iter().any(|l| {
+                            l.href.as_str().ends_with("/icon-64.png") && l.sizes == "64x64"
+                        }),
+                        &format!("includes 64x64 png icon: {links:?}"),
+                    );
+                    r.check(
+                        links.iter().any(|l| {
+                            l.href.as_str().ends_with("/apple-180.png")
+                                && l.rel == "apple-touch-icon"
+                        }),
+                        &format!("includes apple-touch-icon: {links:?}"),
+                    );
+                    let picked = emblem_domain::icons::pick(&links);
+                    r.check(
+                        picked
+                            .as_ref()
+                            .is_some_and(|u| !u.as_str().ends_with("/icon-16.png")),
+                        &format!("domain icon picker prefers higher-res icon: {picked:?}"),
+                    );
+                } else {
+                    r.check(false, "expected WebEvent::IconLinks for T1");
+                }
+
+                // 2. Private tab never emits WebEvent::IconLinks (R4).
+                let _ = h.take_events();
+                let Some(_s2) = create_and_load(
+                    &mut h,
+                    T2,
+                    url(port, "/icons-multi"),
+                    true,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                h.pump_for(300);
+                let private_icons = h
+                    .take_events()
+                    .into_iter()
+                    .any(|e| matches!(e, WebEvent::IconLinks { tab: T2, .. }));
+                r.check(
+                    !private_icons,
+                    "private tab emits zero IconLinks events (R4)",
+                );
+            }
+
+            "sleep_and_restore_preserves_scroll_position" => {
+                let Some(s1) =
+                    create_and_load(&mut h, T1, url(port, "/tall"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                // Scroll inside a smooth-scroll document so we prove capture + instant wake restore.
+                let scrolled = h.eval(
+                    T1,
+                    "(() => { window.scrollTo({ left: 120, top: 600, behavior: 'instant' }); \
+                     return Math.round(window.scrollX) + ',' + Math.round(window.scrollY); })()",
+                );
+                r.check(
+                    scrolled.as_deref() == Ok("120,600"),
+                    &format!("scrolled before sleep: {scrolled:?}"),
+                );
+
+                h.hide(s1);
+                pump_once(30);
+                r.check(
+                    h.apply(&Effect::DestroyView {
+                        tab: T1,
+                        snapshot: true,
+                    })
+                    .is_ok(),
+                    "DestroyView(snapshot: true) on scrolled tab",
+                );
+                r.check(
+                    h.engine.native_view(s1).is_none(),
+                    "sleeping view removed from active views immediately (R1)",
+                );
+
+                // Await async retiring scroll capture completion cleanly.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while h.engine.retiring_count() > 0 && Instant::now() < deadline {
+                    pump_once(15);
+                }
+                r.check(
+                    h.engine.retiring_count() == 0,
+                    "retiring view settled and destroyed after scroll capture",
+                );
+
+                let _ = h.take_events();
+                let restored = h.apply(&Effect::RestoreView { tab: T1 });
+                if let Ok(Some(s2)) = restored {
+                    r.check(s2 != s1, "restored scrolled tab gets fresh SurfaceId");
+                    h.place(s2);
+                    let fin = h.wait_for(15_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                    r.check(fin.is_some(), "restored scrolled tab emits LoadFinished");
+
+                    // Scroll must already be restored by the time LoadFinished fires (even with CSS smooth scroll).
+                    let pos = h.eval(
+                        T1,
+                        "Math.round(window.scrollX) + ',' + Math.round(window.scrollY)",
+                    );
+                    r.check(
+                        pos.as_deref() == Ok("120,600"),
+                        &format!("restored scroll position matches 120,600: {pos:?}"),
+                    );
+
+                    // One-shot guarantee: navigating to another page starts at 0,0.
+                    let _ = h.take_events();
+                    r.check(
+                        h.apply(&Effect::Navigate {
+                            tab: T1,
+                            url: url(port, "/second"),
+                        })
+                        .is_ok(),
+                        "Navigate(/second) after wake",
+                    );
+                    let fin2 = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                    r.check(fin2.is_some(), "LoadFinished(/second) after wake");
+                    let pos2 = h.eval(
+                        T1,
+                        "Math.round(window.scrollX) + ',' + Math.round(window.scrollY)",
+                    );
+                    r.check(
+                        pos2.as_deref() == Ok("0,0"),
+                        &format!("subsequent navigation does not replay wake scroll: {pos2:?}"),
+                    );
+                } else {
+                    r.check(false, &format!("RestoreView failed: {restored:?}"));
+                }
             }
 
             other => {

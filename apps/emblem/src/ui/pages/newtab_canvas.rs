@@ -25,6 +25,9 @@ use crate::ui::theme::accent_swatch;
 pub const WALLPAPERS_DIR: &str = "wallpapers";
 /// Maximum local wallpaper size read from disk (16 MiB).
 pub const MAX_WALLPAPER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decoded wallpaper width or height in pixels (#42 follow-up: prevents a small compressed
+/// PNG/WebP from expanding into a multi-hundred-MB GPU texture).
+pub const MAX_WALLPAPER_DIM: u32 = 8_192;
 /// Prefix used for managed local wallpaper files so cleanup never touches unrelated files.
 const MANAGED_PREFIX: &str = "wallpaper-";
 
@@ -33,6 +36,7 @@ const MANAGED_PREFIX: &str = "wallpaper-";
 pub enum WallpaperError {
     TooLarge,
     UnsupportedFormat,
+    DimensionsTooLarge { width: u32, height: u32 },
     Io(String),
 }
 
@@ -42,6 +46,12 @@ impl fmt::Display for WallpaperError {
             WallpaperError::TooLarge => write!(f, "image is larger than 16 MiB"),
             WallpaperError::UnsupportedFormat => {
                 write!(f, "choose a PNG, JPEG, or WebP image")
+            }
+            WallpaperError::DimensionsTooLarge { width, height } => {
+                write!(
+                    f,
+                    "image is {width}×{height}; maximum is {MAX_WALLPAPER_DIM}×{MAX_WALLPAPER_DIM}"
+                )
             }
             WallpaperError::Io(msg) => write!(f, "{msg}"),
         }
@@ -61,6 +71,120 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<(ImageFormat, &'static str)> 
         return Some((ImageFormat::Webp, "webp"));
     }
     None
+}
+
+/// Reads `(width, height)` from a PNG, JPEG, or WebP header without decoding pixels.
+/// Returns `None` if the header is truncated, malformed, or declares a zero dimension.
+pub fn read_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    let dims = match format {
+        ImageFormat::Png => read_png_dimensions(bytes),
+        ImageFormat::Jpeg => read_jpeg_dimensions(bytes),
+        ImageFormat::Webp => read_webp_dimensions(bytes),
+        _ => None,
+    }?;
+    (dims.0 > 0 && dims.1 > 0).then_some(dims)
+}
+
+fn read_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || bytes.get(12..16) != Some(b"IHDR") {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((w, h))
+}
+
+fn read_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return None;
+    }
+    let mut i = 2_usize;
+    let mut steps = 0_usize;
+    while i + 1 < bytes.len() && steps < 4_096 {
+        steps += 1;
+        // Skip fill 0xFF bytes before a marker.
+        if bytes[i] != 0xff {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xff {
+            i += 1;
+        }
+        let marker = *bytes.get(i)?;
+        i += 1;
+        // Standalone markers with no payload (TEM, RST0..RST7, SOI, EOI).
+        if marker == 0x01 || (0xd0..=0xd9).contains(&marker) {
+            if marker == 0xd9 {
+                return None;
+            }
+            continue;
+        }
+        // Start of Scan: image data follows, no SOF header after it.
+        if marker == 0xda {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]));
+        if seg_len < 2 || i.checked_add(seg_len)? > bytes.len() {
+            return None;
+        }
+        // SOF0..SOF15 (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC).
+        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            if seg_len < 7 {
+                return None;
+            }
+            let h = u32::from(u16::from_be_bytes([*bytes.get(i + 3)?, *bytes.get(i + 4)?]));
+            let w = u32::from(u16::from_be_bytes([*bytes.get(i + 5)?, *bytes.get(i + 6)?]));
+            return Some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn read_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let chunk = bytes.get(12..16)?;
+    match chunk {
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return None;
+            }
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            Some((w, h))
+        }
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = 1 + (bits & 0x3fff);
+            let h = 1 + ((bits >> 14) & 0x3fff);
+            Some((w, h))
+        }
+        b"VP8 " => {
+            if bytes.len() < 30 || bytes.get(23..26) != Some(&[0x9d, 0x01, 0x2a]) {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff);
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn validate_dimensions(format: ImageFormat, bytes: &[u8]) -> Result<(), WallpaperError> {
+    let (width, height) =
+        read_image_dimensions(format, bytes).ok_or(WallpaperError::UnsupportedFormat)?;
+    if width > MAX_WALLPAPER_DIM || height > MAX_WALLPAPER_DIM {
+        return Err(WallpaperError::DimensionsTooLarge { width, height });
+    }
+    Ok(())
 }
 
 /// Reads at most `MAX_WALLPAPER_BYTES` bytes from `path`; returns `TooLarge` without reading the
@@ -90,6 +214,7 @@ pub fn import_wallpaper(
 ) -> Result<(String, Arc<Image>), WallpaperError> {
     let bytes = read_bounded(source)?;
     let (format, ext) = detect_image_format(&bytes).ok_or(WallpaperError::UnsupportedFormat)?;
+    validate_dimensions(format, &bytes)?;
     let filename = format!("{MANAGED_PREFIX}{stamp_ms}.{ext}");
     if !is_safe_wallpaper_filename(&filename) {
         return Err(WallpaperError::Io("invalid wallpaper file name".to_owned()));
@@ -122,6 +247,7 @@ pub fn load_wallpaper(world_dir: &Path, filename: &str) -> Option<Arc<Image>> {
     let path: PathBuf = world_dir.join(WALLPAPERS_DIR).join(filename);
     let bytes = read_bounded(&path).ok()?;
     let (format, _) = detect_image_format(&bytes)?;
+    validate_dimensions(format, &bytes).ok()?;
     Some(Arc::new(Image::from_bytes(format, bytes)))
 }
 
@@ -707,11 +833,42 @@ mod tests {
         }
     }
 
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        out.extend_from_slice(&13_u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out
+    }
+
+    fn jpeg_header(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00];
+        // SOF0 marker (0xFF 0xC0), length 11, precision 8, height, width, 1 component
+        out.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        out
+    }
+
+    fn webp_vp8x_header(w: u32, h: u32) -> Vec<u8> {
+        let mut out = b"RIFF\x20\x00\x00\x00WEBPVP8X".to_vec();
+        out.extend_from_slice(&10_u32.to_le_bytes()); // chunk size
+        out.extend_from_slice(&[0, 0, 0, 0]); // flags
+        let wb = (w - 1).to_le_bytes();
+        let hb = (h - 1).to_le_bytes();
+        out.extend_from_slice(&wb[..3]);
+        out.extend_from_slice(&hb[..3]);
+        out
+    }
+
     #[test]
     fn import_load_replace_and_reject_path_traversal() {
         let world = tempfile::tempdir().unwrap();
         let src_dir = tempfile::tempdir().unwrap();
-        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let png_bytes = png_header(1920, 1080);
         let src1 = src_dir.path().join("first.png");
         fs::write(&src1, &png_bytes).unwrap();
 
@@ -723,13 +880,24 @@ mod tests {
         assert!(load_wallpaper(world.path(), "../first.png").is_none());
 
         // Importing a second wallpaper cleans up the first managed file.
-        let jpg_bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+        let jpg_bytes = jpeg_header(1280, 720);
         let src2 = src_dir.path().join("second.jpg");
         fs::write(&src2, &jpg_bytes).unwrap();
         let (name2, _) = import_wallpaper(&src2, world.path(), 2_000).unwrap();
         assert_eq!(name2, "wallpaper-2000.jpg");
         assert!(!world.path().join(WALLPAPERS_DIR).join(&name1).exists());
         assert!(world.path().join(WALLPAPERS_DIR).join(&name2).exists());
+
+        // Oversized decoded dimensions (> 8192 px) are refused before writing (#42 follow-up).
+        let huge_png = src_dir.path().join("huge.png");
+        fs::write(&huge_png, png_header(MAX_WALLPAPER_DIM + 1, 100)).unwrap();
+        assert_eq!(
+            import_wallpaper(&huge_png, world.path(), 2_500).unwrap_err(),
+            WallpaperError::DimensionsTooLarge {
+                width: MAX_WALLPAPER_DIM + 1,
+                height: 100
+            }
+        );
 
         // Invalid image format fails cleanly.
         let bad = src_dir.path().join("not-image.png");
@@ -741,6 +909,43 @@ mod tests {
 
         remove_wallpapers(world.path());
         assert!(!world.path().join(WALLPAPERS_DIR).join(&name2).exists());
+    }
+
+    #[test]
+    fn dimension_reader_handles_png_jpeg_webp_and_rejects_oversized_or_corrupt() {
+        assert_eq!(
+            read_image_dimensions(ImageFormat::Png, &png_header(3840, 2160)),
+            Some((3840, 2160))
+        );
+        assert_eq!(
+            read_image_dimensions(ImageFormat::Jpeg, &jpeg_header(2560, 1440)),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            read_image_dimensions(ImageFormat::Webp, &webp_vp8x_header(4096, 2048)),
+            Some((4096, 2048))
+        );
+        // Zero dimension and truncated headers are rejected.
+        assert_eq!(
+            read_image_dimensions(ImageFormat::Png, &png_header(0, 100)),
+            None
+        );
+        assert_eq!(
+            read_image_dimensions(ImageFormat::Png, &[0x89, b'P', b'N', b'G']),
+            None
+        );
+        assert_eq!(
+            read_image_dimensions(ImageFormat::Jpeg, &[0xff, 0xd8, 0xff, 0xd9]),
+            None
+        );
+        // Oversized WebP is rejected by validate_dimensions.
+        assert_eq!(
+            validate_dimensions(ImageFormat::Webp, &webp_vp8x_header(100, 9000)),
+            Err(WallpaperError::DimensionsTooLarge {
+                width: 100,
+                height: 9000
+            })
+        );
     }
 
     #[test]

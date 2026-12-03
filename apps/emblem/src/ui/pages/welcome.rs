@@ -2246,6 +2246,15 @@ impl PreviewChrome {
             PreviewChrome::Windows => (38., 68.),
         }
     }
+
+    /// Widths of the three preview tabs in the top-tab strip (Mac keeps the design's 120/104/104;
+    /// Windows uses 112/96/96 to clear the right-hand caption glyphs).
+    pub const fn top_tab_widths(self) -> [f32; 3] {
+        match self {
+            PreviewChrome::Mac => [120., 104., 104.],
+            PreviewChrome::Windows => [112., 96., 96.],
+        }
+    }
 }
 
 /// The preview window of screen 2 (`onboarding.html`'s `drawMock`): the tints of
@@ -2478,6 +2487,7 @@ fn mock_window_with(
             .children(win_captions);
     } else {
         let (strip_left, strip_right) = chrome.top_strip_insets();
+        let [w1, w2, w3] = chrome.top_tab_widths();
         window = window
             .bg(pick(FRAME, dark))
             .child(
@@ -2489,9 +2499,9 @@ fn mock_window_with(
                     .h(px(24.))
                     .flex()
                     .gap(px(4.))
-                    .child(tab(true, 52., Some(112.)))
-                    .child(tab(false, 44., Some(96.)))
-                    .child(tab(false, 60., Some(96.))),
+                    .child(tab(true, 52., Some(w1)))
+                    .child(tab(false, 44., Some(w2)))
+                    .child(tab(false, 60., Some(w3))),
             )
             .child(
                 div()
@@ -3246,5 +3256,7 @@ mod tests {
         assert_eq!(PreviewChrome::for_pc(true), PreviewChrome::Windows);
         assert_eq!(PreviewChrome::Mac.top_strip_insets(), (78., 10.));
         assert_eq!(PreviewChrome::Windows.top_strip_insets(), (38., 68.));
+        assert_eq!(PreviewChrome::Mac.top_tab_widths(), [120., 104., 104.]);
+        assert_eq!(PreviewChrome::Windows.top_tab_widths(), [112., 96., 96.]);
     }
 }
