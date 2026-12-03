@@ -58,9 +58,8 @@ use std::ops::Range;
 use gpui::{
     Action, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
-    Hsla, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString,
-    Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
-    prelude::*, px, relative, size,
+    Hsla, LayoutId, MouseButton, MouseDownEvent, Pixels, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, relative,
 };
 
 use emblem_domain::clean_tab_name;
@@ -74,8 +73,11 @@ use crate::ui::field_text::{EDIT_WINDOW_CHARS, FieldText, Windowed, clip_display
 use crate::ui::guarded;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::suggestions::{self, Line, NO_OTHER_TABS};
+use crate::ui::text_input::{
+    PrepaintedLine, ScrolledDecorSpec, paint_scrolled_line, prepaint_scrolled_decor,
+    scrolled_range_bounds,
+};
 use crate::ui::theme::Theme;
-use crate::wiring::log;
 
 actions!(
     emblem_field,
@@ -336,6 +338,8 @@ pub struct Field {
     rename_from: Option<String>,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
+    /// Horizontal pixel scroll keeping the caret visible while editing a line wider than `bounds`.
+    scroll_x: f32,
     /// The window of the buffer that `layout` was shaped from, while the buffer is over
     /// `EDIT_WINDOW_CHARS` (or has been drawn whole: then the offsets map to themselves).
     windowed: Option<Windowed>,
@@ -356,6 +360,7 @@ impl Field {
             rename_from: None,
             layout: None,
             bounds: None,
+            scroll_x: 0.0,
             windowed: None,
         }
     }
@@ -405,6 +410,7 @@ impl Field {
         self.mode = FieldMode::Address;
         self.tab_rows = 0;
         self.rename_from = None;
+        self.scroll_x = 0.0;
         cx.notify();
     }
 
@@ -446,6 +452,7 @@ impl Field {
         self.tab_rows = 0;
         self.buf = FieldText::with_all_selected(text.clone());
         self.editing = true;
+        self.scroll_x = 0.0;
         cx.emit(FieldEvent::Clicked);
         cx.emit(FieldEvent::Edited(text));
         cx.notify();
@@ -706,15 +713,12 @@ impl EntityInputHandler for Field {
         let range = self.buf.bytes_range_of_utf16(&range_utf16);
         // The line shows a window of a long buffer: the offsets are in the buffer's.
         let shown = |at: usize| self.windowed.as_ref().map_or(at, |w| w.to_shown(at));
-        Some(Bounds::from_corners(
-            point(
-                bounds.left() + layout.x_for_index(shown(range.start)),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + layout.x_for_index(shown(range.end)),
-                bounds.bottom(),
-            ),
+        Some(scrolled_range_bounds(
+            bounds,
+            layout,
+            shown(range.start),
+            shown(range.end),
+            self.scroll_x,
         ))
     }
 
@@ -726,7 +730,7 @@ impl EntityInputHandler for Field {
     ) -> Option<usize> {
         let local = self.bounds?.localize(&at)?;
         let layout = self.layout.as_ref()?;
-        let shown = layout.closest_index_for_x(local.x);
+        let shown = layout.closest_index_for_x(local.x + px(self.scroll_x));
         // An index into the window that the line shows is an offset of the buffer.
         let bytes = self.windowed.as_ref().map_or(shown, |w| w.to_buffer(shown));
         Some(self.buf.utf16_at_bytes(bytes))
@@ -742,6 +746,7 @@ impl Render for Field {
             field: cx.entity(),
             theme,
         };
+        let line_box = || div().flex_1().min_w(px(0.)).overflow_hidden().child(text());
         // What is inside the box: the pill at rest shows the host, a pill being edited has a search
         // icon before the line, the bar is the line alone.
         let content: AnyElement = if pill && !self.editing {
@@ -755,10 +760,10 @@ impl Render for Field {
                 .gap(px(8.))
                 .min_w(px(0.))
                 .child(icon(Icon::Search, px(PILL_ICON), theme.ink_dim.into()))
-                .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(text()))
+                .child(line_box())
                 .into_any_element()
         } else {
-            text().into_any_element()
+            line_box().into_any_element()
         };
         let (height, radius) = if pill {
             (PILL_HEIGHT, PILL_RADIUS)
@@ -813,6 +818,8 @@ impl Render for Field {
             .flex()
             .items_center()
             .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
             .h(px(height))
             .px(px(10.))
             .rounded(px(radius))
@@ -923,13 +930,6 @@ struct TextLine {
     theme: Theme,
 }
 
-struct Prepainted {
-    line: Option<ShapedLine>,
-    caret: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
-    window: Option<Windowed>,
-}
-
 impl IntoElement for TextLine {
     type Element = Self;
 
@@ -1019,7 +1019,7 @@ fn shown_text(
 
 impl Element for TextLine {
     type RequestLayoutState = ();
-    type PrepaintState = Prepainted;
+    type PrepaintState = PrepaintedLine;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1050,7 +1050,7 @@ impl Element for TextLine {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Prepainted {
+    ) -> PrepaintedLine {
         let field = self.field.read(cx);
         let focused = field.focus.is_focused(window);
         let style = window.text_style();
@@ -1110,40 +1110,23 @@ impl Element for TextLine {
             window
                 .text_system()
                 .shape_line(SharedString::from(shown), font_size, &runs, None);
-        let (caret, selection) = if !(field.editing && focused) {
-            (None, None)
-        } else if selected.is_empty() {
-            let x = line.x_for_index(place(field.buf.caret()));
-            let caret = fill(
-                Bounds::new(
-                    point(bounds.left() + x, bounds.top()),
-                    size(px(1.5), bounds.bottom() - bounds.top()),
-                ),
-                self.theme.accent,
-            );
-            (Some(caret), None)
-        } else {
-            let selection = fill(
-                Bounds::from_corners(
-                    point(
-                        bounds.left() + line.x_for_index(place(selected.start)),
-                        bounds.top(),
-                    ),
-                    point(
-                        bounds.left() + line.x_for_index(place(selected.end)),
-                        bounds.bottom(),
-                    ),
-                ),
-                self.theme.selection,
-            );
-            (None, Some(selection))
-        };
-        Prepainted {
-            line: Some(line),
-            caret,
-            selection,
-            window: cut,
-        }
+        let typed = !field.buf.text().is_empty();
+        let whole_selected = typed && selected.start == 0 && selected.end == field.buf.text().len();
+        let show_decor = field.editing && focused;
+        prepaint_scrolled_decor(
+            ScrolledDecorSpec {
+                bounds,
+                caret_index: place(field.buf.caret()),
+                selected_indices: place(selected.start)..place(selected.end),
+                show_decor,
+                typed: if field.editing { typed } else { true },
+                focused_scroll: show_decor && typed && !whole_selected,
+                prev_scroll: field.scroll_x,
+                theme: self.theme,
+            },
+            line,
+            cut,
+        )
     }
 
     fn paint(
@@ -1152,7 +1135,7 @@ impl Element for TextLine {
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        prepainted: &mut Prepainted,
+        prepainted: &mut PrepaintedLine,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1162,30 +1145,16 @@ impl Element for TextLine {
             ElementInputHandler::new(bounds, self.field.clone()),
             cx,
         );
-        if let Some(selection) = prepainted.selection.take() {
-            window.paint_quad(selection);
-        }
-        let Some(line) = prepainted.line.take() else {
+        let Some((line, scroll_x, windowed)) =
+            paint_scrolled_line(bounds, prepainted, "the field's text", window, cx)
+        else {
             return;
         };
-        if let Err(e) = line.paint(
-            bounds.origin,
-            window.line_height(),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        ) {
-            log(&format!("the field's text: {e}"));
-        }
-        if let Some(caret) = prepainted.caret.take() {
-            window.paint_quad(caret);
-        }
-        let window = prepainted.window.take();
         self.field.update(cx, |field, _| {
             field.layout = Some(line);
             field.bounds = Some(bounds);
-            field.windowed = window;
+            field.scroll_x = scroll_x;
+            field.windowed = windowed;
         });
     }
 }
@@ -1611,6 +1580,29 @@ mod tests {
         assert!(lost.contains("this.leave_field(cx)"), "{lost}");
         assert!(!lost.contains("focus_page"), "{lost}");
         assert!(window.contains("let mode_lost = field.mode_lost_keyboard(window);"));
+    }
+
+    #[test]
+    fn both_pill_and_bar_clip_and_scroll_long_text() {
+        let source = include_str!("field.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let render = &production[production.find("impl Render for Field").unwrap()..];
+        let render = &render[..render.find("\n}\n").unwrap()];
+        assert!(
+            render.matches(".overflow_hidden()").count() >= 2,
+            "both Pill and Bar modes must clip overflow inside the field: {render}"
+        );
+        assert!(
+            production.contains("paint_scrolled_line")
+                && production.contains("prepaint_scrolled_decor")
+                && production.contains("scrolled_range_bounds")
+                && production.contains("scroll_x"),
+            "TextLine must share clipped horizontal scroll helpers when edited text overflows"
+        );
+        assert!(
+            production.contains("closest_index_for_x(local.x + px(self.scroll_x))"),
+            "Field::character_index_for_point must account for horizontal scroll_x"
+        );
     }
 
     // ---- the pill at rest (P6) -----------------------------------------------------------------

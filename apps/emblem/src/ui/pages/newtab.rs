@@ -2339,6 +2339,7 @@ impl Render for NewTabPage {
             .flex()
             .flex_col()
             .rounded(px(CARD_RADIUS))
+            .overflow_hidden()
             .bg(neutral_card(theme.dark))
             .border_1()
             .border_color(frame.hairline)
@@ -2360,6 +2361,8 @@ impl Render for NewTabPage {
                     .gap(px(12.))
                     .h(px(60.))
                     .px(px(20.))
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(icon(Icon::Search, px(20.), card_dim))
                     .child(self.input.clone()),
             )
@@ -3823,6 +3826,10 @@ mod tests {
         let card = &card[..card.find("// Under the card").unwrap()];
         assert!(card.contains(".on_mouse_down("), "{card}");
         assert!(card.contains("this.take_keyboard(window, cx)"), "{card}");
+        assert!(
+            card.contains(".overflow_hidden()"),
+            "search card must clip long input text inside its border: {card}"
+        );
     }
 
     // ---- the colours and the listeners ---------------------------------------------------
