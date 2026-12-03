@@ -1698,29 +1698,16 @@ fn key_specs_for(keymap: &Keymap, plain_paste_accel: &'static str, flags: &Flags
         .collect();
     #[cfg(windows)]
     {
-        keys.push(KeySpec {
-            accelerator: "f5",
-            action: Box::new(RunCommand::new("tab.reload")),
-            context: None,
-        });
-        keys.push(KeySpec {
-            accelerator: "ctrl-f5",
-            action: Box::new(RunCommand {
-                id: "tab.reload",
-                params: Some(r#"{"fromOrigin":true}"#),
-            }),
-            context: None,
-        });
-        keys.push(KeySpec {
-            accelerator: "alt-left",
-            action: Box::new(RunCommand::new("tab.back")),
-            context: None,
-        });
-        keys.push(KeySpec {
-            accelerator: "alt-right",
-            action: Box::new(RunCommand::new("tab.forward")),
-            context: None,
-        });
+        for extra in crate::win_accel::WINDOWS_EXTRAS {
+            keys.push(KeySpec {
+                accelerator: extra.accel,
+                action: Box::new(RunCommand {
+                    id: extra.id,
+                    params: extra.params,
+                }),
+                context: None,
+            });
+        }
     }
     // ⇧Enter in the find bar goes to the previous match (Enter, Escape and Tab are its field's).
     keys.push(KeySpec {

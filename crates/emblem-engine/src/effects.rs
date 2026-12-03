@@ -103,11 +103,13 @@ pub enum Effect {
     /// Make the web view of `tab`, loading `url` when there is one. R1: only the engine does
     /// this, and only for a tab that is `Active` or `Background`.
     ///
-    /// `share_store_with`: a tab opened from another one (a ⌘-click, an unblocked pop-up). A
-    /// private tab opened from a private tab uses its opener's data store (Search inv #9: "a
-    /// link opened from it shares that store"), so a sign-in carries over; a tab that is not
-    /// private uses the world's store whatever this says. When the opener has no store any more
-    /// (it closed), a private tab gets a fresh one of its own, never the world's (R4).
+    /// `share_store_with`: a tab opened from another one (a ⌘-click, an unblocked pop-up). On
+    /// macOS (WebKit), a private tab opened from a private tab uses its opener's data store
+    /// (Search inv #9: "a link opened from it shares that store"), so a sign-in carries over, and
+    /// when the opener has closed a private tab gets a fresh one of its own, never the world's
+    /// (R4). On Windows (WebView2, `G-10`), private tabs share the environment's single InPrivate
+    /// profile (never written to disk, R4) and `share_store_with` is ignored. A tab that is not
+    /// private uses `store` whatever this says.
     ///
     /// `store`: the data store a tab that is not private uses (P5, spaces and profiles): the
     /// current profile's and space's cookies and sign-ins. `StoreKey::World` is today's store, and
@@ -265,8 +267,9 @@ pub enum Effect {
     /// `reply`. `name` is a file name only (`page.screenshot` checks it: 1 to 64 of
     /// `[A-Za-z0-9._-]`, ending in `.png`, not starting with a dot), never a path. The web engine
     /// writes it to `<world folder>/screenshots/<name>`: it creates the folder if it is not
-    /// there, opens the file with `O_NOFOLLOW` (a link is refused, not followed), and writes only
-    /// a regular file (it replaces one that is there, and refuses anything else). So a script can
+    /// there, refuses symlinks/reparse points (`O_NOFOLLOW` on macOS, `symlink_metadata` + unique
+    /// temp file + atomic rename on Windows), and writes only a regular file (it replaces one
+    /// that is there, and refuses anything else). So a script can
     /// never make the browser write outside that folder, whatever it sends. The script socket's
     /// client (`emblem-bench`) copies the file where the person asked.
     Screenshot {

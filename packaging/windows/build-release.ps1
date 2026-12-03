@@ -604,12 +604,14 @@ Windows x64 preview pre-release of **Emblem {{VERSION}}** — a light, fast desk
 > **WebView2 requirement:** Preinstalled on Windows 11. If missing on Windows 10, Emblem displays a built-in prompt linking to Microsoft's official Evergreen WebView2 Runtime installer.
 
 ## What's included in this Windows preview
-- **Core browsing & UI:** GPUI window with custom Windows caption buttons, Peel icon, Windows Emblem App Menu (`[Peel] Emblem ⌄` at top-left, plus compact Peel menu when sidebar is folded or tabs are on top) and 1-click Settings (`⚙`) button in the sidebar footer, first-run Welcome page, vertical tab sidebar, address bar with live suggestions overlay, Back / Forward / Reload, and standard PC shortcuts (`Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+F`, `Ctrl+G`, `Ctrl+,`, `Alt+Left/Right`, `F5`).
+- **Core browsing & UI:** GPUI window with custom Windows caption buttons, Peel icon, Windows Emblem App Menu (`[Peel] Emblem ⌄` at top-left, plus compact Peel menu when sidebar is folded or tabs are on top) and 1-click Settings (`⚙`) button in the sidebar footer, first-run Welcome page, vertical tab sidebar, New Tab customisation (Atelier Drawer with local backgrounds, wallpaper upload, Space colour accents, and pinned/hidden shortcuts), address bar with live suggestions overlay, Back / Forward / Reload, and PC shortcuts (`Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+P`, `Ctrl+F`, `Ctrl+G`, `Ctrl+,`, `Alt+Left/Right`, `F5`, `Ctrl+F5` / `Ctrl+Alt+R` hard reload, `Alt+1..9` / `Ctrl+Alt+Left/Right` / sidebar Mouse 4 & 5 for Spaces).
+- **Downloads & taskbar progress:** Built-in Downloads page (`emblem://downloads`, `Ctrl+Shift+J`), download confirmation dialogs with R4 privacy-partitioned site allow-list, Pause / Resume / Cancel, Show in Explorer, and Windows taskbar progress bar (`ITaskbarList3`).
+- **Media & page tools:** Print preview (`Ctrl+P` / App Menu), HTML5 video fullscreen with taskbar hiding and clean `Esc` restore, Picture-in-Picture (`Ctrl+Shift+P` and optional float-on-leave), native WebView2 Find on page (`Ctrl+F`, `Ctrl+G`, `Ctrl+Shift+G`, case-sensitive & whole-word toggles, match counts), and live Page Zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
+- **Default browser & single-instance handoff:** Optional per-user Windows Default Browser registration (`http`, `https`, `.html`, `.htm`), command-line URL/file opening, and single-instance link handoff to the running Emblem window.
 - **Memory & tab lifecycle (R1):** Active / Background / Sleeping tab states, background tabs drop to WebView2 `LOW` memory target, session restore wakes only the selected tab, and Win32 low-memory pressure watcher (`LowMemoryResourceNotification`).
 - **Crash recovery & error reporting (R5):** Renderer crash detection with one automatic reload, browser-process recovery, and `LoadFailed` notices while keeping the previous page intact.
 - **Pop-ups, dialogs & schemes:** Gesture-gated pop-ups with per-site allow-list, non-blocking JS `alert`/`confirm`/`prompt`, HTTP Basic Auth, TLS certificate warnings (with loopback excuse and per-privacy "Visit anyway"), web permissions denied by default (R6), and external URI scheme confirmation (`mailto:`, etc.).
 - **Profiles & Private tabs (R4/R9):** Isolated multi-profile WebView2 stores with profile erasure, disk-clean `InPrivate` tabs, and automatic world isolation for dev/test builds.
-- **Page tools (preview minimum):** Native WebView2 Find on page (`Ctrl+F`, `Ctrl+G`, `Ctrl+Shift+G`, case-sensitive & whole-word toggles, match counts) and live Page Zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
 
 ## Measured Windows 11 baseline (release x64, 50-tab session)
 - Cold start (median of 3): **278 ms** (target <= 300 ms)
@@ -618,11 +620,11 @@ Windows x64 preview pre-release of **Emblem {{VERSION}}** — a light, fast desk
 - Idle CPU (30 s): WebView2 helpers **0.21%**; `emblem.exe` **1.41%** (upstream `gpui_windows` VSync repaint — tracked for follow-up)
 
 ## What's NOT included in this Windows preview yet
-- Shield ad/tracker blocking (W3, #23)
+- Shield ad/tracker blocking and "Hide part of a page" (W3, #23)
 - Password vault & Windows Hello autofill (W5, #25)
-- Page tools beyond find & zoom: downloads, print, PDF, reading mode, DevTools (W4, #24)
+- Remaining page tools: Save Page, Export as PDF, Reading mode, Web Inspector, Share, and native file pickers for bookmark import/export (W4, #24)
 - Script pipe / `emblem-bench` automation (W1b, #17)
-- Split view / multi-window, browser extensions, and Windows auto-updater (W6 part 2, #26)
+- Windows auto-updater (W6 part 2, #26)
 - Windows Authenticode code-signing certificate (SmartScreen warning is expected)
 
 ## SHA-256 Checksums

@@ -414,6 +414,8 @@ fn start(
             pip_missing: !caps.pip,
             has_inspector: caps.inspector,
             has_sign_in_forms: caps.sign_in_forms,
+            reader_missing: !caps.isolated_world,
+            content_rules_missing: !caps.content_rules,
             shield_test_extra: test_shield_extra(world),
             update: emblem_domain::update::UpdateRuntime {
                 running: setup.running,

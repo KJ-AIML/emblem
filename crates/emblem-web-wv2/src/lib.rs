@@ -359,6 +359,25 @@ fn clear_prewarmed_environment() {
     });
 }
 
+/// Declares the exact WebView2 engine capabilities for `world`.
+///
+/// Full struct literal (never `..Default::default()`, per P7 plan): any capability added on the
+/// Mac line fails to compile here until explicitly decided.
+pub(crate) fn capabilities_for(world: &World) -> Capabilities {
+    Capabilities {
+        content_rules: false,
+        user_scripts_at_start: false,
+        isolated_world: false,
+        session_state: false,
+        kill_for_test: world.is_test(),
+        host_style_sheets: false,
+        pip: true,
+        inspector: false,
+        sign_in_forms: false,
+        passkeys: false,
+    }
+}
+
 /// The Windows web engine (`WebEngine` over WebView2).
 pub struct WvEngine {
     world: World,
@@ -611,20 +630,7 @@ impl WvEngine {
             )
         };
 
-        // Full struct literal (never `..Default::default()`, per P7 plan): any capability added on
-        // the Mac line fails to compile here until explicitly decided.
-        let caps = Capabilities {
-            content_rules: false,
-            user_scripts_at_start: true,
-            isolated_world: false,
-            session_state: false,
-            kill_for_test: true,
-            host_style_sheets: false,
-            pip: true,
-            inspector: false,
-            sign_in_forms: false,
-            passkeys: false,
-        };
+        let caps = capabilities_for(world);
 
         Ok(WvEngine {
             world: world.clone(),
@@ -785,7 +791,7 @@ impl WvEngine {
         Ok(())
     }
 
-    fn reload_view(&mut self, tab: TabId) -> Result<(), WebError> {
+    fn reload_view(&mut self, tab: TabId, from_origin: bool) -> Result<(), WebError> {
         self.ensure_environment_running()?;
         let current_gen = self.env.borrow().current_generation();
         let needs_reattach = {
@@ -796,7 +802,12 @@ impl WvEngine {
             view.env_generation() != current_gen
         };
         if !needs_reattach {
-            return self.run_on_view(tab, PendingOp::Reload);
+            let op = if from_origin {
+                PendingOp::ReloadFromOrigin
+            } else {
+                PendingOp::Reload
+            };
+            return self.run_on_view(tab, op);
         }
         let view_inner = {
             let views = self.views.borrow();
@@ -1057,7 +1068,7 @@ impl WebEngine for WvEngine {
                 Ok(None)
             }
             Effect::Reload { tab } => {
-                self.reload_view(*tab)?;
+                self.reload_view(*tab, false)?;
                 Ok(None)
             }
             Effect::Back { tab } => {
@@ -1271,9 +1282,31 @@ impl WebEngine for WvEngine {
             }
             Effect::SavePage { .. } => Err(WebError::new("unsupported on Windows: SavePage")),
             Effect::Inspect { .. } => Err(WebError::new("unsupported on Windows: Inspect")),
-            Effect::ReloadFromOrigin { .. } => {
-                Err(WebError::new("unsupported on Windows: ReloadFromOrigin"))
+            Effect::ReloadFromOrigin { tab } => {
+                self.reload_view(*tab, true)?;
+                Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_match_actual_webview2_support_and_test_world_gate() {
+        let real = capabilities_for(&World::Real);
+        assert!(!real.user_scripts_at_start);
+        assert!(!real.kill_for_test);
+        assert!(real.pip);
+        assert!(!real.content_rules);
+        assert!(!real.inspector);
+        assert!(!real.sign_in_forms);
+
+        let test_world = World::parse("b6test").unwrap();
+        let test_caps = capabilities_for(&test_world);
+        assert!(test_caps.kill_for_test);
+        assert!(!test_caps.user_scripts_at_start);
     }
 }

@@ -136,32 +136,18 @@ fn new_tab_page_shown(state: &BrowserState) -> bool {
         .is_some_and(crate::ui::pages::newtab::shows)
 }
 
-/// The toolbar's left inset for traffic lights: none on Windows (caption buttons sit on the right).
-fn toolbar_inset(plan: &layout::Plan) -> f32 {
-    if cfg!(windows) {
-        0.
-    } else {
-        plan.toolbar_inset()
-    }
-}
-
 /// Whether the address field is on screen this frame: always with the tabs on top (the bar has
 /// it), and with the tabs on the left where the toolbar has room for the pill and the page is not
 /// the new-tab page (which has a search box of its own: the toolbar shows buttons only, as in the
 /// references).
 fn field_visible(plan: &layout::Plan, left: bool, new_tab_page: bool) -> bool {
-    let leading_w = if cfg!(windows) && plan.sidebar.is_none() {
-        toolbar::BUTTON + toolbar::BUTTON_GAP
-    } else {
-        0.
-    };
     !left
         || (!new_tab_page
             && plan.toolbar.is_some_and(|t| {
                 toolbar::geometry_with_right(
                     t.w,
-                    toolbar_inset(plan) + leading_w,
-                    crate::ui::win_caption::right_reserve(cfg!(windows)),
+                    plan.toolbar_inset() + plan.toolbar_leading_w,
+                    plan.toolbar_right_reserve,
                 )
                 .pill
                 .is_some()
@@ -424,20 +410,22 @@ fn card_route(has_foot: bool, sidebar_drawn: bool, squeezed: bool, peeking: bool
 }
 
 impl CardNeeds {
-    /// What the notice says.
-    fn text(self) -> &'static str {
+    /// What the notice says on macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`).
+    const fn text_for(self, pc: bool) -> &'static str {
+        let copy = crate::ui::os_copy::for_pc(pc);
         match self {
-            CardNeeds::TabsOnTop => {
-                "Spaces and profiles are in the sidebar. Choose View > Move Tabs to the Sidebar."
-            }
-            CardNeeds::Folded => "Spaces and profiles are in the sidebar. Show it with \u{2318}S.",
-            CardNeeds::Peeking => {
-                "The sidebar is only peeking. Press \u{2318}S to keep it open, then try again."
-            }
+            CardNeeds::TabsOnTop => copy.card_tabs_on_top,
+            CardNeeds::Folded => copy.card_folded,
+            CardNeeds::Peeking => copy.card_peeking,
             CardNeeds::Squeezed => {
                 "The window is too narrow for the sidebar. Make it wider to use spaces and profiles."
             }
         }
+    }
+
+    /// What the notice says on the current OS.
+    const fn text(self) -> &'static str {
+        self.text_for(crate::ui::os_copy::IS_WINDOWS)
     }
 }
 
@@ -975,16 +963,19 @@ impl WindowView {
         let full_screen = crate::platform::sys::is_full_screen(window);
         let viewport = window.viewport_size();
         let size = (f32::from(viewport.width), f32::from(viewport.height));
-        let plan = layout::plan(layout::Input {
-            window: size,
-            left,
-            folded: state.sidebar_folded,
-            full_screen,
-            sidebar_w: self
-                .resize
-                .live
-                .unwrap_or_else(|| f32_of(state.settings.sidebar_width)),
-        });
+        let plan = layout::plan_for(
+            layout::Input {
+                window: size,
+                left,
+                folded: state.sidebar_folded,
+                full_screen,
+                sidebar_w: self
+                    .resize
+                    .live
+                    .unwrap_or_else(|| f32_of(state.settings.sidebar_width)),
+            },
+            layout::Chrome::current(),
+        );
         Planned {
             plan,
             size,
@@ -2186,7 +2177,7 @@ impl Render for WindowView {
                     &colours,
                     toolbar::Bar {
                         width: t.w,
-                        inset: toolbar_inset(&plan),
+                        inset: plan.toolbar_inset(),
                         drags: !full_screen,
                         maximized: window.is_maximized(),
                     },
@@ -2254,11 +2245,7 @@ impl Render for WindowView {
                     parts,
                     sidebar::Frame {
                         width: rect.w,
-                        traffic_room: if cfg!(windows) {
-                            plan.traffic_room.map(|r| layout::Rect { w: 12., ..r })
-                        } else {
-                            plan.traffic_room
-                        },
+                        traffic_room: plan.traffic_room,
                         drags: true,
                         corner: 0.,
                         top_row: true,
@@ -2593,14 +2580,27 @@ mod tests {
         assert!(source.contains("bounds, rows, window_w, cx"));
     }
 
+    fn plan_of_chrome(
+        left: bool,
+        folded: bool,
+        full_screen: bool,
+        window: f32,
+        chrome: layout::Chrome,
+    ) -> layout::Plan {
+        layout::plan_for(
+            layout::Input {
+                window: (window, 800.),
+                left,
+                folded,
+                full_screen,
+                sidebar_w: layout::SIDEBAR_W,
+            },
+            chrome,
+        )
+    }
+
     fn plan_of(left: bool, folded: bool, full_screen: bool, window: f32) -> layout::Plan {
-        layout::plan(layout::Input {
-            window: (window, 800.),
-            left,
-            folded,
-            full_screen,
-            sidebar_w: layout::SIDEBAR_W,
-        })
+        plan_of_chrome(left, folded, full_screen, window, layout::Chrome::Mac)
     }
 
     /// P6: the traffic lights are never hidden by the fold any more. The toolbar is always there to
@@ -2809,43 +2809,52 @@ mod tests {
         assert!(!field_off_screen(true, false, false));
     }
 
-    /// P6: the pill is on screen in every Left state at the window's minimum width and above it,
-    /// folded or not, and only a toolbar narrower than the pill's minimum hides it. On Windows
-    /// caption buttons reserve `CAPTION_W` on the right of the toolbar, so an unfolded sidebar
-    /// needs 600 pt for the 140 pt pill (a folded sidebar still fits at 520 pt).
+    /// P6 / D-04 / B-05: the pill is on screen in every Left state at each OS's minimum width and
+    /// above it, folded or not, and only a toolbar narrower than the pill's minimum hides it. Both
+    /// macOS (520 pt) and Windows (600 pt open with 108 pt caption buttons, 520 pt folded) are
+    /// tested on every OS.
     #[test]
     fn the_pill_is_on_screen_wherever_the_window_can_be() {
-        for folded in [false, true] {
-            let start = if cfg!(windows) && !folded {
-                600_u16
-            } else {
-                520
-            };
-            for width in (start..2000_u16).step_by(11).map(f32::from) {
-                let plan = plan_of(true, folded, false, width);
-                assert!(
-                    field_visible(&plan, true, false),
-                    "folded {folded} width {width}"
-                );
+        for (chrome, open_min, folded_min) in [
+            (layout::Chrome::Mac, 520_u16, 520_u16),
+            (layout::Chrome::Windows, 600_u16, 520_u16),
+        ] {
+            for folded in [false, true] {
+                let start = if folded { folded_min } else { open_min };
+                for width in (start..2000_u16).step_by(11).map(f32::from) {
+                    let plan = plan_of_chrome(true, folded, false, width, chrome);
+                    assert!(
+                        field_visible(&plan, true, false),
+                        "{chrome:?} folded {folded} width {width}"
+                    );
+                }
             }
+            // Only a squeezed-out window narrower than that loses it; the tabs on top never do.
+            let tiny = plan_of_chrome(true, true, false, 330., chrome);
+            assert!(!field_visible(&tiny, true, false), "{chrome:?}");
+            assert!(field_visible(&tiny, false, false), "{chrome:?}");
         }
-        // Only a squeezed-out window narrower than that loses it; the tabs on top never do.
-        let tiny = plan_of(true, true, false, 330.);
-        assert!(!field_visible(&tiny, true, false));
-        assert!(field_visible(&tiny, false, false));
     }
 
     /// P6 (plan decision 1, the reference): on the new-tab page the toolbar draws no pill (the page's
     /// own search box is the address field there), in the Left window at every width; the Top
-    /// window's bar is always there.
+    /// window's bar is always there. Tested for both macOS and Windows chrome.
     #[test]
     fn the_new_tab_page_has_no_pill_in_the_toolbar() {
-        for folded in [false, true] {
-            let min = if cfg!(windows) && !folded { 600. } else { 520. };
-            for width in [min, 800., 1400.] {
-                let plan = plan_of(true, folded, false, width);
-                assert!(field_visible(&plan, true, false), "{folded} {width}");
-                assert!(!field_visible(&plan, true, true), "{folded} {width}");
+        for (chrome, open_min) in [(layout::Chrome::Mac, 520.), (layout::Chrome::Windows, 600.)] {
+            for folded in [false, true] {
+                let min = if folded { 520. } else { open_min };
+                for width in [min, 800., 1400.] {
+                    let plan = plan_of_chrome(true, folded, false, width, chrome);
+                    assert!(
+                        field_visible(&plan, true, false),
+                        "{chrome:?} {folded} {width}"
+                    );
+                    assert!(
+                        !field_visible(&plan, true, true),
+                        "{chrome:?} {folded} {width}"
+                    );
+                }
             }
         }
         let plan = plan_of(false, false, false, 1000.);
@@ -3512,25 +3521,67 @@ mod tests {
     /// sidebar is out only for the moment; only the folded one says ⌘S shows it.
     #[test]
     fn the_notice_for_a_card_with_no_sidebar_says_the_true_thing() {
-        let top = CardNeeds::TabsOnTop.text();
-        assert!(top.contains("View > Move Tabs to the Sidebar"), "{top}");
-        assert!(!top.contains('\u{2318}'), "{top}");
-        let folded = CardNeeds::Folded.text();
+        let top_mac = CardNeeds::TabsOnTop.text_for(false);
         assert!(
-            folded.contains("\u{2318}S") && folded.contains("Show it"),
-            "{folded}"
+            top_mac.contains("View > Move Tabs to the Sidebar"),
+            "{top_mac}"
         );
+        assert!(!top_mac.contains('\u{2318}'), "{top_mac}");
+        let top_win = CardNeeds::TabsOnTop.text_for(true);
+        assert!(
+            top_win.contains("Move Tabs to the Sidebar")
+                && top_win.contains("Emblem menu")
+                && !top_win.contains("View >")
+                && !top_win.contains('\u{2318}'),
+            "{top_win}"
+        );
+
+        let folded_mac = CardNeeds::Folded.text_for(false);
+        assert!(
+            folded_mac.contains("\u{2318}S") && folded_mac.contains("Show it"),
+            "{folded_mac}"
+        );
+        let folded_win = CardNeeds::Folded.text_for(true);
+        assert!(
+            folded_win.contains("Ctrl+S")
+                && folded_win.contains("Show it")
+                && !folded_win.contains('\u{2318}'),
+            "{folded_win}"
+        );
+
         let squeezed = CardNeeds::Squeezed.text();
         assert!(
             squeezed.contains("narrow") && squeezed.contains("wider"),
             "{squeezed}"
         );
-        assert!(!squeezed.contains('\u{2318}'), "{squeezed}");
-        let peeking = CardNeeds::Peeking.text();
         assert!(
-            peeking.contains("peeking") && peeking.contains("keep it open"),
-            "{peeking}"
+            !squeezed.contains('\u{2318}') && !squeezed.contains("Ctrl+S"),
+            "{squeezed}"
         );
+
+        let peeking_mac = CardNeeds::Peeking.text_for(false);
+        assert!(
+            peeking_mac.contains("peeking")
+                && peeking_mac.contains("\u{2318}S")
+                && peeking_mac.contains("keep it open"),
+            "{peeking_mac}"
+        );
+        let peeking_win = CardNeeds::Peeking.text_for(true);
+        assert!(
+            peeking_win.contains("peeking")
+                && peeking_win.contains("Ctrl+S")
+                && !peeking_win.contains('\u{2318}'),
+            "{peeking_win}"
+        );
+
+        for case in [
+            CardNeeds::TabsOnTop,
+            CardNeeds::Folded,
+            CardNeeds::Peeking,
+            CardNeeds::Squeezed,
+        ] {
+            assert_eq!(case.text(), case.text_for(crate::ui::os_copy::IS_WINDOWS));
+        }
         // The menu item exists under that name.
         // (P3e: in Top mode the item says where it moves the tabs: `tabs_position_words`.)
         assert!(include_str!("../menu.rs").contains("\"Move Tabs to the Sidebar\""));

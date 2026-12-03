@@ -78,6 +78,15 @@ pub const CAN_PICK_FILE: bool = true;
 #[cfg(windows)]
 pub const CAN_PICK_FILE: bool = false;
 
+/// Whether the local script socket (`emblem-bench`, `emblem-mcp`, parity `G-05`) is wired on this
+/// OS. The Settings page dims `script_socket` when false (`B-03`).
+#[cfg(target_os = "macos")]
+pub const HAS_SCRIPT_SOCKET: bool = true;
+
+/// Windows: the script socket is not wired yet (parity `G-05`, issue #17).
+#[cfg(windows)]
+pub const HAS_SCRIPT_SOCKET: bool = false;
+
 /// Whether Microsoft Edge WebView2 Runtime is missing on this machine. Windows only: on macOS
 /// WebKit ships with the OS and nothing asks.
 #[cfg(windows)]

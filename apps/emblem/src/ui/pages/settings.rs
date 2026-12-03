@@ -66,25 +66,27 @@ pub const RESTART: &str = "Takes effect after you restart Emblem";
 
 // ---- which rows a search keeps ----------------------------------------------------------------
 
-/// Does `field` match `query`? Every word of the query must be in the label or the help, in either
-/// case; an empty query matches every field.
-pub fn matches(field: &FieldMeta, query: &str) -> bool {
+/// Does `field` match `query` on macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`)?
+/// Every word of the query must be in the label or the OS-adapted help, in either case; an empty
+/// query matches every field.
+pub fn matches_for(field: &'static FieldMeta, query: &str, pc: bool) -> bool {
     let label = field.label.to_lowercase();
-    let help = field.help.to_lowercase();
+    let help = crate::ui::os_copy::field_help(field, pc).to_lowercase();
     query
         .to_lowercase()
         .split_whitespace()
         .all(|word| label.contains(word) || help.contains(word))
 }
 
-/// The fields `query` keeps, under their headings: the sections in the page's order
-/// (`Section::ALL`), the fields in the schema's order, and no heading without a field.
-pub fn visible(query: &str) -> Vec<(Section, Vec<&'static FieldMeta>)> {
+/// The fields `query` keeps on macOS (`pc == false`) or Windows (`pc == true`), under their
+/// headings: the sections in the page's order (`Section::ALL`), the fields in the schema's order,
+/// and no heading without a field.
+pub fn visible_for(query: &str, pc: bool) -> Vec<(Section, Vec<&'static FieldMeta>)> {
     Section::ALL
         .into_iter()
         .filter_map(|section| {
             let fields: Vec<&'static FieldMeta> = Settings::every_field()
-                .filter(|f| f.section == section && matches(f, query))
+                .filter(|f| f.section == section && matches_for(f, query, pc))
                 .collect();
             (!fields.is_empty()).then_some((section, fields))
         })
@@ -115,6 +117,48 @@ pub enum Control {
     Hosts { hosts: Vec<String> },
     /// No control: the feature is not built yet.
     NotYet,
+    /// No control: the feature exists, but this platform or web engine lacks its capability
+    /// (parity `B-03`, `G-13`). Carries the short badge text shown on the right.
+    Unavailable(&'static str),
+}
+
+/// Capabilities of the running OS and web engine that gate Settings rows (parity `B-03`, `G-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Availability {
+    pub inspector: bool,
+    pub passwords: bool,
+    pub script_socket: bool,
+    pub content_rules: bool,
+    pub pc: bool,
+}
+
+impl Availability {
+    /// Capabilities of the live browser `state` on the current OS.
+    pub fn of(state: &emblem_domain::BrowserState) -> Availability {
+        Availability {
+            inspector: state.has_inspector,
+            passwords: state.has_sign_in_forms,
+            script_socket: crate::platform::HAS_SCRIPT_SOCKET,
+            content_rules: !state.content_rules_missing,
+            pc: crate::ui::os_copy::IS_WINDOWS,
+        }
+    }
+
+    /// The short badge when `key` cannot run on this machine, or `None` when it is supported.
+    pub fn unavailable_reason(&self, key: &str) -> Option<&'static str> {
+        let supported = match key {
+            "flags.web_inspector" => self.inspector,
+            "flags.passwords" => self.passwords,
+            "script_socket" => self.script_socket,
+            "shield" | "shield_paused_hosts" => self.content_rules,
+            _ => true,
+        };
+        if supported {
+            None
+        } else {
+            Some(crate::ui::os_copy::for_pc(self.pc).settings_unavailable)
+        }
+    }
 }
 
 /// A line under a row's help.
@@ -179,12 +223,19 @@ pub fn step(current: u64, min_ms: u64, max_ms: u64, step_ms: u64, up: bool) -> u
     next.max(min_ms).min(max_ms)
 }
 
-/// `field` as the page draws it, with the values in `settings` (the serialised `Settings`).
-pub fn row(field: &'static FieldMeta, settings: &Value) -> Row {
+/// `field` as the page draws it for `avail` (capabilities and OS wording; parity `B-01`, `B-03`,
+/// `G-13`).
+pub fn row_with(field: &'static FieldMeta, settings: &Value, avail: Availability) -> Row {
     let value = value_at(settings, field.key);
     let not_yet = field.status == Status::NotYet;
+    let unavailable = (!not_yet)
+        .then(|| avail.unavailable_reason(field.key))
+        .flatten();
+    let dimmed = not_yet || unavailable.is_some();
     let control = if not_yet {
         Control::NotYet
+    } else if let Some(reason) = unavailable {
+        Control::Unavailable(reason)
     } else {
         match field.kind {
             FieldKind::Bool => Control::Switch {
@@ -224,8 +275,8 @@ pub fn row(field: &'static FieldMeta, settings: &Value) -> Row {
         }
     };
     let mut notes = Vec::new();
-    if !not_yet {
-        notes.extend(field.warning.map(Note::Warning));
+    if !dimmed {
+        notes.extend(crate::ui::os_copy::field_warning(field, avail.pc).map(Note::Warning));
         if field.needs_restart {
             notes.push(Note::Restart);
         }
@@ -233,9 +284,9 @@ pub fn row(field: &'static FieldMeta, settings: &Value) -> Row {
     Row {
         key: field.key,
         label: field.label,
-        help: field.help,
+        help: crate::ui::os_copy::field_help(field, avail.pc),
         control,
-        dimmed: not_yet,
+        dimmed,
         notes,
     }
 }
@@ -294,8 +345,8 @@ pub struct UpdatesView {
     pub cannot_apply: Option<String>,
 }
 
-/// `rt` as the Updates block shows it.
-pub fn updates_view(rt: &UpdateRuntime) -> UpdatesView {
+/// `rt` as the Updates block shows it on macOS (`pc == false`) or Windows (`pc == true`, `D-20`).
+pub fn updates_view_for(rt: &UpdateRuntime, pc: bool) -> UpdatesView {
     let version_line = if rt.running.build == 0 {
         format!("Emblem {} (not an installed app)", rt.running.version)
     } else {
@@ -319,7 +370,10 @@ pub fn updates_view(rt: &UpdateRuntime) -> UpdatesView {
         UpdateState::Checking => "Checking for updates\u{2026}".to_owned(),
         UpdateState::UpToDate => "Up to date".to_owned(),
         UpdateState::NeedsNewerMacOs { min_os } => {
-            format!("A newer version needs macOS {min_os}.")
+            format!(
+                "A newer version needs {} {min_os}.",
+                crate::ui::os_copy::for_pc(pc).update_os_name
+            )
         }
         UpdateState::Offer(offer) => {
             view.install = !rt.busy && rt.apply_here;
@@ -721,8 +775,8 @@ impl SettingsPage {
     }
 
     /// The Updates block (see the module docs): the version, the state, and its buttons.
-    fn updates_block(&self, theme: Theme, cx: &mut Context<SettingsPage>) -> AnyElement {
-        let view = updates_view(&self.browser.read(cx).state().update);
+    fn updates_block(&self, theme: Theme, pc: bool, cx: &mut Context<SettingsPage>) -> AnyElement {
+        let view = updates_view_for(&self.browser.read(cx).state().update, pc);
         let words = div()
             .flex()
             .flex_col()
@@ -849,6 +903,15 @@ impl SettingsPage {
                         .text_size(px(12.))
                         .text_color(theme.ink_dim)
                         .child(NOT_YET),
+                );
+            }
+            Control::Unavailable(reason) => {
+                top = top.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(theme.ink_dim)
+                        .child(*reason),
                 );
             }
             Control::Switch { on } => {
@@ -1029,8 +1092,9 @@ impl Render for SettingsPage {
             window.focus(&self.picker_focus, cx);
         }
         let settings = self.settings(cx);
+        let avail = Availability::of(self.browser.read(cx).state());
         let query = self.search.read(cx).text().to_owned();
-        let sections = visible(&query);
+        let sections = visible_for(&query, avail.pc);
         let mut list = div().flex().flex_col().w_full();
         if sections.is_empty() {
             list = list.child(
@@ -1053,10 +1117,15 @@ impl Render for SettingsPage {
                     .child(section.title()),
             );
             if section == Section::Updates {
-                list = list.child(self.updates_block(theme, cx));
+                list = list.child(self.updates_block(theme, avail.pc, cx));
             }
             for field in fields {
-                list = list.child(self.row_view(&mut id, &row(field, &settings), theme, cx));
+                list = list.child(self.row_view(
+                    &mut id,
+                    &row_with(field, &settings, avail),
+                    theme,
+                    cx,
+                ));
             }
         }
         div()
@@ -1111,8 +1180,35 @@ impl Render for SettingsPage {
 }
 
 #[cfg(test)]
+pub fn updates_view(rt: &UpdateRuntime) -> UpdatesView {
+    updates_view_for(rt, false)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches(field: &'static FieldMeta, query: &str) -> bool {
+        matches_for(field, query, false)
+    }
+
+    fn visible(query: &str) -> Vec<(Section, Vec<&'static FieldMeta>)> {
+        visible_for(query, false)
+    }
+
+    fn row(field: &'static FieldMeta, settings: &Value) -> Row {
+        row_with(
+            field,
+            settings,
+            Availability {
+                inspector: true,
+                passwords: true,
+                script_socket: true,
+                content_rules: true,
+                pc: false,
+            },
+        )
+    }
     use std::collections::BTreeSet;
 
     /// QA: the tab-position list (any picker's options) did not close with Esc.
@@ -1714,5 +1810,84 @@ mod tests {
         assert!(updates.1.iter().any(|f| f.key == "flags.auto_update"));
         assert_eq!(keys("automatically"), ["flags.auto_update"]);
         assert_eq!(Section::Updates.title(), "Updates");
+    }
+
+    /// Parity B-03 / G-13 / B-01: capabilities gate rows honestly on Windows so switches whose
+    /// backend is missing show "Not available on Windows yet" and no live control, while working
+    /// settings stay active with Windows-native copy and search matching.
+    #[test]
+    fn windows_availability_gates_unsupported_rows_and_adapts_copy() {
+        let json = default_json();
+        let win = Availability {
+            inspector: false,
+            passwords: false,
+            script_socket: false,
+            content_rules: false,
+            pc: true,
+        };
+        let badge = crate::ui::os_copy::OsCopy::WINDOWS.settings_unavailable;
+        assert_eq!(badge, "Not available on Windows yet");
+        for key in [
+            "flags.web_inspector",
+            "flags.passwords",
+            "script_socket",
+            "shield",
+            "shield_paused_hosts",
+        ] {
+            let r = row_with(field(key), &json, win);
+            assert!(r.dimmed, "{key} must be dimmed without capability");
+            assert_eq!(r.control, Control::Unavailable(badge), "{key}");
+            assert!(r.notes.is_empty(), "{key} must suppress notes when dimmed");
+        }
+        // Working Windows switches stay live with PC copy.
+        for key in [
+            "flags.bookmarks_bar",
+            "flags.float_on_leave",
+            "flags.sidebar_hides",
+            "flags.spaces",
+            "flags.tab_switching",
+        ] {
+            let r = row_with(field(key), &json, win);
+            assert!(!r.dimmed, "{key} must stay live on Windows");
+            assert_eq!(r.control, Control::Switch { on: false }, "{key}");
+        }
+        // Windows search finds adapted shortcut wording ("Ctrl+S", "Ctrl+K", "PC").
+        let win_keys = |q: &str| -> Vec<&'static str> {
+            visible_for(q, true)
+                .into_iter()
+                .flat_map(|(_, fields)| fields)
+                .map(|f| f.key)
+                .collect()
+        };
+        assert_eq!(win_keys("Ctrl+S"), ["tabs_position", "flags.sidebar_hides"]);
+        assert_eq!(win_keys("Ctrl+K"), ["flags.tab_switching"]);
+        assert_eq!(win_keys("Credential Manager"), ["flags.passwords"]);
+        // Updates OS label adapts to Windows when `pc == true`.
+        let needs_os = runtime(
+            true,
+            UpdateState::NeedsNewerMacOs {
+                min_os: "11".to_owned(),
+            },
+            false,
+        );
+        assert_eq!(
+            updates_view_for(&needs_os, true).state_line,
+            "A newer version needs Windows 11."
+        );
+        assert_eq!(
+            updates_view_for(&needs_os, false).state_line,
+            "A newer version needs macOS 11."
+        );
+        // `Availability::of` derives directly from BrowserState capabilities.
+        let st = emblem_domain::BrowserState {
+            has_inspector: false,
+            has_sign_in_forms: false,
+            content_rules_missing: true,
+            ..emblem_domain::BrowserState::default()
+        };
+        let live = Availability::of(&st);
+        assert!(!live.inspector && !live.passwords && !live.content_rules);
+        assert_eq!(live.script_socket, crate::platform::HAS_SCRIPT_SOCKET);
+        assert_eq!(live.pc, crate::ui::os_copy::IS_WINDOWS);
     }
 }

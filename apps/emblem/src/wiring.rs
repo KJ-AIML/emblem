@@ -1315,6 +1315,10 @@ pub struct LaunchFacts {
     pub has_inspector: bool,
     /// The web engine can run the forms script (`Capabilities::sign_in_forms`, P4).
     pub has_sign_in_forms: bool,
+    /// The web engine lacks an isolated world for reading mode (`!Capabilities::isolated_world`).
+    pub reader_missing: bool,
+    /// The web engine lacks content-blocking rule lists (`!Capabilities::content_rules`).
+    pub content_rules_missing: bool,
     /// The extra Shield rules of a test world.
     pub shield_test_extra: Vec<Rule>,
     /// The updater's facts (`updater::plan`).
@@ -1359,6 +1363,8 @@ pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
         pip_missing: facts.pip_missing,
         has_inspector: facts.has_inspector,
         has_sign_in_forms: facts.has_sign_in_forms,
+        reader_missing: facts.reader_missing,
+        content_rules_missing: facts.content_rules_missing,
         shield_test_extra: facts.shield_test_extra,
         update: facts.update,
         profiles,

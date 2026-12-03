@@ -69,6 +69,7 @@ mod win {
         "prewarm_warm_spare_adopts_and_shutdown_unlocks",
         "html5_fullscreen_and_picture_in_picture",
         "print_ui_and_http_error_no_false_load_failed",
+        "reload_from_origin_and_long_title_clip",
     ];
 
     const T1: TabId = TabId(1);
@@ -79,6 +80,7 @@ mod win {
     /// Private-tab disk-leak sentinel (R4): must never appear anywhere inside `<world>\WebView2\`.
     const PRIVATE_PATH: &str = "/private-sentinel-948271";
     const PRIVATE_TITLE: &str = "PRIVATE_SENTINEL_TITLE_948271";
+    static CACHED_HIT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     struct Report {
         passed: usize,
@@ -247,6 +249,26 @@ mod win {
                 "<!doctype html><html><head><title>Missing Page</title></head><body><h1>404</h1></body></html>"
                     .to_owned(),
             ),
+            "/cached-hit" => {
+                let n = CACHED_HIT_COUNT
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(1);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                     Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n\
+                     <!doctype html><html><head><title>Cached</title></head><body>HIT={n}</body></html>"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                return;
+            }
+            "/long-title" => {
+                let title = "A".repeat(1_250);
+                (
+                    "200 OK",
+                    "",
+                    format!("<!doctype html><html><head><title>{title}</title></head><body>Long title</body></html>"),
+                )
+            }
             "/media" => (
                 "200 OK",
                 "",
@@ -2618,6 +2640,7 @@ mod win {
                     ),
                     &format!("PiP only_start floats video: {pip_res3:?}"),
                 );
+                let _ = h.take_events();
                 let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
                 let left_ev = h.wait_for(3_000, |e| {
                     matches!(
@@ -2665,6 +2688,7 @@ mod win {
                     ),
                     &format!("float_on_leave works on hidden background tab: {pip_bg:?}"),
                 );
+                let _ = h.take_events();
                 let _ = h.eval(T1, "document.exitPictureInPicture().then(() => 'ok')");
                 let _ = h.wait_for(2_000, |e| {
                     matches!(
@@ -2789,6 +2813,79 @@ mod win {
                     &format!("Effect::Print on live view succeeds: {printed:?}"),
                 );
                 pump_once(150);
+            }
+
+            "reload_from_origin_and_long_title_clip" => {
+                let caps = h.engine.capabilities();
+                r.check(
+                    !caps.user_scripts_at_start,
+                    "user_scripts_at_start is false",
+                );
+                r.check(caps.kill_for_test, "kill_for_test is true in test world");
+
+                let Some(_s1) = create_and_load(
+                    &mut h,
+                    T1,
+                    url(port, "/cached-hit"),
+                    false,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                let first = h.eval(T1, "document.body.innerText.trim()");
+                r.check(
+                    first.as_deref().is_ok_and(|s| s.starts_with("HIT=")),
+                    &format!("first /cached-hit body: {first:?}"),
+                );
+
+                // Effect::ReloadFromOrigin bypasses the HTTP cache and completes with LoadFinished.
+                let _ = h.take_events();
+                let hard = h.apply(&Effect::ReloadFromOrigin { tab: T1 });
+                r.check(
+                    hard == Ok(None),
+                    &format!("Effect::ReloadFromOrigin accepted: {hard:?}"),
+                );
+                let fin = h.wait_for(15_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(fin.is_some(), "ReloadFromOrigin emitted LoadFinished");
+                let second = h.eval(T1, "document.body.innerText.trim()");
+                r.check(
+                    second.is_ok() && second != first,
+                    &format!("ReloadFromOrigin bypassed cache: first={first:?} second={second:?}"),
+                );
+
+                // Page title longer than 1,000 characters is clipped to 1,000 + "…" (B-07).
+                let _ = h.take_events();
+                let _ = h.apply(&Effect::Navigate {
+                    tab: T1,
+                    url: url(port, "/long-title"),
+                });
+                let mut clipped_title = None;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let mut finished = false;
+                while Instant::now() < deadline && !(finished && clipped_title.is_some()) {
+                    pump_once(20);
+                    for ev in h.take_events() {
+                        match ev {
+                            WebEvent::Title { tab: T1, title } if title.starts_with("AAA") => {
+                                clipped_title = Some(title);
+                            }
+                            WebEvent::LoadFinished { tab: T1 } => finished = true,
+                            _ => {}
+                        }
+                    }
+                }
+                r.check(finished, "/long-title finished loading");
+                r.check(
+                    clipped_title
+                        .as_deref()
+                        .is_some_and(|t| t.chars().count() == 1_001 && t.ends_with("A\u{2026}")),
+                    &format!(
+                        "long title clipped to 1000 chars + ellipsis (len={:?})",
+                        clipped_title.as_ref().map(|t| t.chars().count())
+                    ),
+                );
             }
 
             other => {

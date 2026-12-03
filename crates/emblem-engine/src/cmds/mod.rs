@@ -103,6 +103,7 @@ mod vault;
 mod window;
 mod zoom;
 
+pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;
 pub(crate) use page::text_answer;
@@ -110,7 +111,7 @@ pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, pag
 pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
-pub use reader::page_script as reader_page_script;
+pub use reader::{NO_READER_MESSAGE, page_script as reader_page_script};
 pub use tab_menu::markdown_link;
 pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,

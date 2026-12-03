@@ -63,6 +63,16 @@ pub(super) fn all() -> Vec<CommandSpec> {
 /// How long `reader.toggle` waits for the page before it gives up.
 const TOGGLE_TIMEOUT_MS: u64 = 5_000;
 
+/// Why `reader.toggle` is off when the web engine cannot run reading mode in an isolated world
+/// (`BrowserState::reader_missing`, parity `G-13`/`B-03`). Exported so the notice bar can recognise
+/// this refusal and word it for the OS.
+pub const NO_READER_MESSAGE: &str = "reading mode is not available on this platform yet";
+
+const NO_READER: DisabledReason = DisabledReason {
+    code: ErrorCode::Unavailable,
+    message: NO_READER_MESSAGE,
+};
+
 /// What the page answers instead of its text when it is too large to read.
 const TOO_LARGE: &str = "!too-large";
 
@@ -223,6 +233,13 @@ impl Command for ReaderToggle {
     type Params = MaybeTab;
     type Output = Toggled;
 
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        if s.reader_missing {
+            return Err(NO_READER);
+        }
+        Ok(())
+    }
+
     fn examples() -> Vec<Example<MaybeTab>> {
         toggle_examples()
     }
@@ -246,7 +263,11 @@ impl Command for ReaderToggleForTest {
     type Output = Toggled;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
-        test_world_only(s.world_is_test)
+        test_world_only(s.world_is_test)?;
+        if s.reader_missing {
+            return Err(NO_READER);
+        }
+        Ok(())
     }
 
     fn examples() -> Vec<Example<MaybeTab>> {

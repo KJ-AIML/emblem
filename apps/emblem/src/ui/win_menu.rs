@@ -12,6 +12,7 @@
 //! Pure data and geometry (`header_label`, `rows_for`, `estimated_height`, `clamp_menu_rect`) are
 //! platform-independent and unit-tested on every OS; macOS never draws or opens the trigger/overlay.
 
+use emblem_blueprint::{Keymap, SystemAction, WindowAction};
 use emblem_domain::BrowserState;
 use gpui::{
     AnyElement, App, Bounds, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
@@ -84,61 +85,146 @@ pub fn header_label(state: &BrowserState) -> &str {
     "Emblem"
 }
 
-/// Builds the ordered menu rows for `state`, using PC shortcut hints matching `Keymap::for_pc()`.
+/// Formats a canonical lowercase accelerator string from `Keymap::for_pc()` into a Windows menu
+/// shortcut label (e.g. `"ctrl-shift-n"` -> `"Ctrl+Shift+N"`, `"ctrl-+"` -> `"Ctrl++"`,
+/// `"ctrl--"` -> `"Ctrl+-"`, `"alt-1"` -> `"Alt+1"`).
+pub fn format_pc_accel(accel: &str) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    let mut rest = accel;
+    for (prefix, label) in [
+        ("cmd-", "Cmd"),
+        ("ctrl-", "Ctrl"),
+        ("alt-", "Alt"),
+        ("shift-", "Shift"),
+    ] {
+        if let Some(next) = rest.strip_prefix(prefix) {
+            parts.push(label.to_owned());
+            rest = next;
+        }
+    }
+    let key = match rest {
+        "left" => "Left".to_owned(),
+        "right" => "Right".to_owned(),
+        "up" => "Up".to_owned(),
+        "down" => "Down".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "enter" => "Enter".to_owned(),
+        "escape" => "Esc".to_owned(),
+        k if k.len() == 1 => k.to_ascii_uppercase(),
+        k if k.starts_with('f') && k.len() > 1 && k.bytes().skip(1).all(|b| b.is_ascii_digit()) => {
+            k.to_ascii_uppercase()
+        }
+        k => k.to_owned(),
+    };
+    parts.push(key);
+    parts.join("+")
+}
+
+/// First PC shortcut hint matching `(id, params)` in `km` (comparing parsed JSON when `params` is
+/// non-empty, or `None` when empty).
+fn hint_for_command(km: &Keymap, id: &str, params: &Value) -> Option<String> {
+    let want_empty = params.as_object().is_some_and(serde_json::Map::is_empty);
+    km.bindings()
+        .iter()
+        .find(|b| {
+            if b.id != id {
+                return false;
+            }
+            match b.params {
+                None => want_empty,
+                Some(raw) => serde_json::from_str::<Value>(raw).ok().as_ref() == Some(params),
+            }
+        })
+        .map(|b| format_pc_accel(b.accel))
+}
+
+fn hint_for_window(km: &Keymap, action: WindowAction) -> Option<String> {
+    km.window_keys()
+        .iter()
+        .find(|k| k.action == action)
+        .map(|k| format_pc_accel(k.accel))
+}
+
+fn hint_for_system(km: &Keymap, action: SystemAction) -> Option<String> {
+    km.system_keys()
+        .iter()
+        .find(|k| k.action == action)
+        .map(|k| format_pc_accel(k.accel))
+}
+
+/// Builds a clickable row whose shortcut hint is derived directly from `km` (`Keymap::for_pc()`,
+/// B-04).
+fn item_row(km: &Keymap, label: impl Into<String>, action: MenuAction) -> Row<MenuAction> {
+    let hint = match &action {
+        MenuAction::Command { id, params } => hint_for_command(km, id, params),
+        MenuAction::FindOpen => hint_for_window(km, WindowAction::FindOpen),
+        MenuAction::OpenCard(_) => None,
+        MenuAction::Quit => hint_for_system(km, SystemAction::Quit),
+    };
+    let row = Row::item(label, action);
+    match hint {
+        Some(h) => row.hint(h),
+        None => row,
+    }
+}
+
+/// Builds the ordered menu rows for `state`, deriving PC shortcut hints from `Keymap::for_pc()`.
 ///
 /// R6: when `flags.spaces` is off, profile/space management stays behind a Settings entry pointing
 /// to `emblem://settings` instead of enabling the feature silently.
 pub fn rows_for(state: &BrowserState) -> Vec<Row<MenuAction>> {
     let model = MenuModel::of(state);
+    let km = Keymap::default().for_pc();
     let mut rows = vec![
-        Row::item("New Tab", MenuAction::cmd("tab.new")).hint("Ctrl+T"),
-        Row::item("New Private Tab", MenuAction::cmd("tab.newPrivate")).hint("Ctrl+Shift+N"),
-        Row::item("Reopen Closed Tab", MenuAction::cmd("tab.reopen")).hint("Ctrl+Shift+T"),
+        item_row(&km, "New Tab", MenuAction::cmd("tab.new")),
+        item_row(&km, "New Private Tab", MenuAction::cmd("tab.newPrivate")),
+        item_row(&km, "Reopen Closed Tab", MenuAction::cmd("tab.reopen")),
         Row::rule(),
-        Row::item(
+        item_row(
+            &km,
             "History",
             MenuAction::cmd_with("page.open", json!({ "page": "history" })),
-        )
-        .hint("Ctrl+Y"),
-        Row::item(
+        ),
+        item_row(
+            &km,
             "Bookmarks",
             MenuAction::cmd_with("page.open", json!({ "page": "bookmarks" })),
-        )
-        .hint("Ctrl+Alt+B"),
-        Row::item(
+        ),
+        item_row(
+            &km,
             "Downloads",
             MenuAction::cmd_with("page.open", json!({ "page": "downloads" })),
-        )
-        .hint("Ctrl+Shift+J"),
+        ),
         Row::rule(),
-        Row::item("Find on Page\u{2026}", MenuAction::FindOpen).hint("Ctrl+F"),
-        Row::item("Print\u{2026}", MenuAction::cmd("page.print")).hint("Ctrl+P"),
-        Row::item(
+        item_row(&km, "Find on Page\u{2026}", MenuAction::FindOpen),
+        item_row(&km, "Print\u{2026}", MenuAction::cmd("page.print")),
+        item_row(
+            &km,
             "Zoom In",
             MenuAction::cmd_with("page.zoom", json!({ "step": "in" })),
-        )
-        .hint("Ctrl++"),
-        Row::item(
+        ),
+        item_row(
+            &km,
             "Zoom Out",
             MenuAction::cmd_with("page.zoom", json!({ "step": "out" })),
-        )
-        .hint("Ctrl+-"),
-        Row::item(
+        ),
+        item_row(
+            &km,
             "Actual Size",
             MenuAction::cmd_with("page.zoom", json!({ "step": "reset" })),
-        )
-        .hint("Ctrl+0"),
+        ),
         Row::rule(),
-        Row::item(
+        item_row(
+            &km,
             model.sidebar_words(),
             MenuAction::cmd("window.toggleSidebar"),
-        )
-        .hint("Ctrl+S"),
-        Row::item(
+        ),
+        item_row(
+            &km,
             model.tabs_position_words(),
             MenuAction::cmd("window.toggleTabsPosition"),
-        )
-        .hint("Ctrl+Shift+S"),
+        ),
         Row::item(
             "Show Bookmarks Bar",
             MenuAction::cmd_with("settings.set", model.bookmarks_bar_params()),
@@ -186,18 +272,16 @@ pub fn rows_for(state: &BrowserState) -> Vec<Row<MenuAction>> {
     }
 
     rows.push(Row::rule());
-    rows.push(
-        Row::item(
-            "Settings\u{2026}",
-            MenuAction::cmd_with("page.open", json!({ "page": "settings" })),
-        )
-        .hint("Ctrl+,"),
-    );
+    rows.push(item_row(
+        &km,
+        "Settings\u{2026}",
+        MenuAction::cmd_with("page.open", json!({ "page": "settings" })),
+    ));
     rows.push(Row::item(
         "Welcome\u{2026}",
         MenuAction::cmd_with("page.open", json!({ "page": "welcome" })),
     ));
-    rows.push(Row::item("Quit Emblem", MenuAction::Quit).hint("Ctrl+Shift+Q"));
+    rows.push(item_row(&km, "Quit Emblem", MenuAction::Quit));
 
     rows
 }
@@ -631,5 +715,62 @@ mod tests {
         // Non-finite inputs never produce NaN.
         let (x3, y3, w3, h3) = clamp_menu_rect(0., 0., MENU_W, 300., f32::NAN, f32::INFINITY);
         assert!(x3.is_finite() && y3.is_finite() && w3.is_finite() && h3.is_finite());
+    }
+
+    /// B-04: every hint in the Windows App Menu is formatted from `Keymap::for_pc()`, never
+    /// hand-typed out of step with the keymap.
+    #[test]
+    fn every_menu_hint_matches_pc_keymap() {
+        assert_eq!(format_pc_accel("ctrl-t"), "Ctrl+T");
+        assert_eq!(format_pc_accel("ctrl-shift-n"), "Ctrl+Shift+N");
+        assert_eq!(format_pc_accel("ctrl-alt-b"), "Ctrl+Alt+B");
+        assert_eq!(format_pc_accel("ctrl-+"), "Ctrl++");
+        assert_eq!(format_pc_accel("ctrl--"), "Ctrl+-");
+        assert_eq!(format_pc_accel("ctrl-,"), "Ctrl+,");
+        assert_eq!(format_pc_accel("alt-1"), "Alt+1");
+        assert_eq!(format_pc_accel("ctrl-alt-left"), "Ctrl+Alt+Left");
+        assert_eq!(format_pc_accel("f5"), "F5");
+
+        let km = Keymap::default().for_pc();
+        let st = BrowserState::default();
+        let rows = rows_for(&st);
+        let hint_of = |label: &str| {
+            rows.iter()
+                .find(|r| r.label == label)
+                .and_then(|r| r.hint.as_deref())
+        };
+        assert_eq!(hint_of("New Tab"), Some("Ctrl+T"));
+        assert_eq!(hint_of("New Private Tab"), Some("Ctrl+Shift+N"));
+        assert_eq!(hint_of("Reopen Closed Tab"), Some("Ctrl+Shift+T"));
+        assert_eq!(hint_of("History"), Some("Ctrl+Y"));
+        assert_eq!(hint_of("Bookmarks"), Some("Ctrl+Alt+B"));
+        assert_eq!(hint_of("Downloads"), Some("Ctrl+Shift+J"));
+        assert_eq!(hint_of("Find on Page\u{2026}"), Some("Ctrl+F"));
+        assert_eq!(hint_of("Print\u{2026}"), Some("Ctrl+P"));
+        assert_eq!(hint_of("Zoom In"), Some("Ctrl++"));
+        assert_eq!(hint_of("Zoom Out"), Some("Ctrl+-"));
+        assert_eq!(hint_of("Actual Size"), Some("Ctrl+0"));
+        assert_eq!(hint_of("Hide Sidebar"), Some("Ctrl+S"));
+        assert_eq!(hint_of("Move Tabs to the Top"), Some("Ctrl+Shift+S"));
+        assert_eq!(hint_of("Settings\u{2026}"), Some("Ctrl+,"));
+        assert_eq!(hint_of("Quit Emblem"), Some("Ctrl+Shift+Q"));
+
+        for row in &rows {
+            if row.label.starts_with("Enable Spaces") {
+                assert_eq!(row.hint, None);
+                continue;
+            }
+            let expected = match &row.action {
+                Some(MenuAction::Command { id, params }) => hint_for_command(&km, id, params),
+                Some(MenuAction::FindOpen) => hint_for_window(&km, WindowAction::FindOpen),
+                Some(MenuAction::Quit) => hint_for_system(&km, SystemAction::Quit),
+                Some(MenuAction::OpenCard(_)) | None => None,
+            };
+            assert_eq!(
+                row.hint, expected,
+                "row `{}` drifted from Keymap::for_pc()",
+                row.label
+            );
+        }
     }
 }

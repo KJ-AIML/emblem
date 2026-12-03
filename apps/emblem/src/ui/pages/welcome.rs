@@ -1595,6 +1595,16 @@ pub mod copy {
             format!("Imported {count} bookmarks")
         }
     }
+
+    /// Screen 1 lead worded for macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`).
+    pub const fn hello_lead(pc: bool) -> &'static str {
+        crate::ui::os_copy::for_pc(pc).welcome_hello_lead
+    }
+
+    /// Screen 3 title worded for macOS (`pc == false`) or Windows (`pc == true`, parity `D-20`).
+    pub const fn light_title(pc: bool) -> &'static str {
+        crate::ui::os_copy::for_pc(pc).welcome_light_title
+    }
 }
 
 /// Does the page take the keyboard now? When a Welcome tab appears (or another one is shown), and
@@ -1942,7 +1952,13 @@ impl WelcomePage {
                     .left(px(MARGIN))
                     .top(px(84.))
                     .w(px(560.))
-                    .child(text(28., 34., FontWeight::BOLD, look.ink, copy::LIGHT))
+                    .child(text(
+                        28.,
+                        34.,
+                        FontWeight::BOLD,
+                        look.ink,
+                        copy::light_title(crate::ui::os_copy::IS_WINDOWS),
+                    ))
                     .child(
                         text(15., 22., FontWeight::NORMAL, look.dim, copy::LIGHT_LEAD).mt(px(8.)),
                     ),
@@ -2080,7 +2096,7 @@ fn hello_screen(screen: Div, f: HeroFrame) -> Div {
         24.,
         FontWeight::NORMAL,
         hex_a(PAPER, 0.92),
-        copy::HELLO_LEAD,
+        copy::hello_lead(crate::ui::os_copy::IS_WINDOWS),
     );
     let sub = text(
         17.,
@@ -2204,9 +2220,53 @@ fn tick(look: &Look) -> AnyElement {
         .into_any_element()
 }
 
+/// Window chrome drawn by the Screen 2 live preview (parity `D-20`, closes `B-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewChrome {
+    /// macOS: three traffic-light circles at top-left; top-tab strip starts at `left = 78`.
+    Mac,
+    /// Windows: compact Peel button at top-left and three caption glyphs (`—`, `□`, `×`) at
+    /// top-right; top-tab strip sits between them.
+    Windows,
+}
+
+impl PreviewChrome {
+    pub const fn for_pc(pc: bool) -> PreviewChrome {
+        if pc {
+            PreviewChrome::Windows
+        } else {
+            PreviewChrome::Mac
+        }
+    }
+
+    /// Top-tab strip `(left, right)` insets inside the 472-pt preview window.
+    pub const fn top_strip_insets(self) -> (f32, f32) {
+        match self {
+            PreviewChrome::Mac => (78., 10.),
+            PreviewChrome::Windows => (38., 68.),
+        }
+    }
+}
+
 /// The preview window of screen 2 (`onboarding.html`'s `drawMock`): the tints of
-/// `theme::frame_colours`, the neutral frame with Spaces off.
+/// `theme::frame_colours`, the neutral frame with Spaces off, and OS-native window chrome.
 fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> Div {
+    mock_window_with(
+        side,
+        spaces,
+        accent,
+        PreviewChrome::for_pc(crate::ui::os_copy::IS_WINDOWS),
+        look,
+    )
+}
+
+fn mock_window_with(
+    side: bool,
+    spaces: bool,
+    accent: u8,
+    chrome: PreviewChrome,
+    look: &Look,
+) -> Div {
     let dark = look.dark;
     let tint = frame_colours(accent, dark);
     let tile = look.pressed;
@@ -2304,13 +2364,38 @@ fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> Div {
                     ),
                 )
         };
-    let lights = div()
-        .absolute()
-        .left(px(14.))
-        .top(px(13.))
-        .flex()
-        .gap(px(6.))
-        .children((0..3).map(|_| div().size(px(10.)).rounded(px(5.)).bg(tile)));
+    let top_left_chrome = match chrome {
+        PreviewChrome::Mac => div()
+            .absolute()
+            .left(px(14.))
+            .top(px(13.))
+            .flex()
+            .gap(px(6.))
+            .children((0..3).map(|_| div().size(px(10.)).rounded(px(5.)).bg(tile))),
+        PreviewChrome::Windows => div()
+            .absolute()
+            .left(px(12.))
+            .top(px(11.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(mark::mark_with(px(14.), preview_mark(accent, dark)))
+            .when(side, |d| d.child(bar(34., 0.28))),
+    };
+    let win_captions = (chrome == PreviewChrome::Windows).then(|| {
+        div()
+            .absolute()
+            .right(px(12.))
+            .top(px(9.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(10.))
+            .text_color(look.dim)
+            .child("\u{2014}")
+            .child("\u{25a1}")
+            .child("\u{00d7}")
+    });
     let mut window = div()
         .absolute()
         .left(px(432.))
@@ -2328,7 +2413,7 @@ fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> Div {
             spread_radius: px(0.),
             inset: false,
         }])
-        .child(lights);
+        .child(top_left_chrome);
     if side {
         let mut column = div()
             .absolute()
@@ -2389,22 +2474,24 @@ fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> Div {
                     .border_color(look.edge)
                     .bg(tint.card)
                     .child(new_tab(64.)),
-            );
+            )
+            .children(win_captions);
     } else {
+        let (strip_left, strip_right) = chrome.top_strip_insets();
         window = window
             .bg(pick(FRAME, dark))
             .child(
                 div()
                     .absolute()
-                    .left(px(78.))
-                    .right(px(10.))
+                    .left(px(strip_left))
+                    .right(px(strip_right))
                     .top(px(7.))
                     .h(px(24.))
                     .flex()
                     .gap(px(4.))
-                    .child(tab(true, 52., Some(120.)))
-                    .child(tab(false, 44., Some(104.)))
-                    .child(tab(false, 60., Some(104.))),
+                    .child(tab(true, 52., Some(112.)))
+                    .child(tab(false, 44., Some(96.)))
+                    .child(tab(false, 60., Some(96.))),
             )
             .child(
                 div()
@@ -2425,7 +2512,8 @@ fn mock_window(side: bool, spaces: bool, accent: u8, look: &Look) -> Div {
                     .border_color(look.rule)
                     .bg(pick(PAGE, dark))
                     .child(new_tab(52.)),
-            );
+            )
+            .children(win_captions);
     }
     window
 }
@@ -3142,5 +3230,21 @@ mod tests {
     fn the_last_accent_is_seven() {
         assert_eq!(LAST_ACCENT, 7);
         assert_eq!(emblem_domain::spaces::SPACE_ACCENT_NAMES[6], "Blue");
+    }
+
+    /// Parity B-01 / D-20: Windows Welcome copy uses "your PC" instead of "your Mac", and the
+    /// Screen 2 preview switches from Mac traffic lights to Windows Peel + caption chrome.
+    #[test]
+    fn welcome_copy_and_preview_chrome_follow_os() {
+        assert_eq!(copy::hello_lead(false), copy::HELLO_LEAD);
+        assert_eq!(copy::light_title(false), copy::LIGHT);
+        assert!(copy::hello_lead(true).contains("your PC"));
+        assert!(!copy::hello_lead(true).contains("Mac"));
+        assert!(copy::light_title(true).contains("your PC"));
+        assert!(!copy::light_title(true).contains("Mac"));
+        assert_eq!(PreviewChrome::for_pc(false), PreviewChrome::Mac);
+        assert_eq!(PreviewChrome::for_pc(true), PreviewChrome::Windows);
+        assert_eq!(PreviewChrome::Mac.top_strip_insets(), (78., 10.));
+        assert_eq!(PreviewChrome::Windows.top_strip_insets(), (38., 68.));
     }
 }

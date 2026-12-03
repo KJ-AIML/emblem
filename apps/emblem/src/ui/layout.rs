@@ -38,7 +38,7 @@
 
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
-use crate::ui::toolbar;
+use crate::ui::{toolbar, win_caption, win_menu};
 
 /// `n` points as an `f32`, for a constant: `as` is not allowed in this code base and `f32::from`
 /// is not `const`, so it counts. The sidebar's limits are the blueprint's (one source) and are a
@@ -73,6 +73,34 @@ pub const TOOLBAR_H: f32 = 33.;
 pub const TRAFFIC_ROW_H: f32 = 38.;
 /// The width the traffic lights take, from the window's left edge.
 pub const TRAFFIC_ROOM_W: f32 = 78.;
+/// Height of the sidebar top row on Windows (App Menu header button, D-01).
+pub const WIN_HEADER_ROW_H: f32 = win_menu::HEADER_ROW_H;
+/// Leading width reserved in the folded Left toolbar on Windows for the compact Peel App Menu
+/// button (D-04).
+pub const WIN_COMPACT_LEADING_W: f32 = toolbar::BUTTON + toolbar::BUTTON_GAP;
+/// Right reserve in the toolbar on Windows for Minimize / Maximize / Close caption buttons (D-02).
+pub const WIN_CAPTION_RESERVE_W: f32 = win_caption::CAPTION_W;
+
+/// Which operating system's window chrome [`plan_for`] lays out (D-01, D-02, D-04, B-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chrome {
+    /// macOS: native traffic lights at top-left (`78×38 pt`), no right-side caption buttons.
+    Mac,
+    /// Windows: sidebar App Menu header (`36 pt`), compact Peel button when folded (`34 pt`), and
+    /// right-side caption buttons (`108 pt`).
+    Windows,
+}
+
+impl Chrome {
+    /// The window chrome for the running operating system.
+    pub const fn current() -> Chrome {
+        if cfg!(windows) {
+            Chrome::Windows
+        } else {
+            Chrome::Mac
+        }
+    }
+}
 /// The card is never narrower than this: the sidebar shrinks, then folds, to keep it.
 pub const MIN_CARD_W: f32 = 320.;
 /// The window's content minimum (`window::open`): the narrowest sidebar, the gap and the narrowest
@@ -126,8 +154,17 @@ pub struct Plan {
     /// What the page itself covers: the card under the toolbar (the whole card in Top mode).
     pub page: Rect,
     /// The room the traffic lights take at the window's top-left, or `None` where there are none
-    /// to make room for (full screen) or they are hidden (the sidebar is away).
+    /// to make room for (full screen, or Windows which uses right-side caption buttons).
     pub traffic_room: Option<Rect>,
+    /// Height of the sidebar's top header row (`TRAFFIC_ROW_H` on macOS, `WIN_HEADER_ROW_H` on
+    /// Windows; `0` in full screen where the chrome band collapses).
+    pub sidebar_header_h: f32,
+    /// Leading width reserved inside the Left toolbar for OS-specific controls besides the traffic
+    /// lights (Windows compact Peel button when the sidebar is folded/squeezed; `0` on macOS).
+    pub toolbar_leading_w: f32,
+    /// Trailing width reserved on the right side of the toolbar for window controls (`0` on macOS,
+    /// `WIN_CAPTION_RESERVE_W` on Windows).
+    pub toolbar_right_reserve: f32,
     /// The card's corner radius, 0 where the page is not a card.
     pub radius: f32,
     /// The sidebar is missing only because the window is too narrow for it (the person did not
@@ -187,8 +224,14 @@ fn asked_sidebar(v: f32) -> f32 {
     }
 }
 
-/// Where everything goes (see the module docs). Pure, total and never negative.
+/// Where everything goes for macOS chrome (see the module docs). Pure, total and never negative.
 pub fn plan(i: Input) -> Plan {
+    plan_for(i, Chrome::Mac)
+}
+
+/// Where everything goes for `chrome` (`Chrome::Mac` or `Chrome::Windows`). Pure, total and never
+/// negative (D-01, D-02, D-04, B-05).
+pub fn plan_for(i: Input, chrome: Chrome) -> Plan {
     let (w, h) = (dimension(i.window.0), dimension(i.window.1));
     // Full screen: the page reaches every edge; otherwise the frame shows around it.
     let gap = if i.full_screen { 0. } else { CARD_GAP };
@@ -198,16 +241,35 @@ pub fn plan(i: Input) -> Plan {
     } else {
         0.
     };
+    let traffic_room = match chrome {
+        Chrome::Mac => traffic_room(i.full_screen, w, h),
+        Chrome::Windows => None,
+    };
+    let sidebar_header_h = if i.full_screen {
+        0.
+    } else {
+        match chrome {
+            Chrome::Mac => TRAFFIC_ROW_H.min(h),
+            Chrome::Windows => WIN_HEADER_ROW_H.min(h),
+        }
+    };
+    let toolbar_right_reserve = match chrome {
+        Chrome::Mac => 0.,
+        Chrome::Windows => WIN_CAPTION_RESERVE_W,
+    };
 
     if !i.left {
-        // The strip, the toolbar and the page are laid out by the window; the lights get their room
-        // at the left of the strip.
+        // The strip, the toolbar and the page are laid out by the window; on macOS the lights get
+        // their room at the left of the strip, on Windows the compact Peel button leads it.
         return Plan {
             sidebar: None,
             card: Rect { x: 0., y: 0., w, h },
             toolbar: None,
             page: Rect { x: 0., y: 0., w, h },
-            traffic_room: traffic_room(i.full_screen, w, h),
+            traffic_room,
+            sidebar_header_h: 0.,
+            toolbar_leading_w: 0.,
+            toolbar_right_reserve,
             radius,
             squeezed: false,
         };
@@ -215,7 +277,7 @@ pub fn plan(i: Input) -> Plan {
 
     // The widest sidebar that still leaves the card its minimum and the frame on the right. If
     // even the narrowest does not fit, the sidebar folds for this frame: squeezed out, which is
-    // not the person's fold (the lights stay, and so does their room).
+    // not the person's fold (the lights stay on macOS, and so does their room).
     let room = w - gap - MIN_CARD_W;
     let fits = room >= SIDEBAR_MIN;
     let sidebar_w = (!i.folded && fits).then(|| asked_sidebar(i.sidebar_w).min(room));
@@ -241,6 +303,11 @@ pub fn plan(i: Input) -> Plan {
         w: card.w,
         h: card.h - t.h,
     });
+    let toolbar_leading_w = match chrome {
+        Chrome::Mac => 0.,
+        Chrome::Windows if sidebar_w.is_none() => WIN_COMPACT_LEADING_W,
+        Chrome::Windows => 0.,
+    };
     Plan {
         sidebar: sidebar_w.map(|sw| Rect {
             x: 0.,
@@ -251,9 +318,14 @@ pub fn plan(i: Input) -> Plan {
         card,
         toolbar,
         page,
-        // The lights stay wherever they exist (not in full screen): in the sidebar's row, or, with
-        // the sidebar folded or squeezed out, over the toolbar's left end, which leaves them room.
-        traffic_room: traffic_room(i.full_screen, w, h),
+        traffic_room,
+        sidebar_header_h: if sidebar_w.is_some() {
+            sidebar_header_h
+        } else {
+            0.
+        },
+        toolbar_leading_w,
+        toolbar_right_reserve,
         radius: radius.min(card_w.min(card_h) / 2.),
         squeezed: !i.folded && !fits,
     }
@@ -782,5 +854,86 @@ mod tests {
             ..input(14., 14.)
         });
         assert!(p.radius * 2. <= p.card.w.min(p.card.h), "{p:?}");
+    }
+
+    /// D-01, D-02, D-04, B-05: side-by-side comparison of macOS and Windows window chrome plans.
+    #[test]
+    fn mac_and_windows_plans_match_design_d01_d02_d04() {
+        // Open Left window: same sidebar & card geometry, different chrome bands.
+        let mac = plan_for(input(1200., 800.), Chrome::Mac);
+        let win = plan_for(input(1200., 800.), Chrome::Windows);
+        assert_eq!(mac.sidebar, win.sidebar);
+        assert_eq!(mac.card, win.card);
+        assert_eq!(mac.toolbar, win.toolbar);
+        assert_eq!(mac.page, win.page);
+        assert_eq!(mac.traffic_room, Some(rect(0., 0., 78., 38.)));
+        assert_eq!(win.traffic_room, None);
+        assert_eq!(mac.sidebar_header_h, 38.);
+        assert_eq!(win.sidebar_header_h, 36.);
+        assert_eq!(mac.toolbar_right_reserve, 0.);
+        assert_eq!(win.toolbar_right_reserve, 108.);
+        assert_eq!(mac.toolbar_leading_w, 0.);
+        assert_eq!(win.toolbar_leading_w, 0.);
+
+        // Folded Left window: Mac reserves 72 pt in the toolbar for lights; Windows reserves 0 for
+        // lights, 34 pt leading for the compact Peel menu button, and 108 pt right for captions.
+        let mac_f = plan_for(
+            Input {
+                folded: true,
+                ..input(1200., 800.)
+            },
+            Chrome::Mac,
+        );
+        let win_f = plan_for(
+            Input {
+                folded: true,
+                ..input(1200., 800.)
+            },
+            Chrome::Windows,
+        );
+        assert_eq!(mac_f.toolbar_inset(), 72.);
+        assert_eq!(win_f.toolbar_inset(), 0.);
+        assert_eq!(mac_f.toolbar_leading_w, 0.);
+        assert_eq!(win_f.toolbar_leading_w, WIN_COMPACT_LEADING_W);
+        assert_eq!(win_f.sidebar_header_h, 0.);
+
+        // Full screen: both collapse header chrome and go edge-to-edge.
+        let win_fs = plan_for(
+            Input {
+                full_screen: true,
+                ..input(1200., 800.)
+            },
+            Chrome::Windows,
+        );
+        assert_eq!(win_fs.sidebar_header_h, 0.);
+        assert_eq!(win_fs.traffic_room, None);
+        assert_eq!(win_fs.radius, 0.);
+
+        // Top mode: Windows has no traffic room, keeps right caption reserve.
+        let win_top = plan_for(
+            Input {
+                left: false,
+                ..input(1200., 800.)
+            },
+            Chrome::Windows,
+        );
+        assert_eq!(win_top.traffic_room, None);
+        assert_eq!(win_top.toolbar_right_reserve, 108.);
+        assert_eq!(win_top.toolbar_leading_w, 0.);
+
+        // Defensive finiteness across extreme inputs on Windows too.
+        for (w, h) in [(0., 0.), (480., 360.), (f32::NAN, 800.), (1600., 900.)] {
+            for folded in [false, true] {
+                let p = plan_for(
+                    Input {
+                        window: (w, h),
+                        folded,
+                        ..input(1200., 800.)
+                    },
+                    Chrome::Windows,
+                );
+                finite_and_sane(&p, &format!("win {w}x{h} folded {folded}"));
+            }
+        }
     }
 }

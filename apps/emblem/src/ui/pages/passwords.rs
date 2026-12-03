@@ -66,8 +66,13 @@ pub const NO_USERNAME: &str = "No username";
 pub const DOTS: &str =
     "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 
-/// The page's one line for `state` (the placeholder's, and the flag-off page's).
-pub fn line(state: &BrowserState) -> &'static str {
+/// The page's one line for `state` on macOS (`pc == false`) or Windows (`pc == true`, parity
+/// `B-03`/`G-03`): when the web engine cannot handle sign-in forms on Windows, say so directly
+/// instead of pointing to a dimmed Settings switch.
+pub fn line_for(state: &BrowserState, pc: bool) -> &'static str {
+    if pc && !state.has_sign_in_forms {
+        return crate::ui::os_copy::for_pc(true).passwords_not_on_os;
+    }
     if state.settings.flags.passwords {
         EMPTY
     } else {
@@ -75,9 +80,16 @@ pub fn line(state: &BrowserState) -> &'static str {
     }
 }
 
-/// The page as the slot draws it: the switch line with the flag off, else the page's view.
+/// The page's one line for `state` (the placeholder's, and the flag-off page's).
+pub fn line(state: &BrowserState) -> &'static str {
+    line_for(state, crate::ui::os_copy::IS_WINDOWS)
+}
+
+/// The page as the slot draws it: the unavailable/switch line when off or unsupported on Windows,
+/// else the page's view.
 pub fn page(state: &BrowserState, browser: &Entity<Browser>) -> AnyElement {
-    if !state.settings.flags.passwords {
+    let pc = crate::ui::os_copy::IS_WINDOWS;
+    if (pc && !state.has_sign_in_forms) || !state.settings.flags.passwords {
         return PageView {
             title: InternalPage::Passwords.title(),
             empty: line(state),
@@ -1173,9 +1185,24 @@ mod tests {
     #[test]
     fn the_line_follows_the_flag() {
         let mut st = BrowserState::default();
-        assert_eq!(line(&st), OFF);
+        assert_eq!(line_for(&st, false), OFF);
+        // On Windows without `sign_in_forms`, the page says Passwords are not available yet
+        // instead of pointing to a dimmed Settings switch (parity B-03, G-03).
+        assert_eq!(
+            line_for(&st, true),
+            crate::ui::os_copy::OsCopy::WINDOWS.passwords_not_on_os
+        );
         st.settings.flags.passwords = true;
-        assert_eq!(line(&st), EMPTY);
+        assert_eq!(line_for(&st, false), EMPTY);
+        assert_eq!(
+            line_for(&st, true),
+            crate::ui::os_copy::OsCopy::WINDOWS.passwords_not_on_os
+        );
+        st.has_sign_in_forms = true;
+        assert_eq!(line_for(&st, true), EMPTY);
+        st.settings.flags.passwords = false;
+        assert_eq!(line_for(&st, true), OFF);
+        assert_eq!(line(&st), line_for(&st, crate::ui::os_copy::IS_WINDOWS));
         assert_eq!(InternalPage::Passwords.title(), "Passwords");
     }
 
