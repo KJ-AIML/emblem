@@ -6,6 +6,9 @@
 //! L5 crates never depend on each other; `emblem-web-wv2` shares only `windows::Win32::Foundation::HWND`
 //! with `emblem-sys-win` through `apps/emblem`.
 
+mod cdp;
+pub mod collect;
+pub mod context_menu;
 pub mod dialog;
 pub mod download;
 pub mod env;
@@ -15,6 +18,7 @@ pub mod gesture;
 pub mod nav;
 pub mod pip;
 pub mod popup;
+pub mod scroll;
 pub mod snapshot;
 mod view;
 pub mod wv;
@@ -39,6 +43,7 @@ use crate::dialog::Desk;
 use crate::download::Downloads;
 use crate::erase::Erasures;
 use crate::popup::{PopupHandoff, Popups};
+use crate::scroll::ScrollPos;
 use crate::view::{
     BrowserExitCallback, ControllerFailedCallback, OpenPendingCallback, PendingOp, View, ViewInner,
     ViewParams, adopt_ready_controller, attach_controller, close_controller,
@@ -81,13 +86,27 @@ pub struct DownloadSetup {
     pub first_id: DownloadId,
 }
 
+/// Maximum time a retiring sleeping view may stay alive waiting for its isolated scroll read
+/// before forced cleanup on the next engine tick (G-08).
+const RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Saved state of a sleeping tab (`DestroyView { snapshot: true }`) kept in memory until
 /// `RestoreView` wakes it (or `DestroyView { snapshot: false }` / `EraseStore` forgets it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Nap {
+    id: u64,
     url: Option<SiteUrl>,
     private: bool,
     store: StoreKey,
+    scroll: Option<ScrollPos>,
+}
+
+/// Sleeping view kept briefly detached/hidden while its async isolated scroll capture completes.
+struct RetiringView {
+    tab: TabId,
+    store: StoreKey,
+    started: Instant,
+    view: View,
 }
 
 enum EnvState {
@@ -387,7 +406,9 @@ pub struct WvEngine {
     env: Rc<RefCell<EnvState>>,
     spare: Rc<RefCell<WarmSpare>>,
     views: Rc<RefCell<BTreeMap<TabId, View>>>,
-    naps: BTreeMap<TabId, Nap>,
+    naps: Rc<RefCell<BTreeMap<TabId, Nap>>>,
+    retiring: Rc<RefCell<BTreeMap<u64, RetiringView>>>,
+    next_nap_id: u64,
     erasures: Erasures,
     desk: Rc<Desk>,
     popups: Rc<Popups>,
@@ -608,6 +629,7 @@ impl WvEngine {
                         env_generation: generation,
                         initial_url: None,
                         is_restore: false,
+                        restore_scroll: None,
                         popup_handoff: Some(handoff),
                         profile_dir: profile_dir_cb.clone(),
                         events: Rc::clone(&events_cb),
@@ -640,7 +662,9 @@ impl WvEngine {
             env: env_state,
             spare,
             views,
-            naps: BTreeMap::new(),
+            naps: Rc::new(RefCell::new(BTreeMap::new())),
+            retiring: Rc::new(RefCell::new(BTreeMap::new())),
+            next_nap_id: 0,
             erasures,
             desk,
             popups,
@@ -697,11 +721,15 @@ impl WvEngine {
         self.downloads.cancel_all();
         self.popups.clear_all();
         discard_warm_spare(&self.spare);
+        let retiring = std::mem::take(&mut *self.retiring.borrow_mut());
+        for ret in retiring.into_values() {
+            ret.view.destroy();
+        }
         let views = std::mem::take(&mut *self.views.borrow_mut());
         for view in views.into_values() {
             view.destroy();
         }
-        self.naps.clear();
+        self.naps.borrow_mut().clear();
         *self.env.borrow_mut() = EnvState::Failed("shutdown".to_owned());
         clear_prewarmed_environment();
         view::destroy_parking_hwnd();
@@ -739,6 +767,13 @@ impl WvEngine {
     #[doc(hidden)]
     pub fn downloads_refused(&self) -> u64 {
         self.downloads.refused()
+    }
+
+    /// Number of sleeping views currently retiring while capturing scroll position (used by live
+    /// integration tests to await sleep settlement deterministically, G-08).
+    #[doc(hidden)]
+    pub fn retiring_count(&self) -> usize {
+        self.retiring.borrow().len()
     }
 
     /// Evaluates `script` via CDP `Runtime.evaluate` with `userGesture: true` in a test world only
@@ -838,6 +873,22 @@ impl WvEngine {
         Ok(())
     }
 
+    fn drain_retiring(&self, pred: impl Fn(&RetiringView) -> bool) {
+        let doomed: Vec<View> = {
+            let mut map = self.retiring.borrow_mut();
+            let keys: Vec<u64> = map
+                .iter()
+                .filter_map(|(&id, ret)| pred(ret).then_some(id))
+                .collect();
+            keys.into_iter()
+                .filter_map(|id| map.remove(&id).map(|ret| ret.view))
+                .collect()
+        };
+        for view in doomed {
+            view.destroy();
+        }
+    }
+
     fn create_view_for(
         &mut self,
         tab: TabId,
@@ -845,14 +896,16 @@ impl WvEngine {
         private: bool,
         store: StoreKey,
         is_restore: bool,
+        restore_scroll: Option<ScrollPos>,
     ) -> Result<SurfaceId, WebError> {
+        self.drain_retiring(|r| r.tab == tab);
         if let Some(old) = self.views.borrow_mut().remove(&tab) {
             old.destroy();
         }
         for dropped in self.popups.drop_of(tab) {
             self.downloads.view_rejected(dropped);
         }
-        self.naps.remove(&tab);
+        self.naps.borrow_mut().remove(&tab);
         if !private {
             self.erasures.cancel(&store);
         }
@@ -871,6 +924,7 @@ impl WvEngine {
             env_generation,
             initial_url: url,
             is_restore,
+            restore_scroll,
             popup_handoff: None,
             profile_dir: self.profile_dir.clone(),
             events: Rc::clone(&self.events),
@@ -949,10 +1003,11 @@ impl WvEngine {
                 surface.0
             )));
         };
+        self.drain_retiring(|r| r.tab == tab);
         if let Some(old) = self.views.borrow_mut().remove(&tab) {
             old.destroy();
         }
-        self.naps.remove(&tab);
+        self.naps.borrow_mut().remove(&tab);
         let view_inner = Rc::clone(&view.inner);
         self.views.borrow_mut().insert(tab, view);
         // Replay buffered download events before the view's own held events (matches `emblem-web-wk`).
@@ -963,19 +1018,66 @@ impl WvEngine {
     }
 
     fn sleep_view(&mut self, tab: TabId) {
-        if let Some(view) = self.views.borrow_mut().remove(&tab) {
-            let nap = Nap {
-                url: view.last_url(),
-                private: view.private(),
-                store: view.store(),
-            };
-            self.naps.insert(tab, nap);
+        self.drain_retiring(|r| r.tab == tab);
+        let Some(view) = self.views.borrow_mut().remove(&tab) else {
+            return;
+        };
+        self.next_nap_id = self.next_nap_id.saturating_add(1);
+        let nap_id = self.next_nap_id;
+        let url = view.last_url();
+        let store = view.store();
+        let nap = Nap {
+            id: nap_id,
+            url: url.clone(),
+            private: view.private(),
+            store: store.clone(),
+            scroll: None,
+        };
+        self.naps.borrow_mut().insert(tab, nap);
+        let Some(wv) = url.as_ref().and_then(|_| view.webview_for_scroll()) else {
             view.destroy();
-        }
+            return;
+        };
+        view.begin_retiring();
+        let ret_view = Rc::clone(&view.inner);
+        self.retiring.borrow_mut().insert(
+            nap_id,
+            RetiringView {
+                tab,
+                store,
+                started: Instant::now(),
+                view,
+            },
+        );
+        let naps_weak = Rc::downgrade(&self.naps);
+        let ret_weak = Rc::downgrade(&self.retiring);
+        scroll::read_isolated(&wv, move |pos| {
+            if let Some(pos) = pos
+                && let Some(naps_rc) = naps_weak.upgrade()
+                && let Ok(mut naps) = naps_rc.try_borrow_mut()
+                && let Some(entry) = naps.get_mut(&tab)
+                && entry.id == nap_id
+            {
+                entry.scroll = Some(pos);
+            }
+            let view_handle = View { inner: ret_view };
+            view_handle.schedule_retire_done(move || {
+                if let Some(ret_rc) = ret_weak.upgrade() {
+                    let done = ret_rc
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut map| map.remove(&nap_id));
+                    if let Some(ret) = done {
+                        ret.view.destroy();
+                    }
+                }
+            });
+        });
     }
 
     fn forget_view(&mut self, tab: TabId) {
-        self.naps.remove(&tab);
+        self.drain_retiring(|r| r.tab == tab);
+        self.naps.borrow_mut().remove(&tab);
         for dropped in self.popups.drop_of(tab) {
             self.downloads.view_rejected(dropped);
         }
@@ -985,11 +1087,14 @@ impl WvEngine {
     }
 
     fn restore_view(&mut self, tab: TabId) -> Result<SurfaceId, WebError> {
-        let Some(nap) = self.naps.remove(&tab) else {
+        self.drain_retiring(|r| r.tab == tab);
+        let Some(nap) = self.naps.borrow_mut().remove(&tab) else {
             return Err(WebError::new(format!("tab {} has no sleep state", tab.0)));
         };
         let has_url = nap.url.is_some();
-        let surface = self.create_view_for(tab, nap.url, nap.private, nap.store, has_url)?;
+        let scroll = has_url.then_some(nap.scroll).flatten();
+        let surface =
+            self.create_view_for(tab, nap.url, nap.private, nap.store, has_url, scroll)?;
         if !has_url {
             // A sleeping tab with no URL (blank or failed first load) starts no navigation; finish
             // immediately so `tab.wait` never hangs (matches `emblem-web-wk`).
@@ -1028,9 +1133,12 @@ impl WebEngine for WvEngine {
     }
 
     fn apply(&mut self, e: &Effect) -> Result<Option<SurfaceId>, WebError> {
-        // Retry locked profile erasures and prune expired/closed pending popups (zero timers).
+        let now = Instant::now();
+        // Retry locked profile erasures, prune expired/closed pending popups, and clean up timed-out
+        // retiring sleep views (zero timers).
         self.erasures.sweep();
-        for expired in self.popups.prune(Instant::now()) {
+        self.drain_retiring(|r| now.saturating_duration_since(r.started) >= RETIRE_TIMEOUT);
+        for expired in self.popups.prune(now) {
             self.downloads.view_rejected(expired);
         }
 
@@ -1043,7 +1151,7 @@ impl WebEngine for WvEngine {
                 share_store_with: _,
                 store,
             } => self
-                .create_view_for(*tab, url.clone(), *private, store.clone(), false)
+                .create_view_for(*tab, url.clone(), *private, store.clone(), false, None)
                 .map(Some),
             Effect::AdoptView { tab, surface } => self.adopt_view(*tab, *surface).map(Some),
             Effect::RejectView { surface } => {
@@ -1182,8 +1290,9 @@ impl WebEngine for WvEngine {
                     return Err(WebError::new("the world's own data store is never erased"));
                 }
                 discard_warm_spare_if_store(&self.spare, key);
+                self.drain_retiring(|r| &r.store == key);
                 let _cancelled = self.downloads.cancel_for_store(key);
-                self.naps.retain(|_, nap| &nap.store != key);
+                self.naps.borrow_mut().retain(|_, nap| &nap.store != key);
                 for view in self.views.borrow().values() {
                     if !view.private() && &view.store() == key {
                         view.request_profile_erase();

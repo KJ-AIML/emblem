@@ -53,6 +53,8 @@ pub struct OsCopy {
     pub passwords_not_on_os: &'static str,
     /// Settings row badge when a feature's capability is missing on this OS (`B-03`, `G-13`).
     pub settings_unavailable: &'static str,
+    /// Search box submit hint on New Tab (`Return` on macOS, `Enter` on Windows, `D-20`).
+    pub newtab_hint: &'static str,
 }
 
 impl OsCopy {
@@ -78,6 +80,7 @@ impl OsCopy {
         delete_profile: super::space_forms::DELETE_PROFILE,
         passwords_not_on_os: "Passwords are not available on this system.",
         settings_unavailable: "Not available on this system",
+        newtab_hint: "Press Return to search or open an address",
     };
 
     /// Windows wording: PC shortcut names, Explorer, "this PC", and Windows-native menu labels.
@@ -102,6 +105,7 @@ impl OsCopy {
         delete_profile: "Its spaces go with their tabs and pins, and its cookies, sign-ins, history and bookmarks are erased from this PC.",
         passwords_not_on_os: "Passwords are not available on Windows yet.",
         settings_unavailable: "Not available on Windows yet",
+        newtab_hint: "Press Enter to search or open an address",
     };
 }
 
@@ -213,6 +217,7 @@ mod tests {
             ("delete_profile", w.delete_profile),
             ("passwords_not_on_os", w.passwords_not_on_os),
             ("settings_unavailable", w.settings_unavailable),
+            ("newtab_hint", w.newtab_hint),
         ] {
             assert!(!text.is_empty(), "{name}");
             assert_no_mac_words(name, text);
