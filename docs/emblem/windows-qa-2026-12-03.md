@@ -41,6 +41,11 @@ Live out-of-process Evergreen WebView2 runtime tests (`cargo test -p emblem-web-
    - **Root cause:** `apps/emblem/src/ui/pages/newtab.rs` hardcoded `"Press Return to search or open an address"` rather than reading `os_copy`.
    - **Fix + regression test:** Added `newtab_hint: &'static str` to `apps/emblem/src/ui/os_copy.rs` (`"Press Return..."` on macOS, `"Press Enter..."` on Windows), wired `hint_for(private, pc)` in `apps/emblem/src/ui/pages/newtab.rs`, updated `the_hint_says_when_the_tab_is_private` to assert both platforms, and verified visually in `02_newtab_fixed_hint.png`.
 
+2. **Long link/text horizontal overflow in `TextInput` & `Field` (`NewTabPage` search card & single-line inputs):**
+   - **Found in:** Owner dogfooding screenshot (`New Tab` search card with a long Google Search URL extending out the right edge of the card to the window border).
+   - **Root cause:** `TextInput::render` (`apps/emblem/src/ui/text_input.rs`) and `FieldStyle::Bar` (`apps/emblem/src/ui/field.rs`) did not wrap `InputLine` / `TextLine` in `.overflow_hidden()`, `InputLine::paint` / `TextLine::paint` did not mask to `bounds`, and neither scrolled horizontally (`scroll_x`) to keep the caret inside the visible box when a line exceeds box width.
+   - **Fix + regression tests:** Added pure `scroll_offset` and `clip_selection_span` in `apps/emblem/src/ui/field_text.rs`, shared `prepaint_scrolled_decor`, `paint_scrolled_line` (masked with `ContentMask { bounds }`), and `scrolled_range_bounds` in `apps/emblem/src/ui/text_input.rs` across both `TextInput` and `Field`, updated `bounds_for_range` / `character_index_for_point` for `-scroll_x` / `+scroll_x`, added `.overflow_hidden()` in `TextInput`, `Field` (`Pill` and `Bar`), and `NewTabPage`'s search card (`apps/emblem/src/ui/pages/newtab.rs`), with unit + guard tests across all four files.
+
 ---
 
 ## 4. BLOCKED (Sandbox Desktop Input Isolation)
