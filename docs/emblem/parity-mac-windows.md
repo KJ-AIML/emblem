@@ -68,7 +68,7 @@ Columns: what, what the Mac does, what Windows does, why or which issue. File na
 
 ### B: bugs and stale texts to fix
 
-All tracked in #65. B-01 through B-07 are resolved on `win/parity-fixes-b1-b7` (pending merge and Mac verify):
+All tracked in #65. B-01 through B-07 are resolved (#67, merged `22c89e2`, Mac verified 2026-12-03):
 
 | Id | What | Where | Status |
 |---|---|---|---|
