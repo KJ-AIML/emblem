@@ -16,16 +16,15 @@ use emblem_blueprint::{Keymap, SystemAction, WindowAction};
 use emblem_domain::BrowserState;
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Render, ScrollHandle, Subscription, Window,
-    WindowHandle, div, point, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Render, ScrollHandle, Subscription, Window, WindowHandle, div, point,
+    prelude::*, px, size,
 };
 use serde_json::{Value, json};
 
 use crate::menu::{CardKind, MenuModel};
 use crate::platform::sys::trampoline;
 use crate::ui::guarded;
-use crate::ui::icons::{Icon, icon};
 use crate::ui::mark;
 use crate::ui::popover::{self, Content, Key, Outcome, Popover, Row};
 use crate::ui::space_forms::{at_profile_cap, at_space_cap};
@@ -407,42 +406,14 @@ pub fn overlay_bounds(
 }
 
 /// Sidebar header button (`[Peel] Emblem ⌄`, or current space name) rendered at the top-left of the
-/// Windows sidebar in place of the empty macOS traffic-light space.
+/// Windows sidebar in place of the Mac's lights; the look is the sidebar's (`sidebar::header_button`).
 pub fn header_button(
     label: &str,
     open: bool,
     theme: Theme,
     on_press: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let pills = tints(Look::Side, theme);
-    let dim = Hsla::from(theme.ink_dim);
-    div()
-        .id("win-menu-header")
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h(px(28.))
-        .max_w(px(164.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .when(open, |d| d.bg(pills.selected))
-        .when(!open, |d| d.hover(|s| s.bg(pills.hover)))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            trampoline::guard(|| on_press(window, cx));
-        })
-        .child(mark::mark(px(16.), theme.dark))
-        .child(
-            div()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.ink)
-                .child(label.to_owned()),
-        )
-        .child(icon(Icon::ChevronDown, px(12.), dim))
-        .into_any_element()
+    crate::ui::sidebar::header_button("win-menu-header", label, open, theme, None, on_press)
 }
 
 /// Compact Peel menu button (28×28 pt) rendered at the left edge of the toolbar when the Windows

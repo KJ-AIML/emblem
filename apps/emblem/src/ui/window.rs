@@ -47,7 +47,7 @@
 //! tab or space changes by any path (`WindowView::browser_changed`, the browser observer), when a
 //! toolbar button is clicked (`tab_row::run`), and where the pill is not on screen (`pill_state`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -767,6 +767,9 @@ pub struct WindowView {
     win_menu_overlay: Option<Overlay<WinMenuPanel>>,
     win_menu_open: bool,
     win_menu_closed_at: Option<Instant>,
+    /// Where the sidebar's top-row button (the space's name) was drawn last frame, for the Spaces
+    /// menu that hangs under it (`foot::open_space_menu`).
+    header_bounds: Rc<Cell<Bounds<Pixels>>>,
     clock: Instant,
     _subscriptions: Vec<Subscription>,
 }
@@ -948,6 +951,7 @@ impl WindowView {
             win_menu_overlay: None,
             win_menu_open: false,
             win_menu_closed_at: None,
+            header_bounds: Rc::default(),
             clock: Instant::now(),
             _subscriptions: subscriptions,
         }
@@ -2221,6 +2225,7 @@ impl Render for WindowView {
                 });
             // The sidebar fills its rect: the top row (the lights float over it, and it moves the
             // window), "+ New Tab", the pins, the tabs, the foot.
+            let header_open = foot::header_menu_open(&foot, cx);
             let sidebar = plan.sidebar.map(|rect| {
                 let mut parts = sidebar::parts(
                     state,
@@ -2232,19 +2237,41 @@ impl Render for WindowView {
                     &self.pin_scroll,
                 );
                 parts.foot = foot::part(&foot);
-                if cfg!(windows) {
-                    let weak_menu = weak.clone();
-                    let label = win_menu::header_label(state);
-                    parts.header = Some(win_menu::header_button(
-                        label,
-                        self.win_menu_open,
-                        theme,
-                        move |window, cx| {
-                            let _gone = weak_menu.update(cx, |root, cx| {
-                                root.toggle_win_menu(6., win_menu::HEADER_ROW_H + 4., window, cx);
-                            });
-                        },
-                    ));
+                match layout::Chrome::current() {
+                    layout::Chrome::Windows => {
+                        let weak_menu = weak.clone();
+                        let label = win_menu::header_label(state);
+                        parts.header = Some(win_menu::header_button(
+                            label,
+                            self.win_menu_open,
+                            theme,
+                            move |window, cx| {
+                                let _gone = weak_menu.update(cx, |root, cx| {
+                                    root.toggle_win_menu(
+                                        6.,
+                                        win_menu::HEADER_ROW_H + 4.,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ));
+                    }
+                    // The Mac: the space's name is a button too (`D-01`), which opens the Spaces
+                    // menu, the chevron's, under itself.
+                    layout::Chrome::Mac => {
+                        if let Some(name) = sidebar::header_name(state, foot.is_some()) {
+                            let at = Rc::clone(&self.header_bounds);
+                            parts.header = Some(sidebar::header_button(
+                                "sidebar-space-header",
+                                name,
+                                header_open,
+                                theme,
+                                Some(Rc::clone(&self.header_bounds)),
+                                move |window, cx| foot::open_space_menu(window, cx, at.get()),
+                            ));
+                        }
+                    }
                 }
                 sidebar::sidebar(
                     state,
@@ -2252,6 +2279,7 @@ impl Render for WindowView {
                     parts,
                     sidebar::Frame {
                         width: rect.w,
+                        chrome: layout::Chrome::current(),
                         traffic_room: plan.traffic_room,
                         drags: true,
                         corner: 0.,
