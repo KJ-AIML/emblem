@@ -14,17 +14,17 @@
 
 use emblem_blueprint::{Keymap, SystemAction, WindowAction};
 use emblem_domain::BrowserState;
+use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Render, ScrollHandle, Subscription, Window,
-    WindowHandle, div, point, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Render, ScrollHandle, Subscription, Window, WindowHandle, div, point,
+    prelude::*, px, size,
 };
 use serde_json::{Value, json};
 
 use crate::menu::{CardKind, MenuModel};
 use crate::platform::sys::trampoline;
 use crate::ui::guarded;
-use crate::ui::icons::{Icon, icon};
 use crate::ui::mark;
 use crate::ui::popover::{self, Content, Key, Outcome, Popover, Row};
 use crate::ui::space_forms::{at_profile_cap, at_space_cap};
@@ -54,6 +54,10 @@ pub enum MenuAction {
     Command { id: &'static str, params: Value },
     /// Opens the in-page Find bar (`Ctrl+F`).
     FindOpen,
+    /// Pins or unpins the selected tab (`tab.pin` / `tab.unpin`, parity `G-07`).
+    TogglePin,
+    /// Enters inline Rename Tab mode for `TabId` (`tab.rename`, parity `G-07`).
+    RenameTab(TabId),
     /// Opens a space/profile creation card in the sidebar foot (`New Profile…`, `New Space…`).
     OpenCard(CardKind),
     /// Quits Emblem cleanly (`Ctrl+Shift+Q`).
@@ -159,7 +163,7 @@ fn item_row(km: &Keymap, label: impl Into<String>, action: MenuAction) -> Row<Me
     let hint = match &action {
         MenuAction::Command { id, params } => hint_for_command(km, id, params),
         MenuAction::FindOpen => hint_for_window(km, WindowAction::FindOpen),
-        MenuAction::OpenCard(_) => None,
+        MenuAction::TogglePin | MenuAction::RenameTab(_) | MenuAction::OpenCard(_) => None,
         MenuAction::Quit => hint_for_system(km, SystemAction::Quit),
     };
     let row = Row::item(label, action);
@@ -180,6 +184,66 @@ pub fn rows_for(state: &BrowserState) -> Vec<Row<MenuAction>> {
         item_row(&km, "New Tab", MenuAction::cmd("tab.new")),
         item_row(&km, "New Private Tab", MenuAction::cmd("tab.newPrivate")),
         item_row(&km, "Reopen Closed Tab", MenuAction::cmd("tab.reopen")),
+    ];
+
+    // Current-tab actions (parity G-07: exposes the working Mac Tabs/Edit menu commands on Windows).
+    if let Some(tab) = state.strip.selected_tab() {
+        let is_web = tab
+            .url
+            .as_ref()
+            .is_some_and(|u| !u.is_internal() && !tab.is_reader());
+        rows.push(Row::rule());
+        rows.push(item_row(
+            &km,
+            if tab.pinned { "Unpin Tab" } else { "Pin Tab" },
+            MenuAction::TogglePin,
+        ));
+        if is_web {
+            rows.push(item_row(
+                &km,
+                "Duplicate Tab",
+                MenuAction::cmd("tab.duplicate"),
+            ));
+            rows.push(item_row(
+                &km,
+                "Rename Tab\u{2026}",
+                MenuAction::RenameTab(tab.id),
+            ));
+        }
+        if state.strip.tabs.len() > 1 {
+            rows.push(item_row(
+                &km,
+                "Close Other Tabs",
+                MenuAction::cmd("tab.closeOthers"),
+            ));
+        }
+        if is_web {
+            rows.push(item_row(
+                &km,
+                "Copy Clean Link",
+                MenuAction::cmd("tab.copyCleanLink"),
+            ));
+            rows.push(item_row(
+                &km,
+                "Copy as Markdown Link",
+                MenuAction::cmd("tab.copyMarkdownLink"),
+            ));
+        }
+        if state.settings.flags.spaces && !tab.private && state.spaces.list().len() > 1 {
+            let current_space = state.spaces.current();
+            for space in state.spaces.list() {
+                if space.id != current_space {
+                    rows.push(item_row(
+                        &km,
+                        format!("Move Tab to {}", space.name),
+                        MenuAction::cmd_with("tab.moveToSpace", json!({ "space": space.id })),
+                    ));
+                }
+            }
+        }
+    }
+
+    rows.extend([
         Row::rule(),
         item_row(
             &km,
@@ -231,7 +295,7 @@ pub fn rows_for(state: &BrowserState) -> Vec<Row<MenuAction>> {
         )
         .checked(model.bookmarks_bar),
         Row::rule(),
-    ];
+    ]);
 
     if state.settings.flags.spaces {
         let current_profile = state.profiles.current();
@@ -342,42 +406,14 @@ pub fn overlay_bounds(
 }
 
 /// Sidebar header button (`[Peel] Emblem ⌄`, or current space name) rendered at the top-left of the
-/// Windows sidebar in place of the empty macOS traffic-light space.
+/// Windows sidebar in place of the Mac's lights; the look is the sidebar's (`sidebar::header_button`).
 pub fn header_button(
     label: &str,
     open: bool,
     theme: Theme,
     on_press: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let pills = tints(Look::Side, theme);
-    let dim = Hsla::from(theme.ink_dim);
-    div()
-        .id("win-menu-header")
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .h(px(28.))
-        .max_w(px(164.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .when(open, |d| d.bg(pills.selected))
-        .when(!open, |d| d.hover(|s| s.bg(pills.hover)))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            trampoline::guard(|| on_press(window, cx));
-        })
-        .child(mark::mark(px(16.), theme.dark))
-        .child(
-            div()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.ink)
-                .child(label.to_owned()),
-        )
-        .child(icon(Icon::ChevronDown, px(12.), dim))
-        .into_any_element()
+    crate::ui::sidebar::header_button("win-menu-header", label, open, theme, None, on_press)
 }
 
 /// Compact Peel menu button (28×28 pt) rendered at the left edge of the toolbar when the Windows
@@ -764,7 +800,10 @@ mod tests {
                 Some(MenuAction::Command { id, params }) => hint_for_command(&km, id, params),
                 Some(MenuAction::FindOpen) => hint_for_window(&km, WindowAction::FindOpen),
                 Some(MenuAction::Quit) => hint_for_system(&km, SystemAction::Quit),
-                Some(MenuAction::OpenCard(_)) | None => None,
+                Some(
+                    MenuAction::TogglePin | MenuAction::RenameTab(_) | MenuAction::OpenCard(_),
+                )
+                | None => None,
             };
             assert_eq!(
                 row.hint, expected,
@@ -772,5 +811,70 @@ mod tests {
                 row.label
             );
         }
+    }
+
+    /// G-07: Windows App Menu exposes Pin/Unpin, Duplicate, Rename, Close Other Tabs, Copy Clean
+    /// Link, Copy as Markdown Link, and Move Tab to Space with valid engine schemas.
+    #[test]
+    fn current_tab_actions_and_move_to_space_follow_state_and_pass_schemas() {
+        use emblem_domain::{Event, Space, Spaces, Tab};
+        use emblem_primitives::{Millis, SiteUrl, SpaceId};
+
+        let registry = Registry::build(cmds::all()).unwrap();
+        let mut st = BrowserState::default();
+        st.settings.flags.spaces = true;
+        st.spaces = Spaces::from_parts(
+            vec![
+                Space {
+                    id: SpaceId::FIRST,
+                    name: "Personal".to_owned(),
+                    icon: "🏠".to_owned(),
+                    shares_sign_ins: true,
+                    accent: 0,
+                },
+                Space {
+                    id: SpaceId::from_raw(2),
+                    name: "Work".to_owned(),
+                    icon: "💼".to_owned(),
+                    shares_sign_ins: true,
+                    accent: 2,
+                },
+            ],
+            SpaceId::FIRST,
+        );
+        let mut t1 = Tab::new(TabId(1), Millis(1));
+        t1.url = SiteUrl::parse("https://example.com/article").ok();
+        let t2 = Tab::new(TabId(2), Millis(2));
+        st.apply(&Event::TabOpened(t1));
+        st.apply(&Event::TabOpened(t2));
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(3),
+        });
+
+        let rows = rows_for(&st);
+        let has = |label: &str| rows.iter().any(|r| r.label == label);
+        assert!(has("Pin Tab"));
+        assert!(has("Duplicate Tab"));
+        assert!(has("Rename Tab\u{2026}"));
+        assert!(has("Close Other Tabs"));
+        assert!(has("Copy Clean Link"));
+        assert!(has("Copy as Markdown Link"));
+        assert!(has("Move Tab to Work"));
+        assert!(!has("Move Tab to Personal"));
+
+        for row in &rows {
+            if let Some(MenuAction::Command { id, params }) = &row.action {
+                let spec = registry.get(id).expect("registered command");
+                assert!(spec.check_params(params).is_ok(), "{id} {params}");
+            }
+        }
+
+        // Pinned tab flips label to Unpin Tab.
+        st.apply(&Event::TabPinned {
+            id: TabId(1),
+            pinned: true,
+        });
+        assert!(rows_for(&st).iter().any(|r| r.label == "Unpin Tab"));
     }
 }

@@ -17,7 +17,6 @@ apps/emblem/src/profile_tests.rs                 9  D-19
 apps/emblem/src/replies.rs                       4  G-05
 apps/emblem/src/script.rs                       49  G-05
 apps/emblem/src/ui/field.rs                      4  D-07
-apps/emblem/src/ui/foot.rs                       1  D-05
 apps/emblem/src/ui/layout.rs                     1  D-01 D-02 D-04
 apps/emblem/src/ui/mod.rs                        1  D-08
 apps/emblem/src/ui/offer_list.rs                 1  G-05
@@ -27,7 +26,7 @@ apps/emblem/src/ui/save_prompt.rs                3  G-05
 apps/emblem/src/ui/space_menu.rs                 2  D-06
 apps/emblem/src/ui/toolbar.rs                    1  D-02
 apps/emblem/src/ui/win_caption.rs                1  D-02
-apps/emblem/src/ui/window.rs                     6  D-01 D-02 D-04 D-10 D-19
+apps/emblem/src/ui/window.rs                     5  D-01 D-02 D-04 D-10 D-19
 apps/emblem/src/ui/wv2_missing.rs                7  D-08
 apps/emblem/src/updater.rs                       2  G-04 D-19
 apps/emblem/src/wiring.rs                        9  D-09 D-16 G-05
