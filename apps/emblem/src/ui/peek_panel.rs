@@ -99,6 +99,7 @@ impl Render for SidebarPanel {
             parts,
             Frame {
                 width,
+                chrome: crate::ui::layout::Chrome::current(),
                 // The toolbar above has the lights' place and the window's row; the panel hangs
                 // from under it.
                 traffic_room: None,
