@@ -20,13 +20,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use emblem_domain::{BrowserState, Strip};
 use emblem_primitives::TabId;
 use gpui::{
     AnyElement, App, Bounds, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    NavigationDirection, Pixels, ScrollHandle, UniformListScrollHandle, WeakEntity, Window, canvas,
-    div, prelude::*, px, uniform_list,
+    NavigationDirection, Pixels, ScrollDelta, ScrollEvent, ScrollHandle, TouchPhase,
+    UniformListScrollHandle, WeakEntity, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use serde_json::json;
 
@@ -262,6 +263,84 @@ pub fn space_nav_command(
         NavigationDirection::Back => Some("space.prev"),
         NavigationDirection::Forward => Some("space.next"),
     }
+}
+
+/// How far (in points) the fingers travel sideways before a swipe on the sidebar changes the Space.
+const SWIPE_DISTANCE: f32 = 60.;
+/// A swipe is over when no scroll event has come for this long (a trackpad's momentum keeps them
+/// coming for a second or so after the fingers lift, so one swipe is one change).
+const SWIPE_GAP: Duration = Duration::from_millis(150);
+/// What one notch of a mouse's horizontal wheel counts for, in points: two notches make a swipe.
+const WHEEL_NOTCH: f32 = 30.;
+
+/// A two-finger swipe sideways on the sidebar (a trackpad's, or a horizontal wheel): the Space
+/// before it (the content moves right) or after it (the content moves left). It acts once per
+/// swipe, and only when the fingers went more sideways than up or down, so the tab list still
+/// scrolls. The page's own swipe (back and forward) is the page's: this is the sidebar's only.
+#[derive(Debug, Default)]
+pub struct Swipe {
+    dx: f32,
+    dy: f32,
+    last: Option<Instant>,
+    /// This swipe has acted (or has turned out to be a vertical scroll): the rest of it is ignored.
+    spent: bool,
+}
+
+impl Swipe {
+    /// Takes one scroll event (`dx`, `dy` in points, `started` when the fingers just touched down)
+    /// at `now`; says which way to go when the swipe has gone far enough.
+    pub fn feed(
+        &mut self,
+        now: Instant,
+        dx: f32,
+        dy: f32,
+        started: bool,
+    ) -> Option<NavigationDirection> {
+        let fresh = started
+            || self
+                .last
+                .is_none_or(|at| now.saturating_duration_since(at) > SWIPE_GAP);
+        self.last = Some(now);
+        if fresh {
+            *self = Swipe {
+                last: Some(now),
+                ..Swipe::default()
+            };
+        }
+        if self.spent {
+            return None;
+        }
+        self.dx += dx;
+        self.dy += dy;
+        if self.dy.abs() >= SWIPE_DISTANCE && self.dy.abs() > self.dx.abs() {
+            self.spent = true;
+            return None;
+        }
+        if self.dx.abs() >= SWIPE_DISTANCE && self.dx.abs() >= 2. * self.dy.abs() {
+            self.spent = true;
+            return Some(if self.dx > 0. {
+                NavigationDirection::Back
+            } else {
+                NavigationDirection::Forward
+            });
+        }
+        None
+    }
+
+    /// The same for a GPUI scroll event: a trackpad's deltas are in points, a wheel's in notches.
+    pub fn feed_event(&mut self, now: Instant, e: &ScrollEvent) -> Option<NavigationDirection> {
+        let (dx, dy) = match e.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            ScrollDelta::Lines(l) => (l.x * WHEEL_NOTCH, l.y * WHEEL_NOTCH),
+        };
+        self.feed(now, dx, dy, e.touch_phase == TouchPhase::Started)
+    }
+}
+
+thread_local! {
+    /// The swipe under way on a sidebar: one pointer, so one gesture at a time, in the main window's
+    /// sidebar or in the peek's.
+    static SWIPE: RefCell<Swipe> = RefCell::new(Swipe::default());
 }
 
 /// The elements of the tabs and of the "+ New Tab" row, for the state as it is now.
@@ -553,6 +632,8 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .child(new_tab);
     let browser_back = browser.clone();
     let root_back = root.clone();
+    let browser_swipe = browser.clone();
+    let root_swipe = root.clone();
     let browser_fwd = browser;
     let root_fwd = root;
     // The foot has a height of its own; the list takes what is left, so the row maths above hold
@@ -588,6 +669,18 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                 }
             }),
         )
+        // A two-finger swipe sideways changes the Space (not the page's back and forward: the page
+        // is not under this element). Vertical scrolls pass on to the list.
+        .on_scroll(guard_hook(move |e: &ScrollEvent, window, cx| {
+            if !browser_swipe.read(cx).state().settings.flags.spaces {
+                return;
+            }
+            let way = SWIPE.with(|s| s.borrow_mut().feed_event(Instant::now(), e));
+            if let Some(cmd) = way.and_then(|way| space_nav_command(way, true)) {
+                cx.stop_propagation();
+                run(&browser_swipe, &root_swipe, cmd, json!({}), window, cx);
+            }
+        }))
         .children(top)
         .child(new_tab)
         .children(pins)
@@ -1040,6 +1133,51 @@ mod tests {
         assert_eq!(
             space_nav_command(NavigationDirection::Forward, true),
             Some("space.next")
+        );
+    }
+
+    /// A swipe sideways on the sidebar changes the Space once: the content moving right is the
+    /// Space before, left the Space after; a vertical scroll, a short swipe and a swipe's momentum
+    /// do nothing (or nothing more).
+    #[test]
+    fn a_sideways_swipe_changes_the_space_once() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Fingers right, in steps: nothing until 60 points, then Back (the Space before), once.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 20., 0., true), None);
+        assert_eq!(s.feed(at(16), 20., 1., false), None);
+        assert_eq!(
+            s.feed(at(32), 25., 0., false),
+            Some(NavigationDirection::Back)
+        );
+        // The momentum that goes on after the fingers lift is the same swipe.
+        for i in 3..40 {
+            assert_eq!(s.feed(at(i * 16), 30., 0., false), None, "event {i}");
+        }
+        // A gap ends it; the next swipe, leftwards, goes Forward.
+        let later = 40 * 16 + 400;
+        assert_eq!(
+            s.feed(at(later), -70., 0., true),
+            Some(NavigationDirection::Forward)
+        );
+
+        // Too short, and too sloped, do nothing.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 40., 0., true), None);
+        assert_eq!(s.feed(at(16), 15., 0., false), None);
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 70., 50., true), None);
+        // A vertical scroll is spent and never turns into a Space change, even if it drifts.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 5., 80., true), None);
+        assert_eq!(s.feed(at(16), 200., 0., false), None);
+        // A mouse's horizontal wheel: two notches.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 30., 0., false), None);
+        assert_eq!(
+            s.feed(at(20), 30., 0., false),
+            Some(NavigationDirection::Back)
         );
     }
 
