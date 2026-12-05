@@ -767,8 +767,8 @@ pub struct WindowView {
     win_menu_overlay: Option<Overlay<WinMenuPanel>>,
     win_menu_open: bool,
     win_menu_closed_at: Option<Instant>,
-    /// Where the sidebar's top-row button (the space's name) was drawn last frame, for the Spaces
-    /// menu that hangs under it (`foot::open_space_menu`).
+    /// Where the sidebar's top-row button was drawn last frame, for the App Menu that hangs under
+    /// it on the Mac (`toggle_win_menu`).
     header_bounds: Rc<Cell<Bounds<Pixels>>>,
     clock: Instant,
     _subscriptions: Vec<Subscription>,
@@ -1282,8 +1282,8 @@ impl WindowView {
 
     // ---- Windows App Menu (Option A) -----------------------------------------------------
 
-    /// Opens or closes the Windows App Menu overlay anchored at `(anchor_x, anchor_y)` in window
-    /// coordinates. No-op on macOS (which uses the system menu bar).
+    /// Opens or closes the App Menu overlay anchored at `(anchor_x, anchor_y)` in window
+    /// coordinates (the sidebar's header button, on both OSes; the Mac keeps its menu bar too).
     pub(crate) fn toggle_win_menu(
         &mut self,
         anchor_x: f32,
@@ -1291,9 +1291,6 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<WindowView>,
     ) {
-        if !cfg!(windows) {
-            return;
-        }
         if self.win_menu_open {
             self.close_win_menu(true, Some(window), cx);
             return;
@@ -2225,7 +2222,6 @@ impl Render for WindowView {
                 });
             // The sidebar fills its rect: the top row (the lights float over it, and it moves the
             // window), "+ New Tab", the pins, the tabs, the foot.
-            let header_open = foot::header_menu_open(&foot, cx);
             let sidebar = plan.sidebar.map(|rect| {
                 let mut parts = sidebar::parts(
                     state,
@@ -2237,42 +2233,41 @@ impl Render for WindowView {
                     &self.pin_scroll,
                 );
                 parts.foot = foot::part(&foot);
-                match layout::Chrome::current() {
-                    layout::Chrome::Windows => {
-                        let weak_menu = weak.clone();
-                        let label = win_menu::header_label(state);
-                        parts.header = Some(win_menu::header_button(
+                // The header button opens the App Menu on both OSes (`D-01`): on Windows under the
+                // top-left corner, on the Mac under the button, after the lights (where it was
+                // drawn last frame).
+                let weak_menu = weak.clone();
+                let label = win_menu::header_label(state);
+                parts.header = Some(match layout::Chrome::current() {
+                    layout::Chrome::Windows => win_menu::header_button(
+                        label,
+                        self.win_menu_open,
+                        theme,
+                        move |window, cx| {
+                            let _gone = weak_menu.update(cx, |root, cx| {
+                                root.toggle_win_menu(6., win_menu::HEADER_ROW_H + 4., window, cx);
+                            });
+                        },
+                    ),
+                    layout::Chrome::Mac => {
+                        let at = Rc::clone(&self.header_bounds);
+                        sidebar::header_button(
+                            "sidebar-header",
                             label,
                             self.win_menu_open,
                             theme,
+                            Some(Rc::clone(&self.header_bounds)),
                             move |window, cx| {
+                                let button = at.get();
+                                let (ax, ay) =
+                                    (f32::from(button.left()), f32::from(button.bottom()) + 4.);
                                 let _gone = weak_menu.update(cx, |root, cx| {
-                                    root.toggle_win_menu(
-                                        6.,
-                                        win_menu::HEADER_ROW_H + 4.,
-                                        window,
-                                        cx,
-                                    );
+                                    root.toggle_win_menu(ax, ay, window, cx);
                                 });
                             },
-                        ));
+                        )
                     }
-                    // The Mac: the space's name is a button too (`D-01`), which opens the Spaces
-                    // menu, the chevron's, under itself.
-                    layout::Chrome::Mac => {
-                        if let Some(name) = sidebar::header_name(state, foot.is_some()) {
-                            let at = Rc::clone(&self.header_bounds);
-                            parts.header = Some(sidebar::header_button(
-                                "sidebar-space-header",
-                                name,
-                                header_open,
-                                theme,
-                                Some(Rc::clone(&self.header_bounds)),
-                                move |window, cx| foot::open_space_menu(window, cx, at.get()),
-                            ));
-                        }
-                    }
-                }
+                });
                 sidebar::sidebar(
                     state,
                     theme,

@@ -95,10 +95,9 @@ pub fn top_row_metrics(chrome: Chrome, room: Option<Rect>) -> (f32, f32, f32) {
     }
 }
 
-/// The sidebar's top-row button: the Peel mark, a name and a chevron. Windows opens its App Menu
-/// from it (`win_menu::header_button`), the Mac opens the Spaces menu (`Foot::open_header_menu`):
-/// one look on both (`D-01`). `bounds`, when given, is set to where the button was drawn last
-/// frame, for the menu that hangs under it.
+/// The sidebar's top-row button: the Peel mark, a name and a chevron. It opens the App Menu
+/// (`win_menu`) on both OSes, one look and one menu (`D-01`). `bounds`, when given, is set to where
+/// the button was drawn last frame, for the menu that hangs under it.
 pub fn header_button(
     id: &'static str,
     label: &str,
@@ -145,12 +144,6 @@ pub fn header_button(
                 .size_full()
         }))
         .into_any_element()
-}
-
-/// The space's name for the Mac's header button: `top_label`, and only when the bar that holds the
-/// menu it opens is drawn (`has_foot`); otherwise the name stays plain text.
-pub fn header_name(state: &BrowserState, has_foot: bool) -> Option<&str> {
-    top_label(state).filter(|_| has_foot)
 }
 
 /// The name the top row shows: the current space's, with the `spaces` flag on; nothing with it off
@@ -273,9 +266,9 @@ pub fn space_nav_command(
 
 /// The elements of the tabs and of the "+ New Tab" row, for the state as it is now.
 pub struct Parts {
-    /// The top row's header button: on Windows it opens the App Menu and replaces the lights' room;
-    /// on the Mac it follows the lights and opens the Spaces menu (`header_name`, `D-01`). `None`:
-    /// the space's name is plain text, or absent with the `spaces` flag off.
+    /// The top row's header button, which opens the App Menu (`D-01`): on Windows it replaces the
+    /// lights' room, on the Mac it follows the lights. `None` (the peek panel): the space's name is
+    /// plain text, or absent with the `spaces` flag off.
     pub header: Option<AnyElement>,
     /// One element per row of pinned tiles.
     pub pins: Vec<AnyElement>,
@@ -495,9 +488,9 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
             }
             (_, header) => header,
         };
-        // The Mac's row: the room of the lights, then the space's name: a button that opens the
-        // Spaces menu when the window gave one (`Parts::header`; a sibling of the areas that move
-        // the window, so its press is its own), plain text otherwise.
+        // The Mac's row: the room of the lights, then the header button that opens the App Menu
+        // when the window gave one (`Parts::header`; a sibling of the areas that move the window,
+        // so its press is its own), the space's name as plain text otherwise (the peek panel).
         let row = div()
             .flex()
             .flex_none()
@@ -1052,7 +1045,7 @@ mod tests {
 
     /// D-01, B-05: sidebar top-row metrics distinguish macOS traffic lights (38 pt + 14 pt pad),
     /// macOS full screen (33 pt + 14 pt pad), and Windows App Menu header (36 pt + 6 pt pad). The
-    /// Mac's numbers do not depend on whether the space's name is a button (`header_name`).
+    /// Mac's numbers do not depend on whether the top row holds the header button.
     #[test]
     fn sidebar_top_row_metrics_cover_mac_fullscreen_and_windows_header() {
         let mac_room = Some(Rect {
@@ -1065,16 +1058,5 @@ mod tests {
         assert_eq!(top_row_metrics(Chrome::Mac, None), (0., TOP_ROW_H, 14.));
         assert_eq!(top_row_metrics(Chrome::Windows, None), (0., 36., 6.));
         assert_eq!(top_row_metrics(Chrome::Windows, mac_room), (0., 36., 6.));
-    }
-
-    /// D-01: the Mac's space name is a button (that opens the Spaces menu) only where the bar that
-    /// holds the menu is drawn, and only with the `spaces` flag on; else it is plain text or absent.
-    #[test]
-    fn the_mac_header_button_needs_the_flag_and_the_bar_that_holds_its_menu() {
-        let mut state = BrowserState::default();
-        assert_eq!(header_name(&state, true), None);
-        state.settings.flags.spaces = true;
-        assert_eq!(header_name(&state, true), Some("Personal"));
-        assert_eq!(header_name(&state, false), None);
     }
 }

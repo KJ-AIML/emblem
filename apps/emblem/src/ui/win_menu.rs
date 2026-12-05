@@ -1,16 +1,18 @@
-//! Windows App Menu (Option A, P7 S4): replaces the empty macOS traffic-light gap at the top-left
-//! of the sidebar with a clickable Emblem header button (`[Peel] Emblem ⌄`, or the current space
-//! name when `spaces` is on) and provides a compact Peel trigger in the toolbar / top strip when
-//! the sidebar is folded or tabs are on top.
+//! The App Menu (Option A, P7 S4): a clickable Emblem header button (`[Peel] Emblem ⌄`, or the
+//! current space name when `spaces` is on) at the top-left of the sidebar, the same look and the
+//! same menu on both OSes (`D-01`); on Windows it takes the place of the Mac's lights, and a compact
+//! Peel trigger stands in for it in the toolbar / top strip when the sidebar is folded or tabs are
+//! on top.
 //!
-//! Because Windows has no global macOS menu bar, pressing the trigger opens a `WinMenuPanel` inside
-//! an `Overlay` child window (so it floats cleanly above WebView2 and is never clipped by a narrow
-//! sidebar) exposing New Tab, Private Tab, Reopen Closed Tab, History, Bookmarks, Downloads, Find,
-//! Zoom, Sidebar/Tabs layout toggles, Spaces & Profiles (respecting R6), Settings (`Ctrl+,`),
-//! Welcome, and Quit (`Ctrl+Shift+Q`).
+//! Pressing the trigger opens a `WinMenuPanel` inside an `Overlay` child window (so it floats
+//! cleanly above the page view and is never clipped by a narrow sidebar) exposing New Tab, Private
+//! Tab, Reopen Closed Tab, History, Bookmarks, Downloads, Find, Zoom, Sidebar/Tabs layout toggles,
+//! Spaces & Profiles (respecting R6), Settings, Welcome, and Quit. Only the shortcut hints differ:
+//! they are read from the OS's own keymap and written the way that OS writes them (`Ctrl+Shift+N`,
+//! `⇧⌘N`). The Mac keeps its system menu bar too.
 //!
-//! Pure data and geometry (`header_label`, `rows_for`, `estimated_height`, `clamp_menu_rect`) are
-//! platform-independent and unit-tested on every OS; macOS never draws or opens the trigger/overlay.
+//! Pure data and geometry (`header_label`, `rows_for_chrome`, `estimated_height`,
+//! `clamp_menu_rect`) are platform-independent and unit-tested on every OS.
 
 use emblem_blueprint::{Keymap, SystemAction, WindowAction};
 use emblem_domain::BrowserState;
@@ -25,6 +27,7 @@ use serde_json::{Value, json};
 use crate::menu::{CardKind, MenuModel};
 use crate::platform::sys::trampoline;
 use crate::ui::guarded;
+use crate::ui::layout::Chrome;
 use crate::ui::mark;
 use crate::ui::popover::{self, Content, Key, Outcome, Popover, Row};
 use crate::ui::space_forms::{at_profile_cap, at_space_cap};
@@ -77,7 +80,7 @@ impl MenuAction {
     }
 }
 
-/// The label shown next to the Peel mark in the Windows sidebar top row: the current space name
+/// The label shown next to the Peel mark in the sidebar's top-row button: the current space name
 /// when `spaces` is enabled and non-empty, otherwise `"Emblem"`.
 pub fn header_label(state: &BrowserState) -> &str {
     if state.settings.flags.spaces {
@@ -125,11 +128,86 @@ pub fn format_pc_accel(accel: &str) -> String {
     parts.join("+")
 }
 
-/// First PC shortcut hint matching `(id, params)` in `km` (comparing parsed JSON when `params` is
+/// Formats a canonical lowercase accelerator string from the Mac keymap the way the Mac writes a
+/// shortcut: the modifiers in the order ⌃⌥⇧⌘, then the key (`"cmd-shift-n"` -> `"⇧⌘N"`,
+/// `"cmd-left"` -> `"⌘←"`, `"cmd-,"` -> `"⌘,"`).
+pub fn format_mac_accel(accel: &str) -> String {
+    let (mut ctrl, mut alt, mut shift, mut cmd) = (false, false, false, false);
+    let mut rest = accel;
+    loop {
+        if let Some(next) = rest.strip_prefix("cmd-") {
+            cmd = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("ctrl-") {
+            ctrl = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("alt-") {
+            alt = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("shift-") {
+            shift = true;
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::new();
+    for (on, glyph) in [
+        (ctrl, '\u{2303}'),
+        (alt, '\u{2325}'),
+        (shift, '\u{21e7}'),
+        (cmd, '\u{2318}'),
+    ] {
+        if on {
+            out.push(glyph);
+        }
+    }
+    match rest {
+        "left" => out.push('\u{2190}'),
+        "right" => out.push('\u{2192}'),
+        "up" => out.push('\u{2191}'),
+        "down" => out.push('\u{2193}'),
+        "tab" => out.push('\u{21e5}'),
+        "backspace" => out.push('\u{232b}'),
+        "enter" => out.push('\u{21a9}'),
+        "escape" => out.push('\u{238b}'),
+        k if k.chars().count() == 1 => out.push_str(&k.to_uppercase()),
+        k if k.starts_with('f') && k.len() > 1 && k.bytes().skip(1).all(|b| b.is_ascii_digit()) => {
+            out.push_str(&k.to_ascii_uppercase());
+        }
+        k => out.push_str(k),
+    }
+    out
+}
+
+/// The keymap a menu row's hint is read from, and the way that OS writes it.
+struct Hints {
+    km: Keymap,
+    write: fn(&str) -> String,
+}
+
+impl Hints {
+    fn of(chrome: Chrome) -> Hints {
+        match chrome {
+            Chrome::Windows => Hints {
+                km: Keymap::default().for_pc(),
+                write: format_pc_accel,
+            },
+            Chrome::Mac => Hints {
+                km: Keymap::default(),
+                write: format_mac_accel,
+            },
+        }
+    }
+}
+
+/// The first shortcut hint matching `(id, params)` (comparing parsed JSON when `params` is
 /// non-empty, or `None` when empty).
-fn hint_for_command(km: &Keymap, id: &str, params: &Value) -> Option<String> {
+fn hint_for_command(hints: &Hints, id: &str, params: &Value) -> Option<String> {
     let want_empty = params.as_object().is_some_and(serde_json::Map::is_empty);
-    km.bindings()
+    hints
+        .km
+        .bindings()
         .iter()
         .find(|b| {
             if b.id != id {
@@ -140,26 +218,29 @@ fn hint_for_command(km: &Keymap, id: &str, params: &Value) -> Option<String> {
                 Some(raw) => serde_json::from_str::<Value>(raw).ok().as_ref() == Some(params),
             }
         })
-        .map(|b| format_pc_accel(b.accel))
+        .map(|b| (hints.write)(b.accel))
 }
 
-fn hint_for_window(km: &Keymap, action: WindowAction) -> Option<String> {
-    km.window_keys()
+fn hint_for_window(hints: &Hints, action: WindowAction) -> Option<String> {
+    hints
+        .km
+        .window_keys()
         .iter()
         .find(|k| k.action == action)
-        .map(|k| format_pc_accel(k.accel))
+        .map(|k| (hints.write)(k.accel))
 }
 
-fn hint_for_system(km: &Keymap, action: SystemAction) -> Option<String> {
-    km.system_keys()
+fn hint_for_system(hints: &Hints, action: SystemAction) -> Option<String> {
+    hints
+        .km
+        .system_keys()
         .iter()
         .find(|k| k.action == action)
-        .map(|k| format_pc_accel(k.accel))
+        .map(|k| (hints.write)(k.accel))
 }
 
-/// Builds a clickable row whose shortcut hint is derived directly from `km` (`Keymap::for_pc()`,
-/// B-04).
-fn item_row(km: &Keymap, label: impl Into<String>, action: MenuAction) -> Row<MenuAction> {
+/// Builds a clickable row whose shortcut hint is derived directly from the OS's keymap (B-04).
+fn item_row(km: &Hints, label: impl Into<String>, action: MenuAction) -> Row<MenuAction> {
     let hint = match &action {
         MenuAction::Command { id, params } => hint_for_command(km, id, params),
         MenuAction::FindOpen => hint_for_window(km, WindowAction::FindOpen),
@@ -173,13 +254,19 @@ fn item_row(km: &Keymap, label: impl Into<String>, action: MenuAction) -> Row<Me
     }
 }
 
-/// Builds the ordered menu rows for `state`, deriving PC shortcut hints from `Keymap::for_pc()`.
+/// The menu's rows for the OS this build runs on (`rows_for_chrome`).
+pub fn rows_for(state: &BrowserState) -> Vec<Row<MenuAction>> {
+    rows_for_chrome(state, Chrome::current())
+}
+
+/// Builds the ordered menu rows for `state`, deriving the shortcut hints from the keymap of
+/// `chrome`'s OS (`Keymap::for_pc()` for Windows, the Mac's own for the Mac).
 ///
 /// R6: when `flags.spaces` is off, profile/space management stays behind a Settings entry pointing
 /// to `emblem://settings` instead of enabling the feature silently.
-pub fn rows_for(state: &BrowserState) -> Vec<Row<MenuAction>> {
+pub fn rows_for_chrome(state: &BrowserState, chrome: Chrome) -> Vec<Row<MenuAction>> {
     let model = MenuModel::of(state);
-    let km = Keymap::default().for_pc();
+    let km = Hints::of(chrome);
     let mut rows = vec![
         item_row(&km, "New Tab", MenuAction::cmd("tab.new")),
         item_row(&km, "New Private Tab", MenuAction::cmd("tab.newPrivate")),
@@ -406,7 +493,8 @@ pub fn overlay_bounds(
 }
 
 /// Sidebar header button (`[Peel] Emblem ⌄`, or current space name) rendered at the top-left of the
-/// Windows sidebar in place of the Mac's lights; the look is the sidebar's (`sidebar::header_button`).
+/// Windows sidebar in place of the Mac's lights; the look is the sidebar's (`sidebar::header_button`),
+/// which the Mac draws too, after its lights.
 pub fn header_button(
     label: &str,
     open: bool,
@@ -621,6 +709,57 @@ mod tests {
     use emblem_engine::{Registry, cmds};
     use emblem_primitives::ProfileId;
 
+    /// The rows for the Windows App Menu (PC keymap, `Ctrl+…` hints).
+    fn windows_rows(state: &BrowserState) -> Vec<Row<MenuAction>> {
+        rows_for_chrome(state, Chrome::Windows)
+    }
+
+    /// `D-01`: the Mac writes a shortcut as ⌃⌥⇧⌘ and the key, and its menu rows carry the Mac
+    /// keymap's own shortcuts, not the PC's; the rows themselves are Windows' rows.
+    #[test]
+    fn the_mac_app_menu_is_the_same_menu_with_the_mac_keymaps_hints() {
+        assert_eq!(format_mac_accel("cmd-t"), "\u{2318}T");
+        assert_eq!(format_mac_accel("cmd-shift-n"), "\u{21e7}\u{2318}N");
+        assert_eq!(
+            format_mac_accel("ctrl-alt-shift-cmd-k"),
+            "\u{2303}\u{2325}\u{21e7}\u{2318}K"
+        );
+        assert_eq!(format_mac_accel("cmd-left"), "\u{2318}\u{2190}");
+        assert_eq!(format_mac_accel("cmd-,"), "\u{2318},");
+        assert_eq!(format_mac_accel("cmd-1"), "\u{2318}1");
+        assert_eq!(format_mac_accel("f5"), "F5");
+        assert_eq!(format_mac_accel("escape"), "\u{238b}");
+
+        let st = BrowserState::default();
+        let labels = |rows: Vec<Row<MenuAction>>| -> Vec<String> {
+            rows.into_iter().map(|r| r.label).collect()
+        };
+        let mac = rows_for_chrome(&st, Chrome::Mac);
+        assert_eq!(
+            labels(mac.clone()),
+            labels(rows_for_chrome(&st, Chrome::Windows)),
+            "one menu on both OSes"
+        );
+        let hint_of = |label: &str| {
+            mac.iter()
+                .find(|r| r.label == label)
+                .and_then(|r| r.hint.clone())
+        };
+        assert_eq!(hint_of("New Tab").as_deref(), Some("\u{2318}T"));
+        assert_eq!(hint_of("Quit Emblem").as_deref(), Some("\u{2318}Q"));
+        assert_eq!(hint_of("Settings\u{2026}").as_deref(), Some("\u{2318},"));
+        for row in &mac {
+            if let Some(h) = &row.hint {
+                assert!(
+                    !h.contains("Ctrl") && !h.contains("Alt+") && !h.contains('+')
+                        || h == "\u{2318}+",
+                    "a PC hint on the Mac: {} {h}",
+                    row.label
+                );
+            }
+        }
+    }
+
     fn two_profiles() -> Profiles {
         Profiles::from_parts(
             vec![
@@ -663,7 +802,7 @@ mod tests {
         states.push(with_spaces);
 
         for state in &states {
-            let rows = rows_for(state);
+            let rows = windows_rows(state);
             let mut cmd_count = 0_usize;
             for row in &rows {
                 if let Some(MenuAction::Command { id, params }) = &row.action {
@@ -693,7 +832,7 @@ mod tests {
     #[test]
     fn spaces_flag_off_shows_enable_settings_shortcut_and_on_shows_profiles() {
         let off = BrowserState::default();
-        let off_labels: Vec<String> = rows_for(&off).into_iter().map(|r| r.label).collect();
+        let off_labels: Vec<String> = windows_rows(&off).into_iter().map(|r| r.label).collect();
         assert!(
             off_labels
                 .iter()
@@ -704,7 +843,7 @@ mod tests {
         let mut on = BrowserState::default();
         on.settings.flags.spaces = true;
         on.profiles = two_profiles();
-        let on_rows = rows_for(&on);
+        let on_rows = windows_rows(&on);
         assert!(on_rows.iter().any(|r| r.label == "Personal" && r.checked));
         assert!(on_rows.iter().any(|r| r.label == "Work" && !r.checked));
         assert!(on_rows.iter().any(|r| r.label.starts_with("New Profile")));
@@ -714,7 +853,7 @@ mod tests {
     #[test]
     fn dynamic_labels_follow_sidebar_tabs_position_and_bookmarks_bar() {
         let mut st = BrowserState::default();
-        let rows = rows_for(&st);
+        let rows = windows_rows(&st);
         assert!(rows.iter().any(|r| r.label == "Hide Sidebar"));
         assert!(rows.iter().any(|r| r.label == "Move Tabs to the Top"));
         assert!(
@@ -724,7 +863,7 @@ mod tests {
 
         st.sidebar_folded = true;
         st.settings.flags.bookmarks_bar = true;
-        let rows2 = rows_for(&st);
+        let rows2 = windows_rows(&st);
         assert!(rows2.iter().any(|r| r.label == "Show Sidebar"));
         assert!(
             rows2
@@ -733,7 +872,7 @@ mod tests {
         );
 
         st.settings.tabs_position = TabsPosition::Top;
-        let rows3 = rows_for(&st);
+        let rows3 = windows_rows(&st);
         assert!(rows3.iter().any(|r| r.label == "Move Tabs to the Sidebar"));
     }
 
@@ -767,9 +906,9 @@ mod tests {
         assert_eq!(format_pc_accel("ctrl-alt-left"), "Ctrl+Alt+Left");
         assert_eq!(format_pc_accel("f5"), "F5");
 
-        let km = Keymap::default().for_pc();
+        let km = Hints::of(Chrome::Windows);
         let st = BrowserState::default();
-        let rows = rows_for(&st);
+        let rows = windows_rows(&st);
         let hint_of = |label: &str| {
             rows.iter()
                 .find(|r| r.label == label)
@@ -852,7 +991,7 @@ mod tests {
             at: Millis(3),
         });
 
-        let rows = rows_for(&st);
+        let rows = windows_rows(&st);
         let has = |label: &str| rows.iter().any(|r| r.label == label);
         assert!(has("Pin Tab"));
         assert!(has("Duplicate Tab"));
@@ -875,6 +1014,6 @@ mod tests {
             id: TabId(1),
             pinned: true,
         });
-        assert!(rows_for(&st).iter().any(|r| r.label == "Unpin Tab"));
+        assert!(windows_rows(&st).iter().any(|r| r.label == "Unpin Tab"));
     }
 }

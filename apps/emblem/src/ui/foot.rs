@@ -574,20 +574,6 @@ enum Anchor {
     Dot(SpaceId),
     /// The new-tab page's chip, at these bounds in the window (`open_profile_menu`).
     Chip(Bounds<Pixels>),
-    /// The sidebar's top-row button (the space's name), at these bounds in the window
-    /// (`open_space_menu`, `D-01`).
-    Header(Bounds<Pixels>),
-}
-
-impl Anchor {
-    /// The bounds of the button a menu hangs under, in the window: those anchors draw their
-    /// popover as a deferred element at the button, not inside the bar.
-    fn under(self) -> Option<Bounds<Pixels>> {
-        match self {
-            Anchor::Chip(at) | Anchor::Header(at) => Some(at),
-            Anchor::Chevron | Anchor::More | Anchor::Dot(_) => None,
-        }
-    }
 }
 
 /// The main window's bar, for `open_profile_menu`: the new-tab page is not in the sidebar and finds
@@ -685,22 +671,6 @@ pub fn open_profile_menu(window: &mut Window, cx: &mut App, anchor: Bounds<Pixel
         };
         foot.update(cx, |foot, cx| foot.open_chip_menu(anchor, window, cx));
     });
-}
-
-/// Opens the Spaces menu under `anchor` (the bounds of the sidebar's top-row button, in the window):
-/// the same menu as the chevron's. It is the main window's bar that shows it. Runs under the guard.
-pub fn open_space_menu(window: &mut Window, cx: &mut App, anchor: Bounds<Pixels>) {
-    trampoline::guard(|| {
-        let Some(foot) = cx.try_global::<MainFoot>().and_then(|g| g.0.upgrade()) else {
-            return;
-        };
-        foot.update(cx, |foot, cx| foot.open_header_menu(anchor, window, cx));
-    });
-}
-
-/// Whether the top-row button's menu (or a card it opened) is open now, so the button looks pressed.
-pub fn header_menu_open(foot: &Option<Entity<Foot>>, cx: &App) -> bool {
-    foot.as_ref().is_some_and(|f| f.read(cx).header_menu_open())
 }
 
 impl Foot {
@@ -1006,28 +976,6 @@ impl Foot {
         }
     }
 
-    /// Opens the Spaces menu under the sidebar's top-row button. Pressing the button again while its
-    /// menu is open only closes it.
-    fn open_header_menu(
-        &mut self,
-        at: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Foot>,
-    ) {
-        if matches!(self.closed_by_press, Some(Anchor::Header(_))) {
-            return;
-        }
-        let state = self.browser.read(cx).state();
-        let rows = space_menu::rows(state, state.spaces.current());
-        let x = f32::from(at.center().x);
-        self.open_menu(Anchor::Header(at), x, rows, window, cx);
-    }
-
-    /// Whether the menu under the top-row button (or a card it led to) is open.
-    fn header_menu_open(&self) -> bool {
-        self.pop.is_open() && matches!(self.anchor, Some((Anchor::Header(_), _)))
-    }
-
     /// Opens `card` where the popover that is open (or was, a moment ago) hangs from.
     fn open_here(&mut self, card: &Card, window: &mut Window, cx: &mut Context<Foot>) {
         let (anchor, x) = self.hung_from();
@@ -1197,9 +1145,11 @@ impl Foot {
     /// The tallest the open popover may be in this window.
     fn menu_max_h(&self, window: &Window) -> f32 {
         let window_h = f32::from(window.viewport_size().height);
-        match self.anchor.and_then(|(anchor, _)| anchor.under()) {
-            Some(at) => popover::max_height_below(window_h, f32::from(at.bottom())),
-            None => popover::max_height(window_h, FOOT_H + GAP_ABOVE),
+        match self.anchor {
+            Some((Anchor::Chip(at), _)) => {
+                popover::max_height_below(window_h, f32::from(at.bottom()))
+            }
+            _ => popover::max_height(window_h, FOOT_H + GAP_ABOVE),
         }
     }
 
@@ -1318,9 +1268,12 @@ impl Foot {
         let anchor = self.pop.anchor()?;
         let sidebar = self.sidebar_w();
         let bottom = FOOT_H + GAP_ABOVE;
-        // The new-tab page's chip menu hangs under the chip and the top-row button's under the
-        // button, in window coordinates; the rest hang above the bar, inside the sidebar.
-        let chip = self.anchor.and_then(|(anchor, _)| anchor.under());
+        // The new-tab page's chip menu hangs under the chip, in window coordinates; the rest hang
+        // above the bar, inside the sidebar.
+        let chip = match self.anchor {
+            Some((Anchor::Chip(at), _)) => Some(at),
+            _ => None,
+        };
         let max_h = self.menu_max_h(window);
         let place = |width: f32| match chip {
             None => popover::panel(

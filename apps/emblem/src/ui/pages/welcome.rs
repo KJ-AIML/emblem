@@ -2225,8 +2225,8 @@ fn tick(look: &Look) -> AnyElement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewChrome {
     /// macOS: three traffic-light circles at top-left; top-tab strip starts at `left = 78`. With the
-    /// sidebar layout and Spaces on, the Peel mark, the space's name and a chevron follow the lights
-    /// (the header button of `sidebar::header_button`).
+    /// sidebar layout the Peel mark, the name and a chevron follow the lights (the header button of
+    /// `sidebar::header_button`).
     Mac,
     /// Windows: compact Peel button at top-left and three caption glyphs (`—`, `□`, `×`) at
     /// top-right; top-tab strip sits between them.
@@ -2250,14 +2250,11 @@ impl PreviewChrome {
         }
     }
 
-    /// Does the sidebar layout's preview draw the header button (the Peel mark, the space's name and
-    /// a chevron) after the window's lights? Windows always has it (it opens the App Menu); the Mac
-    /// has it with Spaces on only (it opens the Spaces menu), as the real window does.
-    pub const fn has_header_button(self, side: bool, spaces: bool) -> bool {
-        match self {
-            PreviewChrome::Mac => side && spaces,
-            PreviewChrome::Windows => side,
-        }
+    /// Does the sidebar layout's preview draw the header button (the Peel mark, the name and a
+    /// chevron) at the top-left? Both OSes have it in the sidebar layout, as the real window does
+    /// (it opens the App Menu); with the tabs on top the Mac has none, and Windows only its mark.
+    pub const fn has_header_button(self, side: bool) -> bool {
+        side
     }
 
     /// Widths of the three preview tabs in the top-tab strip (Mac keeps the design's 120/104/104;
@@ -2386,9 +2383,8 @@ fn mock_window_with(
                     ),
                 )
         };
-    // The header button (`sidebar::header_button`): the Peel mark, the space's name (a bar here) and a
-    // chevron. Windows always has it (it opens the App Menu); the Mac has it with Spaces on only (it
-    // opens the Spaces menu), so with Spaces off the Mac's lights stand alone, as in the real window.
+    // The header button (`sidebar::header_button`, which opens the App Menu): the Peel mark, the name
+    // (a bar here) and a chevron; the Mac's follows its lights, Windows' stands in their place.
     let chevron = || icon(Icon::ChevronDown, px(9.), look.dim);
     let top_left_chrome = match chrome {
         PreviewChrome::Mac => div()
@@ -2408,19 +2404,18 @@ fn mock_window_with(
             .child(mark::mark_with(px(14.), preview_mark(accent, dark)))
             .when(side, |d| d.child(bar(34., 0.28)).child(chevron())),
     };
-    let mac_header =
-        (chrome == PreviewChrome::Mac && chrome.has_header_button(side, spaces)).then(|| {
-            div()
-                .absolute()
-                .left(px(62.))
-                .top(px(11.))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(mark::mark_with(px(14.), preview_mark(accent, dark)))
-                .child(bar(34., 0.28))
-                .child(chevron())
-        });
+    let mac_header = (chrome == PreviewChrome::Mac && chrome.has_header_button(side)).then(|| {
+        div()
+            .absolute()
+            .left(px(62.))
+            .top(px(11.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(mark::mark_with(px(14.), preview_mark(accent, dark)))
+            .child(bar(34., 0.28))
+            .child(chevron())
+    });
     let win_captions = (chrome == PreviewChrome::Windows).then(|| {
         div()
             .absolute()
@@ -3293,15 +3288,10 @@ mod tests {
         assert_eq!(PreviewChrome::Windows.top_strip_insets(), (38., 68.));
         assert_eq!(PreviewChrome::Mac.top_tab_widths(), [120., 104., 104.]);
         assert_eq!(PreviewChrome::Windows.top_tab_widths(), [112., 96., 96.]);
-        // The sidebar preview's header button: the Mac draws it with Spaces on only, Windows always.
-        for (side, spaces, mac, win) in [
-            (true, true, true, true),
-            (true, false, false, true),
-            (false, true, false, false),
-            (false, false, false, false),
-        ] {
-            assert_eq!(PreviewChrome::Mac.has_header_button(side, spaces), mac);
-            assert_eq!(PreviewChrome::Windows.has_header_button(side, spaces), win);
+        // The sidebar layout's preview draws the header button on both OSes; the top-tab one does not.
+        for chrome in [PreviewChrome::Mac, PreviewChrome::Windows] {
+            assert!(chrome.has_header_button(true));
+            assert!(!chrome.has_header_button(false));
         }
     }
 }
