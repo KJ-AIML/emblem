@@ -24,3 +24,6 @@ Checked by hand in a throwaway test world (real window, real clicks): the button
 
 ## Still open
 - Nothing from this verify. The Windows checks (live WebView2 suite, `ci-local.ps1`) are the Windows agent's, taken from the PR as reported; the Mac side did not rerun them.
+
+## The Welcome preview follows the real window (2026-12-05) [decided-by-agent]
+The owner asked for the same top-left button and foot in the Welcome page's example window. `mock_window_with` now draws, with the sidebar layout: after the Mac's lights the Peel mark, a name bar and a chevron (Spaces on only, as the real Mac window; `PreviewChrome::has_header_button`, tested for both OSes), and in the foot the Downloads and Settings icons before the Spaces' dots. Windows' preview gets the chevron and the same foot. Checked by hand on a Mac in a fresh throwaway world (Screen 2, Spaces off and on); not seen on Windows.
