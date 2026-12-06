@@ -25,6 +25,6 @@ pub use newtab::{
 };
 pub use settings::{
     SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, SearchEngine, Settings,
-    TabsPosition, clamp_sidebar_width,
+    SpaceMotion, TabsPosition, clamp_sidebar_width,
 };
 pub use updates::{FEED_URL, UPDATE_ASSET_HOSTS, UPDATE_KEY};

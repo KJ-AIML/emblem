@@ -497,11 +497,20 @@ pub fn overlay_bounds(
 /// which the Mac draws too, after its lights.
 pub fn header_button(
     label: &str,
+    swap: Option<crate::ui::sidebar::NameSwap>,
     open: bool,
     theme: Theme,
     on_press: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    crate::ui::sidebar::header_button("win-menu-header", label, open, theme, None, on_press)
+    crate::ui::sidebar::header_button_swapping(
+        "win-menu-header",
+        label,
+        swap,
+        open,
+        theme,
+        None,
+        on_press,
+    )
 }
 
 /// Compact Peel menu button (28×28 pt) rendered at the left edge of the toolbar when the Windows

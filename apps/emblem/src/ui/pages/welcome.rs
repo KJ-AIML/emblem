@@ -7,7 +7,9 @@
 //! - **Screens.** Hello, Make it yours, Light on your Mac. Next and Back move between them; Back
 //!   keeps every choice.
 //! - **Choices.** Tabs down the side or along the top (`settings.set tabs_position`); a Spaces
-//!   switch, off, which shows the eight accents when on and pre-selects Blue (6). The choices are
+//!   switch, off, which shows the eight accents when on and pre-selects Blue (6) and, under them,
+//!   how the sidebar moves between Spaces (`SpaceMotion`: none, slide, fade, or following two
+//!   fingers; `settings.set space_motion`, sent only with Spaces on). The choices are
 //!   applied when the person presses Next on screen 2 or Start browsing (`commands_on_finish`):
 //!   `settings.set tabs_position`, `settings.set flags.spaces` only when Spaces are on (or were
 //!   turned on by an earlier Next and are now off again), then `space.setAccent` when on. Skip and
@@ -27,7 +29,7 @@
 
 use crate::platform::sys::panels::PickedText;
 use crate::platform::sys::trampoline;
-use emblem_blueprint::{Settings, TabsPosition};
+use emblem_blueprint::{Settings, SpaceMotion, TabsPosition};
 use emblem_domain::spaces::SPACE_ACCENT_NAMES;
 use emblem_domain::{BrowserState, InternalPage, SessionDoc};
 use emblem_primitives::TabId;
@@ -167,6 +169,8 @@ pub struct WelcomeModel {
     pub spaces: bool,
     /// 0 to 7; what Spaces take when on.
     pub accent: u8,
+    /// How the sidebar moves between Spaces; starts as the settings have it.
+    pub motion: SpaceMotion,
     pub bookmarks: BookmarkStep,
     /// `flags.spaces` as last applied (at first, as the settings had it): turning Spaces off after an
     /// earlier Next turned them on must turn them off again.
@@ -191,6 +195,7 @@ impl WelcomeModel {
             } else {
                 FIRST_ACCENT
             },
+            motion: settings.space_motion,
             bookmarks: BookmarkStep::Idle,
             spaces_applied: spaces,
             offer_bookmarks: true,
@@ -248,6 +253,11 @@ impl WelcomeModel {
         self.tabs = tabs;
     }
 
+    /// How the sidebar moves between Spaces.
+    pub fn set_motion(&mut self, motion: SpaceMotion) {
+        self.motion = motion;
+    }
+
     /// The commands that apply the choices, in order (see the module docs).
     pub fn commands_on_finish(&self) -> Vec<Cmd> {
         let position = match self.tabs {
@@ -263,6 +273,9 @@ impl WelcomeModel {
                 "space.setAccent".to_owned(),
                 json!({ "accent": self.accent }),
             ));
+            // Only with Spaces on: the motion is how they change, and with Spaces off the setting
+            // is left as it was. A choice that was not touched is the stored value again.
+            run.push(set_command("space_motion", json!(self.motion.value())));
         }
         run
     }
@@ -326,6 +339,8 @@ pub enum Control {
     Spaces,
     /// The chosen swatch (the row is one stop; Left and Right move the choice).
     Swatch,
+    /// The chosen way the sidebar moves between Spaces (one stop, like the swatches).
+    Motion,
     /// Choose file… (Choose another file… after an error).
     Choose,
     Import,
@@ -358,6 +373,7 @@ pub enum Act {
     Press(Control),
     Focus(Control),
     Accent(u8),
+    Motion(SpaceMotion),
 }
 
 /// The controls of the screen shown, in Tab order: Skip, the screen's own, then Back (not on the
@@ -369,7 +385,7 @@ pub fn focus_order(m: &WelcomeModel) -> Vec<Control> {
         Screen::MakeItYours => {
             order.extend([Control::Side, Control::Top, Control::Spaces]);
             if m.spaces {
-                order.push(Control::Swatch);
+                order.extend([Control::Swatch, Control::Motion]);
             }
         }
         Screen::Light if !m.offer_bookmarks => {}
@@ -390,7 +406,8 @@ pub fn focus_order(m: &WelcomeModel) -> Vec<Control> {
 
 /// What `key` does with `focus` on the keyboard (`None`: the page itself): Esc skips; Enter presses
 /// the focused control, or Next; Right and Left move between screens unless a control other than
-/// Next has the keyboard (on the swatch they move the colour, wrapping); Tab and Shift-Tab walk
+/// Next has the keyboard (on the swatch they move the colour, on the motion row the motion, both
+/// wrapping); Tab and Shift-Tab walk
 /// `focus_order`.
 pub fn on_key(m: &WelcomeModel, focus: Option<Control>, key: Key) -> Act {
     let on_control = focus.is_some_and(|c| c != Control::Next);
@@ -403,6 +420,8 @@ pub fn on_key(m: &WelcomeModel, focus: Option<Control>, key: Key) -> Act {
         Key::Space => focus.map_or(Act::Nothing, Act::Press),
         Key::Right if focus == Some(Control::Swatch) => Act::Accent((m.accent + 1) % 8),
         Key::Left if focus == Some(Control::Swatch) => Act::Accent((m.accent + 7) % 8),
+        Key::Right if focus == Some(Control::Motion) => Act::Motion(step_motion(m.motion, 1)),
+        Key::Left if focus == Some(Control::Motion) => Act::Motion(step_motion(m.motion, 3)),
         Key::Right if on_control || m.screen == Screen::Light => Act::Nothing,
         Key::Right => Act::Next,
         Key::Left if on_control || m.screen == Screen::Hello => Act::Nothing,
@@ -420,6 +439,13 @@ pub fn on_key(m: &WelcomeModel, focus: Option<Control>, key: Key) -> Act {
             order.get(to).copied().map_or(Act::Nothing, Act::Focus)
         }
     }
+}
+
+/// The motion `by` places after `from` in `SpaceMotion::ALL`, wrapping (3 is one back of four).
+fn step_motion(from: SpaceMotion, by: usize) -> SpaceMotion {
+    let all = SpaceMotion::ALL;
+    let at = all.iter().position(|m| *m == from).unwrap_or(0);
+    all[(at + by) % all.len()]
 }
 
 /// The key GPUI names `name` (no modifier but Shift on Tab), if the page answers it.
@@ -939,7 +965,7 @@ impl WelcomePage {
                 self.model.set_spaces(!self.model.spaces);
                 self.changed(cx);
             }
-            Control::Swatch => {}
+            Control::Swatch | Control::Motion => {}
             Control::Choose | Control::ChooseAnother => self.choose(cx),
             Control::Import => self.import(cx),
         }
@@ -947,6 +973,11 @@ impl WelcomePage {
 
     fn set_accent(&mut self, accent: u8, cx: &mut Context<WelcomePage>) {
         self.model.set_accent(accent);
+        self.changed(cx);
+    }
+
+    fn set_motion(&mut self, motion: SpaceMotion, cx: &mut Context<WelcomePage>) {
+        self.model.set_motion(motion);
         self.changed(cx);
     }
 
@@ -1040,6 +1071,7 @@ impl WelcomePage {
                 cx.notify();
             }
             Act::Accent(a) => self.set_accent(a, cx),
+            Act::Motion(motion) => self.set_motion(motion, cx),
         }
         cx.stop_propagation();
     }
@@ -1549,6 +1581,18 @@ pub mod copy {
         "Spaces keep groups of tabs apart, each with its own colour. This also turns on profiles.";
     pub const COLOUR: &str = "Colour of your first Space";
     pub const COLOUR_AFTER: &str = ". Your first Space takes this colour.";
+    pub const MOTION: &str = "Moving between Spaces";
+
+    /// The short name on a motion's chip (the Settings page has the long ones).
+    pub fn motion_name(motion: emblem_blueprint::SpaceMotion) -> &'static str {
+        use emblem_blueprint::SpaceMotion;
+        match motion {
+            SpaceMotion::None => "None",
+            SpaceMotion::Slide => "Slide",
+            SpaceMotion::Fade => "Fade",
+            SpaceMotion::Follow => "Follow",
+        }
+    }
     pub const PREVIEW: &str = "Preview";
     pub const LIGHT: &str = "Light on your Mac, quiet about you";
     pub const LIGHT_LEAD: &str = "Emblem does this from the first tab. Nothing to set up.";
@@ -1823,6 +1867,60 @@ impl WelcomePage {
             .into_any_element()
     }
 
+    /// How the sidebar moves between Spaces: four short choices in one track, the chosen one
+    /// lit (and ringed when Tab put the keyboard on the row), and a line under it that says
+    /// what the chosen one looks like (`SpaceMotion::blurb`).
+    fn motions(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
+        let chosen = self.model.motion;
+        let keyboard = self.focused == Some(Control::Motion);
+        let (hover, press, ink_hover) = (look.hover, look.pressed, look.ink);
+        let mut track = div()
+            .flex()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(10.))
+            .bg(look.track)
+            .border_1()
+            .border_color(if keyboard { look.accent } else { look.edge });
+        for (at, motion) in SpaceMotion::ALL.into_iter().enumerate() {
+            let on = motion == chosen;
+            let mut chip = div()
+                .id(("welcome-motion", at))
+                .flex_1()
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .text_size(px(13.))
+                .text_color(if on { look.ink } else { look.dim })
+                .cursor_pointer()
+                .child(copy::motion_name(motion));
+            chip = if on {
+                chip.bg(look.selected)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .border_1()
+                    .border_color(look.edge)
+            } else {
+                chip.font_weight(FontWeight::MEDIUM)
+                    .hover(move |s| s.bg(hover).text_color(ink_hover))
+                    .active(move |s| s.bg(press))
+            };
+            track = track.child(chip.on_click(cx.listener(guarded(
+                move |this: &mut WelcomePage, _: &ClickEvent, _, cx| {
+                    this.focused = None;
+                    this.set_motion(motion, cx);
+                },
+            ))));
+        }
+        div()
+            .mt(px(18.))
+            .child(text(12., 16., FontWeight::SEMIBOLD, look.dim, copy::MOTION).mb(px(8.)))
+            .child(track)
+            .child(text(12., 16., FontWeight::NORMAL, look.dim, chosen.blurb()).mt(px(8.)))
+            .into_any_element()
+    }
+
     /// Screen 2: the choices on the left, the live preview on the right.
     fn make_it_yours(&self, look: &Look, cx: &mut Context<WelcomePage>) -> AnyElement {
         let side = self.model.tabs == TabsPosition::Left;
@@ -1854,7 +1952,9 @@ impl WelcomePage {
             )
             .child(text(13., 18., FontWeight::NORMAL, look.dim, copy::SPACES_HINT).mt(px(6.)));
         if self.model.spaces {
-            spaces = spaces.child(self.swatches(look, cx));
+            spaces = spaces
+                .child(self.swatches(look, cx))
+                .child(self.motions(look, cx));
         }
         div()
             .absolute()
@@ -2813,7 +2913,8 @@ mod tests {
             [
                 set("tabs_position", json!("top")),
                 set("flags.spaces", json!(true)),
-                accent(6)
+                accent(6),
+                set("space_motion", json!("slide")),
             ]
         );
         // A pick wins, and survives the switch going off and on.
@@ -2925,6 +3026,99 @@ mod tests {
         // An answer that comes with nothing running changes nothing.
         m.import_finished(Some(3));
         assert!(matches!(m.bookmarks, BookmarkStep::Picked { .. }));
+    }
+
+    #[test]
+    fn the_motion_of_the_sidebar_is_chosen_with_spaces_and_only_with_them() {
+        // It starts as the settings have it, and an untouched choice is the stored value again.
+        let stored = Settings {
+            space_motion: SpaceMotion::Fade,
+            ..Settings::default()
+        };
+        let mut m = WelcomeModel::new(&stored, 0);
+        assert_eq!(m.motion, SpaceMotion::Fade);
+        m.set_spaces(true);
+        let run = m.commands_on_finish();
+        assert_eq!(run.last(), Some(&set("space_motion", json!("fade"))));
+        // A pick is sent after the colour, as the serde name `settings.set` takes.
+        for (motion, value) in [
+            (SpaceMotion::None, "none"),
+            (SpaceMotion::Slide, "slide"),
+            (SpaceMotion::Fade, "fade"),
+            (SpaceMotion::Follow, "follow"),
+        ] {
+            m.set_motion(motion);
+            let run = m.commands_on_finish();
+            assert_eq!(run.last(), Some(&set("space_motion", json!(value))));
+            assert_eq!(run[run.len() - 2], accent(FIRST_ACCENT));
+        }
+        // With Spaces off nothing about the motion is sent, whatever was picked.
+        m.set_spaces(false);
+        assert!(
+            !m.commands_on_finish()
+                .iter()
+                .any(|(_, p)| p["key"] == "space_motion")
+        );
+        // Skip applies nothing.
+        assert!(m.commands_on_skip().is_empty());
+    }
+
+    #[test]
+    fn the_motion_row_is_one_stop_and_the_arrows_move_the_choice_round_it() {
+        let mut m = fresh();
+        m.next();
+        assert!(
+            !focus_order(&m).contains(&Control::Motion),
+            "Spaces are off"
+        );
+        m.set_spaces(true);
+        let order = focus_order(&m);
+        let at = |c| order.iter().position(|o| *o == c).unwrap();
+        assert_eq!(at(Control::Motion), at(Control::Swatch) + 1);
+        assert_eq!(
+            on_key(&m, Some(Control::Swatch), Key::Tab),
+            Act::Focus(Control::Motion)
+        );
+        // Slide is the default; Right goes on round the four, Left back.
+        assert_eq!(m.motion, SpaceMotion::Slide);
+        assert_eq!(
+            on_key(&m, Some(Control::Motion), Key::Right),
+            Act::Motion(SpaceMotion::Fade)
+        );
+        assert_eq!(
+            on_key(&m, Some(Control::Motion), Key::Left),
+            Act::Motion(SpaceMotion::None)
+        );
+        m.set_motion(SpaceMotion::Follow);
+        assert_eq!(
+            on_key(&m, Some(Control::Motion), Key::Right),
+            Act::Motion(SpaceMotion::None)
+        );
+        m.set_motion(SpaceMotion::None);
+        assert_eq!(
+            on_key(&m, Some(Control::Motion), Key::Left),
+            Act::Motion(SpaceMotion::Follow)
+        );
+        // On the row the arrows are the row's: they do not turn the page.
+        assert_ne!(on_key(&m, Some(Control::Motion), Key::Right), Act::Next);
+        // Enter on it presses it (nothing happens: the chips are the controls).
+        assert_eq!(
+            on_key(&m, Some(Control::Motion), Key::Enter),
+            Act::Press(Control::Motion)
+        );
+    }
+
+    #[test]
+    fn every_motion_has_a_chip_name_and_a_line_and_the_names_are_short() {
+        for motion in SpaceMotion::ALL {
+            let name = copy::motion_name(motion);
+            assert!(!name.is_empty() && name.chars().count() <= 8, "{name}");
+            assert!(motion.blurb().ends_with('.'));
+            assert!(motion.blurb().chars().count() <= 70, "{}", motion.blurb());
+        }
+        let names: Vec<_> = SpaceMotion::ALL.map(copy::motion_name).to_vec();
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
     }
 
     // ---- the keyboard ----

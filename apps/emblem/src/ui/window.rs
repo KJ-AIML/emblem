@@ -87,6 +87,7 @@ use crate::ui::peek::{Outcome, PEEK_EDGE, PeekAction, Reporter};
 use crate::ui::peek_panel::{PeekOverlay, SidebarPanel};
 use crate::ui::sidebar::{self, ScrollKey};
 use crate::ui::space_forms;
+use crate::ui::space_motion::{Fed, Lookup, Motion, Phase, SpaceMotion, Took, Way};
 use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::{self, FrameColours, Theme};
@@ -770,8 +771,43 @@ pub struct WindowView {
     /// Where the sidebar's top-row button was drawn last frame, for the App Menu that hangs under
     /// it on the Mac (`toggle_win_menu`).
     header_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The sidebar changing Space (`space_motion`): the animation after a change, and the swipe
+    /// that Follow is moving the list with.
+    motion: Motion,
+    /// A timer is running that lets a swipe go when its events stop (`arm_swipe_timer`).
+    swipe_timer: bool,
     clock: Instant,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The list of Spaces as the animation reads it (`space_motion::Lookup`).
+struct SpaceList<'a>(&'a emblem_domain::spaces::Spaces);
+
+impl Lookup for SpaceList<'_> {
+    fn position(&self, space: SpaceId) -> Option<usize> {
+        self.0.index_of(space)
+    }
+
+    fn neighbour(&self, way: Way) -> Option<SpaceId> {
+        Some(match way {
+            Way::Next => self.0.next_id(),
+            Way::Prev => self.0.prev_id(),
+        })
+    }
+}
+
+/// What the sidebar plays when the Space changes now: the setting, unless there is nothing to
+/// change between (the `spaces` flag is off, or there is one Space) or the system asks for reduced
+/// motion, which keeps everything still and the Space changes at once.
+fn motion_now(state: &BrowserState) -> SpaceMotion {
+    if !state.settings.flags.spaces
+        || !state.spaces.several()
+        || crate::platform::sys::os::reduce_motion()
+    {
+        SpaceMotion::None
+    } else {
+        state.settings.space_motion
+    }
 }
 
 /// Opens the browser window (and its suggestions overlay, hidden).
@@ -952,9 +988,114 @@ impl WindowView {
             win_menu_open: false,
             win_menu_closed_at: None,
             header_bounds: Rc::default(),
+            motion: Motion::default(),
+            swipe_timer: false,
             clock: Instant::now(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The sidebar is about to ask for a change of Space by `way` (a swipe, a side button): the
+    /// animation takes the side from it, not from the order of the list, which wraps round.
+    pub(crate) fn hint_space_way(&mut self, way: Way) {
+        self.motion.hint(way);
+    }
+
+    /// A scroll on the sidebar, while Follow is the motion: the list moves with the fingers. Says
+    /// whether the swipe took the event (`Took`); with any other motion it takes nothing.
+    pub(crate) fn space_scroll(
+        &mut self,
+        delta: (f32, f32),
+        phase: Phase,
+        precise: bool,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Took {
+        if motion_now(self.browser.read(cx).state()) != SpaceMotion::Follow {
+            return Took::Passed;
+        }
+        let now = Instant::now();
+        match self.motion.drag.feed(now, delta, phase, precise, width) {
+            Fed::Ignored => Took::Idle,
+            Fed::Moved => {
+                self.arm_swipe_timer(window, cx);
+                cx.notify();
+                Took::Taken
+            }
+            Fed::Released { to, x } => {
+                self.release_swipe(now, to, x, cx);
+                Took::Taken
+            }
+        }
+    }
+
+    /// The fingers let go with the list `x` points from the middle: on to the next Space (the
+    /// command runs, and the animation carries on from where the list is), or back where it was.
+    fn release_swipe(&mut self, now: Instant, to: Option<Way>, x: f32, cx: &mut Context<Self>) {
+        let width = self.sidebar_drawn.max(1.);
+        let (from, neighbour) = {
+            let spaces = &self.browser.read(cx).state().spaces;
+            let neighbour = if x > 0. {
+                spaces.prev_id()
+            } else {
+                spaces.next_id()
+            };
+            (spaces.current(), neighbour)
+        };
+        match to {
+            Some(way) => {
+                let command = match way {
+                    Way::Next => "space.next",
+                    Way::Prev => "space.prev",
+                };
+                with_browser(&self.browser, cx, |b, cx| b.ui(command, json!({}), cx));
+                let now_in = self.browser.read(cx).state().spaces.current();
+                if now_in != from {
+                    self.motion.commit(now, x, width, from, now_in, way);
+                } else {
+                    self.motion.cancel(now, x, width, neighbour);
+                }
+            }
+            None => self.motion.cancel(now, x, width, neighbour),
+        }
+        cx.notify();
+    }
+
+    /// A swipe whose events have stopped (a wheel, or fingers that lifted without saying so) is let
+    /// go by a timer that looks every 60 ms while the swipe is on.
+    fn arm_swipe_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.swipe_timer {
+            return;
+        }
+        self.swipe_timer = true;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                executor.timer(Duration::from_millis(60)).await;
+                let again = this
+                    .update(cx, |view, cx| view.swipe_tick(cx))
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One look of the swipe timer: lets the swipe go if it has gone quiet. Whether the timer
+    /// should run again.
+    fn swipe_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        if let Some(Fed::Released { to, x }) = self.motion.drag.poll(now) {
+            self.release_swipe(now, to, x, cx);
+        }
+        let going = self.motion.drag.is_moving();
+        if !going {
+            self.swipe_timer = false;
+        }
+        going
     }
 
     /// Where the parts go now (`layout::plan`), with the window's size and whether it is in full
@@ -2057,8 +2198,70 @@ impl Render for WindowView {
         self.foot = foot.as_ref().map(Entity::downgrade);
         let state = self.browser.read(cx).state();
         let loading = state.strip.selected_tab().is_some_and(|t| t.loading);
-        // The frame's colours for the current space (one call: nothing here mixes a colour).
-        let colours = theme::frame_colours(theme::current_accent(state), theme.dark);
+        // The sidebar changing Space (`space_motion`): this frame's pose, while one is playing, and
+        // another frame asked for while it is (`Motion::is_busy`).
+        let mode = if plan.sidebar.is_some() {
+            motion_now(state)
+        } else {
+            SpaceMotion::None
+        };
+        let pose = self.motion.frame(
+            Instant::now(),
+            state.spaces.current(),
+            mode,
+            plan.sidebar.map_or(0., |r| r.w),
+            &SpaceList(&state.spaces),
+        );
+        if self.motion.is_busy() {
+            window.request_animation_frame();
+        }
+        let accent_of = |space: SpaceId| state.spaces.get(space).map_or(0, |s| s.accent);
+        // The frame's colours for the current space (one call: nothing here mixes a colour), or
+        // between two spaces' while the sidebar changes from one to the other.
+        let colours = match pose.and_then(|p| p.colour) {
+            Some(blend) => theme::blend_frame_colours(
+                accent_of(blend.from),
+                accent_of(blend.to),
+                blend.t,
+                theme.dark,
+            ),
+            None => theme::frame_colours(theme::current_accent(state), theme.dark),
+        };
+        // The name in the top row while it changes, and the wash of the new space's colour (Fade).
+        let name_swap = pose.and_then(|p| p.name).map(|n| sidebar::NameSwap {
+            old: state
+                .spaces
+                .get(n.from)
+                .map(|s| s.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "Emblem".to_owned()),
+            t: n.t,
+            way: n.way,
+            roll: n.roll,
+        });
+        let wash = pose
+            .and_then(|p| p.wash.zip(p.colour))
+            .map(|(wash, blend)| {
+                let (w, h) = window_size;
+                let centre = (if wash.side > 0. { w } else { 0. }, h * 0.5);
+                let radius = wash.radius * w;
+                let colour = theme::frame_colours(accent_of(blend.to), theme.dark).sidebar_bottom;
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(centre.0 - radius))
+                            .top(px(centre.1 - radius))
+                            .size(px(2. * radius))
+                            .rounded_full()
+                            .bg(colour.opacity(wash.alpha)),
+                    )
+            });
         // What is drawn on the card, the bars in it: the space's card and hairline, not the neutral
         // greys (the internal pages paint no ground: the slot's, the card, shows).
         let card_theme = theme::card_theme(window.appearance(), state);
@@ -2233,6 +2436,20 @@ impl Render for WindowView {
                     &self.pin_scroll,
                 );
                 parts.foot = foot::part(&foot);
+                parts.motion = pose.and_then(|pose| {
+                    let other = pose.other?;
+                    Some(sidebar::Layers {
+                        pose,
+                        other: sidebar::other_layer(
+                            state,
+                            other.space,
+                            theme,
+                            &self.browser,
+                            &weak,
+                            &self.icons,
+                        ),
+                    })
+                });
                 // The header button opens the App Menu on both OSes (`D-01`): on Windows under the
                 // top-left corner, on the Mac under the button, after the lights (where it was
                 // drawn last frame).
@@ -2241,6 +2458,7 @@ impl Render for WindowView {
                 parts.header = Some(match layout::Chrome::current() {
                     layout::Chrome::Windows => win_menu::header_button(
                         label,
+                        name_swap,
                         self.win_menu_open,
                         theme,
                         move |window, cx| {
@@ -2251,9 +2469,10 @@ impl Render for WindowView {
                     ),
                     layout::Chrome::Mac => {
                         let at = Rc::clone(&self.header_bounds);
-                        sidebar::header_button(
+                        sidebar::header_button_swapping(
                             "sidebar-header",
                             label,
+                            name_swap,
                             self.win_menu_open,
                             theme,
                             Some(Rc::clone(&self.header_bounds)),
@@ -2380,6 +2599,7 @@ impl Render for WindowView {
                         ),
                 )
                 .children(drag_layer)
+                .children(wash)
                 .children(
                     edge_strip(
                         PEEK_OVERLAY_ON,

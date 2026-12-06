@@ -8340,6 +8340,9 @@ fn settings_set_validates_kind() -> Res<()> {
         ("tabs_position", json!("bottom"), BadParams),
         ("tabs_position", json!("Left"), BadParams),
         ("tabs_position", json!(1), BadParams),
+        ("space_motion", json!("spin"), BadParams),
+        ("space_motion", json!("Slide"), BadParams),
+        ("space_motion", json!(2), BadParams),
         ("search_engine", json!("yandex"), BadParams),
         ("search_engine", json!(true), BadParams),
         // A stepper takes a whole number of milliseconds inside its bounds.
@@ -8406,6 +8409,9 @@ fn settings_set_validates_kind() -> Res<()> {
         ("script_socket", json!(true)),
         // `left` is the default now, so the change that is saved is `top`.
         ("tabs_position", json!("top")),
+        // `slide` is the default, so the changes that are saved are the others.
+        ("space_motion", json!("follow")),
+        ("space_motion", json!("none")),
         ("search_engine", json!("kagi")),
         ("sleep_after_ms", json!(1_800_000)),
         ("pressure_warning_ms", json!(600_000)),

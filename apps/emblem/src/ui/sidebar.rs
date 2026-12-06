@@ -23,10 +23,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use emblem_domain::{BrowserState, Strip};
-use emblem_primitives::TabId;
+use emblem_primitives::{SpaceId, TabId};
 use gpui::{
     AnyElement, App, Bounds, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    NavigationDirection, Pixels, ScrollDelta, ScrollEvent, ScrollHandle, TouchPhase,
+    NavigationDirection, Pixels, ScrollDelta, ScrollEvent, ScrollHandle, Stateful, TouchPhase,
     UniformListScrollHandle, WeakEntity, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use serde_json::json;
@@ -35,6 +35,7 @@ use crate::app::Browser;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout::{Chrome, Rect, SIDEBAR_W, TOOLBAR_H};
 use crate::ui::mark;
+use crate::ui::space_motion::{Phase, Pose, Took, Way};
 use crate::ui::tab_row::{
     CONTENT_GAP, IconImages, Look, PILL_R, PIN_H, Place, SIDE_PAD_X, SIDE_ROW_H, guard_hook, run,
     tab, tints,
@@ -96,12 +97,87 @@ pub fn top_row_metrics(chrome: Chrome, room: Option<Rect>) -> (f32, f32, f32) {
     }
 }
 
+/// The name of the Space being left, while the sidebar changes Space (`space_motion`): the button
+/// shows it going out as the new name comes in. `t` is `0` for all the old name, `1` for all the
+/// new; `way` is the side the new one comes from; `roll` rolls the names up or down (Fade) and
+/// not sideways (Slide, Follow).
+#[derive(Debug, Clone)]
+pub struct NameSwap {
+    pub old: String,
+    pub t: f32,
+    pub way: Way,
+    pub roll: bool,
+}
+
+/// How far, in points, a name travels while it swaps: sideways, or up and down.
+const NAME_SLIDE: f32 = 18.;
+const NAME_ROLL: f32 = 9.;
+/// The room the swapping names have, which clips them.
+const NAME_BOX_H: f32 = 20.;
+
+fn name_text(text: String, theme: Theme) -> gpui::Div {
+    div()
+        .min_w(px(0.))
+        .truncate()
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.ink)
+        .child(text)
+}
+
+/// The name in the button: plain, or the old one leaving and the new one arriving.
+fn name_element(label: &str, swap: Option<NameSwap>, theme: Theme) -> AnyElement {
+    let Some(swap) = swap else {
+        return name_text(label.to_owned(), theme).into_any_element();
+    };
+    let side = swap.way.sign();
+    let t = swap.t.clamp(0., 1.);
+    // Where each name is: the new one is `1 - t` of the travel from where it comes in, the old one
+    // `t` of the way to where it goes.
+    let (new_dx, new_dy, old_dx, old_dy) = if swap.roll {
+        (0., (1. - t) * NAME_ROLL * side, 0., -t * NAME_ROLL * side)
+    } else {
+        ((1. - t) * NAME_SLIDE * side, 0., -t * NAME_SLIDE * side, 0.)
+    };
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .min_w(px(0.))
+        .h(px(NAME_BOX_H))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top(px(old_dy))
+                .left(px(old_dx))
+                .h_full()
+                .flex()
+                .items_center()
+                .opacity(1. - t)
+                .child(name_text(swap.old, theme)),
+        )
+        .child(
+            div()
+                .relative()
+                .top(px(new_dy))
+                .left(px(new_dx))
+                .opacity(t)
+                .child(name_text(label.to_owned(), theme)),
+        )
+        .into_any_element()
+}
+
 /// The sidebar's top-row button: the Peel mark, a name and a chevron. It opens the App Menu
 /// (`win_menu`) on both OSes, one look and one menu (`D-01`). `bounds`, when given, is set to where
 /// the button was drawn last frame, for the menu that hangs under it.
-pub fn header_button(
+///
+/// `swap`, when given, has the name of the Space being left go out as the new name comes in
+/// (while the sidebar changes Space).
+pub fn header_button_swapping(
     id: &'static str,
     label: &str,
+    swap: Option<NameSwap>,
     open: bool,
     theme: Theme,
     bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
@@ -126,15 +202,7 @@ pub fn header_button(
             guard_hook(move |_: &MouseDownEvent, window, cx| on_press(window, cx)),
         )
         .child(mark::mark(px(16.), theme.dark))
-        .child(
-            div()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.ink)
-                .child(label.to_owned()),
-        )
+        .child(name_element(label, swap, theme))
         .child(icon(Icon::ChevronDown, px(12.), dim))
         .children(bounds.map(|cell| {
             // It only measures the button, for the menu's anchor; it draws nothing.
@@ -273,6 +341,32 @@ const SWIPE_GAP: Duration = Duration::from_millis(150);
 /// What one notch of a mouse's horizontal wheel counts for, in points: two notches make a swipe.
 const WHEEL_NOTCH: f32 = 30.;
 
+/// A scroll event as points (`dx`, `dy`) and whether it is a trackpad's (precise) and not a wheel's.
+fn scroll_points(e: &ScrollEvent) -> ((f32, f32), bool) {
+    match e.delta {
+        ScrollDelta::Pixels(p) => ((f32::from(p.x), f32::from(p.y)), true),
+        ScrollDelta::Lines(l) => ((l.x * WHEEL_NOTCH, l.y * WHEEL_NOTCH), false),
+    }
+}
+
+/// GPUI's touch phase as the motion model reads it.
+fn phase_of(phase: TouchPhase) -> Phase {
+    match phase {
+        TouchPhase::Started => Phase::Started,
+        TouchPhase::Moved => Phase::Moved,
+        TouchPhase::Ended => Phase::Ended,
+        TouchPhase::Cancelled => Phase::Cancelled,
+    }
+}
+
+/// The way a Back or Forward side button, or a swipe's direction, goes: the Space before, or after.
+fn way_of(direction: NavigationDirection) -> Way {
+    match direction {
+        NavigationDirection::Back => Way::Prev,
+        NavigationDirection::Forward => Way::Next,
+    }
+}
+
 /// A two-finger swipe sideways on the sidebar (a trackpad's, or a horizontal wheel): the Space
 /// before it (the content moves right) or after it (the content moves left). It acts once per
 /// swipe, and only when the fingers went more sideways than up or down, so the tab list still
@@ -329,10 +423,7 @@ impl Swipe {
 
     /// The same for a GPUI scroll event: a trackpad's deltas are in points, a wheel's in notches.
     pub fn feed_event(&mut self, now: Instant, e: &ScrollEvent) -> Option<NavigationDirection> {
-        let (dx, dy) = match e.delta {
-            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
-            ScrollDelta::Lines(l) => (l.x * WHEEL_NOTCH, l.y * WHEEL_NOTCH),
-        };
+        let ((dx, dy), _) = scroll_points(e);
         self.feed(now, dx, dy, e.touch_phase == TouchPhase::Started)
     }
 }
@@ -360,9 +451,19 @@ pub struct Parts {
     pub foot: Option<AnyElement>,
     /// The pin block's scroll state (it shows three rows).
     pub pin_scroll: ScrollHandle,
+    /// The sidebar changing Space (`space_motion`): the pose and the other Space's tabs. `None`
+    /// at rest, and then the pins and the list are the sidebar's own children as ever.
+    pub motion: Option<Layers>,
     /// Browser and window handles used by sidebar-wide navigation buttons (Mouse 4 / Mouse 5).
     browser: Entity<Browser>,
     root: WeakEntity<WindowView>,
+}
+
+/// What a sidebar draws while it changes Space.
+pub struct Layers {
+    pub pose: Pose,
+    /// The tabs of the Space that is not the live one, drawn by `other_layer`.
+    pub other: AnyElement,
 }
 
 /// A part of the traffic row that moves the window (`drag_area`), or a plain one where the sidebar
@@ -420,9 +521,111 @@ pub fn parts(
         new_tab: new_tab_row(theme, browser, root),
         foot: None,
         pin_scroll: pin_scroll.clone(),
+        motion: None,
         browser: browser.clone(),
         root: root.clone(),
     }
+}
+
+/// The most rows of a Space's tabs `other_layer` draws: the sidebar shows a few dozen at most.
+const OTHER_ROWS_MAX: usize = 60;
+/// The most rows of pinned tiles it draws: the three the live block shows (`PIN_ROWS_SHOWN`).
+const OTHER_PIN_ROWS_MAX: usize = 3;
+
+/// The pins and the list of the Space `space`, which is parked, as the live sidebar would draw them
+/// but still: the tabs the sidebar slides in or out while it changes Space. A Space with no parked
+/// strip (it has no tabs) is an empty layer. The tabs here are only to look at: the window puts
+/// an occluder over the layer, so nothing in it takes a press.
+pub fn other_layer(
+    state: &BrowserState,
+    space: SpaceId,
+    theme: Theme,
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+    icons: &Rc<RefCell<IconImages>>,
+) -> AnyElement {
+    let empty = Strip::default();
+    let strip = state.parked.get(&space).unwrap_or(&empty);
+    let Split { pin_rows, list } = split(strip);
+    let selected = strip.selected;
+    let tile_rows: Vec<AnyElement> = pin_rows
+        .iter()
+        .take(OTHER_PIN_ROWS_MAX)
+        .map(|row| {
+            let tiles: Vec<AnyElement> = row
+                .iter()
+                .filter_map(|&index| {
+                    let t = strip.tabs.get(index)?;
+                    let at = Place {
+                        index,
+                        selected: selected == Some(t.id),
+                        look: Look::Pin,
+                    };
+                    let icon = icons.borrow_mut().of(state, t);
+                    Some(tab(t, at, theme, icon, browser, root))
+                })
+                .collect();
+            let blanks = PIN_COLUMNS.saturating_sub(tiles.len());
+            div()
+                .flex()
+                .gap(px(PIN_GAP))
+                .w_full()
+                .children(tiles)
+                .children((0..blanks).map(|_| div().flex_1().min_w(px(0.))))
+                .into_any_element()
+        })
+        .collect();
+    let rows: Vec<AnyElement> = list
+        .iter()
+        .take(OTHER_ROWS_MAX)
+        .filter_map(|&index| {
+            let t = strip.tabs.get(index)?;
+            let at = Place {
+                index,
+                selected: selected == Some(t.id),
+                look: Look::Side,
+            };
+            let icon = icons.borrow_mut().of(state, t);
+            Some(
+                div()
+                    .w_full()
+                    .h(px(ROW_PITCH))
+                    .pb(px(ROW_GAP))
+                    .child(tab(t, at, theme, icon, browser, root))
+                    .into_any_element(),
+            )
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .children((!tile_rows.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(PIN_GAP))
+                .w_full()
+                .max_h(px(PINS_MAX_H))
+                .overflow_hidden()
+                .px(px(LIST_INSET_X))
+                .pt(px(PIN_TOP))
+                .children(tile_rows)
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .overflow_hidden()
+                .px(px(LIST_INSET_X))
+                .pt(px(LIST_PAD_T))
+                .children(rows),
+        )
+        .into_any_element()
 }
 
 /// The list of the unpinned tabs: one item per tab (`ROW_PITCH` high), built only while in view.
@@ -538,6 +741,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         new_tab,
         foot,
         pin_scroll,
+        motion,
         browser,
         root,
     } = parts;
@@ -634,6 +838,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
     let root_back = root.clone();
     let browser_swipe = browser.clone();
     let root_swipe = root.clone();
+    let swipe_width = usable_width(width);
     let browser_fwd = browser;
     let root_fwd = root;
     // The foot has a height of its own; the list takes what is left, so the row maths above hold
@@ -655,6 +860,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                 let spaces_on = browser_back.read(cx).state().settings.flags.spaces;
                 if let Some(cmd) = space_nav_command(NavigationDirection::Back, spaces_on) {
                     cx.stop_propagation();
+                    let _ = root_back.update(cx, |view, _| view.hint_space_way(Way::Prev));
                     run(&browser_back, &root_back, cmd, json!({}), window, cx);
                 }
             }),
@@ -665,6 +871,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                 let spaces_on = browser_fwd.read(cx).state().settings.flags.spaces;
                 if let Some(cmd) = space_nav_command(NavigationDirection::Forward, spaces_on) {
                     cx.stop_propagation();
+                    let _ = root_fwd.update(cx, |view, _| view.hint_space_way(Way::Next));
                     run(&browser_fwd, &root_fwd, cmd, json!({}), window, cx);
                 }
             }),
@@ -675,17 +882,89 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
             if !browser_swipe.read(cx).state().settings.flags.spaces {
                 return;
             }
+            // Follow: the list moves with the fingers, and the window reads the swipe
+            // (`WindowView::space_scroll`). The other motions read it below.
+            let (delta, precise) = scroll_points(e);
+            let phase = phase_of(e.touch_phase);
+            let took = root_swipe
+                .update(cx, |view, cx| {
+                    view.space_scroll(delta, phase, precise, swipe_width, window, cx)
+                })
+                .unwrap_or(Took::Passed);
+            match took {
+                Took::Taken => {
+                    cx.stop_propagation();
+                    return;
+                }
+                Took::Idle => return,
+                Took::Passed => {}
+            }
             let way = SWIPE.with(|s| s.borrow_mut().feed_event(Instant::now(), e));
-            if let Some(cmd) = way.and_then(|way| space_nav_command(way, true)) {
+            let go = way.and_then(|d| space_nav_command(d, true).map(|cmd| (d, cmd)));
+            if let Some((direction, cmd)) = go {
                 cx.stop_propagation();
+                let _ = root_swipe.update(cx, |view, _| view.hint_space_way(way_of(direction)));
                 run(&browser_swipe, &root_swipe, cmd, json!({}), window, cx);
             }
         }))
         .children(top)
         .child(new_tab)
-        .children(pins)
-        .child(list)
+        .children(match motion {
+            // At rest the pins and the list are the sidebar's own children.
+            None => pins
+                .map(IntoElement::into_any_element)
+                .into_iter()
+                .chain(std::iter::once(list))
+                .collect::<Vec<AnyElement>>(),
+            Some(layers) => vec![changing(layers, pins, list, usable_width(width))],
+        })
         .children(foot)
+        .into_any_element()
+}
+
+/// The middle of a sidebar that is changing Space: the other Space's tabs and the live ones, side by
+/// side, clipped to the sidebar. The other layer is under the live one and has an occluder over
+/// it (the tabs in it are not the live strip's, so a press on one must do nothing); both are as
+/// wide as the sidebar and placed by the pose (fractions of the width).
+fn changing(
+    layers: Layers,
+    pins: Option<Stateful<gpui::Div>>,
+    list: AnyElement,
+    width: f32,
+) -> AnyElement {
+    let Layers { pose, other } = layers;
+    let at = |fraction: f32| px(fraction * width);
+    let other_layer = pose.other.map(|o| {
+        div()
+            .absolute()
+            .top_0()
+            .h_full()
+            .w(px(width))
+            .left(at(o.x))
+            .opacity(o.alpha)
+            .child(other)
+            .child(div().absolute().top_0().left_0().size_full().occlude())
+    });
+    div()
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .overflow_hidden()
+        .children(other_layer)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .h_full()
+                .w(px(width))
+                .left(at(pose.live_x))
+                .opacity(pose.live_alpha)
+                .flex()
+                .flex_col()
+                .children(pins)
+                .child(list),
+        )
         .into_any_element()
 }
 
@@ -1006,14 +1285,17 @@ mod tests {
         let order: Vec<usize> = [
             ".children(top)",
             ".child(new_tab)",
-            ".children(pins)",
-            ".child(list)",
+            // The pins, then the list, are in the match (at rest) or in the changing middle.
+            ".children(match motion {",
             ".children(foot)",
         ]
         .iter()
         .map(|part| body.find(part).unwrap_or_else(|| panic!("{part}")))
         .collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // While the sidebar changes Space the pins still come before the list.
+        let changing = &production[production.find("fn changing(").unwrap()..];
+        assert!(changing.find(".children(pins)").unwrap() < changing.find(".child(list)").unwrap());
         assert!(
             !production.contains("nav_buttons"),
             "back, forward, reload are the toolbar's"
@@ -1106,7 +1388,8 @@ mod tests {
         assert!(row.contains(".size(px(16.))"), "{row}");
         // The rows, the pins and the new-tab row share the one inset.
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
-        assert_eq!(production.matches(".px(px(LIST_INSET_X))").count(), 3);
+        // (Two more are the other Space's layer, which is drawn to match: `other_layer`.)
+        assert_eq!(production.matches(".px(px(LIST_INSET_X))").count(), 5);
     }
 
     #[test]
