@@ -4,7 +4,7 @@
 //! the running app (`app`: activate another instance, edit commands for the first responder), and
 //! the open and save panels for the bookmarks file and a saved page (`panels`), the vault's
 //! keychain, Touch ID, clipboard and Trash (`keychain`, `auth`, `pasteboard`, `trash`; P4), the share picker
-//! (`share`), the menus filled when they open (`lazy_menu`), the switcher's key watch (`key_watch`), and the updater's system half (F15):
+//! (`share`), the menus filled when they open (`lazy_menu`), the switcher's key watch (`key_watch`), the guard that keeps a page's keys out of GPUI's text input (`key_guard`), and the updater's system half (F15):
 //! `unpack` (our own reader of the update archive: hostile input, every limit enforced), `staged`
 //! (the staging folder, verified from its own files), `relaunch` (the swap at launch: an atomic
 //! exchange of the new bundle for the old one, the old kept beside it, then the new app opened),
@@ -20,6 +20,7 @@ pub mod auth;
 pub mod dock;
 mod error;
 pub mod host_view;
+mod key_guard;
 pub mod key_watch;
 pub mod keychain;
 pub mod keychain_file;

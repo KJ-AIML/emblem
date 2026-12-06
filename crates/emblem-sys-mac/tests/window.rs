@@ -1060,6 +1060,14 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         focused && has == Some(PAGE),
         format!("{has:?}"),
     );
+    // The guard (`key_guard`): with the page holding the keyboard GPUIView has no input context, so
+    // GPUI does not run a plain arrow key through it before the page sees it (the box in the
+    // page's text field).
+    r.check(
+        "key_guard: GPUIView has no input context while a page has the keyboard",
+        gpui_view.inputContext().is_none(),
+        format!("has a context: {}", gpui_view.inputContext().is_some()),
+    );
 
     let keys_before = handle
         .update(cx, |root, _, _| root.keys.len())
@@ -1120,6 +1128,12 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
             && keys.len() == before + 1
             && keys.last().is_some_and(|k| k == "a"),
         format!("page_has_focus {has:?}, keys {keys:?}"),
+    );
+
+    r.check(
+        "key_guard: GPUIView has its input context back when GPUI has the keyboard",
+        gpui_view.inputContext().is_some(),
+        "no input context".to_owned(),
     );
 
     // ---- on_page_click ----
