@@ -95,6 +95,10 @@ impl Command for SettingsSet {
                 "the tab strip along the top",
             ),
             Example::ok(
+                p("space_motion", json!("follow")),
+                "the sidebar follows two fingers when going to another Space",
+            ),
+            Example::ok(
                 p("sleep_after_ms", json!(1_800_000)),
                 "unused tabs sleep after 30 minutes",
             ),
@@ -108,6 +112,11 @@ impl Command for SettingsSet {
             ),
             Example::err(
                 p("tabs_position", json!("bottom")),
+                ErrorCode::BadParams,
+                "not one of the picker's values",
+            ),
+            Example::err(
+                p("space_motion", json!("spin")),
                 ErrorCode::BadParams,
                 "not one of the picker's values",
             ),

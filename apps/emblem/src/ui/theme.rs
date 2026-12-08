@@ -201,6 +201,41 @@ pub fn frame_colours(accent: u8, dark: bool) -> FrameColours {
     }
 }
 
+/// A colour `t` (0 to 1) of the way from `from` to `to`, channel by channel in sRGB (alpha too).
+fn lerp_colour(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    // The ends are the colours themselves, not their trip through RGB and back.
+    if t <= 0. {
+        return from;
+    }
+    if t >= 1. {
+        return to;
+    }
+    let (a, b) = (Rgba::from(from), Rgba::from(to));
+    let at = |x: f32, y: f32| x + (y - x) * t;
+    Rgba {
+        r: at(a.r, b.r),
+        g: at(a.g, b.g),
+        b: at(a.b, b.b),
+        a: at(a.a, b.a),
+    }
+    .into()
+}
+
+/// The frame's colours `t` (0 to 1) of the way from those of accent `from` to those of accent `to`:
+/// what the window draws while the sidebar changes Space (`space_motion`). `0` is exactly
+/// `frame_colours(from)` and `1` exactly `frame_colours(to)`.
+pub fn blend_frame_colours(from: u8, to: u8, t: f32, dark: bool) -> FrameColours {
+    let (a, b) = (frame_colours(from, dark), frame_colours(to, dark));
+    let t = t.clamp(0., 1.);
+    FrameColours {
+        sidebar_top: lerp_colour(a.sidebar_top, b.sidebar_top, t),
+        sidebar_bottom: lerp_colour(a.sidebar_bottom, b.sidebar_bottom, t),
+        card: lerp_colour(a.card, b.card, t),
+        card_edge: lerp_colour(a.card_edge, b.card_edge, t),
+        hairline: lerp_colour(a.hairline, b.hairline, t),
+    }
+}
+
 /// The accent of the space the person is in, for `frame_colours`: the current space's, or 0 (the
 /// neutral look) while the `spaces` flag is off, when there is one implicit space and a stored tint
 /// must not show (R6).
@@ -375,6 +410,43 @@ mod tests {
             CARD_EDGE,
         ] {
             assert_ne!(pair.light, pair.dark, "{pair:?}");
+        }
+    }
+
+    /// Between two Spaces the frame is a straight mix of their colours: the ends are the Spaces' own
+    /// colours exactly (so the animation lands where the plain window is), the middle is between.
+    #[test]
+    fn the_blend_of_two_spaces_colours_starts_and_ends_on_their_own() {
+        for dark in [false, true] {
+            for (from, to) in [(0u8, 6u8), (3, 5), (7, 0)] {
+                assert_eq!(
+                    blend_frame_colours(from, to, 0., dark),
+                    frame_colours(from, dark)
+                );
+                assert_eq!(
+                    blend_frame_colours(from, to, 1., dark),
+                    frame_colours(to, dark)
+                );
+                // Out of range is held at the ends.
+                assert_eq!(
+                    blend_frame_colours(from, to, -4., dark),
+                    frame_colours(from, dark)
+                );
+                assert_eq!(
+                    blend_frame_colours(from, to, 9., dark),
+                    frame_colours(to, dark)
+                );
+                let (a, b) = (frame_colours(from, dark), frame_colours(to, dark));
+                let mid = blend_frame_colours(from, to, 0.5, dark);
+                let (ra, rb, rm) = (
+                    Rgba::from(a.sidebar_top),
+                    Rgba::from(b.sidebar_top),
+                    Rgba::from(mid.sidebar_top),
+                );
+                for (x, y, m) in [(ra.r, rb.r, rm.r), (ra.g, rb.g, rm.g), (ra.b, rb.b, rm.b)] {
+                    assert!((m - (x + y) / 2.).abs() < 1e-3, "{from} to {to}");
+                }
+            }
         }
     }
 
