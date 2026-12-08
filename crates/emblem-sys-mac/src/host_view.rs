@@ -179,6 +179,9 @@ impl HostView {
     pub fn attach(window: &gpui::Window) -> Result<HostView, SysError> {
         let mtm = MainThreadMarker::new().ok_or(SysError::NotMainThread)?;
         let (gpui_view, window) = native_of(window)?;
+        // A page that has the keyboard must not have its arrow keys run through GPUIView's text
+        // input first (they came out as boxes in its text fields): see `key_guard`.
+        crate::key_guard::install(&gpui_view);
         Ok(HostView {
             mtm,
             gpui_view,
