@@ -74,8 +74,8 @@ use crate::ui::guarded;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::suggestions::{self, Line, NO_OTHER_TABS};
 use crate::ui::text_input::{
-    PrepaintedLine, ScrolledDecorSpec, paint_scrolled_line, prepaint_scrolled_decor,
-    scrolled_range_bounds,
+    PrepaintedLine, ScrolledDecorSpec, byte_at_pointer, follow_drag, paint_scrolled_line,
+    prepaint_scrolled_decor, scrolled_range_bounds,
 };
 use crate::ui::theme::Theme;
 
@@ -338,6 +338,8 @@ pub struct Field {
     rename_from: Option<String>,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
+    /// A press in the line is still held: the pointer's moves select (`follow_drag`).
+    selecting: bool,
     /// Horizontal pixel scroll keeping the caret visible while editing a line wider than `bounds`.
     scroll_x: f32,
     /// The window of the buffer that `layout` was shaped from, while the buffer is over
@@ -360,6 +362,7 @@ impl Field {
             rename_from: None,
             layout: None,
             bounds: None,
+            selecting: false,
             scroll_x: 0.0,
             windowed: None,
         }
@@ -737,6 +740,39 @@ impl EntityInputHandler for Field {
     }
 }
 
+impl Field {
+    /// A press of the left button while the line is edited: the caret goes under the pointer, two
+    /// clicks select a word, three the line, ⇧ extends (`FieldText::press`). Not while the pill is at
+    /// rest (no line is drawn) or an input method has marked text.
+    fn press(&mut self, event: &MouseDownEvent, cx: &mut Context<Field>) {
+        if !self.editing || self.buf.marked().is_some() {
+            return;
+        }
+        let (Some(bounds), Some(layout)) = (self.bounds, self.layout.as_ref()) else {
+            return;
+        };
+        let at = byte_at_pointer(
+            bounds,
+            layout,
+            self.scroll_x,
+            self.windowed.as_ref(),
+            event.position,
+        );
+        self.selecting = self.buf.press(at, event.click_count, event.modifiers.shift);
+        cx.notify();
+    }
+
+    /// The pointer moved with the button held after a press: the selection follows it.
+    fn drag_to(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Field>) {
+        let (Some(bounds), Some(layout)) = (self.bounds, self.layout.as_ref()) else {
+            return;
+        };
+        let at = byte_at_pointer(bounds, layout, self.scroll_x, self.windowed.as_ref(), at);
+        self.buf.drag_to(at);
+        cx.notify();
+    }
+}
+
 impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
@@ -807,10 +843,13 @@ impl Render for Field {
                 MouseButton::Left,
                 cx.listener(guarded(
                     |this: &mut Field,
-                     _: &MouseDownEvent,
+                     event: &MouseDownEvent,
                      window: &mut Window,
                      cx: &mut Context<Field>| {
                         window.focus(&this.focus, cx);
+                        // While the line is edited the press places the caret or selects; the
+                        // press that starts the edit (the pill at rest) is `Clicked`'s alone.
+                        this.press(event, cx);
                         cx.emit(FieldEvent::Clicked);
                     },
                 )),
@@ -1144,6 +1183,13 @@ impl Element for TextLine {
             &focus,
             ElementInputHandler::new(bounds, self.field.clone()),
             cx,
+        );
+        follow_drag(
+            window,
+            &self.field,
+            |field: &Field| field.selecting,
+            Field::drag_to,
+            |field: &mut Field| field.selecting = false,
         );
         let Some((line, scroll_x, windowed)) =
             paint_scrolled_line(bounds, prepainted, "the field's text", window, cx)

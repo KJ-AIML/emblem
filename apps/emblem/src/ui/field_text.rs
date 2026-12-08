@@ -535,6 +535,44 @@ impl FieldText {
         self.reversed = false;
     }
 
+    /// A press of the primary mouse button at byte offset `at` (a boundary of the text, from the
+    /// line's layout): one click puts the caret there (⇧ keeps the anchor and extends the selection
+    /// to it), two select the word there, three or more select it all. `true` when a drag from this
+    /// press should go on selecting (a single click, with or without ⇧).
+    pub fn press(&mut self, at: usize, clicks: usize, shift: bool) -> bool {
+        match clicks {
+            0 | 1 if shift => self.select_to(at),
+            0 | 1 => self.move_to(at),
+            2 => self.select_word_at(at),
+            _ => self.select_all(),
+        }
+        clicks <= 1
+    }
+
+    /// A drag with the primary button held, now at byte offset `at`: the selection is what lies
+    /// between the press and `at`.
+    pub fn drag_to(&mut self, at: usize) {
+        self.select_to(at);
+    }
+
+    /// The word at `at`, a boundary the line's layout gave for a click: the word that starts there
+    /// or contains it, else the word that ends there (the click was on its last letter), else
+    /// (between marks or spaces) the word after. Nothing selected in an empty text.
+    pub fn select_word_at(&mut self, at: usize) {
+        let at = at.min(self.text.len());
+        let word_follows = self.cluster_after(at).is_some_and(|(_, g)| Self::wordy(g));
+        let word_precedes = self.cluster_before(at).is_some_and(|(_, g)| Self::wordy(g));
+        let inside = if !word_follows && word_precedes {
+            self.before(at)
+        } else {
+            at
+        };
+        let end = self.word_after(inside);
+        let start = self.word_before(end);
+        self.selected = start..end;
+        self.reversed = false;
+    }
+
     /// Replaces `range` (bytes) with `new` and puts the caret after it. `false`, and nothing
     /// changes, when `range` is not a range of `char` boundaries in the text.
     pub fn replace(&mut self, range: Range<usize>, new: &str) -> bool {
@@ -676,6 +714,74 @@ mod tests {
     const THAI: &str = "สวัสดี";
     /// A thumbs-up with a skin tone: two code points, 4 bytes and 2 units each.
     const THUMB: &str = "👍🏽";
+
+    fn picked(text: &str, at: usize) -> &str {
+        let mut t = FieldText::with_all_selected(text.to_owned());
+        t.select_word_at(at);
+        &text[t.selected()]
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word_under_it() {
+        let url = "localhost:8090";
+        assert_eq!(picked(url, 12), "8090");
+        assert_eq!(picked(url, 10), "8090", "on the first digit");
+        assert_eq!(picked(url, 14), "8090", "past the last letter of the text");
+        assert_eq!(picked(url, 3), "localhost");
+        assert_eq!(picked(url, 0), "localhost");
+        assert_eq!(
+            picked(url, 9),
+            "localhost",
+            "the click was on the last letter of it"
+        );
+        assert_eq!(
+            picked("foo bar", 3),
+            "foo",
+            "the last letter, not the next word"
+        );
+        assert_eq!(picked("foo bar", 4), "bar");
+        assert_eq!(picked("a  b", 2), "b", "between spaces: the word after");
+        assert_eq!(picked("", 0), "");
+        assert_eq!(
+            picked("abc", 99),
+            "abc",
+            "an offset past the end is the end"
+        );
+        // A word of marks and letters in one cluster string stays whole.
+        assert_eq!(picked(THAI, 6), THAI);
+    }
+
+    #[test]
+    fn a_press_places_the_caret_shift_extends_and_more_clicks_select_more() {
+        let mut t = FieldText::with_all_selected("localhost:8090".to_owned());
+        assert!(
+            t.press(5, 1, false),
+            "a single click may be followed by a drag"
+        );
+        assert_eq!((t.selected(), t.caret()), (5..5, 5));
+        // A drag to the right and then back past the press: the anchor stays at 5.
+        t.drag_to(9);
+        assert_eq!((t.selected(), t.caret()), (5..9, 9));
+        t.drag_to(1);
+        assert_eq!((t.selected(), t.caret()), (1..5, 1));
+        // ⇧-click extends from the same anchor; a drag after it goes on from there.
+        let mut t = FieldText::with_all_selected("localhost:8090".to_owned());
+        t.press(4, 1, false);
+        assert!(t.press(10, 1, true));
+        assert_eq!(t.selected(), 4..10);
+        // Two clicks select the word, three the whole line; neither starts a drag.
+        let mut t = FieldText::with_all_selected("localhost:8090".to_owned());
+        assert!(!t.press(12, 2, false));
+        assert_eq!(&"localhost:8090"[t.selected()], "8090");
+        assert!(!t.press(12, 3, false));
+        assert_eq!(t.selected(), 0..14);
+        // Typing after a selection made by the mouse replaces it.
+        let mut t = FieldText::with_all_selected("localhost:8090".to_owned());
+        t.press(12, 2, false);
+        let range = t.selected();
+        assert!(t.replace(range, ""));
+        assert_eq!(t.text(), "localhost:");
+    }
 
     /// A family of four: seven code points (four people, three joiners), 25 bytes, one cluster.
     const FAMILY: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
