@@ -63,7 +63,7 @@ Columns: what, what the Mac does, what Windows does, why or which issue. File na
 | G-09 | Links and the page's right-click menu | ⌘-click and middle-click open a background tab; the page menu is rewritten ("Open Link in New Tab", "Download Linked File") | WebView2's own menu; no background-tab handling (`background` is always false) | #65 |
 | G-10 | Private tabs | A fresh data store per private tab (or its opener's) | One InPrivate profile for the window (plan decision 10); `share_store_with` is ignored | by design of the plan (`engine/effects.rs` updated) |
 | G-11 | Page icons | All `<link rel=icon>` and touch icons (up to 16) | One favicon from WebView2 | #65 |
-| G-12 | Small OS facts | The app that opens a link scheme is named in the "Open X?" prompt; the Reduce Motion setting is followed | The scheme is shown instead; Reduce Motion is always off | W5/W6 |
+| G-12 | Small OS facts | The app that opens a link scheme is named in the "Open X?" prompt; the Reduce Motion setting is followed | The scheme is shown instead; Reduce Motion now follows Windows' "Animation effects" (`SPI_GETCLIENTAREAANIMATION`, read on each call: the Welcome and Space-switch animations do not play when it is off) | W5/W6 |
 | G-13 | Capability gating | Capabilities are probed and gate commands (`pip`, `inspector`, sign-in forms) | `isolated_world` (`reader_missing`) now gates `reader.toggle`, `content_rules` (`content_rules_missing`) gates Shield rows in Settings, and `inspector` / `sign_in_forms` / `HAS_SCRIPT_SOCKET` gate Settings controls; remaining capability fields (`session_state`, `snapshot`) are still unread | #65 |
 
 ### B: bugs and stale texts to fix
