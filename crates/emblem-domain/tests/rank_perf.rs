@@ -8,6 +8,14 @@
 //! 7 ms. It is there to catch an accidental O(n^2) or a per-candidate allocation, not to
 //! benchmark. Each query is timed three times and the best run counts, so a busy machine has to be
 //! busy for the whole of it to fail.
+//!
+//! A machine that is busy for the whole of it (a render, a build, a browser, load average above
+//! the core count) used to fail it all the same (#64: 235 to 341 ms against 200 ms with nothing
+//! wrong in the code). So the bound scales with how slow the machine is *right then*, measured
+//! by a fixed CPU task (`machine_speed`) just before each query: on a quiet machine the bound is
+//! the 200 ms it always was; on a machine that runs the task three times slower it is 600 ms.
+//! The slowdown is capped (`MAX_SLOWDOWN`), so an O(n^2) that is a hundred times slower still
+//! fails on any machine.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -18,6 +26,50 @@ use emblem_domain::history::{Entry, HISTORY_CAP, History};
 use emblem_primitives::{Millis, SiteUrl, TabId};
 
 const BOUND: Duration = Duration::from_millis(200);
+
+/// What `machine_speed` takes on a quiet machine: 66.5 to 67.8 ms over 48 runs on the author's Mac
+/// (Apple Silicon, the same unoptimised test build), where the slowest query takes 100 ms. The
+/// GitHub runners took 221 to 241 ms for that query (#64), so they run this task about 2.2 to 2.4
+/// times slower, and their bound comes to about 450 to 480 ms. A slower machine than this scales
+/// the bound up; a faster one never lowers it below `BOUND`.
+const QUIET_SPEED: Duration = Duration::from_millis(66);
+/// The most the bound is scaled up: more than that is a regression, not a busy machine.
+const MAX_SLOWDOWN: f64 = 4.0;
+
+/// How fast this machine is now: the best of five runs of a fixed CPU task (sorting 300_000
+/// pseudo-random numbers), so a machine busy for the whole of it shows as slow and one that is
+/// busy for a moment does not.
+fn machine_speed() -> Duration {
+    (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut numbers: Vec<u64> = (0..300_000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                })
+                .collect();
+            numbers.sort_unstable();
+            let sum = numbers
+                .iter()
+                .step_by(997)
+                .fold(0_u64, |a, b| a.wrapping_add(*b));
+            std::hint::black_box(sum);
+            start.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// The bound for a query now: `BOUND`, scaled by how much slower than `QUIET_SPEED` the machine
+/// is (never below 1, never above `MAX_SLOWDOWN`).
+fn bound_now(speed: Duration) -> Duration {
+    let slowdown = speed.as_secs_f64() / QUIET_SPEED.as_secs_f64();
+    BOUND.mul_f64(slowdown.clamp(1.0, MAX_SLOWDOWN))
+}
 
 fn big_history() -> Result<History, Box<dyn Error>> {
     let mut history = History::default();
@@ -95,6 +147,8 @@ fn ranking_10000_entries_and_20000_bookmarks_finishes_in_a_sane_time() -> Result
         "example42.com/art",
         "zzzzzzzz",
     ] {
+        let speed = machine_speed();
+        let bound = bound_now(speed);
         let best = (0..3)
             .map(|_| {
                 let start = Instant::now();
@@ -105,11 +159,25 @@ fn ranking_10000_entries_and_20000_bookmarks_finishes_in_a_sane_time() -> Result
             })
             .min()
             .unwrap();
-        eprintln!("rank({query:?}) over {HISTORY_CAP} entries and {MAX_NODES} bookmarks: {best:?}");
+        eprintln!(
+            "rank({query:?}) over {HISTORY_CAP} entries and {MAX_NODES} bookmarks: {best:?} \
+             (machine speed {speed:?}, bound {bound:?})"
+        );
         assert!(
-            best < BOUND,
-            "rank({query:?}) took {best:?}, over {BOUND:?}"
+            best < bound,
+            "rank({query:?}) took {best:?}, over {bound:?} (machine speed {speed:?})"
         );
     }
     Ok(())
+}
+
+#[test]
+fn the_bound_follows_the_machine_and_is_capped() {
+    // A quiet machine, or a faster one: the 200 ms it always was.
+    assert_eq!(bound_now(QUIET_SPEED), BOUND);
+    assert_eq!(bound_now(Duration::ZERO), BOUND);
+    // A machine three times slower gets three times the time.
+    assert_eq!(bound_now(QUIET_SPEED * 3), BOUND * 3);
+    // A machine a hundred times slower is not an excuse: the cap holds.
+    assert_eq!(bound_now(QUIET_SPEED * 100), BOUND.mul_f64(MAX_SLOWDOWN));
 }
