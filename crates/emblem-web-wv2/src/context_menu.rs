@@ -11,10 +11,21 @@
 //!   picking one emits `WebEvent::Opened { opener, surface: None, url, gesture: true,
 //!   background: true }` so the link opens as a background tab right next to the opener.
 //! - Keeps WebView2's native `saveLinkAs` / `saveImageAs` / `saveAudioAs` / `saveVideoAs` items
-//!   for adopted tabs (pre-authorizing the target URL in `TrustTracker` so the download goes
-//!   straight into Emblem's downloads list via `DownloadStarting`), and drops them on pending
-//!   views that cannot open windows or downloads yet.
+//!   for adopted tabs, and drops them on pending views that cannot open windows or downloads yet.
 //! - Prunes leading, trailing, and consecutive duplicate separators left behind by dropped items.
+//!
+//! **Emblem draws the menu itself** (WebView2's custom-UI path: `Handled`, a deferral, and
+//! `SelectedCommandId`). WebView2's own menu never tells the host which built-in item was picked,
+//! and the download gate must know: a Save pick is the person's own download, anything else is
+//! not. So the pruned item tree is read into [`Row`]s, shown as a native popup menu
+//! (`TrackPopupMenuEx` with `TPM_RETURNCMD`) from the view's container `HWND` after the event
+//! returns (`WM_APP_CONTEXT_MENU`), and only a picked Save item pre-authorizes its URL in
+//! `TrustTracker` (one-shot, that URL alone), the way the Mac arms `MenuIntent::Download` at the
+//! pick (long enough to cover the Save As picker WebView2 shows before `DownloadStarting`). A menu
+//! closed with nothing picked authorizes nothing. The pick is then handed back to
+//! WebView2 (`SelectedCommandId`), which runs the built-in command or raises `CustomItemSelected`
+//! for Emblem's own items. If the menu cannot be read or deferred, WebView2's own menu shows, with
+//! no pre-authorization (a Save then asks through the download dialog).
 
 #![allow(unsafe_code)]
 
@@ -22,22 +33,44 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GA_ROOT, GetAncestor, HMENU, IsWindow,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
+    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP,
+};
+
 use emblem_engine::WebEvent;
 use emblem_primitives::{SiteUrl, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
-    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND,
-    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_AUDIO, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
+    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_AUDIO,
+    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
     COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT,
-    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO, ICoreWebView2, ICoreWebView2_11,
-    ICoreWebView2ContextMenuItemCollection, ICoreWebView2ContextMenuTarget,
-    ICoreWebView2Environment, ICoreWebView2Environment9,
+    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_VIDEO, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    ICoreWebView2, ICoreWebView2_11, ICoreWebView2ContextMenuItem,
+    ICoreWebView2ContextMenuItemCollection, ICoreWebView2ContextMenuRequestedEventArgs,
+    ICoreWebView2ContextMenuTarget, ICoreWebView2Deferral, ICoreWebView2Environment,
+    ICoreWebView2Environment9,
 };
 use webview2_com::{ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler, take_pwstr};
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::view::ViewInner;
 use crate::{Events, nav, wv};
+
+/// Private UI-thread message posted to a view's container `HWND`: show the host-drawn context
+/// menu outside WebView2's `ContextMenuRequested` callback.
+pub(crate) const WM_APP_CONTEXT_MENU: u32 = WM_APP + 0x46;
+
+/// Deepest submenu level read into the host-drawn menu (WebView2's own menus nest one level).
+const MAX_MENU_DEPTH: usize = 3;
+
+/// Most rows read into the host-drawn menu, all levels together.
+const MAX_MENU_ROWS: usize = 256;
 
 /// What element the person right-clicked on inside the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +173,252 @@ pub(crate) fn custom_open_items(target: &MenuTarget, opens: bool) -> Vec<CustomO
     items
 }
 
+/// The URL a built-in Save item downloads, so it is pre-authorized only once that item is picked.
+/// `None` for every other item.
+pub(crate) fn save_pick_url<'a>(name: &str, target: &'a MenuTarget) -> Option<&'a SiteUrl> {
+    match name {
+        "saveLinkAs" => target.link_url.as_ref(),
+        "saveImageAs" | "saveAudioAs" | "saveVideoAs" => target.source_url.as_ref(),
+        _ => None,
+    }
+}
+
+/// One row of the host-drawn menu, read from WebView2's (already pruned) item collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Row {
+    Separator,
+    Item {
+        /// Localized label, with WebView2's `&` access keys (the same convention as Win32 menus).
+        label: String,
+        /// Shortcut text shown on the right (`"Ctrl+C"`), empty for none.
+        shortcut: String,
+        /// WebView2's `CommandId`, handed back as `SelectedCommandId` when picked.
+        command_id: i32,
+        /// Unlocalized `Name` (`"saveLinkAs"`, `"copy"`, ...; empty for Emblem's own items).
+        name: String,
+        enabled: bool,
+        checked: bool,
+    },
+    Submenu {
+        label: String,
+        enabled: bool,
+        rows: Vec<Row>,
+    },
+}
+
+/// A command row's text: the label, then its shortcut after a tab (right-aligned by Win32).
+pub(crate) fn row_text(label: &str, shortcut: &str) -> String {
+    if shortcut.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}\t{shortcut}")
+    }
+}
+
+/// The command rows in menu order (depth first): Win32 menu id `i + 1` is entry `i` (id `0` is
+/// `TrackPopupMenuEx`'s "nothing picked"). [`append_rows`] numbers rows in the same order.
+pub(crate) fn command_table(rows: &[Row]) -> Vec<(i32, String)> {
+    fn walk(rows: &[Row], out: &mut Vec<(i32, String)>) {
+        for row in rows {
+            match row {
+                Row::Separator => {}
+                Row::Item {
+                    command_id, name, ..
+                } => out.push((*command_id, name.clone())),
+                Row::Submenu { rows, .. } => walk(rows, out),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(rows, &mut out);
+    out
+}
+
+/// The entry `TrackPopupMenuEx` returned (`0` or less: closed with nothing picked).
+pub(crate) fn picked(table: &[(i32, String)], returned: i32) -> Option<&(i32, String)> {
+    let index = usize::try_from(returned).ok()?.checked_sub(1)?;
+    table.get(index)
+}
+
+/// A context menu taken over from WebView2 and waiting to be shown on the UI thread. Dropping it
+/// without a pick completes the deferral with nothing selected, so WebView2 is never left waiting.
+pub(crate) struct PendingMenu {
+    args: ICoreWebView2ContextMenuRequestedEventArgs,
+    deferral: Option<ICoreWebView2Deferral>,
+    rows: Vec<Row>,
+    target: MenuTarget,
+    /// Where the menu was asked for, relative to the WebView's bounds (the container's client).
+    at: POINT,
+}
+
+impl PendingMenu {
+    fn complete(&mut self, command_id: Option<i32>) {
+        let Some(deferral) = self.deferral.take() else {
+            return;
+        };
+        if let Some(id) = command_id {
+            // SAFETY: hands the picked command back on the live, deferred event args.
+            let _ok = unsafe { self.args.SetSelectedCommandId(id) };
+        }
+        // SAFETY: completes our own deferral once (taken out of the `Option` above).
+        let _ok = unsafe { deferral.Complete() };
+    }
+}
+
+impl Drop for PendingMenu {
+    fn drop(&mut self) {
+        self.complete(None);
+    }
+}
+
+/// Shows the context menu queued on `rc` (from `WM_APP_CONTEXT_MENU`), then pre-authorizes a
+/// picked Save item's URL and hands the pick back to WebView2.
+pub(crate) fn run_pending(rc: &Rc<RefCell<ViewInner>>) {
+    let (pending, hwnd, controller) = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        if inner.inactive() {
+            // Dropped below: the deferral completes with nothing picked.
+            (inner.pending_menu.take(), None, None)
+        } else {
+            (
+                inner.pending_menu.take(),
+                Some(inner.hwnd),
+                inner.controller.clone(),
+            )
+        }
+    };
+    let (Some(mut pending), Some(hwnd)) = (pending, hwnd) else {
+        return;
+    };
+    let table = command_table(&pending.rows);
+    let returned = show_menu(hwnd, &pending.rows, pending.at);
+    if let Some(controller) = controller {
+        // Keyboard focus was lifted to the window for the menu (`show_menu`): give it back.
+        // SAFETY: moves focus into the live WebView2 controller on the UI thread.
+        let _ok = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+    }
+    let Some((command_id, name)) = picked(&table, returned) else {
+        return;
+    };
+    if let Some(url) = save_pick_url(name, &pending.target)
+        && let Ok(mut inner) = rc.try_borrow_mut()
+        && inner.tab.is_some()
+        && !inner.inactive()
+    {
+        // The person picked Save: this one URL is theirs to download (one-shot).
+        inner.download_trust.expect_save_pick(url, Instant::now());
+    }
+    pending.complete(Some(*command_id));
+}
+
+/// Shows `rows` as a native popup menu at `at` (client coordinates of `hwnd`) and returns the
+/// picked Win32 menu id (`0` when closed with nothing picked).
+fn show_menu(hwnd: HWND, rows: &[Row], at: POINT) -> i32 {
+    let mut pt = at;
+    // SAFETY: converts a point in our live container `HWND`'s client area to screen coordinates.
+    let _ok = unsafe { ClientToScreen(hwnd, &mut pt) };
+    // SAFETY: creates an empty popup menu, destroyed below with its submenus.
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return 0;
+    };
+    let mut next_id = 1_usize;
+    append_rows(menu, rows, &mut next_id);
+    // While the page has focus, keyboard focus sits in WebView2's own window (another process),
+    // so keys would never reach this thread's menu loop: no arrows, Enter, Esc or access keys.
+    // Bring the window forward and give it focus first (`run_pending` hands focus back).
+    // SAFETY: `GetAncestor` reads our live container's top-level window on the UI thread.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if !root.is_invalid() {
+        // SAFETY: our own top-level window on the UI thread; the person just right-clicked in it,
+        // so it may take the foreground; focus moves within this thread's window tree.
+        unsafe {
+            let _fg = SetForegroundWindow(root);
+            let _prev = SetFocus(Some(root));
+        }
+    }
+    // SAFETY: runs the modal popup menu on the UI thread for our live container `HWND`;
+    // `TPM_RETURNCMD | TPM_NONOTIFY` returns the picked id instead of posting `WM_COMMAND`.
+    let returned = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        )
+    };
+    // SAFETY: destroys the menu created above (and the submenus attached to it).
+    let _ok = unsafe { DestroyMenu(menu) };
+    returned.0
+}
+
+/// Appends `rows` to `menu`, numbering command rows from `next_id` in [`command_table`]'s order.
+fn append_rows(menu: HMENU, rows: &[Row], next_id: &mut usize) {
+    for row in rows {
+        match row {
+            Row::Separator => {
+                // SAFETY: appends a separator to our live popup menu.
+                let _ok = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+            }
+            Row::Item {
+                label,
+                shortcut,
+                enabled,
+                checked,
+                ..
+            } => {
+                let id = *next_id;
+                *next_id = next_id.saturating_add(1);
+                let text = HSTRING::from(row_text(label, shortcut));
+                let flags = item_flags(MF_STRING, *enabled, *checked);
+                // SAFETY: appends a command row with a NUL-terminated `HSTRING` label.
+                let _ok = unsafe { AppendMenuW(menu, flags, id, PCWSTR::from_raw(text.as_ptr())) };
+            }
+            Row::Submenu {
+                label,
+                enabled,
+                rows,
+            } => {
+                // SAFETY: creates a submenu; once appended, `DestroyMenu` on the parent frees it.
+                let Ok(sub) = (unsafe { CreatePopupMenu() }) else {
+                    continue;
+                };
+                append_rows(sub, rows, next_id);
+                let text = HSTRING::from(label.as_str());
+                let flags = item_flags(MF_POPUP, *enabled, false);
+                // SAFETY: attaches the live submenu `sub` (its handle is the item id for
+                // `MF_POPUP`) with a NUL-terminated label.
+                let appended = unsafe {
+                    AppendMenuW(
+                        menu,
+                        flags,
+                        sub.0.expose_provenance(),
+                        PCWSTR::from_raw(text.as_ptr()),
+                    )
+                };
+                if appended.is_err() {
+                    // SAFETY: the submenu was not attached, so it is ours to destroy.
+                    let _ok = unsafe { DestroyMenu(sub) };
+                }
+            }
+        }
+    }
+}
+
+fn item_flags(base: MENU_ITEM_FLAGS, enabled: bool, checked: bool) -> MENU_ITEM_FLAGS {
+    let mut flags = base;
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
+    if checked {
+        flags |= MF_CHECKED;
+    }
+    flags
+}
+
 /// Returns indices (in descending order, ready for `RemoveValueAtIndex`) of redundant separators
 /// (leading, trailing, or consecutive) in a menu represented as `is_separator` flags.
 pub(crate) fn redundant_separator_indices(is_separator: &[bool]) -> Vec<usize> {
@@ -187,24 +466,17 @@ pub(crate) fn register(webview: &ICoreWebView2, rc: &Rc<RefCell<ViewInner>>) {
             };
             let target = read_target(&target_com);
 
-            let (tab, env, events) = {
-                let mut inner = rc.borrow_mut();
+            let (tab, env, events, hwnd) = {
+                let inner = rc.borrow();
                 if inner.inactive() {
                     return;
                 }
-                let tab = inner.tab;
-                if tab.is_some() {
-                    // Pre-authorize native `saveLinkAs` / `saveImageAs` / `saveMediaAs` targets
-                    // for their exact URL only so unrelated drive-by scripts never become trusted.
-                    let now = Instant::now();
-                    if let Some(url) = target.link_url.as_ref() {
-                        inner.download_trust.expect_url_only(url, now);
-                    }
-                    if let Some(url) = target.source_url.as_ref() {
-                        inner.download_trust.expect_url_only(url, now);
-                    }
-                }
-                (tab, inner.environment.clone(), Rc::clone(&inner.events))
+                (
+                    inner.tab,
+                    inner.environment.clone(),
+                    Rc::clone(&inner.events),
+                    inner.hwnd,
+                )
             };
 
             let opens = tab.is_some();
@@ -215,12 +487,156 @@ pub(crate) fn register(webview: &ICoreWebView2, rc: &Rc<RefCell<ViewInner>>) {
             }
 
             prune_separators(&menu_items);
+            take_over(&rc, &args, &menu_items, target, hwnd);
         });
         Ok(())
     }));
     let mut token = 0_i64;
     // SAFETY: registers guarded `ContextMenuRequested` COM event handler on live `ICoreWebView2_11`.
     let _ok = unsafe { wv11.add_ContextMenuRequested(&handler, &mut token) };
+}
+
+/// Takes the menu over from WebView2 (deferral + `Handled`) and queues it for `run_pending` on the
+/// UI thread. Leaves WebView2's own menu in place if any step fails.
+fn take_over(
+    rc: &Rc<RefCell<ViewInner>>,
+    args: &ICoreWebView2ContextMenuRequestedEventArgs,
+    menu_items: &ICoreWebView2ContextMenuItemCollection,
+    target: MenuTarget,
+    hwnd: HWND,
+) {
+    let mut budget = MAX_MENU_ROWS;
+    let rows = read_rows(menu_items, 0, &mut budget);
+    if command_table(&rows).is_empty() {
+        return;
+    }
+    let mut at = POINT::default();
+    // SAFETY: reads where the menu was asked for from live event args.
+    if unsafe { args.Location(&mut at) }.is_err() {
+        return;
+    }
+    // SAFETY: defers the live event so the menu can be shown after this callback returns.
+    let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+        return;
+    };
+    let pending = PendingMenu {
+        args: args.clone(),
+        deferral: Some(deferral),
+        rows,
+        target,
+        at,
+    };
+    // SAFETY: tells WebView2 that Emblem shows this menu (its own menu is not shown).
+    if unsafe { args.SetHandled(true) }.is_err() {
+        // `pending` drops here: the deferral completes and WebView2 shows its own menu.
+        return;
+    }
+    let replaced = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        inner.pending_menu.replace(pending)
+    };
+    // An older menu that never got shown: completed with nothing picked, outside the borrow.
+    drop(replaced);
+    // SAFETY: `IsWindow` checks our container `HWND` on the UI thread; `PostMessageW` queues
+    // `WM_APP_CONTEXT_MENU` so the modal menu loop never runs inside WebView2's callback.
+    let posted = unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && PostMessageW(Some(hwnd), WM_APP_CONTEXT_MENU, WPARAM(0), LPARAM(0)).is_ok()
+    };
+    if !posted {
+        run_pending(rc);
+    }
+}
+
+/// Reads WebView2's item tree into [`Row`]s, at most `budget` rows and [`MAX_MENU_DEPTH`] levels.
+fn read_rows(
+    items: &ICoreWebView2ContextMenuItemCollection,
+    depth: usize,
+    budget: &mut usize,
+) -> Vec<Row> {
+    let mut count = 0_u32;
+    // SAFETY: reads the item count of a live menu collection.
+    if unsafe { items.Count(&mut count) }.is_err() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for idx in 0..count {
+        if *budget == 0 {
+            break;
+        }
+        // SAFETY: reads the item at valid index `idx < count`.
+        let Ok(item) = (unsafe { items.GetValueAtIndex(idx) }) else {
+            continue;
+        };
+        if let Some(row) = read_row(&item, depth, budget) {
+            *budget = budget.saturating_sub(1);
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn read_row(item: &ICoreWebView2ContextMenuItem, depth: usize, budget: &mut usize) -> Option<Row> {
+    let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+    // SAFETY: reads the kind of a live menu item.
+    unsafe { item.Kind(&mut kind) }.ok()?;
+    if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR {
+        return Some(Row::Separator);
+    }
+    let label = read_text(|raw| {
+        // SAFETY: reads the localized `Label` (`CoTaskMemAlloc`, freed by `read_text`).
+        unsafe { item.Label(raw) }
+    });
+    let mut enabled = BOOL(0);
+    // SAFETY: reads `IsEnabled` of a live menu item.
+    let enabled = unsafe { item.IsEnabled(&mut enabled) }.is_ok() && enabled.as_bool();
+    if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU {
+        if depth >= MAX_MENU_DEPTH {
+            return None;
+        }
+        // SAFETY: reads the children of a live submenu item.
+        let children = unsafe { item.Children() }.ok()?;
+        let rows = read_rows(&children, depth.saturating_add(1), budget);
+        return (!command_table(&rows).is_empty()).then_some(Row::Submenu {
+            label,
+            enabled,
+            rows,
+        });
+    }
+    let mut command_id = 0_i32;
+    // SAFETY: reads the `CommandId` of a live menu item.
+    unsafe { item.CommandId(&mut command_id) }.ok()?;
+    let name = read_text(|raw| {
+        // SAFETY: reads the unlocalized `Name` (`CoTaskMemAlloc`, freed by `read_text`).
+        unsafe { item.Name(raw) }
+    });
+    let shortcut = read_text(|raw| {
+        // SAFETY: reads `ShortcutKeyDescription` (`CoTaskMemAlloc`, freed by `read_text`).
+        unsafe { item.ShortcutKeyDescription(raw) }
+    });
+    let mut checked = BOOL(0);
+    // SAFETY: reads `IsChecked` of a live menu item.
+    let checked = unsafe { item.IsChecked(&mut checked) }.is_ok() && checked.as_bool();
+    Some(Row::Item {
+        label,
+        shortcut,
+        command_id,
+        name,
+        enabled,
+        checked,
+    })
+}
+
+/// Reads a `CoTaskMemAlloc` string out-parameter, empty when absent.
+fn read_text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
+    let mut raw = PWSTR::null();
+    if get(&mut raw).is_ok() && !raw.is_null() {
+        take_pwstr(raw)
+    } else {
+        String::new()
+    }
 }
 
 fn read_target(target: &ICoreWebView2ContextMenuTarget) -> MenuTarget {
@@ -452,6 +868,78 @@ mod tests {
             source_url: Some(url("https://example.test/page")),
         };
         assert!(custom_open_items(&plain, true).is_empty());
+    }
+
+    fn item(command_id: i32, name: &str) -> Row {
+        Row::Item {
+            label: format!("&{name}"),
+            shortcut: String::new(),
+            command_id,
+            name: name.to_owned(),
+            enabled: true,
+            checked: false,
+        }
+    }
+
+    #[test]
+    fn only_a_picked_save_item_names_a_url_to_trust() {
+        let target = MenuTarget {
+            kind: TargetKind::Image,
+            link_url: Some(url("https://example.com/page")),
+            source_url: Some(url("https://cdn.example.com/a.png")),
+        };
+        assert_eq!(
+            save_pick_url("saveLinkAs", &target).map(SiteUrl::as_str),
+            Some("https://example.com/page")
+        );
+        for name in ["saveImageAs", "saveAudioAs", "saveVideoAs"] {
+            assert_eq!(
+                save_pick_url(name, &target).map(SiteUrl::as_str),
+                Some("https://cdn.example.com/a.png")
+            );
+        }
+        // Copy, Back, Emblem's own "Open ... in New Tab" (no name): nothing is trusted.
+        for name in ["copyLinkLocation", "copyImage", "back", "reload", ""] {
+            assert_eq!(save_pick_url(name, &target), None);
+        }
+        // Save link on a target without a link: nothing.
+        let bare = MenuTarget {
+            kind: TargetKind::Page,
+            link_url: None,
+            source_url: None,
+        };
+        assert_eq!(save_pick_url("saveLinkAs", &bare), None);
+    }
+
+    #[test]
+    fn menu_ids_follow_the_rows_depth_first_and_zero_means_nothing_picked() {
+        let rows = vec![
+            item(900, ""),
+            Row::Separator,
+            item(50_120, "saveLinkAs"),
+            Row::Submenu {
+                label: "&Spelling".to_owned(),
+                enabled: true,
+                rows: vec![item(7, "spellA"), Row::Separator, item(8, "spellB")],
+            },
+            item(50_150, "copy"),
+        ];
+        let table = command_table(&rows);
+        let names: Vec<&str> = table.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["", "saveLinkAs", "spellA", "spellB", "copy"]);
+        assert_eq!(picked(&table, 2), Some(&(50_120, "saveLinkAs".to_owned())));
+        assert_eq!(picked(&table, 4), Some(&(8, "spellB".to_owned())));
+        assert_eq!(picked(&table, 5), Some(&(50_150, "copy".to_owned())));
+        // Closed with nothing picked, or an id we never gave out.
+        assert_eq!(picked(&table, 0), None);
+        assert_eq!(picked(&table, -1), None);
+        assert_eq!(picked(&table, 6), None);
+    }
+
+    #[test]
+    fn row_text_puts_the_shortcut_after_a_tab() {
+        assert_eq!(row_text("&Copy", "Ctrl+C"), "&Copy	Ctrl+C");
+        assert_eq!(row_text("Save &link as", ""), "Save &link as");
     }
 
     #[test]

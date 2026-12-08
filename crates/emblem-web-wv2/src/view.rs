@@ -56,11 +56,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, MSG, MsgWaitForMultipleObjects,
-    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_HIDE,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_APP, WM_NCDESTROY, WM_QUIT, WM_SETFOCUS,
-    WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_POPUP,
+    GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, KillTimer, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    RegisterClassW, SW_HIDE, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_APP,
+    WM_NCDESTROY, WM_QUIT, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -82,6 +82,26 @@ const MAX_SCREENSHOT_BYTES: usize = 64 << 20;
 /// Private UI-thread message posted to complete a retiring view's controller teardown outside
 /// WebView2's `CallDevToolsProtocolMethodCompletedHandler` stack frame (G-08).
 const WM_APP_RETIRE_DONE: u32 = WM_APP + 0x45;
+
+/// Timer id on a view's container `HWND`: the fallback `LoadFinished` of a woken tab whose scroll
+/// restore never called back (G-08).
+const RESTORE_FINISH_TIMER: usize = 0x0E5C;
+
+/// How long a woken tab's `LoadFinished` waits for the scroll restore before it is sent anyway.
+/// The restore is three CDP calls (tens of ms); this only matters when its completion never comes
+/// (the controller closed first), so a tab can never stay "loading".
+const RESTORE_FINISH_FALLBACK_MS: u32 = 1_500;
+
+/// Claims the one `LoadFinished` of a woken tab's scroll restore for `seq`: `true` for the first
+/// of the restore callback and the fallback timer, `false` for the second or a stale `seq`.
+fn claim_restore_finish(pending: &mut Option<u64>, seq: u64) -> bool {
+    if *pending == Some(seq) {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
 
 /// Maximum page title length kept, in characters (matches `emblem_web_wk::text::MAX_TITLE_CHARS`).
 pub(crate) const MAX_TITLE_CHARS: usize = 1_000;
@@ -194,6 +214,12 @@ pub(crate) struct ViewInner {
     pub(crate) restore_scroll: Option<ScrollPos>,
     /// Bumped whenever a fresh navigation starts after commit, cancelling stale async scroll work.
     pub(crate) scroll_nav_seq: u64,
+    /// `scroll_nav_seq` of a woken load whose `LoadFinished` waits for the scroll restore or for
+    /// [`RESTORE_FINISH_TIMER`], whichever comes first.
+    pub(crate) restore_finish_seq: Option<u64>,
+    /// A host-drawn context menu waiting for `WM_APP_CONTEXT_MENU` (G-09); dropping it completes
+    /// WebView2's deferral with nothing picked.
+    pub(crate) pending_menu: Option<context_menu::PendingMenu>,
     /// True while a sleeping view is briefly capturing its scroll offset before `destroy()` (G-08).
     pub(crate) retiring: bool,
     /// Deferred retirement completion callback invoked via `PostMessageW` outside COM callbacks.
@@ -432,6 +458,49 @@ fn emit_or_hold(rc: &Rc<RefCell<ViewInner>>, event: WebEvent) -> bool {
     true
 }
 
+/// Holds a woken load's `LoadFinished` for the scroll restore, with [`RESTORE_FINISH_TIMER`] as
+/// the fallback in case the restore's CDP completion never fires.
+fn arm_restore_finish(rc: &Rc<RefCell<ViewInner>>, seq: u64) {
+    let hwnd = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        inner.restore_finish_seq = Some(seq);
+        inner.hwnd
+    };
+    // SAFETY: (re)starts a one-off timer on our own container `HWND` on the UI thread; its
+    // `WM_TIMER` is handled (and the timer killed) in `container_wnd_proc`.
+    let _id = unsafe {
+        SetTimer(
+            Some(hwnd),
+            RESTORE_FINISH_TIMER,
+            RESTORE_FINISH_FALLBACK_MS,
+            None,
+        )
+    };
+}
+
+/// Sends the `LoadFinished` held by [`arm_restore_finish`] once, from whichever of the restore
+/// callback and the fallback timer comes first, and only if the same load is still current.
+fn finish_restored_load(rc: &Rc<RefCell<ViewInner>>, seq: u64) {
+    let (still_same_load, hwnd) = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            // Busy: leave the claim to the fallback timer.
+            return;
+        };
+        if !claim_restore_finish(&mut inner.restore_finish_seq, seq) {
+            return;
+        }
+        let same = !inner.inactive() && !inner.nav.is_crashed() && inner.scroll_nav_seq == seq;
+        (same, inner.hwnd)
+    };
+    // SAFETY: stops our own one-off timer on the container `HWND` (no-op if already gone).
+    let _ok = unsafe { KillTimer(Some(hwnd), RESTORE_FINISH_TIMER) };
+    if still_same_load {
+        let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+    }
+}
+
 /// Win32 window procedure for each view's container `HWND`.
 // SAFETY: matches Win32 `WNDPROC` (`extern "system"`) ABI; body starts with `wv::guard`.
 unsafe extern "system" fn container_wnd_proc(
@@ -464,6 +533,20 @@ unsafe extern "system" fn container_wnd_proc(
                             .and_then(|mut inner| inner.on_retire_done.take());
                         if let Some(cb) = cb {
                             cb();
+                        }
+                    } else if msg == context_menu::WM_APP_CONTEXT_MENU {
+                        context_menu::run_pending(&rc);
+                    } else if msg == WM_TIMER && wparam.0 == RESTORE_FINISH_TIMER {
+                        let pending = rc
+                            .try_borrow()
+                            .ok()
+                            .and_then(|inner| inner.restore_finish_seq);
+                        match pending {
+                            Some(seq) => finish_restored_load(&rc, seq),
+                            None => {
+                                // SAFETY: stops our own timer on our live container `HWND`.
+                                let _ok = unsafe { KillTimer(Some(hwnd), RESTORE_FINISH_TIMER) };
+                            }
                         }
                     } else if let Ok(mut inner) = rc.try_borrow_mut()
                         && !inner.inactive()
@@ -640,6 +723,8 @@ impl View {
             nav,
             restore_scroll,
             scroll_nav_seq: 0,
+            restore_finish_seq: None,
+            pending_menu: None,
             retiring: false,
             on_retire_done: None,
             destroyed: false,
@@ -1522,20 +1607,10 @@ fn register_event_handlers(
                 }
                 if completion.finished {
                     if let (Some(wv), Some(pos)) = (sender, restore_scroll) {
+                        arm_restore_finish(&rc, scroll_seq);
                         let rc_scroll = Rc::clone(&rc);
                         scroll::restore_isolated(&wv, pos, move || {
-                            let still_same_load = {
-                                let inner = rc_scroll.borrow();
-                                !inner.inactive()
-                                    && !inner.nav.is_crashed()
-                                    && inner.scroll_nav_seq == scroll_seq
-                            };
-                            if still_same_load {
-                                let _sent = emit_or_hold(
-                                    &rc_scroll,
-                                    WebEvent::LoadFinished { tab: PENDING_TAB },
-                                );
-                            }
+                            finish_restored_load(&rc_scroll, scroll_seq);
                         });
                     } else {
                         let _sent = emit_or_hold(&rc, WebEvent::LoadFinished { tab: PENDING_TAB });
@@ -2797,6 +2872,23 @@ fn read_stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_finish_is_claimed_once_by_whichever_comes_first() {
+        // The scroll restore's callback comes first: the fallback timer then finds nothing.
+        let mut pending = Some(3);
+        assert!(claim_restore_finish(&mut pending, 3));
+        assert!(!claim_restore_finish(&mut pending, 3));
+        assert_eq!(pending, None);
+        // A stale callback (an older load) neither sends nor eats the current load's claim.
+        let mut pending = Some(5);
+        assert!(!claim_restore_finish(&mut pending, 4));
+        assert_eq!(pending, Some(5));
+        assert!(claim_restore_finish(&mut pending, 5));
+        // Nothing armed: nothing to send.
+        let mut pending = None;
+        assert!(!claim_restore_finish(&mut pending, 0));
+    }
 
     #[test]
     fn decode_eval_json_unwraps_strings_and_enforces_limit() {

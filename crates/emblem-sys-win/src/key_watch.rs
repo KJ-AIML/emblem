@@ -8,14 +8,17 @@
 //!
 //! - **R5 (never crash):** both hook callbacks run inside `trampoline::guard` and never unwind
 //!   across the Win32 C ABI.
-//! - **Re-entrancy:** if the callback calls `stop()`, the active closure is retired into a
-//!   holding slot and dropped only after the callback returns (never freed underneath itself).
+//! - **Re-entrancy:** the handler is taken out of the slot and the slot's borrow is released
+//!   before the handler runs, so the handler may call `stop()` (the hooks go at once) or `start()`.
+//!   The running closure lives on the dispatcher's stack, so it is never freed underneath itself;
+//!   it is put back afterwards only if the same watch is still live.
 //! - **Testability:** event classification (`classify`) and install/remove pairing (`Slot` over
 //!   `HookApi`) are pure logic unit-tested without touching live Win32 hooks.
 
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::thread::LocalKey;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -92,9 +95,6 @@ struct Slot<A: HookApi> {
     api: A,
     handle: Option<A::Handle>,
     handler: Option<Handler>,
-    /// Handler retired while `dispatch` is on the call stack (dropped on return or next op).
-    retired: Vec<Handler>,
-    in_callback: bool,
 }
 
 impl<A: HookApi> Slot<A> {
@@ -103,8 +103,6 @@ impl<A: HookApi> Slot<A> {
             api,
             handle: None,
             handler: None,
-            retired: Vec::new(),
-            in_callback: false,
         }
     }
 
@@ -114,9 +112,6 @@ impl<A: HookApi> Slot<A> {
 
     fn start(&mut self, on_event: Handler) -> bool {
         self.stop();
-        if !self.in_callback {
-            self.retired.clear();
-        }
         let Some(handle) = self.api.install() else {
             return false;
         };
@@ -129,31 +124,67 @@ impl<A: HookApi> Slot<A> {
         if let Some(handle) = self.handle.take() {
             self.api.remove(handle);
         }
-        if let Some(old) = self.handler.take()
-            && self.in_callback
-        {
-            self.retired.push(old);
-        }
-        if !self.in_callback {
-            self.retired.clear();
-        }
+        self.handler = None;
     }
 
-    /// Invokes the active handler safely even if the handler calls `stop()` re-entrantly.
-    fn dispatch(&mut self, key: WatchedKey) -> bool {
-        let Some(mut handler) = self.handler.take() else {
-            return false;
-        };
-        self.in_callback = true;
-        let taken = handler(key);
-        self.in_callback = false;
-        // Restore handler only if hooks are still installed and no replacement was installed.
+    /// Puts the handler that just ran back, unless the watch was stopped (no hooks) or restarted
+    /// (a new handler) while it ran; then the caller drops it, after it has returned.
+    fn finish_dispatch(&mut self, handler: Handler) -> Option<Handler> {
         if self.handle.is_some() && self.handler.is_none() {
             self.handler = Some(handler);
+            None
+        } else {
+            Some(handler)
         }
-        self.retired.clear();
-        taken
     }
+}
+
+/// Runs the slot's handler with the slot's borrow released, so the handler may call `stop_in` or
+/// `start_in` on the same slot (the switcher's "window gone" backstop does). `false` (let the
+/// event through) when nothing is watching or a dispatch is already running.
+fn dispatch_in<A: HookApi + 'static>(
+    slot: &'static LocalKey<RefCell<Slot<A>>>,
+    key: WatchedKey,
+) -> bool {
+    let taken_handler = slot.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.handler.take())
+    });
+    let Some(mut handler) = taken_handler else {
+        return false;
+    };
+    let taken = handler(key);
+    let spare = slot.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => slot.finish_dispatch(handler),
+        Err(_) => Some(handler),
+    });
+    drop(spare);
+    taken
+}
+
+fn start_in<A: HookApi + 'static>(
+    slot: &'static LocalKey<RefCell<Slot<A>>>,
+    on_event: Handler,
+) -> bool {
+    slot.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return false;
+        };
+        slot.start(on_event)
+    })
+}
+
+fn stop_in<A: HookApi + 'static>(slot: &'static LocalKey<RefCell<Slot<A>>>) {
+    slot.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.stop();
+        }
+    });
+}
+
+fn is_live_in<A: HookApi + 'static>(slot: &'static LocalKey<RefCell<Slot<A>>>) -> bool {
+    slot.with(|cell| cell.try_borrow().is_ok_and(|s| s.is_live()))
 }
 
 struct WinHookHandles {
@@ -197,12 +228,7 @@ fn dispatch_seen(seen: Seen) -> bool {
     let Some(key) = classify(seen) else {
         return false;
     };
-    SLOT.with(|cell| {
-        let Ok(mut slot) = cell.try_borrow_mut() else {
-            return false;
-        };
-        slot.dispatch(key)
-    })
+    dispatch_in(&SLOT, key)
 }
 
 fn shift_down() -> bool {
@@ -269,27 +295,18 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 /// Starts watching keys and mouse clicks for the recent-tab switcher (`G-06`).
 /// Returns `true` if both hooks were installed.
 pub fn start(on_event: Box<dyn FnMut(WatchedKey) -> bool>) -> bool {
-    SLOT.with(|cell| {
-        let Ok(mut slot) = cell.try_borrow_mut() else {
-            return false;
-        };
-        slot.start(on_event)
-    })
+    start_in(&SLOT, on_event)
 }
 
-/// Stops watching and removes both Win32 hooks cleanly. Safe to call when idle or from inside the
-/// watcher callback.
+/// Stops watching and removes both Win32 hooks at once. Safe to call when idle or from inside the
+/// watcher callback (the callback runs with the slot released).
 pub fn stop() {
-    SLOT.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            slot.stop();
-        }
-    });
+    stop_in(&SLOT);
 }
 
 /// Whether the watcher hooks are currently installed.
 pub fn is_live() -> bool {
-    SLOT.with(|cell| cell.try_borrow().is_ok_and(|s| s.is_live()))
+    is_live_in(&SLOT)
 }
 
 /// Whether Ctrl is currently held down (`GetAsyncKeyState(VK_CONTROL)` high bit).
@@ -436,23 +453,11 @@ mod tests {
         let mut slot = Slot::new(FakeHooks::default());
         assert!(!slot.is_live());
 
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let seen_cb = Rc::clone(&seen);
-        assert!(slot.start(Box::new(move |k| {
-            seen_cb.borrow_mut().push(k);
-            matches!(k, WatchedKey::Tab { .. })
-        })));
+        assert!(slot.start(Box::new(|k| matches!(k, WatchedKey::Tab { .. }))));
         assert!(slot.is_live());
         assert_eq!(
             (slot.api.installed, slot.api.removed, slot.api.live),
             (1, 0, 1)
-        );
-
-        assert!(slot.dispatch(WatchedKey::Tab { back: false }));
-        assert!(!slot.dispatch(WatchedKey::ControlUp));
-        assert_eq!(
-            *seen.borrow(),
-            vec![WatchedKey::Tab { back: false }, WatchedKey::ControlUp]
         );
 
         // Starting again removes the previous handle before installing the new one.
@@ -477,6 +482,125 @@ mod tests {
             (slot.api.installed, slot.api.removed, slot.api.live),
             (2, 2, 0)
         );
+    }
+
+    thread_local! {
+        static FAKE: RefCell<Slot<FakeHooks>> = RefCell::new(Slot::new(FakeHooks::default()));
+    }
+
+    fn fake_counts() -> (usize, usize, usize) {
+        FAKE.with(|cell| {
+            let slot = cell.borrow();
+            (slot.api.installed, slot.api.removed, slot.api.live)
+        })
+    }
+
+    /// Counts drops of the closure that owns it.
+    struct DropProbe(Rc<Cell<usize>>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn dispatch_keeps_the_handler_and_passes_its_answer() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = Rc::clone(&seen);
+        assert!(start_in(
+            &FAKE,
+            Box::new(move |k| {
+                seen_cb.borrow_mut().push(k);
+                matches!(k, WatchedKey::Tab { .. })
+            })
+        ));
+        assert!(dispatch_in(&FAKE, WatchedKey::Tab { back: false }));
+        assert!(!dispatch_in(&FAKE, WatchedKey::ControlUp));
+        assert_eq!(
+            *seen.borrow(),
+            vec![WatchedKey::Tab { back: false }, WatchedKey::ControlUp]
+        );
+        assert!(is_live_in(&FAKE));
+        stop_in(&FAKE);
+        assert!(!is_live_in(&FAKE));
+        assert!(!dispatch_in(&FAKE, WatchedKey::Escape));
+        assert_eq!(fake_counts(), (1, 1, 0));
+    }
+
+    #[test]
+    fn stop_from_inside_the_handler_removes_the_hooks_at_once() {
+        let drops = Rc::new(Cell::new(0));
+        let probe = DropProbe(Rc::clone(&drops));
+        let live_inside = Rc::new(Cell::new(true));
+        let live_cb = Rc::clone(&live_inside);
+        assert!(start_in(
+            &FAKE,
+            Box::new(move |_| {
+                let _keep = &probe;
+                stop_in(&FAKE);
+                live_cb.set(is_live_in(&FAKE));
+                false
+            })
+        ));
+        assert_eq!(fake_counts(), (1, 0, 1));
+        assert!(!dispatch_in(&FAKE, WatchedKey::Other));
+        // Gone inside the call, not after it: no hook is left forwarding keys to nothing.
+        assert!(!live_inside.get());
+        assert!(!is_live_in(&FAKE));
+        assert_eq!(fake_counts(), (1, 1, 0));
+        // The stopped handler was dropped once, after it returned, and is not called again.
+        assert_eq!(drops.get(), 1);
+        assert!(!dispatch_in(&FAKE, WatchedKey::Other));
+    }
+
+    #[test]
+    fn restart_from_inside_the_handler_keeps_the_new_handler() {
+        let old_drops = Rc::new(Cell::new(0));
+        let probe = DropProbe(Rc::clone(&old_drops));
+        let new_calls = Rc::new(Cell::new(0));
+        let new_calls_cb = Rc::clone(&new_calls);
+        let mut replacement: Option<Handler> = Some(Box::new(move |_| {
+            new_calls_cb.set(new_calls_cb.get() + 1);
+            true
+        }));
+        assert!(start_in(
+            &FAKE,
+            Box::new(move |_| {
+                let _keep = &probe;
+                if let Some(next) = replacement.take() {
+                    assert!(start_in(&FAKE, next));
+                }
+                false
+            })
+        ));
+        assert!(!dispatch_in(&FAKE, WatchedKey::Down));
+        assert_eq!(old_drops.get(), 1);
+        assert_eq!(fake_counts(), (2, 1, 1));
+        assert!(dispatch_in(&FAKE, WatchedKey::Down));
+        assert_eq!(new_calls.get(), 1);
+        stop_in(&FAKE);
+        assert_eq!(fake_counts(), (2, 2, 0));
+    }
+
+    #[test]
+    fn live_stop_from_inside_the_hook_callback_uninstalls_the_win32_hooks() {
+        // The switcher's backstop path: the real thread-local slot, real hooks, and a handler
+        // that calls the public `stop()` while `dispatch_seen` is running it.
+        assert!(!is_live());
+        let calls = Rc::new(Cell::new(0));
+        let calls_cb = Rc::clone(&calls);
+        assert!(start(Box::new(move |_| {
+            calls_cb.set(calls_cb.get() + 1);
+            stop();
+            false
+        })));
+        assert!(is_live());
+        assert!(!dispatch_seen(Seen::MouseDown));
+        assert_eq!(calls.get(), 1);
+        assert!(!is_live());
+        assert!(!dispatch_seen(Seen::MouseDown));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

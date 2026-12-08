@@ -64,6 +64,12 @@ const PENDING_TAB: TabId = TabId(0);
 /// Maximum lifetime of an expected `Effect::StartDownload` marker before expiry.
 const EXPECTED_DOWNLOAD_TTL: Duration = Duration::from_secs(15);
 
+/// Lifetime of the trust a Save pick in the context menu gives its one URL. WebView2's
+/// `saveLinkAs` / `saveImageAs` first show a Save As file picker and raise `DownloadStarting` only
+/// once it is answered, so this covers a person taking their time in the picker. It is one-shot,
+/// for the exact URL the person chose to save, and never given without a pick.
+const SAVE_PICK_TTL: Duration = Duration::from_secs(120);
+
 /// Maximum concurrent expected `StartDownload` entries remembered per view.
 const MAX_EXPECTED_DOWNLOADS: usize = 16;
 
@@ -182,7 +188,8 @@ pub(crate) fn classify_interrupt(
 pub(crate) struct TrustTracker {
     /// First navigation of a gesture-opened popup window is trusted until a page commits.
     first_popup_nav: bool,
-    /// URLs explicitly requested via `Effect::StartDownload` (test worlds).
+    /// URLs the person or engine asked to download (`Effect::StartDownload`, a context-menu Save
+    /// pick), each trusted once until its deadline.
     expected_downloads: Vec<(String, Instant)>,
     /// URL requested via `Effect::Navigate` (matched by the next `NavigationStarting`).
     engine_nav_url: Option<String>,
@@ -205,20 +212,28 @@ impl TrustTracker {
 
     /// Marks `url` as an expected download from `Effect::StartDownload`.
     pub(crate) fn expect_start_download(&mut self, url: &SiteUrl, now: Instant) {
-        self.expect_url_only(url, now);
+        self.expect_url(url, now, EXPECTED_DOWNLOAD_TTL);
         self.engine_nav_url = Some(url.as_str().to_owned());
         self.nav_trusted = true;
     }
 
-    /// Pre-authorizes `url` alone (e.g., from a right-click context menu where the person might
-    /// choose Save) without trusting unrelated script-driven navigations.
-    pub(crate) fn expect_url_only(&mut self, url: &SiteUrl, now: Instant) {
+    /// Pre-authorizes `url` alone (one-shot, [`SAVE_PICK_TTL`]) without trusting unrelated
+    /// script-driven navigations: called when the person picks a Save item in the host-drawn
+    /// context menu (`context_menu::run_pending`), never when the menu merely opens.
+    pub(crate) fn expect_save_pick(&mut self, url: &SiteUrl, now: Instant) {
+        self.expect_url(url, now, SAVE_PICK_TTL);
+    }
+
+    fn expect_url(&mut self, url: &SiteUrl, now: Instant, ttl: Duration) {
         self.prune_expected(now);
-        let text = url.as_str().to_owned();
+        let Some(deadline) = now.checked_add(ttl) else {
+            return;
+        };
         if self.expected_downloads.len() >= MAX_EXPECTED_DOWNLOADS {
             self.expected_downloads.remove(0);
         }
-        self.expected_downloads.push((text, now));
+        self.expected_downloads
+            .push((url.as_str().to_owned(), deadline));
     }
 
     /// Records an engine-initiated `Effect::Navigate(url)`.
@@ -293,10 +308,8 @@ impl TrustTracker {
     }
 
     fn prune_expected(&mut self, now: Instant) {
-        self.expected_downloads.retain(|(_, at)| {
-            now.checked_duration_since(*at)
-                .is_some_and(|age| age <= EXPECTED_DOWNLOAD_TTL)
-        });
+        self.expected_downloads
+            .retain(|(_, deadline)| now <= *deadline);
     }
 }
 
@@ -1185,6 +1198,25 @@ mod tests {
     }
 
     #[test]
+    fn a_save_pick_outlives_the_save_as_picker_but_not_forever() {
+        let t0 = Instant::now();
+        let file = SiteUrl::parse("http://127.0.0.1:8080/file.bin").unwrap();
+        // The picker is answered 40 s after the pick: still the person's own download.
+        let mut tr = TrustTracker::new(false);
+        tr.expect_save_pick(&file, t0);
+        assert!(tr.consume_download_trust(file.as_str(), false, t0 + Duration::from_secs(40)));
+        // Never answered (picker cancelled): the trust lapses.
+        tr.expect_save_pick(&file, t0);
+        let late = t0 + SAVE_PICK_TTL + Duration::from_secs(1);
+        assert!(!tr.consume_download_trust(file.as_str(), false, late));
+        // `Effect::StartDownload` keeps its short window.
+        tr.expect_start_download(&file, t0);
+        tr.on_page_committed();
+        let after = t0 + EXPECTED_DOWNLOAD_TTL + Duration::from_secs(1);
+        assert!(!tr.consume_download_trust(file.as_str(), false, after));
+    }
+
+    #[test]
     fn trust_tracker_distinguishes_user_engine_redirect_popup_and_drive_by() {
         let t0 = Instant::now();
         let page = SiteUrl::parse("http://127.0.0.1:8080/page?auto=1").unwrap();
@@ -1213,11 +1245,13 @@ mod tests {
         tr.expect_start_download(&file, t0);
         assert!(tr.consume_download_trust(file.as_str(), false, t0));
 
-        // 4b. Context-menu URL pre-authorization trusts ONLY that exact URL, never an unrelated one.
+        // 4b. A context-menu Save pick trusts ONLY that exact URL, never an unrelated one.
         let other = SiteUrl::parse("http://127.0.0.1:8080/other.exe").unwrap();
-        tr.expect_url_only(&file, t0);
+        tr.expect_save_pick(&file, t0);
         assert!(!tr.consume_download_trust(other.as_str(), false, t0));
         assert!(tr.consume_download_trust(file.as_str(), false, t0));
+        // ...once: a script repeating the same URL afterwards asks.
+        assert!(!tr.consume_download_trust(file.as_str(), false, t0));
 
         // 5. Popup's first navigation is trusted, but later drive-by after commit is not.
         let mut popup = TrustTracker::new(true);
