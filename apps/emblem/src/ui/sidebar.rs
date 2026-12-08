@@ -18,20 +18,23 @@
 //! `sidebar` puts them together. The sidebar paints no ground of its own: the window's frame
 //! gradient (`theme::frame_colours`) shows through it, and the peek's panel paints the same one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use emblem_domain::{BrowserState, Strip};
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, Entity, FontWeight, MouseButton, MouseDownEvent, NavigationDirection, ScrollHandle,
-    UniformListScrollHandle, WeakEntity, div, prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    NavigationDirection, Pixels, ScrollDelta, ScrollEvent, ScrollHandle, TouchPhase,
+    UniformListScrollHandle, WeakEntity, Window, canvas, div, prelude::*, px, uniform_list,
 };
 use serde_json::json;
 
 use crate::app::Browser;
 use crate::ui::icons::{Icon, icon};
-use crate::ui::layout::{Rect, SIDEBAR_W, TOOLBAR_H};
+use crate::ui::layout::{Chrome, Rect, SIDEBAR_W, TOOLBAR_H};
+use crate::ui::mark;
 use crate::ui::tab_row::{
     CONTENT_GAP, IconImages, Look, PILL_R, PIN_H, Place, SIDE_PAD_X, SIDE_ROW_H, guard_hook, run,
     tab, tints,
@@ -75,19 +78,73 @@ pub fn traffic_row_size(room: Option<Rect>) -> (f32, f32) {
     room.map_or((0., TOP_ROW_H), |r| (r.w.max(0.), r.h.max(TOP_ROW_H)))
 }
 
-/// Top-row metrics `(lights_room_w, row_h, new_tab_pad_t)` for macOS traffic-light chrome
-/// (`has_header == false`) vs Windows App Menu header chrome (`has_header == true`, D-01, B-05).
-pub fn top_row_metrics(has_header: bool, room: Option<Rect>) -> (f32, f32, f32) {
-    if has_header {
-        (
+/// Top-row metrics `(lights_room_w, row_h, new_tab_pad_t)` for `chrome`: the Mac's row has the
+/// lights' room (or the toolbar's height in full screen) and its own padding, with the space's name
+/// as plain text or as the header button after the lights; Windows' row is the App Menu header
+/// (`D-01`, `B-05`).
+pub fn top_row_metrics(chrome: Chrome, room: Option<Rect>) -> (f32, f32, f32) {
+    match chrome {
+        Chrome::Windows => (
             0.,
             crate::ui::win_menu::HEADER_ROW_H,
             crate::ui::win_menu::WIN_NEW_TAB_PAD_T,
-        )
-    } else {
-        let (room_w, row_h) = traffic_row_size(room);
-        (room_w, row_h, NEW_TAB_PAD_T)
+        ),
+        Chrome::Mac => {
+            let (room_w, row_h) = traffic_row_size(room);
+            (room_w, row_h, NEW_TAB_PAD_T)
+        }
     }
+}
+
+/// The sidebar's top-row button: the Peel mark, a name and a chevron. It opens the App Menu
+/// (`win_menu`) on both OSes, one look and one menu (`D-01`). `bounds`, when given, is set to where
+/// the button was drawn last frame, for the menu that hangs under it.
+pub fn header_button(
+    id: &'static str,
+    label: &str,
+    open: bool,
+    theme: Theme,
+    bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let pills = tints(Look::Side, theme);
+    let dim = Hsla::from(theme.ink_dim);
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .min_w(px(0.))
+        .max_w(px(164.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .when(open, |d| d.bg(pills.selected))
+        .when(!open, |d| d.hover(|s| s.bg(pills.hover)))
+        .on_mouse_down(
+            MouseButton::Left,
+            guard_hook(move |_: &MouseDownEvent, window, cx| on_press(window, cx)),
+        )
+        .child(mark::mark(px(16.), theme.dark))
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.ink)
+                .child(label.to_owned()),
+        )
+        .child(icon(Icon::ChevronDown, px(12.), dim))
+        .children(bounds.map(|cell| {
+            // It only measures the button, for the menu's anchor; it draws nothing.
+            canvas(move |b, _, _| cell.set(b), |_, (), _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+        }))
+        .into_any_element()
 }
 
 /// The name the top row shows: the current space's, with the `spaces` flag on; nothing with it off
@@ -208,10 +265,89 @@ pub fn space_nav_command(
     }
 }
 
+/// How far (in points) the fingers travel sideways before a swipe on the sidebar changes the Space.
+const SWIPE_DISTANCE: f32 = 60.;
+/// A swipe is over when no scroll event has come for this long (a trackpad's momentum keeps them
+/// coming for a second or so after the fingers lift, so one swipe is one change).
+const SWIPE_GAP: Duration = Duration::from_millis(150);
+/// What one notch of a mouse's horizontal wheel counts for, in points: two notches make a swipe.
+const WHEEL_NOTCH: f32 = 30.;
+
+/// A two-finger swipe sideways on the sidebar (a trackpad's, or a horizontal wheel): the Space
+/// before it (the content moves right) or after it (the content moves left). It acts once per
+/// swipe, and only when the fingers went more sideways than up or down, so the tab list still
+/// scrolls. The page's own swipe (back and forward) is the page's: this is the sidebar's only.
+#[derive(Debug, Default)]
+pub struct Swipe {
+    dx: f32,
+    dy: f32,
+    last: Option<Instant>,
+    /// This swipe has acted (or has turned out to be a vertical scroll): the rest of it is ignored.
+    spent: bool,
+}
+
+impl Swipe {
+    /// Takes one scroll event (`dx`, `dy` in points, `started` when the fingers just touched down)
+    /// at `now`; says which way to go when the swipe has gone far enough.
+    pub fn feed(
+        &mut self,
+        now: Instant,
+        dx: f32,
+        dy: f32,
+        started: bool,
+    ) -> Option<NavigationDirection> {
+        let fresh = started
+            || self
+                .last
+                .is_none_or(|at| now.saturating_duration_since(at) > SWIPE_GAP);
+        self.last = Some(now);
+        if fresh {
+            *self = Swipe {
+                last: Some(now),
+                ..Swipe::default()
+            };
+        }
+        if self.spent {
+            return None;
+        }
+        self.dx += dx;
+        self.dy += dy;
+        if self.dy.abs() >= SWIPE_DISTANCE && self.dy.abs() > self.dx.abs() {
+            self.spent = true;
+            return None;
+        }
+        if self.dx.abs() >= SWIPE_DISTANCE && self.dx.abs() >= 2. * self.dy.abs() {
+            self.spent = true;
+            return Some(if self.dx > 0. {
+                NavigationDirection::Back
+            } else {
+                NavigationDirection::Forward
+            });
+        }
+        None
+    }
+
+    /// The same for a GPUI scroll event: a trackpad's deltas are in points, a wheel's in notches.
+    pub fn feed_event(&mut self, now: Instant, e: &ScrollEvent) -> Option<NavigationDirection> {
+        let (dx, dy) = match e.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            ScrollDelta::Lines(l) => (l.x * WHEEL_NOTCH, l.y * WHEEL_NOTCH),
+        };
+        self.feed(now, dx, dy, e.touch_phase == TouchPhase::Started)
+    }
+}
+
+thread_local! {
+    /// The swipe under way on a sidebar: one pointer, so one gesture at a time, in the main window's
+    /// sidebar or in the peek's.
+    static SWIPE: RefCell<Swipe> = RefCell::new(Swipe::default());
+}
+
 /// The elements of the tabs and of the "+ New Tab" row, for the state as it is now.
 pub struct Parts {
-    /// Optional custom top-row header button (used on Windows in place of the empty macOS
-    /// traffic-light space to open the Windows App Menu).
+    /// The top row's header button, which opens the App Menu (`D-01`): on Windows it replaces the
+    /// lights' room, on the Mac it follows the lights. `None` (the peek panel): the space's name is
+    /// plain text, or absent with the `spaces` flag off.
     pub header: Option<AnyElement>,
     /// One element per row of pinned tiles.
     pub pins: Vec<AnyElement>,
@@ -382,6 +518,8 @@ fn new_tab_row(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     pub width: f32,
+    /// Whose window chrome the top row is laid out for (`Chrome::current()`).
+    pub chrome: Chrome,
     pub traffic_room: Option<Rect>,
     pub drags: bool,
     pub corner: f32,
@@ -405,43 +543,48 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
     } = parts;
     let Frame {
         width,
+        chrome,
         traffic_room,
         drags,
         corner,
         top_row,
     } = frame;
-    let (room_w, row_h, new_tab_pad_t) = top_row_metrics(header.is_some(), traffic_room);
+    let (room_w, row_h, new_tab_pad_t) = top_row_metrics(chrome, traffic_room);
     let top = top_row.then(|| {
-        if let Some(header_btn) = header {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .w_full()
-                .h(px(row_h))
-                .pl(px(LIST_INSET_X))
-                .pr(px(8.))
-                .child(header_btn)
+        let header = match (chrome, header) {
+            (Chrome::Windows, Some(header_btn)) => {
+                return div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w_full()
+                    .h(px(row_h))
+                    .pl(px(LIST_INSET_X))
+                    .pr(px(8.))
+                    .child(header_btn)
+                    .child(grab(drags).flex_1().h_full())
+                    .into_any_element();
+            }
+            (_, header) => header,
+        };
+        // The Mac's row: the room of the lights, then the header button that opens the App Menu
+        // when the window gave one (`Parts::header`; a sibling of the areas that move the window,
+        // so its press is its own), the space's name as plain text otherwise (the peek panel).
+        let row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .h(px(row_h))
+            // The window moves by what is left empty here: the room of its buttons, and the rest of
+            // the row around the name.
+            .child(grab(drags).flex_none().w(px(room_w)).h_full());
+        match header {
+            Some(button) => row
+                .child(div().flex().min_w(px(0.)).pl(px(4.)).child(button))
                 .child(grab(drags).flex_1().h_full())
-        } else {
-            let label = top_label(state).map(|name| {
-                div()
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_size(px(LABEL_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.ink)
-                    .child(name.to_owned())
-            });
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .w_full()
-                .h(px(row_h))
-                // The window moves by what is left empty here: the room of its buttons, and the rest of
-                // the row around the name.
-                .child(grab(drags).flex_none().w(px(room_w)).h_full())
+                .into_any_element(),
+            None => row
                 .child(
                     grab(drags)
                         .flex()
@@ -451,8 +594,17 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                         .h_full()
                         .pl(px(4.))
                         .pr(px(8.))
-                        .children(label),
+                        .children(top_label(state).map(|name| {
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(LABEL_SIZE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(name.to_owned())
+                        })),
                 )
+                .into_any_element(),
         }
     });
     let pins = (!pins.is_empty()).then(|| {
@@ -480,6 +632,8 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .child(new_tab);
     let browser_back = browser.clone();
     let root_back = root.clone();
+    let browser_swipe = browser.clone();
+    let root_swipe = root.clone();
     let browser_fwd = browser;
     let root_fwd = root;
     // The foot has a height of its own; the list takes what is left, so the row maths above hold
@@ -515,6 +669,18 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                 }
             }),
         )
+        // A two-finger swipe sideways changes the Space (not the page's back and forward: the page
+        // is not under this element). Vertical scrolls pass on to the list.
+        .on_scroll(guard_hook(move |e: &ScrollEvent, window, cx| {
+            if !browser_swipe.read(cx).state().settings.flags.spaces {
+                return;
+            }
+            let way = SWIPE.with(|s| s.borrow_mut().feed_event(Instant::now(), e));
+            if let Some(cmd) = way.and_then(|way| space_nav_command(way, true)) {
+                cx.stop_propagation();
+                run(&browser_swipe, &root_swipe, cmd, json!({}), window, cx);
+            }
+        }))
         .children(top)
         .child(new_tab)
         .children(pins)
@@ -970,8 +1136,54 @@ mod tests {
         );
     }
 
+    /// A swipe sideways on the sidebar changes the Space once: the content moving right is the
+    /// Space before, left the Space after; a vertical scroll, a short swipe and a swipe's momentum
+    /// do nothing (or nothing more).
+    #[test]
+    fn a_sideways_swipe_changes_the_space_once() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Fingers right, in steps: nothing until 60 points, then Back (the Space before), once.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 20., 0., true), None);
+        assert_eq!(s.feed(at(16), 20., 1., false), None);
+        assert_eq!(
+            s.feed(at(32), 25., 0., false),
+            Some(NavigationDirection::Back)
+        );
+        // The momentum that goes on after the fingers lift is the same swipe.
+        for i in 3..40 {
+            assert_eq!(s.feed(at(i * 16), 30., 0., false), None, "event {i}");
+        }
+        // A gap ends it; the next swipe, leftwards, goes Forward.
+        let later = 40 * 16 + 400;
+        assert_eq!(
+            s.feed(at(later), -70., 0., true),
+            Some(NavigationDirection::Forward)
+        );
+
+        // Too short, and too sloped, do nothing.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 40., 0., true), None);
+        assert_eq!(s.feed(at(16), 15., 0., false), None);
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 70., 50., true), None);
+        // A vertical scroll is spent and never turns into a Space change, even if it drifts.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 5., 80., true), None);
+        assert_eq!(s.feed(at(16), 200., 0., false), None);
+        // A mouse's horizontal wheel: two notches.
+        let mut s = Swipe::default();
+        assert_eq!(s.feed(at(0), 30., 0., false), None);
+        assert_eq!(
+            s.feed(at(20), 30., 0., false),
+            Some(NavigationDirection::Back)
+        );
+    }
+
     /// D-01, B-05: sidebar top-row metrics distinguish macOS traffic lights (38 pt + 14 pt pad),
-    /// macOS full screen (33 pt + 14 pt pad), and Windows App Menu header (36 pt + 6 pt pad).
+    /// macOS full screen (33 pt + 14 pt pad), and Windows App Menu header (36 pt + 6 pt pad). The
+    /// Mac's numbers do not depend on whether the top row holds the header button.
     #[test]
     fn sidebar_top_row_metrics_cover_mac_fullscreen_and_windows_header() {
         let mac_room = Some(Rect {
@@ -980,9 +1192,9 @@ mod tests {
             w: 78.,
             h: 38.,
         });
-        assert_eq!(top_row_metrics(false, mac_room), (78., 38., 14.));
-        assert_eq!(top_row_metrics(false, None), (0., TOP_ROW_H, 14.));
-        assert_eq!(top_row_metrics(true, None), (0., 36., 6.));
-        assert_eq!(top_row_metrics(true, mac_room), (0., 36., 6.));
+        assert_eq!(top_row_metrics(Chrome::Mac, mac_room), (78., 38., 14.));
+        assert_eq!(top_row_metrics(Chrome::Mac, None), (0., TOP_ROW_H, 14.));
+        assert_eq!(top_row_metrics(Chrome::Windows, None), (0., 36., 6.));
+        assert_eq!(top_row_metrics(Chrome::Windows, mac_room), (0., 36., 6.));
     }
 }

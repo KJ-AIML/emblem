@@ -187,12 +187,12 @@ pub struct Layout {
     pub chevron: bool,
 }
 
-/// Extra horizontal width taken on the left of the foot on Windows for the Settings gear button
-/// beside Downloads (D-05, B-05).
+/// Extra horizontal width taken on the left of the foot for the Settings gear button beside
+/// Downloads (on both OSes since 2026-12-03; it was Windows only, `D-05`, `B-05`).
 pub const SETTINGS_GEAR_EXTRA: f32 = BTN + 2.;
 
-/// Platform-aware foot bar layout (D-05, B-05): adds the Windows Settings gear beside Downloads
-/// and reserves its width before laying out the Space dots.
+/// The foot bar layout (B-05): the Settings gear beside Downloads, its width reserved before the
+/// Space dots are laid out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarLayout {
     pub downloads: bool,
@@ -204,7 +204,7 @@ pub struct BarLayout {
 }
 
 impl BarLayout {
-    /// Center x of slot `index` from the sidebar's left edge, accounting for the Windows gear.
+    /// Center x of slot `index` from the sidebar's left edge, accounting for the gear.
     pub fn dot_center_x(&self, index: usize) -> f32 {
         slot_center_x(self.dots_w, &self.dots, index) + self.extra_left / 2.
     }
@@ -264,19 +264,15 @@ impl FootModel {
         }
     }
 
-    /// The full bar layout for a sidebar `width` wide, with (`has_settings_gear: true`, Windows,
-    /// D-05) or without (macOS) the Settings gear beside Downloads.
-    pub fn bar_layout(&self, width: f32, has_settings_gear: bool) -> BarLayout {
-        let extra_left = if has_settings_gear {
-            SETTINGS_GEAR_EXTRA
-        } else {
-            0.
-        };
+    /// The full bar layout for a sidebar `width` wide: Downloads, the Settings gear beside it
+    /// (shown with Downloads), the Space dots in what is left, the chevron.
+    pub fn bar_layout(&self, width: f32) -> BarLayout {
+        let extra_left = SETTINGS_GEAR_EXTRA;
         let dots_w = (usable(width) - extra_left).max(0.);
         let inner = self.layout(dots_w);
         BarLayout {
             downloads: inner.downloads,
-            settings: has_settings_gear && inner.downloads,
+            settings: inner.downloads,
             dots: inner.dots,
             chevron: inner.chevron,
             dots_w,
@@ -1384,7 +1380,7 @@ impl Render for Foot {
         let theme = Theme::for_appearance(window.appearance());
         let model = self.model(cx);
         let width = self.sidebar_w();
-        let bar = model.bar_layout(width, cfg!(windows));
+        let bar = model.bar_layout(width);
         let dim = Hsla::from(theme.ink_dim);
         let open_from = self.pop.anchor().and(self.anchor).map(|(a, _)| a);
         let downloads = bar.downloads.then(|| {
@@ -2048,10 +2044,11 @@ mod tests {
         assert!(spec.check_params(&command.params).is_ok());
     }
 
-    /// D-05, B-05: on Windows the Settings gear sits beside Downloads, reserves `SETTINGS_GEAR_EXTRA`,
-    /// reduces the dot region cleanly, and shifts dot anchor x without overlapping the buttons.
+    /// B-05 (and D-05, retired): the Settings gear sits beside Downloads on both OSes, reserves
+    /// `SETTINGS_GEAR_EXTRA`, reduces the dot region cleanly, and shifts the dots' x without
+    /// overlapping the buttons.
     #[test]
-    fn windows_foot_gear_reserves_space_and_shifts_dots_cleanly() {
+    fn the_foot_gear_reserves_space_and_shifts_dots_cleanly() {
         let mut st = BrowserState::default();
         st.settings.flags.spaces = true;
         let spaces: Vec<emblem_domain::Space> = (1..=9)
@@ -2066,26 +2063,23 @@ mod tests {
         st.spaces = emblem_domain::Spaces::from_parts(spaces, SpaceId::from_raw(1));
         let model = FootModel::of(&st);
 
-        let mac = model.bar_layout(200., false);
-        let win = model.bar_layout(200., true);
-        assert!(mac.downloads && !mac.settings && mac.chevron);
-        assert!(win.downloads && win.settings && win.chevron);
-        assert_eq!(mac.extra_left, 0.);
-        assert_eq!(win.extra_left, SETTINGS_GEAR_EXTRA);
-        assert!(win.dots.len() <= mac.dots.len());
-        // With 9 spaces at 200 pt sidebar, Windows fits fewer dots because of the Settings gear.
-        assert!(win.dots.len() < mac.dots.len());
+        // Without the gear (what the Mac's bar was) the row would hold more dots.
+        let no_gear = model.layout(200.);
+        let bar = model.bar_layout(200.);
+        assert!(bar.downloads && bar.settings && bar.chevron);
+        assert_eq!(bar.extra_left, SETTINGS_GEAR_EXTRA);
+        // With 9 spaces at 200 pt the gear leaves room for fewer dots.
+        assert!(bar.dots.len() < no_gear.dots.len());
         // Dots remain centred strictly inside the region between Downloads+Gear and Chevron.
-        let win_x0 = win.dot_center_x(0);
-        let mac_x0 = mac.dot_center_x(0);
-        assert!(win_x0 > mac_x0);
-        assert!(win_x0 < chevron_center_x(200.));
+        let x0 = bar.dot_center_x(0);
+        assert!(x0 > slot_center_x(200., &no_gear.dots, 0));
+        assert!(x0 < chevron_center_x(200.));
 
         // Hidden bar (Tabs on Top): neither Downloads nor Settings gear shows.
         let mut top = st;
         top.settings.tabs_position = TabsPosition::Top;
-        let win_top = FootModel::of(&top).bar_layout(200., true);
-        assert!(!win_top.downloads && !win_top.settings && !win_top.chevron);
+        let hidden = FootModel::of(&top).bar_layout(200.);
+        assert!(!hidden.downloads && !hidden.settings && !hidden.chevron);
     }
 
     /// The chip's press: nothing right after the press that closed its menu (a second press only

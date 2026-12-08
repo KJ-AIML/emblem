@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
 use crate::ui::guarded;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::mark::{self, MarkColours, Stops};
 use crate::ui::page_slot::SharedHost;
 use crate::ui::theme::{
@@ -2223,7 +2224,9 @@ fn tick(look: &Look) -> AnyElement {
 /// Window chrome drawn by the Screen 2 live preview (parity `D-20`, closes `B-01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewChrome {
-    /// macOS: three traffic-light circles at top-left; top-tab strip starts at `left = 78`.
+    /// macOS: three traffic-light circles at top-left; top-tab strip starts at `left = 78`. With the
+    /// sidebar layout the Peel mark, the name and a chevron follow the lights (the header button of
+    /// `sidebar::header_button`).
     Mac,
     /// Windows: compact Peel button at top-left and three caption glyphs (`—`, `□`, `×`) at
     /// top-right; top-tab strip sits between them.
@@ -2245,6 +2248,13 @@ impl PreviewChrome {
             PreviewChrome::Mac => (78., 10.),
             PreviewChrome::Windows => (38., 68.),
         }
+    }
+
+    /// Does the sidebar layout's preview draw the header button (the Peel mark, the name and a
+    /// chevron) at the top-left? Both OSes have it in the sidebar layout, as the real window does
+    /// (it opens the App Menu); with the tabs on top the Mac has none, and Windows only its mark.
+    pub const fn has_header_button(self, side: bool) -> bool {
+        side
     }
 
     /// Widths of the three preview tabs in the top-tab strip (Mac keeps the design's 120/104/104;
@@ -2373,6 +2383,9 @@ fn mock_window_with(
                     ),
                 )
         };
+    // The header button (`sidebar::header_button`, which opens the App Menu): the Peel mark, the name
+    // (a bar here) and a chevron; the Mac's follows its lights, Windows' stands in their place.
+    let chevron = || icon(Icon::ChevronDown, px(9.), look.dim);
     let top_left_chrome = match chrome {
         PreviewChrome::Mac => div()
             .absolute()
@@ -2389,8 +2402,20 @@ fn mock_window_with(
             .items_center()
             .gap(px(5.))
             .child(mark::mark_with(px(14.), preview_mark(accent, dark)))
-            .when(side, |d| d.child(bar(34., 0.28))),
+            .when(side, |d| d.child(bar(34., 0.28)).child(chevron())),
     };
+    let mac_header = (chrome == PreviewChrome::Mac && chrome.has_header_button(side)).then(|| {
+        div()
+            .absolute()
+            .left(px(62.))
+            .top(px(11.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(mark::mark_with(px(14.), preview_mark(accent, dark)))
+            .child(bar(34., 0.28))
+            .child(chevron())
+    });
     let win_captions = (chrome == PreviewChrome::Windows).then(|| {
         div()
             .absolute()
@@ -2422,7 +2447,8 @@ fn mock_window_with(
             spread_radius: px(0.),
             inset: false,
         }])
-        .child(top_left_chrome);
+        .child(top_left_chrome)
+        .children(mac_header);
     if side {
         let mut column = div()
             .absolute()
@@ -2439,31 +2465,35 @@ fn mock_window_with(
             .child(tab(false, 70., None))
             .child(tab(false, 44., None))
             .child(tab(false, 58., None));
+        // The foot, as the real one: Downloads and Settings, then the Spaces' dots when Spaces is on.
+        let mut foot = div()
+            .mt_auto()
+            .flex()
+            .gap(px(7.))
+            .items_center()
+            .px(px(7.))
+            .pb(px(4.))
+            .child(icon(Icon::Download, px(11.), look.dim))
+            .child(icon(Icon::Settings, px(11.), look.dim));
         if spaces {
             let current = accent_swatch(accent);
-            column = column.child(
-                div()
-                    .mt_auto()
-                    .flex()
-                    .gap(px(7.))
-                    .items_center()
-                    .px(px(7.))
-                    .pb(px(4.))
-                    .child(
-                        div()
-                            .size(px(15.))
-                            .m(px(-3.5))
-                            .rounded_full()
-                            .border(px(1.5))
-                            .border_color(current)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().size(px(8.)).rounded(px(4.)).bg(current)),
-                    )
-                    .children((0..2).map(|_| div().size(px(8.)).rounded(px(4.)).bg(tile))),
-            );
+            foot = foot
+                .child(div().w(px(3.)))
+                .child(
+                    div()
+                        .size(px(15.))
+                        .m(px(-3.5))
+                        .rounded_full()
+                        .border(px(1.5))
+                        .border_color(current)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(8.)).rounded(px(4.)).bg(current)),
+                )
+                .children((0..2).map(|_| div().size(px(8.)).rounded(px(4.)).bg(tile)));
         }
+        column = column.child(foot);
         window = window
             .bg(linear_gradient(
                 180.,
@@ -3258,5 +3288,10 @@ mod tests {
         assert_eq!(PreviewChrome::Windows.top_strip_insets(), (38., 68.));
         assert_eq!(PreviewChrome::Mac.top_tab_widths(), [120., 104., 104.]);
         assert_eq!(PreviewChrome::Windows.top_tab_widths(), [112., 96., 96.]);
+        // The sidebar layout's preview draws the header button on both OSes; the top-tab one does not.
+        for chrome in [PreviewChrome::Mac, PreviewChrome::Windows] {
+            assert!(chrome.has_header_button(true));
+            assert!(!chrome.has_header_button(false));
+        }
     }
 }
