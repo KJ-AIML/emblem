@@ -15,10 +15,11 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, Window, div, fill, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, Window, div, fill, point,
+    prelude::*, px, relative, size,
 };
 
 use crate::app::{EditCopy, EditCut, EditPaste, EditSelectAll};
@@ -58,6 +59,8 @@ pub struct TextInput {
     large: bool,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
+    /// A press in the line is still held: the pointer's moves select (`follow_drag`).
+    selecting: bool,
     /// Horizontal pixel scroll keeping the caret inside `bounds` when the shaped line overflows.
     scroll_x: f32,
     /// The window of the text that `layout` was shaped from (`shown_line`): the offsets the platform
@@ -111,6 +114,7 @@ impl TextInput {
             large: false,
             layout: None,
             bounds: None,
+            selecting: false,
             scroll_x: 0.0,
             windowed: None,
         }
@@ -352,6 +356,39 @@ impl EntityInputHandler for TextInput {
     }
 }
 
+impl TextInput {
+    /// A press of the left button in the box: the caret goes under the pointer, two clicks select a
+    /// word, three the line, ⇧ extends (`FieldText::press`); a password's characters are not
+    /// addressed by their picture, so there the press only focuses.
+    fn press(&mut self, event: &MouseDownEvent, cx: &mut Context<TextInput>) {
+        if self.masked || self.buf.marked().is_some() {
+            return;
+        }
+        let (Some(bounds), Some(layout)) = (self.bounds, self.layout.as_ref()) else {
+            return;
+        };
+        let at = byte_at_pointer(
+            bounds,
+            layout,
+            self.scroll_x,
+            self.windowed.as_ref(),
+            event.position,
+        );
+        self.selecting = self.buf.press(at, event.click_count, event.modifiers.shift);
+        cx.notify();
+    }
+
+    /// The pointer moved with the button held after a press: the selection follows it.
+    fn drag_to(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<TextInput>) {
+        let (Some(bounds), Some(layout)) = (self.bounds, self.layout.as_ref()) else {
+            return;
+        };
+        let at = byte_at_pointer(bounds, layout, self.scroll_x, self.windowed.as_ref(), at);
+        self.buf.drag_to(at);
+        cx.notify();
+    }
+}
+
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
@@ -377,9 +414,12 @@ impl Render for TextInput {
                 MouseButton::Left,
                 cx.listener(guarded(
                     |this: &mut TextInput,
-                     _: &MouseDownEvent,
+                     event: &MouseDownEvent,
                      window: &mut Window,
-                     cx: &mut Context<TextInput>| window.focus(&this.focus, cx),
+                     cx: &mut Context<TextInput>| {
+                        window.focus(&this.focus, cx);
+                        this.press(event, cx);
+                    },
                 )),
             )
             .flex()
@@ -517,6 +557,61 @@ pub(crate) fn prepaint_scrolled_decor(
     }
 }
 
+/// The byte offset of the buffer under the pointer `at`, for a one-line input drawn in `bounds`
+/// from `layout`, scrolled by `scroll_x`: the nearest caret position, which for a pointer left or
+/// right of the box (a drag that runs past an end) is the start or the end of what the line shows.
+pub(crate) fn byte_at_pointer(
+    bounds: Bounds<Pixels>,
+    layout: &ShapedLine,
+    scroll_x: f32,
+    windowed: Option<&Windowed>,
+    at: gpui::Point<Pixels>,
+) -> usize {
+    let shown = layout.closest_index_for_x(at.x - bounds.origin.x + px(scroll_x));
+    windowed.map_or(shown, |w| w.to_buffer(shown))
+}
+
+/// Keeps a press-and-drag going on `input` after its press, for the length of the button's hold:
+/// while `dragging` says so, the pointer's moves anywhere in the window (also outside the box) go
+/// to `drag_to`, and the release of the button, or a move without it held, goes to `release`. It
+/// registers window listeners for the next frame, so it is called from the paint of the input's
+/// line, every frame. The listeners are guarded (R5).
+pub(crate) fn follow_drag<T: 'static>(
+    window: &mut Window,
+    input: &Entity<T>,
+    dragging: fn(&T) -> bool,
+    drag_to: fn(&mut T, gpui::Point<Pixels>, &mut Context<T>),
+    release: fn(&mut T),
+) {
+    let moved = input.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        crate::platform::sys::trampoline::guard(|| {
+            moved.update(cx, |this, cx| {
+                if !dragging(this) {
+                    return;
+                }
+                if event.pressed_button == Some(MouseButton::Left) {
+                    drag_to(this, event.position, cx);
+                } else {
+                    release(this);
+                }
+            });
+        });
+    });
+    let released = input.clone();
+    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+        if phase != DispatchPhase::Capture {
+            return;
+        }
+        crate::platform::sys::trampoline::guard(|| {
+            released.update(cx, |this, _| release(this));
+        });
+    });
+}
+
 /// Paints a single-line box's selection, horizontally scrolled line, and caret masked strictly to
 /// `bounds`, returning the owned line layout, updated `scroll_x`, and `windowed` slice.
 pub(crate) fn paint_scrolled_line(
@@ -651,6 +746,13 @@ impl Element for InputLine {
             &focus,
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
+        );
+        follow_drag(
+            window,
+            &self.input,
+            |input: &TextInput| input.selecting,
+            TextInput::drag_to,
+            |input: &mut TextInput| input.selecting = false,
         );
         let Some((line, scroll_x, windowed)) =
             paint_scrolled_line(bounds, prepainted, "a dialog input's text", window, cx)
