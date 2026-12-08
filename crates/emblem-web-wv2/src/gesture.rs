@@ -35,6 +35,24 @@ pub(crate) fn window_plan(gesture: bool, allowed_site: bool, room: bool) -> Wind
     }
 }
 
+/// Decides whether a user-initiated `NewWindowRequested` should open as a background tab
+/// (`Ctrl`-click or middle-click on a link without `Shift` and without explicit popup geometry,
+/// G-09).
+pub(crate) fn is_background_open(
+    user_initiated: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+    middle_down: bool,
+    has_window_features: bool,
+    has_target_url: bool,
+) -> bool {
+    user_initiated
+        && has_target_url
+        && !has_window_features
+        && !shift_down
+        && (ctrl_down || middle_down)
+}
+
 /// Per-view gesture ledger (UI thread only, `Cell`).
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
@@ -112,5 +130,21 @@ mod tests {
         assert_eq!(window_plan(false, true, true), WindowPlan::Pending);
         assert_eq!(window_plan(false, false, true), WindowPlan::NoView);
         assert_eq!(window_plan(true, true, false), WindowPlan::NoView);
+    }
+
+    #[test]
+    fn background_open_matches_ctrl_and_middle_click_without_shift_or_popup_features() {
+        assert!(is_background_open(true, true, false, false, false, true));
+        assert!(is_background_open(true, false, false, true, false, true));
+        // Shift promotes Ctrl/middle click to foreground tab.
+        assert!(!is_background_open(true, true, true, false, false, true));
+        assert!(!is_background_open(true, false, true, true, false, true));
+        // Explicit popup geometry (`window.open(..., 'width=400')`) stays foreground pending view.
+        assert!(!is_background_open(true, true, false, false, true, true));
+        // Non-user-initiated or missing target URL is never a background link click.
+        assert!(!is_background_open(false, true, false, false, false, true));
+        assert!(!is_background_open(true, true, false, false, false, false));
+        // Plain click (`target="_blank"`) stays foreground.
+        assert!(!is_background_open(true, false, false, false, false, true));
     }
 }

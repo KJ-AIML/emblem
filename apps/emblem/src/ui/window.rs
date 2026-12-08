@@ -1384,6 +1384,13 @@ impl WindowView {
             MenuAction::FindOpen => {
                 with_browser(&self.browser, cx, |b, cx| b.find_open(cx));
             }
+            MenuAction::TogglePin => {
+                with_browser(&self.browser, cx, |b, cx| b.toggle_pin(cx));
+                self.focus_page(window, cx);
+            }
+            MenuAction::RenameTab(tab) => {
+                crate::ui::field::begin_mode(&self.field, FieldMode::Rename(tab), window, cx);
+            }
             MenuAction::OpenCard(kind) => {
                 self.open_space_card(kind, window, cx);
             }
