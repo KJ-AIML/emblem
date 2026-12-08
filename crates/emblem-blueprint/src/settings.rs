@@ -19,6 +19,66 @@ pub enum TabsPosition {
     Left,
 }
 
+/// How the sidebar changes when the person goes to another Space (`space_motion`). It does
+/// nothing while the `spaces` flag is off, and it is not played while the system asks for reduced
+/// motion (the Space just changes). `Slide` is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SpaceMotion {
+    /// The list changes at once.
+    None,
+    /// The old list slides out and the new one slides in from the side the person went.
+    #[default]
+    Slide,
+    /// The lists cross-fade, the name rolls, and the new Space's colour washes in from that side.
+    Fade,
+    /// During a two-finger swipe the list follows the fingers; let go past the middle (or flick)
+    /// and it carries on to the next Space, short of that it springs back.
+    Follow,
+}
+
+impl SpaceMotion {
+    /// Every motion, in the order the pickers list them.
+    pub const ALL: [SpaceMotion; 4] = [
+        SpaceMotion::None,
+        SpaceMotion::Slide,
+        SpaceMotion::Fade,
+        SpaceMotion::Follow,
+    ];
+
+    /// The value `settings.set space_motion` takes for this motion (the serde name).
+    pub fn value(self) -> &'static str {
+        match self {
+            SpaceMotion::None => "none",
+            SpaceMotion::Slide => "slide",
+            SpaceMotion::Fade => "fade",
+            SpaceMotion::Follow => "follow",
+        }
+    }
+
+    /// The short name a picker shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            SpaceMotion::None => "None",
+            SpaceMotion::Slide => "Slide",
+            SpaceMotion::Fade => "Fade",
+            SpaceMotion::Follow => "Follows your fingers",
+        }
+    }
+
+    /// One line saying what it looks like.
+    pub fn blurb(self) -> &'static str {
+        match self {
+            SpaceMotion::None => "The list changes at once.",
+            SpaceMotion::Slide => "The tabs slide out and the next Space's slide in.",
+            SpaceMotion::Fade => "The tabs fade across and the Space's colour washes in.",
+            SpaceMotion::Follow => {
+                "The list moves with two fingers on the sidebar, like a desktop."
+            }
+        }
+    }
+}
+
 /// The width of the sidebar in points when the person has not dragged it: 200 (the reference's is
 /// about 184; P6 tuning moved it from 240 to 208 and then, by a ruling, to 200; a width already
 /// stored, 240 and 208 included, is read as it is).
@@ -102,6 +162,8 @@ pub struct Settings {
     pub script_socket: bool,
     /// Hosts whose tabs never sleep.
     pub keep_awake_hosts: BTreeSet<String>,
+    /// How the sidebar changes when the person goes to another Space (`SpaceMotion`).
+    pub space_motion: SpaceMotion,
     /// Sites (registrable domains, `example.com`) whose pages may open a tab without a click or
     /// a key first (inv #9: the pop-up ledger). Added by "Always allow" (`popup.allowSite`).
     pub popup_sites: BTreeSet<String>,
@@ -135,6 +197,7 @@ impl Default for Settings {
             search_engine: SearchEngine::DuckDuckGo,
             script_socket: false,
             keep_awake_hosts: BTreeSet::new(),
+            space_motion: SpaceMotion::default(),
             popup_sites: BTreeSet::new(),
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             welcome_shown: false,
@@ -186,6 +249,18 @@ impl Settings {
                 "Never put these sites to sleep",
                 "Tabs on these sites stay loaded in the background, for a call or a live page. Each entry matches that exact site name, not its subdomains.",
                 FieldKind::HostSet,
+            ),
+            FieldMeta::new(
+                "space_motion",
+                Section::Tabs,
+                "Moving between Spaces",
+                "How the sidebar changes when you go to another Space: at once, sliding, fading with the new Space's colour washing in, or following two fingers swiped sideways on the sidebar. It needs Spaces, and it stays still while the system's Reduce Motion is on.",
+                FieldKind::Choice(&[
+                    ("none", "None"),
+                    ("slide", "Slide"),
+                    ("fade", "Fade"),
+                    ("follow", "Follows your fingers"),
+                ]),
             ),
             FieldMeta::new(
                 "shield",
@@ -292,6 +367,8 @@ struct Stored {
     #[serde(deserialize_with = "tolerant")]
     keep_awake_hosts: Option<BTreeSet<String>>,
     #[serde(deserialize_with = "tolerant")]
+    space_motion: Option<SpaceMotion>,
+    #[serde(deserialize_with = "tolerant")]
     popup_sites: Option<BTreeSet<String>>,
     /// Read as the widest whole number there is, so a width past `u32` is clamped, not defaulted.
     #[serde(deserialize_with = "tolerant")]
@@ -320,6 +397,7 @@ impl From<Stored> for Settings {
             search_engine: stored.search_engine.unwrap_or(default.search_engine),
             script_socket: stored.script_socket.unwrap_or(default.script_socket),
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
+            space_motion: stored.space_motion.unwrap_or(default.space_motion),
             popup_sites: stored.popup_sites.unwrap_or(default.popup_sites),
             sidebar_width: stored
                 .sidebar_width
@@ -651,6 +729,7 @@ mod tests {
             search_engine: SearchEngine::Kagi,
             script_socket: true,
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
+            space_motion: SpaceMotion::Fade,
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),
             sidebar_width: 300,
             welcome_shown: true,
@@ -983,10 +1062,45 @@ mod tests {
             values("tabs_position"),
             positions.map(position_value).to_vec()
         );
+        // The Spaces motion: the picker, the onboarding's chips (`SpaceMotion::ALL`) and the serde
+        // names are one list.
+        assert_eq!(
+            values("space_motion"),
+            SpaceMotion::ALL.map(SpaceMotion::value).to_vec()
+        );
+        for m in SpaceMotion::ALL {
+            let back: SpaceMotion = serde_json::from_value(m.value().into()).unwrap();
+            assert_eq!(back, m);
+        }
+        let Some(FieldKind::Choice(options)) = Settings::field("space_motion").map(|f| f.kind)
+        else {
+            panic!("space_motion is not a picker");
+        };
+        let labels: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
+        assert_eq!(labels, SpaceMotion::ALL.map(SpaceMotion::label).to_vec());
         for p in positions {
             let back: TabsPosition = serde_json::from_value(position_value(p).into()).unwrap();
             assert_eq!(back, p);
         }
+    }
+
+    #[test]
+    fn spaces_slide_unless_told_otherwise_and_a_stored_value_is_read_tolerantly() {
+        assert_eq!(Settings::default().space_motion, SpaceMotion::Slide);
+        for (text, want) in [
+            (r#"{}"#, SpaceMotion::Slide),
+            (r#"{"space_motion":"none"}"#, SpaceMotion::None),
+            (r#"{"space_motion":"follow"}"#, SpaceMotion::Follow),
+            // Unknown, or the wrong type: the default, and the rest of the file is still read.
+            (r#"{"space_motion":"spin"}"#, SpaceMotion::Slide),
+            (r#"{"space_motion":3}"#, SpaceMotion::Slide),
+        ] {
+            let s: Settings = serde_json::from_str(text).unwrap();
+            assert_eq!(s.space_motion, want, "{text}");
+        }
+        let s: Settings =
+            serde_json::from_str(r#"{"space_motion":"spin","shield":false}"#).unwrap();
+        assert!(!s.shield);
     }
 
     #[test]

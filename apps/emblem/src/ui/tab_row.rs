@@ -1272,13 +1272,14 @@ mod tests {
     /// a clone (it has no body to guard: `trampoline::guard` returns a default and a view has none).
     #[test]
     fn every_hook_of_the_rows_and_the_sidebar_is_guarded() {
-        const HOOKS: [&str; 7] = [
+        const HOOKS: [&str; 8] = [
             ".on_mouse_down(",
             ".on_mouse_up(",
             ".on_mouse_move(",
             ".on_click(",
             ".on_drop(",
             ".on_scroll_wheel(",
+            ".on_scroll(",
             ".on_hover(",
         ];
         let mut found = 0;

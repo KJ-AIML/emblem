@@ -511,13 +511,18 @@ impl PageModel {
     }
 }
 
-/// What the hint row under the input says.
-pub fn hint(private: bool) -> &'static str {
+/// What the hint row under the input says on macOS (`pc == false`) or Windows (`pc == true`, `D-20`).
+pub fn hint_for(private: bool, pc: bool) -> &'static str {
     if private {
         "Private tab. Nothing you do here is saved."
     } else {
-        "Press Return to search or open an address"
+        crate::ui::os_copy::for_pc(pc).newtab_hint
     }
+}
+
+/// What the hint row under the input says.
+pub fn hint(private: bool) -> &'static str {
+    hint_for(private, crate::ui::os_copy::IS_WINDOWS)
 }
 
 // ---- the layout maths -------------------------------------------------------------------------
@@ -616,6 +621,12 @@ fn page_width(window: &Window, state: &BrowserState) -> f32 {
 }
 
 // ---- Atelier Drawer pure mutations ------------------------------------------------------------
+
+/// Whether the tile grid appends the `+ Add shortcut` tile (#42 follow-up: shown only while the
+/// Customize drawer is open so the default 8-tile New Tab layout stays classic 2×4 at rest).
+pub fn shows_add_tile(private: bool, tile_source: TileSource, drawer_open: bool) -> bool {
+    !private && tile_source != TileSource::Off && drawer_open
+}
 
 /// What removing a tile changed, so the Undo pill can reverse it cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1182,7 +1193,7 @@ impl NewTabPage {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose a New Tab wallpaper (PNG, JPEG, or WebP)".into()),
+            prompt: Some("Choose".into()),
         });
         cx.spawn(
             async move |this: WeakEntity<NewTabPage>, cx: &mut AsyncApp| {
@@ -2287,9 +2298,9 @@ impl Render for NewTabPage {
         let spaces_on = state.settings.flags.spaces;
         let frame = frame_colours(accent, theme.dark);
         let drawer_open = self.drawer_open && !self.model.private;
-        let show_add_tile = !self.model.private
-            && cfg.tile_source != TileSource::Off
-            && (drawer_open || !self.model.tiles().is_empty());
+        // #42 follow-up: keep the classic 2x4 grid clean at rest; show the `+ Add shortcut` tile
+        // only while the Customize drawer is open.
+        let show_add_tile = shows_add_tile(self.model.private, cfg.tile_source, drawer_open);
         let tile_slots = self.model.tiles().len() + usize::from(show_add_tile);
         let page_w = page_width(window, state);
         let metrics = if !cfg.compact_tiles && !drawer_open {
@@ -2299,13 +2310,15 @@ impl Render for NewTabPage {
         };
         let chip = chip_label(state);
         let hint = hint(self.model.private);
-        let surface_dark = effective_dark_surface(
-            &cfg,
-            theme.dark,
-            custom_image.is_some() && !self.model.private,
-        );
+        let has_custom_photo =
+            cfg.canvas == NewTabCanvas::Wallpaper && custom_image.is_some() && !self.model.private;
+        let surface_dark = effective_dark_surface(&cfg, theme.dark, has_custom_photo);
         let surface_theme = Theme::new(surface_dark);
         let (ink, dim): (Hsla, Hsla) = (surface_theme.ink.into(), surface_theme.ink_dim.into());
+        // #42 follow-up: over a custom photo (which may be very bright), put a subtle dark pill
+        // behind tile labels and use crisp `ink` so titles stay legible at any scrim level.
+        let label_pill: Option<Hsla> = has_custom_photo.then(|| rgba(0x080a0e80).into());
+        let tile_label_ink = if has_custom_photo { ink } else { dim };
         let (card_dim, accent_hsla): (Hsla, Hsla) = (theme.ink_dim.into(), theme.accent.into());
         let (fill, hover) = (veil(surface_dark), veil(surface_dark).opacity(1.6));
         let action_bg: Hsla = if surface_dark {
@@ -2326,6 +2339,7 @@ impl Render for NewTabPage {
             .flex()
             .flex_col()
             .rounded(px(CARD_RADIUS))
+            .overflow_hidden()
             .bg(neutral_card(theme.dark))
             .border_1()
             .border_color(frame.hairline)
@@ -2347,6 +2361,8 @@ impl Render for NewTabPage {
                     .gap(px(12.))
                     .h(px(60.))
                     .px(px(20.))
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(icon(Icon::Search, px(20.), card_dim))
                     .child(self.input.clone()),
             )
@@ -2440,16 +2456,20 @@ impl Render for NewTabPage {
                                     }),
                             )
                             .when(cfg.show_titles, |tile_el| {
-                                tile_el.child(
-                                    div()
-                                        .w_full()
-                                        .px(px(2.))
-                                        .text_size(px(11.))
-                                        .text_color(dim)
-                                        .text_center()
-                                        .truncate()
-                                        .child(tile.label.clone()),
-                                )
+                                let mut label = div()
+                                    .w_full()
+                                    .px(px(if label_pill.is_some() { 5. } else { 2. }))
+                                    .py(px(if label_pill.is_some() { 1. } else { 0. }))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.))
+                                    .text_color(tile_label_ink)
+                                    .text_center()
+                                    .truncate()
+                                    .child(tile.label.clone());
+                                if let Some(pill) = label_pill {
+                                    label = label.bg(pill);
+                                }
+                                tile_el.child(label)
                             })
                             .child(
                                 div()
@@ -3310,8 +3330,17 @@ mod tests {
     /// The hint says the tab is private, and the view uses it.
     #[test]
     fn the_hint_says_when_the_tab_is_private() {
-        assert!(hint(true).starts_with("Private tab"));
-        assert!(hint(false).starts_with("Press Return"));
+        assert!(hint_for(true, false).starts_with("Private tab"));
+        assert!(hint_for(true, true).starts_with("Private tab"));
+        assert_eq!(
+            hint_for(false, false),
+            "Press Return to search or open an address"
+        );
+        assert_eq!(
+            hint_for(false, true),
+            "Press Enter to search or open an address"
+        );
+        assert_eq!(hint(false), hint_for(false, crate::ui::os_copy::IS_WINDOWS));
         let source = include_str!("newtab.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(production.contains("let hint = hint(self.model.private);"));
@@ -3797,6 +3826,10 @@ mod tests {
         let card = &card[..card.find("// Under the card").unwrap()];
         assert!(card.contains(".on_mouse_down("), "{card}");
         assert!(card.contains("this.take_keyboard(window, cx)"), "{card}");
+        assert!(
+            card.contains(".overflow_hidden()"),
+            "search card must clip long input text inside its border: {card}"
+        );
     }
 
     // ---- the colours and the listeners ---------------------------------------------------
@@ -4020,5 +4053,18 @@ mod tests {
         // Title-only history updates still do not rebuild tiles.
         state.apply(&titled(2, "https://a.example/", "New Title"));
         assert!(!model.sync(&state).tiles_changed);
+    }
+
+    /// #42 follow-up: keep the default New Tab grid classic 2x4 at rest by showing the
+    /// `+ Add shortcut` tile only while the Customize drawer is open.
+    #[test]
+    fn add_shortcut_tile_shows_only_when_drawer_is_open() {
+        let default_source = TileSource::default();
+        assert!(!shows_add_tile(false, default_source, false));
+        assert!(!shows_add_tile(false, TileSource::Pinned, false));
+        assert!(shows_add_tile(false, default_source, true));
+        assert!(shows_add_tile(false, TileSource::Pinned, true));
+        assert!(!shows_add_tile(false, TileSource::Off, true));
+        assert!(!shows_add_tile(true, default_source, true));
     }
 }

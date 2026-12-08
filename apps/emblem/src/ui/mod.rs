@@ -98,6 +98,7 @@ pub mod save_prompt;
 pub mod sidebar;
 pub mod space_forms;
 pub mod space_menu;
+pub mod space_motion;
 pub mod suggestions;
 pub mod switcher;
 pub mod tab_row;
