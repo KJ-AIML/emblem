@@ -15,15 +15,17 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, PaintQuad, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
     UTF16Selection, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::app::{EditCopy, EditCut, EditPaste, EditSelectAll};
 use crate::ui::field::{Backspace, Cancel, Delete, End, FocusPage, Home, Left, Right, Submit};
-use crate::ui::field_text::{EDIT_WINDOW_CHARS, FieldText, Windowed, window_around};
+use crate::ui::field_text::{
+    EDIT_WINDOW_CHARS, FieldText, Windowed, clip_selection_span, scroll_offset, window_around,
+};
 use crate::ui::guarded;
 use crate::ui::theme::Theme;
 use crate::wiring::log;
@@ -56,6 +58,8 @@ pub struct TextInput {
     large: bool,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
+    /// Horizontal pixel scroll keeping the caret inside `bounds` when the shaped line overflows.
+    scroll_x: f32,
     /// The window of the text that `layout` was shaped from (`shown_line`): the offsets the platform
     /// asks about are the text's, the line's are the window's.
     windowed: Option<Windowed>,
@@ -107,6 +111,7 @@ impl TextInput {
             large: false,
             layout: None,
             bounds: None,
+            scroll_x: 0.0,
             windowed: None,
         }
     }
@@ -142,6 +147,7 @@ impl TextInput {
     /// Forgets what is typed (after it was sent).
     pub fn clear(&mut self, cx: &mut Context<TextInput>) {
         self.buf = FieldText::default();
+        self.scroll_x = 0.0;
         cx.notify();
     }
 
@@ -319,9 +325,12 @@ impl EntityInputHandler for TextInput {
         let layout = self.layout.as_ref()?;
         let range = self.buf.bytes_range_of_utf16(&range_utf16);
         let (start, end) = (self.shown_index(range.start), self.shown_index(range.end));
-        Some(Bounds::from_corners(
-            point(bounds.left() + layout.x_for_index(start), bounds.top()),
-            point(bounds.left() + layout.x_for_index(end), bounds.bottom()),
+        Some(scrolled_range_bounds(
+            bounds,
+            layout,
+            start,
+            end,
+            self.scroll_x,
         ))
     }
 
@@ -337,7 +346,7 @@ impl EntityInputHandler for TextInput {
         let local = self.bounds?.localize(&at)?;
         let layout = self.layout.as_ref()?;
         // An index into the window that the line shows is an offset of the text.
-        let shown = layout.closest_index_for_x(local.x);
+        let shown = layout.closest_index_for_x(local.x + px(self.scroll_x));
         let bytes = self.windowed.as_ref().map_or(shown, |w| w.to_buffer(shown));
         Some(self.buf.utf16_at_bytes(bytes))
     }
@@ -375,6 +384,7 @@ impl Render for TextInput {
             )
             .flex()
             .items_center()
+            .overflow_hidden()
             .when(self.large, |d| {
                 d.flex_1().min_w_0().h(px(28.)).text_size(px(17.))
             })
@@ -388,10 +398,16 @@ impl Render for TextInput {
                     .border_color(if focused { theme.accent } else { theme.rule })
                     .text_size(px(12.))
             })
-            .child(InputLine {
-                input: cx.entity(),
-                theme,
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(InputLine {
+                        input: cx.entity(),
+                        theme,
+                    }),
+            )
     }
 }
 
@@ -401,12 +417,139 @@ struct InputLine {
     theme: Theme,
 }
 
-struct Prepainted {
-    line: Option<ShapedLine>,
-    caret: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
-    /// The window of the text the line shows, for the input to keep (`TextInput::windowed`).
+pub(crate) struct PrepaintedLine {
+    pub(crate) line: Option<ShapedLine>,
+    pub(crate) caret: Option<PaintQuad>,
+    pub(crate) selection: Option<PaintQuad>,
+    /// The window of the text the line shows, for the input/field to keep (`windowed`).
+    pub(crate) window: Option<Windowed>,
+    pub(crate) scroll_x: f32,
+}
+
+/// Inputs describing a single-line box's caret/selection layout and scroll state.
+pub(crate) struct ScrolledDecorSpec {
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) caret_index: usize,
+    pub(crate) selected_indices: Range<usize>,
+    pub(crate) show_decor: bool,
+    pub(crate) typed: bool,
+    pub(crate) focused_scroll: bool,
+    pub(crate) prev_scroll: f32,
+    pub(crate) theme: Theme,
+}
+
+/// Maps `start..end` in a shaped `layout` shifted horizontally by `-scroll_x` inside `bounds`.
+pub(crate) fn scrolled_range_bounds(
+    bounds: Bounds<Pixels>,
+    layout: &ShapedLine,
+    start: usize,
+    end: usize,
+    scroll_x: f32,
+) -> Bounds<Pixels> {
+    let scroll = px(scroll_x);
+    Bounds::from_corners(
+        point(
+            bounds.left() + layout.x_for_index(start) - scroll,
+            bounds.top(),
+        ),
+        point(
+            bounds.left() + layout.x_for_index(end) - scroll,
+            bounds.bottom(),
+        ),
+    )
+}
+
+/// Builds clipped caret/selection quads and updated `scroll_x` for a single-line input/field.
+pub(crate) fn prepaint_scrolled_decor(
+    spec: ScrolledDecorSpec,
+    line: ShapedLine,
     window: Option<Windowed>,
+) -> PrepaintedLine {
+    let raw_caret_x = if spec.typed {
+        line.x_for_index(spec.caret_index)
+    } else {
+        px(0.)
+    };
+    let view_w = f32::from(spec.bounds.size.width);
+    let scroll_x = scroll_offset(
+        spec.prev_scroll,
+        f32::from(raw_caret_x),
+        f32::from(line.width),
+        view_w,
+        spec.focused_scroll,
+    );
+    let (caret, selection) = if !spec.show_decor {
+        (None, None)
+    } else if spec.selected_indices.is_empty() || !spec.typed {
+        let x = raw_caret_x - px(scroll_x);
+        let caret = fill(
+            Bounds::new(
+                point(spec.bounds.left() + x, spec.bounds.top()),
+                size(px(1.5), spec.bounds.bottom() - spec.bounds.top()),
+            ),
+            spec.theme.accent,
+        );
+        (Some(caret), None)
+    } else {
+        let selection = clip_selection_span(
+            f32::from(line.x_for_index(spec.selected_indices.start)),
+            f32::from(line.x_for_index(spec.selected_indices.end)),
+            scroll_x,
+            view_w,
+        )
+        .map(|(left, right)| {
+            fill(
+                Bounds::from_corners(
+                    point(spec.bounds.left() + px(left), spec.bounds.top()),
+                    point(spec.bounds.left() + px(right), spec.bounds.bottom()),
+                ),
+                spec.theme.selection,
+            )
+        });
+        (None, selection)
+    };
+    PrepaintedLine {
+        line: Some(line),
+        caret,
+        selection,
+        window,
+        scroll_x,
+    }
+}
+
+/// Paints a single-line box's selection, horizontally scrolled line, and caret masked strictly to
+/// `bounds`, returning the owned line layout, updated `scroll_x`, and `windowed` slice.
+pub(crate) fn paint_scrolled_line(
+    bounds: Bounds<Pixels>,
+    prepainted: &mut PrepaintedLine,
+    log_label: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(ShapedLine, f32, Option<Windowed>)> {
+    let line = prepainted.line.take()?;
+    let scroll_x = prepainted.scroll_x;
+    let selection = prepainted.selection.take();
+    let caret = prepainted.caret.take();
+    let windowed = prepainted.window.take();
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        if let Some(selection) = selection {
+            window.paint_quad(selection);
+        }
+        if let Err(e) = line.paint(
+            bounds.origin - point(px(scroll_x), px(0.)),
+            window.line_height(),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        ) {
+            log(&format!("{log_label}: {e}"));
+        }
+        if let Some(caret) = caret {
+            window.paint_quad(caret);
+        }
+    });
+    Some((line, scroll_x, windowed))
 }
 
 impl IntoElement for InputLine {
@@ -419,7 +562,7 @@ impl IntoElement for InputLine {
 
 impl Element for InputLine {
     type RequestLayoutState = ();
-    type PrepaintState = Prepainted;
+    type PrepaintState = PrepaintedLine;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -450,7 +593,7 @@ impl Element for InputLine {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Prepainted {
+    ) -> PrepaintedLine {
         let input = self.input.read(cx);
         let focused = input.focus.is_focused(window);
         let style = window.text_style();
@@ -475,41 +618,22 @@ impl Element for InputLine {
                 .shape_line(SharedString::from(text), font_size, &[run], None);
         let typed = !input.buf.text().is_empty();
         let selected = input.buf.selected();
-        let x_of = |at: usize| {
-            line.x_for_index(shown_index_of(&input.buf, input.masked, cut.as_ref(), at))
-        };
-        let (caret, selection) = if !focused {
-            (None, None)
-        } else if selected.is_empty() || !typed {
-            let x = if typed {
-                x_of(input.buf.caret())
-            } else {
-                px(0.)
-            };
-            let caret = fill(
-                Bounds::new(
-                    point(bounds.left() + x, bounds.top()),
-                    size(px(1.5), bounds.bottom() - bounds.top()),
-                ),
-                self.theme.accent,
-            );
-            (Some(caret), None)
-        } else {
-            let selection = fill(
-                Bounds::from_corners(
-                    point(bounds.left() + x_of(selected.start), bounds.top()),
-                    point(bounds.left() + x_of(selected.end), bounds.bottom()),
-                ),
-                self.theme.selection,
-            );
-            (None, Some(selection))
-        };
-        Prepainted {
-            line: Some(line),
-            caret,
-            selection,
-            window: cut,
-        }
+        let whole_selected = typed && selected.start == 0 && selected.end == input.buf.text().len();
+        let shown_at = |at: usize| shown_index_of(&input.buf, input.masked, cut.as_ref(), at);
+        prepaint_scrolled_decor(
+            ScrolledDecorSpec {
+                bounds,
+                caret_index: shown_at(input.buf.caret()),
+                selected_indices: shown_at(selected.start)..shown_at(selected.end),
+                show_decor: focused,
+                typed,
+                focused_scroll: focused && typed && !whole_selected,
+                prev_scroll: input.scroll_x,
+                theme: self.theme,
+            },
+            line,
+            cut,
+        )
     }
 
     fn paint(
@@ -518,7 +642,7 @@ impl Element for InputLine {
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        prepainted: &mut Prepainted,
+        prepainted: &mut PrepaintedLine,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -528,30 +652,16 @@ impl Element for InputLine {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepainted.selection.take() {
-            window.paint_quad(selection);
-        }
-        let Some(line) = prepainted.line.take() else {
+        let Some((line, scroll_x, windowed)) =
+            paint_scrolled_line(bounds, prepainted, "a dialog input's text", window, cx)
+        else {
             return;
         };
-        if let Err(e) = line.paint(
-            bounds.origin,
-            window.line_height(),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        ) {
-            log(&format!("a dialog input's text: {e}"));
-        }
-        if let Some(caret) = prepainted.caret.take() {
-            window.paint_quad(caret);
-        }
-        let window = prepainted.window.take();
         self.input.update(cx, |input, _| {
             input.layout = Some(line);
             input.bounds = Some(bounds);
-            input.windowed = window;
+            input.scroll_x = scroll_x;
+            input.windowed = windowed;
         });
     }
 }
@@ -610,5 +720,27 @@ mod tests {
         let (line, cut) = shown_line(&short, false);
         assert_eq!(line, "rust lifetimes");
         assert_eq!(shown_index_of(&short, false, cut.as_ref(), 4), 4);
+    }
+
+    #[test]
+    fn long_text_clips_inside_box_and_tracks_scroll() {
+        let source = include_str!("text_input.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(
+            production.contains(".overflow_hidden()"),
+            "TextInput::render must clip long lines inside its box"
+        );
+        assert!(
+            production.contains("with_content_mask"),
+            "InputLine::paint must mask text, caret, and selection to bounds"
+        );
+        assert!(
+            production.contains("scroll_offset(") && production.contains("scroll_x"),
+            "InputLine must track horizontal scroll_x when text overflows the box"
+        );
+        assert!(
+            production.contains("closest_index_for_x(local.x + px(self.scroll_x))"),
+            "character_index_for_point must account for horizontal scroll_x"
+        );
     }
 }

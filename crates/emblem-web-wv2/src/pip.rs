@@ -15,13 +15,10 @@ use std::rc::Rc;
 use emblem_engine::PipAnswer;
 use serde_json::{Value, json};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
-use webview2_com::{
-    CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
-    take_pwstr,
-};
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use webview2_com::{DevToolsProtocolEventReceivedEventHandler, take_pwstr};
+use windows::core::{PWSTR, w};
 
-use crate::wv;
+use crate::{cdp, wv};
 
 /// Name of the isolated CDP script world used for Emblem PiP requests.
 pub(crate) const WORLD_NAME: &str = "emblem-pip";
@@ -156,51 +153,12 @@ pub(crate) fn register_leave_receiver(webview: &ICoreWebView2, on_leave: impl Fn
     let _ok = unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) };
 }
 
-type CdpCallback = Rc<RefCell<Option<Box<dyn FnOnce(Option<String>)>>>>;
 type PipCallback = Rc<RefCell<Option<Box<dyn FnOnce(PipAnswer)>>>>;
-
-fn call_cdp(
-    webview: &ICoreWebView2,
-    method: &str,
-    params: &Value,
-    done: impl FnOnce(Option<String>) + 'static,
-) {
-    let slot: CdpCallback = Rc::new(RefCell::new(Some(Box::new(done))));
-    let slot_cb = Rc::clone(&slot);
-    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, json| {
-        wv::guard(|| {
-            let Some(f) = slot_cb.borrow_mut().take() else {
-                return;
-            };
-            if res.is_ok() {
-                f(Some(json));
-            } else {
-                f(None);
-            }
-        });
-        Ok(())
-    }));
-    let m = HSTRING::from(method);
-    let p = HSTRING::from(params.to_string());
-    // SAFETY: invokes CDP method on live `ICoreWebView2` with live wide strings and guarded handler.
-    if unsafe {
-        webview.CallDevToolsProtocolMethod(
-            PCWSTR::from_raw(m.as_ptr()),
-            PCWSTR::from_raw(p.as_ptr()),
-            &handler,
-        )
-    }
-    .is_err()
-        && let Some(f) = slot.borrow_mut().take()
-    {
-        f(None);
-    }
-}
 
 /// Runs `expression` via CDP `Runtime.evaluate` with `userGesture: true` (fire-and-forget, used
 /// only by `WvEngine::eval_with_gesture_for_test` in test worlds, R9).
 pub(crate) fn eval_with_gesture_fire_and_forget(webview: &ICoreWebView2, expression: &str) {
-    call_cdp(
+    cdp::call(
         webview,
         "Runtime.evaluate",
         &json!({
@@ -228,7 +186,7 @@ pub(crate) fn request(
 
     let wv1 = webview.clone();
     let finish1 = Rc::clone(&finish);
-    call_cdp(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
         let frame_id = tree_json
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -246,7 +204,7 @@ pub(crate) fn request(
 
         let wv2 = wv1.clone();
         let finish2 = Rc::clone(&finish1);
-        call_cdp(
+        cdp::call(
             &wv1,
             "Page.createIsolatedWorld",
             &json!({
@@ -268,7 +226,7 @@ pub(crate) fn request(
                 let finish3 = Rc::clone(&finish2);
                 // Bind `LEAVE_BINDING` exclusively inside this isolated execution context so page
                 // scripts can never see or forge it.
-                call_cdp(
+                cdp::call(
                     &wv2,
                     "Runtime.addBinding",
                     &json!({
@@ -277,7 +235,7 @@ pub(crate) fn request(
                     }),
                     move |_| {
                         let expr = script_for(only_start);
-                        call_cdp(
+                        cdp::call(
                             &wv3,
                             "Runtime.evaluate",
                             &json!({

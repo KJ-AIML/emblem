@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use emblem_domain::dialogs::cert_excused;
 use emblem_domain::popups::{self, ExternalUrl};
-use emblem_domain::{DialogKind, FindQuery, FindStep, IconLink, LoadFailure};
+use emblem_domain::{DialogKind, FindQuery, FindStep, LoadFailure};
 use emblem_engine::{PipAnswer, WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -32,16 +32,16 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM, COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
-    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_15,
-    ICoreWebView2_16, ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2NavigationCompletedEventArgs2,
+    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_16,
+    ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2NavigationCompletedEventArgs2,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FaviconChangedEventHandler, FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
@@ -51,13 +51,16 @@ use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MBUTTON, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, MSG, MsgWaitForMultipleObjects,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SetWindowLongPtrW,
-    TranslateMessage, WM_NCDESTROY, WM_QUIT, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE,
-    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
+    GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, KillTimer, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    RegisterClassW, SW_HIDE, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_APP,
+    WM_NCDESTROY, WM_QUIT, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -67,13 +70,38 @@ use crate::find::{self, FindRequest, FindState};
 use crate::gesture::{self, Ledger, WindowPlan};
 use crate::nav::{self, CrashAction, NavTracker, Scheme};
 use crate::popup::{PopupHandoff, Popups};
+use crate::scroll::{self, ScrollPos};
 use crate::{
-    AcceleratorKey, AcceleratorSlot, Events, FocusSlot, FullscreenSlot, env, erase, pip, snapshot,
-    wv,
+    AcceleratorKey, AcceleratorSlot, Events, FocusSlot, FullscreenSlot, collect, context_menu, env,
+    erase, pip, snapshot, wv,
 };
 
 /// Maximum bytes read from a `CapturePreview` PNG stream (64 MiB safety cap).
 const MAX_SCREENSHOT_BYTES: usize = 64 << 20;
+
+/// Private UI-thread message posted to complete a retiring view's controller teardown outside
+/// WebView2's `CallDevToolsProtocolMethodCompletedHandler` stack frame (G-08).
+const WM_APP_RETIRE_DONE: u32 = WM_APP + 0x45;
+
+/// Timer id on a view's container `HWND`: the fallback `LoadFinished` of a woken tab whose scroll
+/// restore never called back (G-08).
+const RESTORE_FINISH_TIMER: usize = 0x0E5C;
+
+/// How long a woken tab's `LoadFinished` waits for the scroll restore before it is sent anyway.
+/// The restore is three CDP calls (tens of ms); this only matters when its completion never comes
+/// (the controller closed first), so a tab can never stay "loading".
+const RESTORE_FINISH_FALLBACK_MS: u32 = 1_500;
+
+/// Claims the one `LoadFinished` of a woken tab's scroll restore for `seq`: `true` for the first
+/// of the restore callback and the fallback timer, `false` for the second or a stale `seq`.
+fn claim_restore_finish(pending: &mut Option<u64>, seq: u64) -> bool {
+    if *pending == Some(seq) {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
 
 /// Maximum page title length kept, in characters (matches `emblem_web_wk::text::MAX_TITLE_CHARS`).
 pub(crate) const MAX_TITLE_CHARS: usize = 1_000;
@@ -182,7 +210,28 @@ pub(crate) struct ViewInner {
     pub(crate) pip_active: bool,
     pub(crate) env_restart_attempted: bool,
     pub(crate) nav: NavTracker,
+    /// Pending one-shot scroll offset to restore after initial wake navigation completes (G-08).
+    pub(crate) restore_scroll: Option<ScrollPos>,
+    /// Bumped whenever a fresh navigation starts after commit, cancelling stale async scroll work.
+    pub(crate) scroll_nav_seq: u64,
+    /// `scroll_nav_seq` of a woken load whose `LoadFinished` waits for the scroll restore or for
+    /// [`RESTORE_FINISH_TIMER`], whichever comes first.
+    pub(crate) restore_finish_seq: Option<u64>,
+    /// A host-drawn context menu waiting for `WM_APP_CONTEXT_MENU` (G-09); dropping it completes
+    /// WebView2's deferral with nothing picked.
+    pub(crate) pending_menu: Option<context_menu::PendingMenu>,
+    /// True while a sleeping view is briefly capturing its scroll offset before `destroy()` (G-08).
+    pub(crate) retiring: bool,
+    /// Deferred retirement completion callback invoked via `PostMessageW` outside COM callbacks.
+    pub(crate) on_retire_done: Option<Box<dyn FnOnce()>>,
     pub(crate) destroyed: bool,
+}
+
+impl ViewInner {
+    /// Returns `true` once the view has been closed or detached for sleep retirement.
+    pub(crate) fn inactive(&self) -> bool {
+        self.destroyed || self.retiring
+    }
 }
 
 /// One live page view owned by `WvEngine` (or held pending in `Popups`).
@@ -384,7 +433,7 @@ pub(crate) fn rebind_tab(event: WebEvent, tab: TabId) -> WebEvent {
 fn emit_or_hold(rc: &Rc<RefCell<ViewInner>>, event: WebEvent) -> bool {
     let send_now = {
         let mut inner = rc.borrow_mut();
-        if inner.destroyed {
+        if inner.inactive() {
             return false;
         }
         if let Some(tab) = inner.tab {
@@ -407,6 +456,49 @@ fn emit_or_hold(rc: &Rc<RefCell<ViewInner>>, event: WebEvent) -> bool {
         events(ev);
     }
     true
+}
+
+/// Holds a woken load's `LoadFinished` for the scroll restore, with [`RESTORE_FINISH_TIMER`] as
+/// the fallback in case the restore's CDP completion never fires.
+fn arm_restore_finish(rc: &Rc<RefCell<ViewInner>>, seq: u64) {
+    let hwnd = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        inner.restore_finish_seq = Some(seq);
+        inner.hwnd
+    };
+    // SAFETY: (re)starts a one-off timer on our own container `HWND` on the UI thread; its
+    // `WM_TIMER` is handled (and the timer killed) in `container_wnd_proc`.
+    let _id = unsafe {
+        SetTimer(
+            Some(hwnd),
+            RESTORE_FINISH_TIMER,
+            RESTORE_FINISH_FALLBACK_MS,
+            None,
+        )
+    };
+}
+
+/// Sends the `LoadFinished` held by [`arm_restore_finish`] once, from whichever of the restore
+/// callback and the fallback timer comes first, and only if the same load is still current.
+fn finish_restored_load(rc: &Rc<RefCell<ViewInner>>, seq: u64) {
+    let (still_same_load, hwnd) = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            // Busy: leave the claim to the fallback timer.
+            return;
+        };
+        if !claim_restore_finish(&mut inner.restore_finish_seq, seq) {
+            return;
+        }
+        let same = !inner.inactive() && !inner.nav.is_crashed() && inner.scroll_nav_seq == seq;
+        (same, inner.hwnd)
+    };
+    // SAFETY: stops our own one-off timer on the container `HWND` (no-op if already gone).
+    let _ok = unsafe { KillTimer(Some(hwnd), RESTORE_FINISH_TIMER) };
+    if still_same_load {
+        let _sent = emit_or_hold(rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+    }
 }
 
 /// Win32 window procedure for each view's container `HWND`.
@@ -433,30 +525,54 @@ unsafe extern "system" fn container_wnd_proc(
                 let weak = unsafe { Weak::from_raw(ptr) };
                 let upgraded = weak.upgrade();
                 let _kept = Weak::into_raw(weak);
-                if let Some(rc) = upgraded
-                    && let Ok(mut inner) = rc.try_borrow_mut()
-                    && let Some(ctrl) = inner.controller.clone()
-                {
-                    match msg {
-                        WM_SIZE => sync_controller_bounds(hwnd, &ctrl),
-                        WM_SHOWWINDOW => {
-                            let visible = wparam.0 != 0;
-                            sync_visibility(&mut inner, &ctrl, visible);
+                if let Some(rc) = upgraded {
+                    if msg == WM_APP_RETIRE_DONE {
+                        let cb = rc
+                            .try_borrow_mut()
+                            .ok()
+                            .and_then(|mut inner| inner.on_retire_done.take());
+                        if let Some(cb) = cb {
+                            cb();
                         }
-                        WM_WINDOWPOSCHANGED => {
-                            // `SetWindowPos(..., SWP_SHOWWINDOW | SWP_HIDEWINDOW)` does not emit
-                            // `WM_SHOWWINDOW`, so also mirror visibility changes here.
-                            // SAFETY: `IsWindowVisible` safely inspects our live container `HWND`.
-                            let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-                            sync_visibility(&mut inner, &ctrl, visible);
+                    } else if msg == context_menu::WM_APP_CONTEXT_MENU {
+                        context_menu::run_pending(&rc);
+                    } else if msg == WM_TIMER && wparam.0 == RESTORE_FINISH_TIMER {
+                        let pending = rc
+                            .try_borrow()
+                            .ok()
+                            .and_then(|inner| inner.restore_finish_seq);
+                        match pending {
+                            Some(seq) => finish_restored_load(&rc, seq),
+                            None => {
+                                // SAFETY: stops our own timer on our live container `HWND`.
+                                let _ok = unsafe { KillTimer(Some(hwnd), RESTORE_FINISH_TIMER) };
+                            }
                         }
-                        WM_SETFOCUS => {
-                            // SAFETY: moves focus into the live WebView2 controller.
-                            let _ok = unsafe {
-                                ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
-                            };
+                    } else if let Ok(mut inner) = rc.try_borrow_mut()
+                        && !inner.inactive()
+                        && let Some(ctrl) = inner.controller.clone()
+                    {
+                        match msg {
+                            WM_SIZE => sync_controller_bounds(hwnd, &ctrl),
+                            WM_SHOWWINDOW => {
+                                let visible = wparam.0 != 0;
+                                sync_visibility(&mut inner, &ctrl, visible);
+                            }
+                            WM_WINDOWPOSCHANGED => {
+                                // `SetWindowPos(..., SWP_SHOWWINDOW | SWP_HIDEWINDOW)` does not emit
+                                // `WM_SHOWWINDOW`, so also mirror visibility changes here.
+                                // SAFETY: `IsWindowVisible` safely inspects our live container `HWND`.
+                                let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                                sync_visibility(&mut inner, &ctrl, visible);
+                            }
+                            WM_SETFOCUS => {
+                                // SAFETY: moves focus into the live WebView2 controller.
+                                let _ok = unsafe {
+                                    ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+                                };
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -494,6 +610,7 @@ pub(crate) struct ViewParams {
     pub(crate) env_generation: u64,
     pub(crate) initial_url: Option<SiteUrl>,
     pub(crate) is_restore: bool,
+    pub(crate) restore_scroll: Option<ScrollPos>,
     pub(crate) popup_handoff: Option<PopupHandoff>,
     pub(crate) profile_dir: PathBuf,
     pub(crate) events: Events,
@@ -520,6 +637,7 @@ impl View {
             env_generation,
             initial_url,
             is_restore,
+            restore_scroll,
             popup_handoff,
             profile_dir,
             events,
@@ -603,6 +721,12 @@ impl View {
             pip_active: false,
             env_restart_attempted: false,
             nav,
+            restore_scroll,
+            scroll_nav_seq: 0,
+            restore_finish_seq: None,
+            pending_menu: None,
+            retiring: false,
+            on_retire_done: None,
             destroyed: false,
         }));
 
@@ -639,16 +763,26 @@ impl View {
 
     /// Assigns `tab` to a pending popup view and replays any buffered events under `tab`.
     pub(crate) fn adopt(&self, tab: TabId) {
-        let (events, held) = {
+        let (events, held, collect_icons) = {
             let mut inner = self.inner.borrow_mut();
             inner.tab = Some(tab);
+            let collect_icons = (!inner.private
+                && !inner.inactive()
+                && !inner.nav.is_crashed()
+                && inner.last_url.is_some())
+            .then(|| inner.webview.clone().map(|wv| (wv, inner.last_url.clone())))
+            .flatten();
             (
                 Rc::clone(&inner.events),
                 std::mem::take(&mut inner.held_events),
+                collect_icons,
             )
         };
         for ev in held {
             events(rebind_tab(ev, tab));
+        }
+        if let Some((wv, page)) = collect_icons {
+            collect::icon_links(&wv, tab, page, events);
         }
     }
 
@@ -749,14 +883,105 @@ impl View {
         }
     }
 
+    /// Returns `Some(webview)` only if the view is live and non-crashed and can run an
+    /// isolated scroll-position read before sleeping (G-08).
+    pub(crate) fn webview_for_scroll(&self) -> Option<ICoreWebView2> {
+        let inner = self.inner.borrow();
+        if inner.inactive() || inner.nav.is_crashed() {
+            return None;
+        }
+        inner.webview.clone()
+    }
+
+    /// Immediately detaches a sleeping view from GPUI/user interaction and stops all events while
+    /// an async isolated-world scroll capture finishes (G-08), before [`View::destroy`] closes the
+    /// controller and destroys the container `HWND`.
+    pub(crate) fn begin_retiring(&self) {
+        let (ctrl, wv, hwnd, handoff, desk, surface, was_fs, on_fullscreen) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.inactive() {
+                return;
+            }
+            inner.retiring = true;
+            inner.pending.clear();
+            inner.held_events.clear();
+            inner.restore_scroll = None;
+            inner.scroll_nav_seq = inner.scroll_nav_seq.saturating_add(1);
+            inner.last_visible = Some(false);
+            let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
+            inner.pip_active = false;
+            inner.find_state.clear();
+            (
+                inner.controller.clone(),
+                inner.webview.clone(),
+                inner.hwnd,
+                inner.popup_handoff.take(),
+                inner.desk.upgrade(),
+                inner.surface,
+                was_fs,
+                Rc::clone(&inner.on_fullscreen),
+            )
+        };
+        if was_fs
+            && let Ok(cb) = on_fullscreen.try_borrow()
+            && let Some(handler) = cb.as_ref()
+        {
+            handler(surface, false);
+        }
+        if let Some(desk) = desk {
+            desk.answer_all_of(surface);
+        }
+        drop(handoff);
+        // SAFETY: checks `IsWindow` on the UI thread before hiding the retiring container `HWND`.
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            // SAFETY: hides the retiring view's container `HWND` immediately without reparenting
+            // a live WebView2 child tree under `HWND_MESSAGE`.
+            let _h = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+        if let Some(ctrl) = ctrl {
+            apply_visibility_and_memory_level(&ctrl, wv.as_ref(), false);
+        }
+    }
+
+    /// Defers `done` onto the UI thread's Win32 message loop (`PostMessageW`) so WebView2
+    /// controller closure never runs re-entrantly inside a CDP completion COM callback.
+    pub(crate) fn schedule_retire_done(&self, done: impl FnOnce() + 'static) {
+        let hwnd = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.destroyed {
+                return;
+            }
+            inner.on_retire_done = Some(Box::new(done));
+            inner.hwnd
+        };
+        // SAFETY: `IsWindow` verifies our container `HWND` on the UI thread; `PostMessageW` queues
+        // `WM_APP_RETIRE_DONE` asynchronously without re-entering COM.
+        let posted = unsafe {
+            IsWindow(Some(hwnd)).as_bool()
+                && PostMessageW(Some(hwnd), WM_APP_RETIRE_DONE, WPARAM(0), LPARAM(0)).is_ok()
+        };
+        if !posted {
+            let cb = self
+                .inner
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut inner| inner.on_retire_done.take());
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+
     /// Marks this view crashed (e.g. after `BROWSER_PROCESS_EXITED`) and returns whether a fresh
     /// `ContentCrashed` event should be emitted for it.
     pub(crate) fn mark_crashed(&self) -> bool {
         let (emitted, desk, surface, was_fs, on_fullscreen) = {
             let mut inner = self.inner.borrow_mut();
-            if inner.destroyed {
+            if inner.inactive() {
                 return false;
             }
+            inner.restore_scroll = None;
+            inner.scroll_nav_seq = inner.scroll_nav_seq.saturating_add(1);
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
             inner.find_state.clear();
@@ -783,7 +1008,7 @@ impl View {
     /// Records `environment` on this view (used when adopting a pre-warmed controller).
     pub(crate) fn set_environment(&self, environment: &ICoreWebView2Environment) {
         let mut inner = self.inner.borrow_mut();
-        if !inner.destroyed {
+        if !inner.inactive() {
             inner.environment = Some(environment.clone());
         }
     }
@@ -795,7 +1020,13 @@ impl View {
 
     /// Runs `op` immediately if WebView2 is ready, or queues it until controller creation completes.
     pub(crate) fn run_or_queue(&self, op: PendingOp) {
-        let ready = self.inner.borrow().webview.is_some();
+        let (inactive, ready) = {
+            let inner = self.inner.borrow();
+            (inner.inactive(), inner.webview.is_some())
+        };
+        if inactive {
+            return;
+        }
         if ready {
             execute_op(&self.inner, op);
         } else {
@@ -808,7 +1039,7 @@ impl View {
     pub(crate) fn print_page(&self) -> Result<(), WebError> {
         let webview = {
             let inner = self.inner.borrow();
-            if inner.destroyed {
+            if inner.inactive() {
                 return Err(WebError::new("view was destroyed"));
             }
             inner.webview.clone()
@@ -827,6 +1058,7 @@ impl View {
         let (ctrl, hwnd, handoff, desk, surface, was_fs, on_fullscreen) = {
             let mut inner = self.inner.borrow_mut();
             inner.destroyed = true;
+            inner.on_retire_done = None;
             inner.pending.clear();
             inner.held_events.clear();
             inner.environment = None;
@@ -935,7 +1167,7 @@ pub(crate) fn adopt_ready_controller(
 ) {
     {
         let mut guard = inner.borrow_mut();
-        if !guard.destroyed {
+        if !guard.inactive() {
             guard.environment = Some(env.clone());
         }
     }
@@ -945,19 +1177,19 @@ pub(crate) fn adopt_ready_controller(
 /// Launches `CreateCoreWebView2ControllerWithOptions` (with profile + InPrivate flags) or falls
 /// back to `CreateCoreWebView2Controller` on older runtimes.
 pub(crate) fn attach_controller(inner: &Rc<RefCell<ViewInner>>, env: &ICoreWebView2Environment) {
-    let (hwnd, private, store, destroyed) = {
+    let (inactive, hwnd, private, store) = {
         let mut guard = inner.borrow_mut();
-        if !guard.destroyed {
+        if !guard.inactive() {
             guard.environment = Some(env.clone());
         }
         (
+            guard.inactive(),
             guard.hwnd,
             guard.private,
             guard.store.clone(),
-            guard.destroyed,
         )
     };
-    if destroyed {
+    if inactive {
         return;
     }
 
@@ -1000,7 +1232,7 @@ fn handle_controller_create_failure(rc: &Rc<RefCell<ViewInner>>) {
     }
     let action = {
         let mut inner = rc.borrow_mut();
-        if inner.destroyed {
+        if inner.inactive() {
             Action::None
         } else if !inner.env_restart_attempted {
             inner.env_restart_attempted = true;
@@ -1042,12 +1274,12 @@ fn handle_controller_create_failure(rc: &Rc<RefCell<ViewInner>>) {
 /// Finishes configuring a newly created `ICoreWebView2Controller`, completes any popup handoff,
 /// and flushes queued operations.
 fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Controller) {
-    let (destroyed, hwnd) = {
+    let (inactive, hwnd) = {
         let inner = rc.borrow();
-        (inner.destroyed, inner.hwnd)
+        (inner.inactive(), inner.hwnd)
     };
-    if destroyed {
-        // SAFETY: view was destroyed while controller was initializing; close immediately.
+    if inactive {
+        // SAFETY: view was destroyed or retired while controller was initializing; close immediately.
         let _ok = unsafe { controller.Close() };
         return;
     }
@@ -1147,8 +1379,12 @@ fn register_event_handlers(
                 let _r = unsafe { args.IsRedirected(&mut redirected) };
                 let target_url = nav::safe_url(&uri);
                 let mut inner = rc.borrow_mut();
-                if inner.destroyed {
+                if inner.inactive() {
                     return;
+                }
+                if inner.last_url.is_some() {
+                    inner.restore_scroll = None;
+                    inner.scroll_nav_seq = inner.scroll_nav_seq.saturating_add(1);
                 }
                 inner
                     .download_trust
@@ -1174,7 +1410,7 @@ fn register_event_handlers(
                 if let Some(url) = read_source_url(&wv) {
                     let (changed, used_fallback, desk, surface) = {
                         let mut inner = rc.borrow_mut();
-                        if inner.destroyed || inner.nav.is_crashed() {
+                        if inner.inactive() || inner.nav.is_crashed() {
                             return;
                         }
                         // Ignore a fresh WebView2 controller's initial synthetic `about:blank`
@@ -1233,7 +1469,7 @@ fn register_event_handlers(
                     let title = clip_title(&take_pwstr(raw));
                     let emit = {
                         let mut inner = rc.borrow_mut();
-                        if inner.destroyed
+                        if inner.inactive()
                             || inner.nav.is_crashed()
                             || inner.last_title.as_deref() == Some(title.as_str())
                         {
@@ -1286,9 +1522,9 @@ fn register_event_handlers(
                 }
                 let ok = is_success.as_bool();
                 let source_url = sender.as_ref().and_then(read_source_url);
-                let (committed, completion) = {
+                let (committed, completion, icon_collect, restore_scroll, scroll_seq) = {
                     let mut inner = rc.borrow_mut();
-                    if inner.destroyed {
+                    if inner.inactive() {
                         return;
                     }
                     let completion = inner.nav.on_completed(
@@ -1298,9 +1534,10 @@ fn register_event_handlers(
                         http_status,
                         source_url.clone(),
                     );
-                    let committed = if (ok || http_status >= 100) && completion.finished {
+                    let succeeded = (ok || http_status >= 100) && completion.finished;
+                    let committed = if succeeded {
                         inner.download_trust.on_page_committed();
-                        source_url.and_then(|url| {
+                        source_url.clone().and_then(|url| {
                             if inner.last_url.as_ref() != Some(&url) {
                                 inner.last_url = Some(url.clone());
                                 Some(url)
@@ -1309,9 +1546,36 @@ fn register_event_handlers(
                             }
                         })
                     } else {
+                        if completion.retry_url.is_none() {
+                            inner.restore_scroll = None;
+                        }
                         None
                     };
-                    (committed, completion)
+                    let restore_scroll = if succeeded {
+                        inner.restore_scroll.take()
+                    } else {
+                        None
+                    };
+                    let icon_collect = if succeeded
+                        && !inner.private
+                        && !inner.nav.is_crashed()
+                        && let Some(tab) = inner.tab
+                    {
+                        Some((
+                            tab,
+                            inner.last_url.clone().or(source_url),
+                            Rc::clone(&inner.events),
+                        ))
+                    } else {
+                        None
+                    };
+                    (
+                        committed,
+                        completion,
+                        icon_collect,
+                        restore_scroll,
+                        inner.scroll_nav_seq,
+                    )
                 };
                 if let Some(retry_url) = completion.retry_url {
                     execute_op(&rc, PendingOp::Navigate(retry_url));
@@ -1336,8 +1600,21 @@ fn register_event_handlers(
                         },
                     );
                 }
+                if let (Some(wv), Some((tab, fallback_page, events))) =
+                    (sender.clone(), icon_collect)
+                {
+                    collect::icon_links(&wv, tab, fallback_page, events);
+                }
                 if completion.finished {
-                    let _sent = emit_or_hold(&rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+                    if let (Some(wv), Some(pos)) = (sender, restore_scroll) {
+                        arm_restore_finish(&rc, scroll_seq);
+                        let rc_scroll = Rc::clone(&rc);
+                        scroll::restore_isolated(&wv, pos, move || {
+                            finish_restored_load(&rc_scroll, scroll_seq);
+                        });
+                    } else {
+                        let _sent = emit_or_hold(&rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+                    }
                 }
             });
             Ok(())
@@ -1362,7 +1639,7 @@ fn register_event_handlers(
                     CrashAction::BrowserProcessExited => {
                         let (gen_id, on_exit) = {
                             let inner = rc.borrow();
-                            if inner.destroyed {
+                            if inner.inactive() {
                                 return;
                             }
                             (inner.env_generation, Rc::clone(&inner.on_browser_exit))
@@ -1373,9 +1650,11 @@ fn register_event_handlers(
                     CrashAction::RendererCrashed => {
                         let (crashed, desk, popups, tab, surface) = {
                             let mut inner = rc.borrow_mut();
-                            if inner.destroyed || !inner.nav.on_crashed() {
+                            if inner.inactive() || !inner.nav.on_crashed() {
                                 (false, None, None, None, inner.surface)
                             } else {
+                                inner.restore_scroll = None;
+                                inner.scroll_nav_seq = inner.scroll_nav_seq.saturating_add(1);
                                 inner.find_state.clear();
                                 (
                                     true,
@@ -1417,59 +1696,17 @@ fn register_event_handlers(
         let _ok = unsafe { webview.add_ProcessFailed(&handler, &mut token) };
     }
 
-    // 6. FaviconChanged (ICoreWebView2_15) -> WebEvent::IconLinks (adopted non-private tabs only, R4)
-    if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
-        let weak = Rc::downgrade(rc);
-        let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
-            wv::guard(|| {
-                let Some(rc) = weak.upgrade() else { return };
-                let (tab, private, page, events) = {
-                    let inner = rc.borrow();
-                    let Some(tab) = inner.tab else { return };
-                    if inner.destroyed || inner.private || inner.nav.is_crashed() {
-                        return;
-                    }
-                    (
-                        tab,
-                        inner.private,
-                        inner.last_url.clone(),
-                        Rc::clone(&inner.events),
-                    )
-                };
-                if private {
-                    return;
-                }
-                let Some(page) = page else { return };
-                let Some(wv_base) = sender else { return };
-                let Ok(wv15) = wv_base.cast::<ICoreWebView2_15>() else {
-                    return;
-                };
-                let mut raw = PWSTR::null();
-                // SAFETY: `FaviconUri` writes a `CoTaskMemAlloc` string freed by `take_pwstr`.
-                if unsafe { wv15.FaviconUri(&mut raw) }.is_ok() && !raw.is_null() {
-                    let uri = take_pwstr(raw);
-                    if let Ok(href) = SiteUrl::parse(&uri) {
-                        events(WebEvent::IconLinks {
-                            tab,
-                            page,
-                            links: vec![IconLink {
-                                href,
-                                rel: "icon".to_owned(),
-                                sizes: String::new(),
-                                mime: String::new(),
-                            }],
-                        });
-                    }
-                }
-            });
-            Ok(())
-        }));
-        let mut token = 0_i64;
-        // SAFETY: registers guarded `FaviconChanged` COM event handler on live `ICoreWebView2_15`.
-        let _ok = unsafe { wv15.add_FaviconChanged(&handler, &mut token) };
-    }
+    // 6. Icons (F1, G-11) are collected in an isolated CDP world after `NavigationCompleted`
+    //    (and once on `AdoptView`) via `collect::icon_links` so all `<link rel=icon>` and
+    //    `apple-touch-icon` declarations reach `emblem_domain::icons::pick` without a low-res
+    //    `FaviconChanged` racing ahead of them.
 
-    // 7. NewWindowRequested -> pending view (AdoptView/RejectView) or blocked popup / external scheme
+    // 6b. ContextMenuRequested (ICoreWebView2_11, G-09) -> drop Edge-only / broken items and add
+    //     Emblem's "Open Link / Image / Video / Audio in New Tab" background-tab openers.
+    context_menu::register(webview, rc);
+
+    // 7. NewWindowRequested -> pending view (AdoptView/RejectView), Ctrl/middle-click background
+    //    tab (G-09), or blocked popup / external scheme
     {
         let weak = Rc::downgrade(rc);
         let handler = NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
@@ -1492,9 +1729,22 @@ fn register_event_handlers(
                 // SAFETY: reads Chromium's trusted user-activation flag from live event args.
                 let _u = unsafe { args.IsUserInitiated(&mut user_init) };
 
+                let has_window_features = {
+                    // SAFETY: reads optional `ICoreWebView2WindowFeatures` from live event args.
+                    unsafe { args.WindowFeatures() }.is_ok_and(|f| {
+                        let mut has_pos = BOOL(0);
+                        let mut has_size = BOOL(0);
+                        // SAFETY: reads geometry flags from live `ICoreWebView2WindowFeatures`.
+                        let _p = unsafe { f.HasPosition(&mut has_pos) };
+                        // SAFETY: reads size flags from live `ICoreWebView2WindowFeatures`.
+                        let _s = unsafe { f.HasSize(&mut has_size) };
+                        has_pos.as_bool() || has_size.as_bool()
+                    })
+                };
+
                 let (opener, private, store, gesture, allowed_site, room, events, open_pending) = {
                     let inner = rc.borrow();
-                    if inner.destroyed {
+                    if inner.inactive() {
                         return;
                     }
                     // Pending views cannot open windows of their own.
@@ -1545,21 +1795,47 @@ fn register_event_handlers(
                     nav::safe_url(&uri)
                 };
 
-                let surface = match gesture::window_plan(gesture, allowed_site, room) {
-                    WindowPlan::Pending => {
-                        // SAFETY: takes a deferral on live `NewWindowRequested` args so the new
-                        // controller can be created asynchronously and passed to `SetNewWindow`.
-                        match unsafe { args.GetDeferral() } {
-                            Ok(deferral) => open_pending(
-                                opener,
-                                private,
-                                store,
-                                PopupHandoff::new(args, deferral),
-                            ),
-                            Err(_) => None,
+                // SAFETY: reads current Ctrl/Shift/Middle-button hardware state for Ctrl-click and
+                // middle-click background tab detection (G-09).
+                let (ctrl_down, shift_down, middle_down) = unsafe {
+                    let ctrl = GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0
+                        || GetKeyState(i32::from(VK_CONTROL.0)) < 0;
+                    let shift = GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0
+                        || GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+                    let middle = GetAsyncKeyState(i32::from(VK_MBUTTON.0)) < 0
+                        || GetKeyState(i32::from(VK_MBUTTON.0)) < 0;
+                    (ctrl, shift, middle)
+                };
+                let background = gesture::is_background_open(
+                    user_init.as_bool(),
+                    ctrl_down,
+                    shift_down,
+                    middle_down,
+                    has_window_features,
+                    target_url.is_some(),
+                );
+
+                let surface = if background {
+                    // Background link clicks open via `Effect::CreateView` on the opener's store
+                    // without holding a pending deferral or `window.opener` (matches Mac ⌘-click).
+                    None
+                } else {
+                    match gesture::window_plan(gesture, allowed_site, room) {
+                        WindowPlan::Pending => {
+                            // SAFETY: takes a deferral on live `NewWindowRequested` args so the new
+                            // controller can be created asynchronously and passed to `SetNewWindow`.
+                            match unsafe { args.GetDeferral() } {
+                                Ok(deferral) => open_pending(
+                                    opener,
+                                    private,
+                                    store,
+                                    PopupHandoff::new(args, deferral),
+                                ),
+                                Err(_) => None,
+                            }
                         }
+                        WindowPlan::NoView => None,
                     }
-                    WindowPlan::NoView => None,
                 };
 
                 events(WebEvent::Opened {
@@ -1567,7 +1843,7 @@ fn register_event_handlers(
                     surface,
                     url: target_url,
                     gesture,
-                    background: false,
+                    background,
                 });
             });
             Ok(())
@@ -1585,7 +1861,7 @@ fn register_event_handlers(
                 let Some(rc) = weak.upgrade() else { return };
                 let (tab, surface, events, popups) = {
                     let inner = rc.borrow();
-                    if inner.destroyed {
+                    if inner.inactive() {
                         return;
                     }
                     (
@@ -1670,7 +1946,7 @@ fn register_event_handlers(
 
                 let (destroyed, surface, desk) = {
                     let inner = rc.borrow();
-                    (inner.destroyed, inner.surface, inner.desk.upgrade())
+                    (inner.inactive(), inner.surface, inner.desk.upgrade())
                 };
                 if destroyed {
                     return;
@@ -1779,7 +2055,7 @@ fn register_event_handlers(
 
                     let (destroyed, surface, desk) = {
                         let inner = rc.borrow();
-                        (inner.destroyed, inner.surface, inner.desk.upgrade())
+                        (inner.inactive(), inner.surface, inner.desk.upgrade())
                     };
                     if destroyed {
                         // SAFETY: view already destroyed; cancel auth.
@@ -1862,7 +2138,7 @@ fn register_event_handlers(
                         let inner = rc.borrow();
                         let active_url = inner.nav.pending_url().or_else(|| inner.last_url.clone());
                         (
-                            inner.destroyed,
+                            inner.inactive(),
                             inner.private,
                             inner.surface,
                             inner.desk.upgrade(),
@@ -1977,7 +2253,7 @@ fn register_event_handlers(
 
                     let gesture = {
                         let inner = rc.borrow();
-                        if inner.destroyed {
+                        if inner.inactive() {
                             return;
                         }
                         inner
@@ -2008,7 +2284,7 @@ fn register_event_handlers(
                 let Some(rc) = weak.upgrade() else { return };
                 let (surface, on_focus) = {
                     let inner = rc.borrow();
-                    if inner.destroyed {
+                    if inner.inactive() {
                         return;
                     }
                     (inner.surface, Rc::clone(&inner.on_focus))
@@ -2057,7 +2333,7 @@ fn register_event_handlers(
 
                 let on_accel = {
                     let inner = rc.borrow();
-                    if inner.destroyed {
+                    if inner.inactive() {
                         return;
                     }
                     Rc::clone(&inner.on_accel)
@@ -2112,10 +2388,10 @@ fn register_event_handlers(
                 };
                 let (downloads, source) = {
                     let mut inner = rc.borrow_mut();
-                    if inner.destroyed {
-                        // SAFETY: suppresses and cancels download on an already-destroyed view.
+                    if inner.inactive() {
+                        // SAFETY: suppresses and cancels download on an already-destroyed or retiring view.
                         let _h = unsafe { args.SetHandled(true) };
-                        // SAFETY: cancels download on an already-destroyed view.
+                        // SAFETY: cancels download on an already-destroyed or retiring view.
                         let _c = unsafe { args.SetCancel(true) };
                         return;
                     }
@@ -2168,7 +2444,7 @@ fn register_event_handlers(
                     let active = raw.as_bool();
                     let (changed, surface, on_fullscreen) = {
                         let mut inner = rc.borrow_mut();
-                        if inner.destroyed {
+                        if inner.inactive() {
                             return;
                         }
                         let changed = inner.contains_fullscreen != active;
@@ -2196,7 +2472,7 @@ fn register_event_handlers(
             let Some(rc) = weak.upgrade() else { return };
             let should_emit = {
                 let mut inner = rc.borrow_mut();
-                if inner.destroyed {
+                if inner.inactive() {
                     return;
                 }
                 inner.pip_active = false;
@@ -2227,12 +2503,27 @@ fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
 
 /// Runs an operation against a live WebView2 controller/webview.
 fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
-    let (webview, controller, environment, events, profile_dir, desk, surface) = {
-        let inner = rc.borrow();
-        if inner.destroyed {
+    let (inactive, webview, controller, environment, events, profile_dir, desk, surface) = {
+        let mut inner = rc.borrow_mut();
+        if inner.inactive() {
             return;
         }
+        if matches!(
+            op,
+            PendingOp::Navigate(_)
+                | PendingOp::Reload
+                | PendingOp::ReloadFromOrigin
+                | PendingOp::Back
+                | PendingOp::Forward
+                | PendingOp::Stop
+        ) {
+            if inner.last_url.is_some() {
+                inner.restore_scroll = None;
+            }
+            inner.scroll_nav_seq = inner.scroll_nav_seq.saturating_add(1);
+        }
         (
+            inner.inactive(),
             inner.webview.clone(),
             inner.controller.clone(),
             inner.environment.clone(),
@@ -2242,6 +2533,9 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             inner.surface,
         )
     };
+    if inactive {
+        return;
+    }
     let Some(webview) = webview else { return };
 
     // Cancel held dialogs before starting a navigation so an `alert` never blocks leaving the page.
@@ -2429,7 +2723,7 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             pip::request(&webview, only_start, move |answer| {
                 if let Some(rc) = weak.upgrade() {
                     let mut inner = rc.borrow_mut();
-                    if !inner.destroyed {
+                    if !inner.inactive() {
                         match answer {
                             PipAnswer::Started => inner.pip_active = true,
                             PipAnswer::Stopped | PipAnswer::NoVideo | PipAnswer::Denied => {
@@ -2578,6 +2872,23 @@ fn read_stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_finish_is_claimed_once_by_whichever_comes_first() {
+        // The scroll restore's callback comes first: the fallback timer then finds nothing.
+        let mut pending = Some(3);
+        assert!(claim_restore_finish(&mut pending, 3));
+        assert!(!claim_restore_finish(&mut pending, 3));
+        assert_eq!(pending, None);
+        // A stale callback (an older load) neither sends nor eats the current load's claim.
+        let mut pending = Some(5);
+        assert!(!claim_restore_finish(&mut pending, 4));
+        assert_eq!(pending, Some(5));
+        assert!(claim_restore_finish(&mut pending, 5));
+        // Nothing armed: nothing to send.
+        let mut pending = None;
+        assert!(!claim_restore_finish(&mut pending, 0));
+    }
 
     #[test]
     fn decode_eval_json_unwraps_strings_and_enforces_limit() {

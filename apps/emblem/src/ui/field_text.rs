@@ -43,6 +43,69 @@ const LOOK: usize = 32;
 /// The ellipsis that marks a cut side of the window.
 pub const ELLIPSIS: &str = "…";
 
+/// Horizontal margin reserved on the right of a single-line box so a `1.5 px` caret at the end of
+/// a scrolled line remains visible inside the clipped bounds.
+pub const CARET_RESERVE: f32 = 2.0;
+
+/// Horizontal pixel scroll offset (`>= 0.0`) keeping `caret_x` visible inside `view_w` when a
+/// shaped line (`line_w`) is wider than the input box.
+///
+/// Resets to `0.0` when `active_scroll` is `false` (unfocused, empty placeholder, or whole buffer
+/// selected), when the full line fits inside `view_w - CARET_RESERVE`, or on degenerate inputs.
+pub fn scroll_offset(
+    prev_scroll: f32,
+    caret_x: f32,
+    line_w: f32,
+    view_w: f32,
+    active_scroll: bool,
+) -> f32 {
+    if !active_scroll || !line_w.is_finite() || !view_w.is_finite() {
+        return 0.0;
+    }
+    let avail_w = (view_w - CARET_RESERVE).max(0.0);
+    if avail_w <= 0.0 || line_w <= avail_w {
+        return 0.0;
+    }
+    let max_scroll = (line_w - avail_w).max(0.0);
+    let mut scroll = if prev_scroll.is_finite() {
+        prev_scroll.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+    let cx = if caret_x.is_finite() {
+        caret_x.clamp(0.0, line_w)
+    } else {
+        0.0
+    };
+    if cx < scroll {
+        scroll = cx;
+    } else if cx > scroll + avail_w {
+        scroll = cx - avail_w;
+    }
+    scroll.clamp(0.0, max_scroll)
+}
+
+/// Maps a shaped horizontal selection span (`start_x..end_x`) through `-scroll_x` and clips it to
+/// `[0.0, view_w]`, returning `None` when the selection is empty or falls completely outside the box.
+pub fn clip_selection_span(
+    start_x: f32,
+    end_x: f32,
+    scroll_x: f32,
+    view_w: f32,
+) -> Option<(f32, f32)> {
+    if !start_x.is_finite()
+        || !end_x.is_finite()
+        || !scroll_x.is_finite()
+        || !view_w.is_finite()
+        || view_w <= 0.0
+    {
+        return None;
+    }
+    let left = (start_x.min(end_x) - scroll_x).max(0.0);
+    let right = (start_x.max(end_x) - scroll_x).min(view_w);
+    (right > left).then_some((left, right))
+}
+
 /// The part of an editing buffer that is shaped and drawn (see `window_around`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Windowed {
@@ -1182,5 +1245,49 @@ mod tests {
         let whole = window_around("abc", 1, 1..1, 100);
         assert_eq!(whole.shown("abc"), "abc");
         assert_eq!((whole.to_shown(2), whole.to_buffer(2)), (2, 2));
+    }
+
+    #[test]
+    fn scroll_offset_tracks_caret_and_resets_when_whole_or_unfocused() {
+        // Short line fits: zero scroll regardless of previous offset.
+        assert_eq!(scroll_offset(120.0, 200.0, 400.0, 528.0, true), 0.0);
+
+        // Long line focused at end (`line_w = 900`, `view_w = 528`, `avail = 526`): scrolls right.
+        let end_scroll = scroll_offset(0.0, 900.0, 900.0, 528.0, true);
+        assert!((end_scroll - 374.0).abs() < 1e-4, "got {end_scroll}");
+
+        // Caret moves left inside already-visible window: scroll stays steady.
+        assert_eq!(scroll_offset(end_scroll, 600.0, 900.0, 528.0, true), 374.0);
+
+        // Caret steps past the left visible edge: scroll tracks left cleanly.
+        assert_eq!(scroll_offset(end_scroll, 300.0, 900.0, 528.0, true), 300.0);
+
+        // Widening the box shrinks `max_scroll` so trailing space closes up.
+        assert_eq!(scroll_offset(374.0, 600.0, 900.0, 800.0, true), 102.0);
+
+        // Unfocused, placeholder, or Ctrl+A / Ctrl+L whole-buffer selection shows the head (`0.0`).
+        assert_eq!(scroll_offset(374.0, 900.0, 900.0, 528.0, false), 0.0);
+
+        // Degenerate / non-finite values never propagate NaN.
+        assert_eq!(scroll_offset(f32::NAN, 10.0, 900.0, 528.0, true), 0.0);
+        assert_eq!(scroll_offset(10.0, 10.0, f32::INFINITY, 528.0, true), 0.0);
+        assert_eq!(scroll_offset(10.0, 10.0, 900.0, 1.0, true), 0.0);
+    }
+
+    #[test]
+    fn clip_selection_span_bounds_and_culls_offscreen_ranges() {
+        assert_eq!(
+            clip_selection_span(50.0, 850.0, 200.0, 528.0),
+            Some((0.0, 528.0))
+        );
+        // Reversed range (`end < start`) still orders properly and clips left.
+        assert_eq!(
+            clip_selection_span(420.0, 100.0, 200.0, 528.0),
+            Some((0.0, 220.0))
+        );
+        // Entirely to the left or right of the visible box is culled.
+        assert_eq!(clip_selection_span(0.0, 150.0, 200.0, 528.0), None);
+        assert_eq!(clip_selection_span(750.0, 900.0, 200.0, 528.0), None);
+        assert_eq!(clip_selection_span(250.0, 250.0, 0.0, 528.0), None);
     }
 }
