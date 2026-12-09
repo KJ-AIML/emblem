@@ -31,6 +31,18 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Open (2026-12-09, Windows agent, `fix/sidebar-swipe-occluder`):** one shared line in `apps/emblem/src/ui/sidebar.rs` `changing()`. The cover over the other Space's layer while the sidebar changes Space is now `.block_mouse_except_scroll()` instead of `.occlude()`.
+- **What was wrong:** `.occlude()` ended GPUI's hit test at the cover, so the sidebar's swipe (`.on_scroll`) heard nothing while that layer was under the pointer.
+  - With Slide or Fade, one swipe changed Space 2–3 times.
+  - With Follow, the drag let go where the incoming layer reached the pointer: near the left edge it never changed Space.
+- **Shipped in Mac 0.1.2:** this is in Mac `0.1.2` (`fcb557c`), the same code.
+- **Please check on a Mac trackpad,** with 3 Spaces:
+  - Slide, Fade and Follow: one long two-finger swipe on the sidebar changes Space exactly once, the right way.
+  - Follow, with the pointer near the sidebar's left edge: the list follows the fingers.
+  - Mid-change, a press on the outgoing Space's tab rows does nothing.
+
+  Windows numbers and the test are in `log/devlog/2026-12-09-sidebar-swipe-cover.md`.
+
 **Done 2026-12-03 (Mac controller):** `win/parity-fixes-b1-b7` at `8780808` verified on the Mac and merged as PR #67 (`22c89e2`): `scripts/ci-local.sh` green (fmt, clippy `-D warnings`, `cargo xtask verify` with parity 260 branches / 33 files / 40 registry entries, `cargo deny`, notices), 3,143 tests passed, 0 failed. Keymap, `OsCopy::MAC`, `Chrome::Mac` and the Welcome traffic lights are unchanged. One unintended Mac change was found (Welcome Screen 2 top-tab preview widths 120/104/104 became 112/96/96 on both OSes) and was fixed on the Windows side in #68 (`PreviewChrome::top_tab_widths()`: Mac 120/104/104, Windows 112/96/96). The list below is what was checked.
 
 Shared-code changes on `win/polish-and-parity-gaps`. **These are Mac-visible, not Windows-only** (accepted in the Mac reviews of `a0f8bdd` and `92946ad`):
