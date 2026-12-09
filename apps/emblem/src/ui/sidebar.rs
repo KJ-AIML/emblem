@@ -535,7 +535,7 @@ const OTHER_PIN_ROWS_MAX: usize = 3;
 /// The pins and the list of the Space `space`, which is parked, as the live sidebar would draw them
 /// but still: the tabs the sidebar slides in or out while it changes Space. A Space with no parked
 /// strip (it has no tabs) is an empty layer. The tabs here are only to look at: the window puts
-/// an occluder over the layer, so nothing in it takes a press.
+/// a cover over the layer, so nothing in it takes a press (scrolls pass to the sidebar's swipe).
 pub fn other_layer(
     state: &BrowserState,
     space: SpaceId,
@@ -923,8 +923,9 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
 }
 
 /// The middle of a sidebar that is changing Space: the other Space's tabs and the live ones, side by
-/// side, clipped to the sidebar. The other layer is under the live one and has an occluder over
-/// it (the tabs in it are not the live strip's, so a press on one must do nothing); both are as
+/// side, clipped to the sidebar. The other layer is under the live one and has a cover over it
+/// that blocks presses (the tabs in it are not the live strip's, so a press on one must do
+/// nothing) but not scrolls (the swipe moving the layers is the sidebar's); both are as
 /// wide as the sidebar and placed by the pose (fractions of the width).
 fn changing(
     layers: Layers,
@@ -943,7 +944,15 @@ fn changing(
             .left(at(o.x))
             .opacity(o.alpha)
             .child(other)
-            .child(div().absolute().top_0().left_0().size_full().occlude())
+            // Presses stop here; scrolls go on to the sidebar, whose swipe is moving the layers.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .block_mouse_except_scroll(),
+            )
     });
     div()
         .relative()
@@ -973,6 +982,30 @@ mod tests {
     use super::*;
     use emblem_domain::Tab;
     use emblem_primitives::Millis;
+
+    /// The cover over the other Space's layer (`changing`) blocks presses on its tabs but lets
+    /// scrolls through: the sidebar's own `.on_scroll` (the swipe that is moving the Spaces) sits
+    /// behind it. With `.occlude()` GPUI's hit test stops at the cover, so while the other layer
+    /// was under the pointer the swipe heard nothing: a Fade's 400 ms of silence made the rest of
+    /// the same swipe a new one (two changes of Space for one swipe), and Follow let go as soon as
+    /// the incoming layer reached the pointer (Windows 11 QA of #73, 0.1.2 RC).
+    #[test]
+    fn the_other_layers_cover_blocks_presses_but_not_the_swipe() {
+        let source = include_str!("sidebar.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let start = source.find("fn changing(").unwrap_or(0);
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        assert!(body.contains("fn changing("), "`changing` not found");
+        assert!(
+            !body.contains(".occlude()"),
+            "`changing` covers the other layer with `.occlude()`, which hides scrolls from the swipe"
+        );
+        assert!(
+            body.contains(".block_mouse_except_scroll()"),
+            "`changing` must cover the other layer with `.block_mouse_except_scroll()`"
+        );
+    }
 
     fn tab_n(n: u64, pinned: bool, private: bool) -> Tab {
         let mut t = Tab::new(TabId(n), Millis(0));
