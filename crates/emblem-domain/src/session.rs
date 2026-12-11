@@ -23,6 +23,10 @@
 //!   `Life::Internal`, never with a web view. A reader tab (`emblem://reader?tab=N`) is not kept:
 //!   it names a tab by an id that only lasts one run. Neither is the Welcome page
 //!   (`emblem://welcome`): it is shown once.
+//! - **Split view (#28).** `splits` (the document's, and each space's) names each pair by the places
+//!   of its pages among that strip's SAVED tabs, so a private or bench tab before it does not count
+//!   and a pair with a page that is not saved is not written. Absent when there is no pair: such a
+//!   document is byte for byte what it was before. 0.1.3 ignores the field and keeps both tabs.
 //!
 //! Reading never crashes (Review Focus 1). `from_json` returns `SessionError::Unreadable` for
 //! bytes that are not a session and `SessionError::NewerVersion` for one a later Emblem wrote, so
@@ -32,7 +36,7 @@
 
 use std::collections::BTreeMap;
 
-use emblem_primitives::{IdGen, Millis, SiteUrl, SpaceId};
+use emblem_primitives::{IdGen, Millis, SiteUrl, SpaceId, TabId};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
@@ -40,7 +44,7 @@ use crate::Persistence;
 use crate::internal::InternalPage;
 use crate::spaces::Spaces;
 use crate::state::BrowserState;
-use crate::tabs::{Life, Strip, Tab};
+use crate::tabs::{Life, PAIR_EVEN, Strip, Tab};
 
 /// The version `capture` writes and the only one `from_json` reads.
 pub const SESSION_VERSION: u32 = 1;
@@ -117,7 +121,8 @@ pub struct SessionDoc {
     pub spaces: Vec<SessionSpace>,
     /// The current space's split-view pairs (#28), by index into `tabs`. Not written when there
     /// are none, so a document without a pair is byte for byte what it was before split view.
-    /// Task 0: `capture` writes none and `from_json` does not read them yet.
+    /// `capture` writes a pair only when both its pages are saved (R4); `from_json` drops a bad
+    /// entry; `restore` keeps the pairs that hold.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub splits: Vec<SessionPair>,
 }
@@ -161,6 +166,8 @@ impl SessionDoc {
     pub fn capture(strip: &Strip) -> SessionDoc {
         let mut tabs = Vec::new();
         let mut selected = None;
+        // Where each kept tab went among the saved ones, for the pairs.
+        let mut saved_at: BTreeMap<TabId, usize> = BTreeMap::new();
         // The tab whose place is `selected`: the selected one, or the one a selected reader reads.
         let shown = strip
             .selected_tab()
@@ -172,6 +179,9 @@ impl SessionDoc {
             if shown == Some(tab.id) {
                 selected = Some(tabs.len());
             }
+            if !strip.splits.is_empty() {
+                saved_at.insert(tab.id, tabs.len());
+            }
             tabs.push(SessionTab {
                 url: tab.url.as_ref().and_then(without_credentials),
                 title: tab.title.clone(),
@@ -179,13 +189,28 @@ impl SessionDoc {
                 name: tab.name.clone(),
             });
         }
+        // A pair is written only when both its pages are (R4: a private pair never is), by their
+        // places among the saved tabs.
+        let splits = strip
+            .splits
+            .iter()
+            .filter_map(|pair| {
+                let left = *saved_at.get(&pair.left)?;
+                let right = *saved_at.get(&pair.right)?;
+                (left.checked_add(1) == Some(right)).then_some(SessionPair {
+                    left,
+                    right,
+                    permille: pair.permille,
+                })
+            })
+            .collect();
         SessionDoc {
             version: SESSION_VERSION,
             tabs,
             selected,
             current_space: SpaceId::FIRST,
             spaces: Vec::new(),
-            splits: Vec::new(),
+            splits,
         }
     }
 
@@ -226,7 +251,7 @@ impl SessionDoc {
     /// - **The selected tab is still a `Record`**, not `Active`: it has no web view yet.
     ///   `lifecycle::on_select` says `Wake` for it, and the engine (Task 13) applies that.
     pub fn restore(self, ids: &mut IdGen, now: Millis) -> Strip {
-        restore_strip(self.tabs, self.selected, ids, now)
+        restore_strip(self.tabs, self.selected, &self.splits, ids, now)
     }
 
     /// A strip for each of the person's spaces (`known`) that has tabs to restore, each as `restore`
@@ -245,33 +270,53 @@ impl SessionDoc {
         let current = known
             .get(self.current_space)
             .map_or(SpaceId::FIRST, |space| space.id);
-        let mut groups = vec![(self.current_space, self.tabs, self.selected)];
-        groups.extend(self.spaces.into_iter().map(|s| (s.id, s.tabs, s.selected)));
-        let mut per_space: BTreeMap<SpaceId, (Vec<SessionTab>, Option<usize>)> = BTreeMap::new();
+        let mut groups = vec![Group {
+            id: self.current_space,
+            tabs: self.tabs,
+            selected: self.selected,
+            splits: self.splits,
+        }];
+        groups.extend(self.spaces.into_iter().map(|s| Group {
+            id: s.id,
+            tabs: s.tabs,
+            selected: s.selected,
+            splits: s.splits,
+        }));
+        let mut per_space: BTreeMap<SpaceId, Group> = BTreeMap::new();
         let mut orphans = Vec::new();
-        for (id, tabs, selected) in groups {
-            if known.get(id).is_none() {
-                orphans.push((tabs, selected));
+        for group in groups {
+            if known.get(group.id).is_none() {
+                orphans.push(group);
             } else {
                 // The first group of a space is the one that counts (a repeat adds nothing).
-                per_space.entry(id).or_insert((tabs, selected));
+                per_space.entry(group.id).or_insert(group);
             }
         }
-        for (tabs, selected) in orphans {
-            let home = per_space
-                .entry(SpaceId::FIRST)
-                .or_insert((Vec::new(), None));
-            if home.0.is_empty() {
-                home.1 = selected;
+        for orphan in orphans {
+            let home = per_space.entry(SpaceId::FIRST).or_insert(Group {
+                id: SpaceId::FIRST,
+                tabs: Vec::new(),
+                selected: None,
+                splits: Vec::new(),
+            });
+            if home.tabs.is_empty() {
+                home.selected = orphan.selected;
             }
-            home.0.extend(tabs);
+            // Its pairs follow its tabs to their new places.
+            let offset = home.tabs.len();
+            home.splits
+                .extend(orphan.splits.iter().filter_map(|p| p.shifted(offset)));
+            home.tabs.extend(orphan.tabs);
         }
         let mut strips = BTreeMap::new();
         for space in known.list() {
-            if let Some((tabs, selected)) = per_space.remove(&space.id)
-                && !tabs.is_empty()
+            if let Some(group) = per_space.remove(&space.id)
+                && !group.tabs.is_empty()
             {
-                strips.insert(space.id, restore_strip(tabs, selected, ids, now));
+                strips.insert(
+                    space.id,
+                    restore_strip(group.tabs, group.selected, &group.splits, ids, now),
+                );
             }
         }
         RestoredSpaces { current, strips }
@@ -318,7 +363,8 @@ impl SessionDoc {
             return Err(SessionError::Unreadable);
         };
         let selected = object.get("selected").and_then(read_index);
-        let (tabs, selected) = read_tabs(entries, selected);
+        let (tabs, selected, kept_at) = read_tabs(entries, selected);
+        let splits = read_splits(object.get("splits"), &kept_at);
         // The spaces (P5): a document from before them has neither field. A `current_space` that
         // is not a whole number is the first space; `spaces` that is not a list is none.
         let current_space = object
@@ -343,7 +389,7 @@ impl SessionDoc {
             selected,
             current_space,
             spaces,
-            splits: Vec::new(),
+            splits,
         })
     }
 }
@@ -353,6 +399,7 @@ impl SessionDoc {
 fn restore_strip(
     tabs: Vec<SessionTab>,
     selected_index: Option<usize>,
+    splits: &[SessionPair],
     ids: &mut IdGen,
     now: Millis,
 ) -> Strip {
@@ -362,8 +409,11 @@ fn restore_strip(
     let mut pins = Vec::new();
     let mut others = Vec::new();
     let mut selected = None;
+    // The new id of the tab at each place of the document, for the pairs.
+    let mut id_at = Vec::with_capacity(tabs.len());
     for (index, stored) in tabs.into_iter().enumerate() {
         let mut tab = Tab::new(ids.next_tab(), now);
+        id_at.push(tab.id);
         tab.life = Life::dormant(stored.url.as_ref());
         tab.url = stored.url;
         tab.title = stored.title;
@@ -379,10 +429,37 @@ fn restore_strip(
         }
     }
     pins.append(&mut others);
-    Strip {
+    let mut strip = Strip {
         tabs: pins,
         selected,
         ..Strip::default()
+    };
+    // Only the pairs that hold in the strip as it is now come back (`Strip::make_pair` refuses the
+    // rest: a pin, an internal page, pages the pins' move set apart, a page in a pair already).
+    for pair in splits {
+        if let (Some(left), Some(right)) = (id_at.get(pair.left), id_at.get(pair.right)) {
+            strip.make_pair(*left, *right, pair.permille);
+        }
+    }
+    strip
+}
+
+/// One space's part of a document, on its way to a strip (`SessionDoc::restore_spaces`).
+struct Group {
+    id: SpaceId,
+    tabs: Vec<SessionTab>,
+    selected: Option<usize>,
+    splits: Vec<SessionPair>,
+}
+
+impl SessionPair {
+    /// The pair with both places moved on by `offset` (its tabs were put after `offset` others).
+    fn shifted(&self, offset: usize) -> Option<SessionPair> {
+        Some(SessionPair {
+            left: self.left.checked_add(offset)?,
+            right: self.right.checked_add(offset)?,
+            permille: self.permille,
+        })
     }
 }
 
@@ -440,21 +517,77 @@ fn read_index(value: &Value) -> Option<usize> {
     value.as_u64().and_then(|n| usize::try_from(n).ok())
 }
 
-/// Each entry of a `tabs` list read on its own (`read_tab`), and where `selected` ended up among
-/// the entries that were kept.
-fn read_tabs(entries: Vec<Value>, selected: Option<usize>) -> (Vec<SessionTab>, Option<usize>) {
+/// Each entry of a `tabs` list read on its own (`read_tab`), where `selected` ended up among
+/// the entries that were kept, and where each entry went (`None` for a dropped one).
+fn read_tabs(
+    entries: Vec<Value>,
+    selected: Option<usize>,
+) -> (Vec<SessionTab>, Option<usize>, Vec<Option<usize>>) {
     let mut tabs = Vec::with_capacity(entries.len());
     let mut kept_selected = None;
+    let mut kept_at = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {
         let Some(tab) = read_tab(entry) else {
+            kept_at.push(None);
             continue;
         };
         if selected == Some(index) {
             kept_selected = Some(tabs.len());
         }
+        kept_at.push(Some(tabs.len()));
         tabs.push(tab);
     }
-    (tabs, kept_selected)
+    (tabs, kept_selected, kept_at)
+}
+
+/// The `splits` of a document or a space (#28), read an entry at a time, with their places moved to
+/// the kept tabs (`kept_at`, from `read_tabs`). An entry is dropped when it is not an object, its
+/// `left` or `right` is not a whole number, they are not next to each other in the document
+/// (`right == left + 1`), either names an entry that is out of range or was dropped, or either
+/// place is in an earlier pair. A missing or bad `permille` is an even split; any other is clamped.
+/// `splits` that is not a list is none. (Whether the pair holds in the strip, a pin, an internal
+/// page, is for `restore` to say.)
+fn read_splits(value: Option<&Value>, kept_at: &[Option<usize>]) -> Vec<SessionPair> {
+    let Some(Value::Array(entries)) = value else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<SessionPair> = Vec::new();
+    for entry in entries {
+        let Value::Object(fields) = entry else {
+            continue;
+        };
+        let (Some(left), Some(right)) = (
+            fields.get("left").and_then(read_index),
+            fields.get("right").and_then(read_index),
+        ) else {
+            continue;
+        };
+        if left.checked_add(1) != Some(right) {
+            continue;
+        }
+        let (Some(Some(left)), Some(Some(right))) = (kept_at.get(left), kept_at.get(right)) else {
+            continue;
+        };
+        let (left, right) = (*left, *right);
+        if pairs
+            .iter()
+            .any(|p| [p.left, p.right].iter().any(|i| *i == left || *i == right))
+        {
+            continue;
+        }
+        let permille = fields
+            .get("permille")
+            .and_then(Value::as_u64)
+            .map_or(PAIR_EVEN, |p| {
+                crate::tabs::split::clamp_permille(u16::try_from(p).unwrap_or(u16::MAX))
+            });
+        pairs.push(SessionPair {
+            left,
+            right,
+            permille,
+        });
+    }
+    pairs
 }
 
 /// One entry of `spaces`, or `None` if it is to be dropped: not an object, no whole-number `id`, or
@@ -468,12 +601,13 @@ fn read_space(entry: Value) -> Option<SessionSpace> {
         return None;
     };
     let selected = fields.get("selected").and_then(read_index);
-    let (tabs, selected) = read_tabs(entries, selected);
+    let (tabs, selected, kept_at) = read_tabs(entries, selected);
+    let splits = read_splits(fields.get("splits"), &kept_at);
     Some(SessionSpace {
         id,
         tabs,
         selected,
-        splits: Vec::new(),
+        splits,
     })
 }
 
@@ -1462,28 +1596,182 @@ mod tests {
         assert_eq!(serde_json::to_vec(&read).unwrap(), plain.to_vec());
     }
 
-    /// Task 0: `splits` in a document (a later build's) is not read yet, and costs no tab.
+    /// Split view (#28): `splits` is read with its places, for the document and for each space; a
+    /// `splits` that is not a list is none, and costs no tab.
     #[test]
-    fn the_reader_ignores_splits_for_now_and_keeps_both_tabs() {
+    fn the_reader_reads_splits_and_keeps_both_tabs() {
         let text = br#"{"version":1,"tabs":[{"url":"https://a.example/"},{"url":"https://b.example/"}],"selected":1,"splits":[{"left":0,"right":1,"permille":400}],"current_space":2,"spaces":[{"id":1,"tabs":[{"url":"https://c.example/"}],"selected":0,"splits":"bad"}]}"#;
         let doc = SessionDoc::from_json(text).unwrap();
         assert_eq!(hosts(&doc.tabs), ["a.example", "b.example"]);
         assert_eq!(doc.selected, Some(1));
-        assert!(doc.splits.is_empty());
+        assert_eq!(
+            doc.splits,
+            [SessionPair {
+                left: 0,
+                right: 1,
+                permille: 400
+            }]
+        );
         assert_eq!(doc.spaces.len(), 1);
         assert!(doc.spaces[0].splits.is_empty());
-        // A pair, when there is one, is written under `splits` with its indices.
-        let mut with_pair = doc.clone();
-        with_pair.splits.push(SessionPair {
-            left: 0,
-            right: 1,
-            permille: 400,
-        });
-        let json = serde_json::to_value(&with_pair).unwrap();
+        // Written back under `splits`, with its places.
+        let json = serde_json::to_value(&doc).unwrap();
         assert_eq!(
             json["splits"],
             serde_json::json!([{ "left": 0, "right": 1, "permille": 400 }])
         );
+    }
+
+    /// A pair whose entries are bad is dropped on read, and only it: out of range, equal, not next
+    /// to each other, naming a dropped entry, a place in an earlier pair, not an object. A pair
+    /// whose places moved because an entry before them was dropped follows its tabs. The share is
+    /// clamped, and a missing one is even.
+    #[test]
+    fn bad_split_entries_are_dropped_on_read() {
+        let text = br#"{"version":1,"tabs":[
+            {"url":"javascript:alert(1)"},
+            {"url":"https://a.example/"},{"url":"https://b.example/"},
+            {"url":"https://c.example/"},{"url":"data:,x"},{"url":"https://d.example/"},
+            {"url":"https://e.example/"},{"url":"https://f.example/"}],
+            "splits":[
+              {"left":1,"right":2,"permille":5000},
+              {"left":2,"right":3},
+              {"left":3,"right":4},
+              {"left":3,"right":5},
+              {"left":5,"right":5},
+              {"left":8,"right":9},
+              {"left":-1,"right":0},
+              "pair",
+              {"left":6,"right":7},
+              {"left":0,"right":1}
+            ]}"#;
+        let doc = SessionDoc::from_json(text).unwrap();
+        assert_eq!(
+            hosts(&doc.tabs),
+            [
+                "a.example",
+                "b.example",
+                "c.example",
+                "d.example",
+                "e.example",
+                "f.example"
+            ]
+        );
+        assert_eq!(
+            doc.splits,
+            [
+                SessionPair {
+                    left: 0,
+                    right: 1,
+                    permille: PAIR_MAX_TEST
+                },
+                SessionPair {
+                    left: 4,
+                    right: 5,
+                    permille: PAIR_EVEN
+                },
+            ]
+        );
+    }
+
+    const PAIR_MAX_TEST: u16 = crate::tabs::PAIR_MAX;
+
+    fn paired(st: &mut Strip, left: u64, right: u64, permille: u16) {
+        assert!(st.make_pair(TabId(left), TabId(right), permille));
+    }
+
+    /// Capture writes a pair by the places of its pages among the SAVED tabs: private and bench
+    /// tabs before it are not counted, and a private pair is not written at all (R4). A document
+    /// with a pair restores it, with fresh ids and its share; a pair that no longer holds (a
+    /// pinned page, which restore moves to the front) does not come back.
+    #[test]
+    fn a_pair_is_saved_by_its_saved_places_and_comes_back() {
+        let mut private = with_url(tab(2, Life::Record, 0), "https://secret.example/");
+        private.private = true;
+        let mut bench = with_url(tab(3, Life::Record, 0), "https://bench.example/");
+        bench.origin = TabOrigin::Bench;
+        let mut p1 = with_url(tab(6, Life::Record, 0), "https://p1.example/");
+        p1.private = true;
+        let mut p2 = with_url(tab(7, Life::Record, 0), "https://p2.example/");
+        p2.private = true;
+        let mut s = strip(
+            vec![
+                with_url(tab(1, Life::Record, 0), "https://a.example/"),
+                private,
+                bench,
+                with_url(tab(4, Life::Record, 0), "https://l.example/"),
+                with_url(tab(5, Life::Record, 0), "https://r.example/"),
+                p1,
+                p2,
+            ],
+            Some(4),
+        );
+        paired(&mut s, 4, 5, 300);
+        paired(&mut s, 6, 7, 500);
+        let doc = SessionDoc::capture(&s);
+        assert_eq!(hosts(&doc.tabs), ["a.example", "l.example", "r.example"]);
+        assert_eq!(
+            doc.splits,
+            [SessionPair {
+                left: 1,
+                right: 2,
+                permille: 300
+            }]
+        );
+        let text = serde_json::to_string(&doc).unwrap();
+        assert!(
+            !text.contains("p1.example") && !text.contains("secret"),
+            "{text}"
+        );
+        // Back through the bytes, then into a strip.
+        let back = SessionDoc::from_json(text.as_bytes()).unwrap();
+        assert_eq!(back, doc);
+        let restored = back.restore(&mut IdGen::new(), Millis(0));
+        assert_eq!(restored.splits.len(), 1);
+        let pair = restored.splits[0];
+        assert_eq!(restored.get(pair.left).unwrap().host(), Some("l.example"));
+        assert_eq!(restored.get(pair.right).unwrap().host(), Some("r.example"));
+        assert_eq!(pair.permille, 300);
+        // A hand-made document that pairs a pin with its neighbour: restore drops the pair.
+        let pinned = br#"{"version":1,"tabs":[{"url":"https://a.example/"},{"url":"https://b.example/","pinned":true},{"url":"https://c.example/"}],"splits":[{"left":1,"right":2}]}"#;
+        let doc = SessionDoc::from_json(pinned).unwrap();
+        assert_eq!(
+            doc.splits.len(),
+            1,
+            "read: the file's places are next to each other"
+        );
+        assert!(
+            doc.restore(&mut IdGen::new(), Millis(0)).splits.is_empty(),
+            "restored: a pin is never a page of a pair"
+        );
+        // An internal page is never one either.
+        let internal = br#"{"version":1,"tabs":[{"url":"emblem://history"},{"url":"https://b.example/"}],"splits":[{"left":0,"right":1}]}"#;
+        let doc = SessionDoc::from_json(internal).unwrap();
+        assert!(doc.restore(&mut IdGen::new(), Millis(0)).splits.is_empty());
+    }
+
+    /// Each parked space keeps its own pairs, and an orphan space's pairs follow its tabs into the
+    /// first space.
+    #[test]
+    fn spaces_keep_their_pairs_and_an_orphans_pairs_follow_its_tabs() {
+        let text = br#"{"version":1,"tabs":[{"url":"https://a.example/"}],"current_space":1,
+            "spaces":[
+              {"id":9,"tabs":[{"url":"https://x.example/"},{"url":"https://y.example/"}],"splits":[{"left":0,"right":1,"permille":700}]}
+            ]}"#;
+        let doc = SessionDoc::from_json(text).unwrap();
+        assert_eq!(doc.spaces[0].splits.len(), 1);
+        let restored = doc.restore_spaces(
+            &mut IdGen::new(),
+            Millis(0),
+            &Spaces::from_parts(vec![space_of(1, "Personal")], SpaceId::FIRST),
+        );
+        let first = &restored.strips[&SpaceId::FIRST];
+        assert_eq!(first.tabs.len(), 3);
+        assert_eq!(first.splits.len(), 1);
+        let pair = first.splits[0];
+        assert_eq!(first.get(pair.left).unwrap().host(), Some("x.example"));
+        assert_eq!(first.get(pair.right).unwrap().host(), Some("y.example"));
+        assert_eq!(pair.permille, 700);
     }
 
     /// P6: a space's accent colour is the registry's (`SpacesDoc`), not the session's: the session

@@ -8,6 +8,9 @@
 //!   old selection from `Active` to `Background` and the new one from `Background` to `Active`.
 //!   A new tab that is `Record`, `Sleeping` or `Crashed` stays so until the engine gives it a web
 //!   view (`lifecycle::on_select` says when), so for that moment no tab is `Active`.
+//!   In split view the partner of the selected tab is on screen too: `BrowserState::apply` makes it
+//!   `Active` after the event (`settle_on_screen`), so these methods need not know the flag;
+//! - the pairs of `splits` hold (`split.rs`, `Strip::pairs_hold`) once `BrowserState::apply` is done.
 //!
 //! The fields are public so the session and the tests can read them, but code that changes them
 //! directly takes over these rules.
@@ -279,7 +282,7 @@ impl Strip {
 
     /// Opens `tab` at `index`, moved into its own part of the strip. Refuses a tab id that is
     /// already open.
-    fn insert_at(&mut self, tab: Tab, index: usize) -> bool {
+    pub(super) fn insert_at(&mut self, tab: Tab, index: usize) -> bool {
         if self.position(tab.id).is_some() {
             return false;
         }
@@ -291,7 +294,7 @@ impl Strip {
 
     /// `index` moved to where `tab` may be inserted into the strip as it is now: among the pins
     /// for a pinned tab, after them for any other. `tab` is not in `tabs`.
-    fn clamp_into_part(&self, tab: &Tab, index: usize) -> usize {
+    pub(super) fn clamp_into_part(&self, tab: &Tab, index: usize) -> usize {
         let pins = self.tabs.iter().filter(|t| t.pinned).count();
         if tab.pinned {
             index.min(pins)
