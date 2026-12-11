@@ -36,9 +36,10 @@ use crate::ui::icons::{Icon, icon};
 use crate::ui::layout::{Chrome, Rect, SIDEBAR_W, TOOLBAR_H};
 use crate::ui::mark;
 use crate::ui::space_motion::{Phase, Pose, Took, Way};
+use crate::ui::split_view::{self, Row};
 use crate::ui::tab_row::{
-    CONTENT_GAP, IconImages, Look, PILL_R, PIN_H, Place, SIDE_PAD_X, SIDE_ROW_H, guard_hook, run,
-    tab, tints,
+    CONTENT_GAP, IconImages, Look, PILL_R, PIN_H, PairPlace, Place, SIDE_PAD_X, SIDE_ROW_H,
+    guard_hook, pair_tab, run, tab, tints,
 };
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
@@ -235,34 +236,35 @@ const FALLBACK_WIDTH: f32 = SIDEBAR_W;
 pub struct Split {
     /// The pinned tabs, in rows of `PIN_COLUMNS` (the last row may be shorter).
     pub pin_rows: Vec<Vec<usize>>,
-    /// The other tabs, in the strip's order.
-    pub list: Vec<usize>,
+    /// The other tabs, in the strip's order: one row each, but a pair is one row of its two pages
+    /// while split view is on (#28; a pair is never pinned).
+    pub list: Vec<Row>,
 }
 
-/// Which tabs are tiles and which are list rows; the order of the strip is kept in both.
-pub fn split(strip: &Strip) -> Split {
-    let mut out = Split::default();
+/// Which tabs are tiles and which are list rows; the order of the strip is kept in both. With
+/// `split_on` (the `split_view` flag), a pair is one row.
+pub fn split(strip: &Strip, split_on: bool) -> Split {
     let mut pins: Vec<usize> = Vec::new();
+    let mut list: Vec<usize> = Vec::new();
     for (index, t) in strip.tabs.iter().enumerate() {
         if t.pinned {
             pins.push(index);
         } else {
-            out.list.push(index);
+            list.push(index);
         }
     }
-    out.pin_rows = pins.chunks(PIN_COLUMNS).map(<[usize]>::to_vec).collect();
-    out
+    Split {
+        pin_rows: pins.chunks(PIN_COLUMNS).map(<[usize]>::to_vec).collect(),
+        list: split_view::rows(strip, split_on, &list),
+    }
 }
 
-/// The position of the selected tab among the list rows (the pinned tabs are not counted), for
-/// scrolling it into view. `None` for a pinned tab, for no selection, and for an empty strip.
-pub fn selected_index(strip: &Strip) -> Option<usize> {
-    let selected = strip.selected?;
-    strip
-        .tabs
-        .iter()
-        .filter(|t| !t.pinned)
-        .position(|t| t.id == selected)
+/// The position of the selected tab's row among the list rows (the pinned tabs are not counted; a
+/// pair is one row with `split_on`), for scrolling it into view. `None` for a pinned tab, for no
+/// selection, and for an empty strip.
+pub fn selected_index(strip: &Strip, split_on: bool) -> Option<usize> {
+    let at = strip.position(strip.selected?)?;
+    split(strip, split_on).list.iter().position(|r| r.holds(at))
 }
 
 /// What decides whether the list scrolls to the selected tab: which tab is selected and how many
@@ -275,7 +277,11 @@ pub struct ScrollKey {
 
 /// The row to scroll into view on this frame, and the key to remember for the next: a row only
 /// when the selected tab or the tab count differs from `last` (`None` the first time means "now").
-pub fn scroll_step(last: Option<ScrollKey>, strip: &Strip) -> (ScrollKey, Option<usize>) {
+pub fn scroll_step(
+    last: Option<ScrollKey>,
+    strip: &Strip,
+    split_on: bool,
+) -> (ScrollKey, Option<usize>) {
     let key = ScrollKey {
         selected: strip.selected,
         count: strip.tabs.len(),
@@ -283,7 +289,7 @@ pub fn scroll_step(last: Option<ScrollKey>, strip: &Strip) -> (ScrollKey, Option
     let row = if last == Some(key) {
         None
     } else {
-        selected_index(strip)
+        selected_index(strip, split_on)
     };
     (key, row)
 }
@@ -485,7 +491,7 @@ pub fn parts(
     pin_scroll: &ScrollHandle,
 ) -> Parts {
     icons.borrow_mut().prune(state);
-    let Split { pin_rows, list } = split(&state.strip);
+    let Split { pin_rows, list } = split(&state.strip, state.settings.flags.split_view);
     let selected = state.strip.selected;
     let pins = pin_rows
         .iter()
@@ -546,7 +552,7 @@ pub fn other_layer(
 ) -> AnyElement {
     let empty = Strip::default();
     let strip = state.parked.get(&space).unwrap_or(&empty);
-    let Split { pin_rows, list } = split(strip);
+    let Split { pin_rows, list } = split(strip, state.settings.flags.split_view);
     let selected = strip.selected;
     let tile_rows: Vec<AnyElement> = pin_rows
         .iter()
@@ -578,20 +584,13 @@ pub fn other_layer(
     let rows: Vec<AnyElement> = list
         .iter()
         .take(OTHER_ROWS_MAX)
-        .filter_map(|&index| {
-            let t = strip.tabs.get(index)?;
-            let at = Place {
-                index,
-                selected: selected == Some(t.id),
-                look: Look::Side,
-            };
-            let icon = icons.borrow_mut().of(state, t);
+        .filter_map(|&row| {
             Some(
                 div()
                     .w_full()
                     .h(px(ROW_PITCH))
                     .pb(px(ROW_GAP))
-                    .child(tab(t, at, theme, icon, browser, root))
+                    .child(list_row(state, strip, row, theme, browser, root, icons)?)
                     .into_any_element(),
             )
         })
@@ -628,11 +627,51 @@ pub fn other_layer(
         .into_any_element()
 }
 
+/// One row of a list of `strip` (the live one, or a parked Space's): a tab, or a pair drawn as one
+/// (#28). `None` for a position the strip no longer has.
+fn list_row(
+    state: &BrowserState,
+    strip: &Strip,
+    row: Row,
+    theme: Theme,
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+    icons: &Rc<RefCell<IconImages>>,
+) -> Option<AnyElement> {
+    let selected = strip.selected;
+    match row {
+        Row::Tab(index) => {
+            let t = strip.tabs.get(index)?;
+            let at = Place {
+                index,
+                selected: selected == Some(t.id),
+                look: Look::Side,
+            };
+            let icon = icons.borrow_mut().of(state, t);
+            Some(tab(t, at, theme, icon, browser, root))
+        }
+        Row::Pair { left, right } => {
+            let (l, r) = (strip.tabs.get(left)?, strip.tabs.get(right)?);
+            let at = PairPlace {
+                left,
+                right,
+                selected: selected.is_some_and(|s| s == l.id || s == r.id),
+                look: Look::Side,
+            };
+            let favicons = {
+                let mut icons = icons.borrow_mut();
+                (icons.of(state, l), icons.of(state, r))
+            };
+            Some(pair_tab((l, r), at, theme, favicons, browser, root))
+        }
+    }
+}
+
 /// The list of the unpinned tabs: one item per tab (`ROW_PITCH` high), built only while in view.
 /// The builder reads the strip again when the list is laid out, so what is drawn is what the state
 /// holds then; `list` is the strip positions of the rows (`split`).
 fn rows(
-    list: Vec<usize>,
+    list: Vec<Row>,
     theme: Theme,
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
@@ -645,20 +684,14 @@ fn rows(
         let state = browser.read(cx).state();
         range
             .filter_map(|row| {
-                let index = *list.get(row)?;
-                let t = state.strip.tabs.get(index)?;
-                let at = Place {
-                    index,
-                    selected: state.strip.selected == Some(t.id),
-                    look: Look::Side,
-                };
-                let icon = icons.borrow_mut().of(state, t);
+                let row = *list.get(row)?;
+                let element = list_row(state, &state.strip, row, theme, &browser, &root, &icons)?;
                 Some(
                     div()
                         .w_full()
                         .h(px(ROW_PITCH))
                         .pb(px(ROW_GAP))
-                        .child(tab(t, at, theme, icon, &browser, &root)),
+                        .child(element),
                 )
             })
             .collect::<Vec<_>>()
@@ -1035,6 +1068,16 @@ mod tests {
         strip_of(tabs, Some(9))
     }
 
+    /// The strip positions of one-tab rows (a pair row is not one).
+    fn tabs_of(rows: &[Row]) -> Vec<usize> {
+        rows.iter()
+            .filter_map(|r| match r {
+                Row::Tab(i) => Some(*i),
+                Row::Pair { .. } => None,
+            })
+            .collect()
+    }
+
     /// The tab ids at `positions` of `strip`.
     fn ids(strip: &Strip, positions: &[usize]) -> Vec<u64> {
         positions
@@ -1047,54 +1090,84 @@ mod tests {
     #[test]
     fn rows_split_pins_from_tabs() {
         let strip = six_pins_four_tabs();
-        let got = split(&strip);
+        let got = split(&strip, false);
         // Pins are tiles, four to a row; the last row is what is left.
         assert_eq!(got.pin_rows.len(), 2);
         assert_eq!(ids(&strip, &got.pin_rows[0]), [1, 2, 3, 4]);
         assert_eq!(ids(&strip, &got.pin_rows[1]), [5, 6]);
         // The others are list rows, in the strip's order.
-        assert_eq!(ids(&strip, &got.list), [7, 8, 9, 10]);
+        assert_eq!(ids(&strip, &tabs_of(&got.list)), [7, 8, 9, 10]);
         // Each keeps its place in the whole strip (a drop on it moves a tab there).
-        assert_eq!(got.list, [6, 7, 8, 9]);
+        assert_eq!(tabs_of(&got.list), [6, 7, 8, 9]);
         assert_eq!(got.pin_rows[1][0], 4);
         // Exactly four make a full row and no empty row follows; no tab makes no rows.
         let four = strip_of((1..=4).map(|n| tab_n(n, true, false)).collect(), None);
-        assert_eq!(split(&four).pin_rows.len(), 1);
-        assert_eq!(split(&four).list, Vec::<usize>::new());
-        assert_eq!(split(&Strip::default()), Split::default());
+        assert_eq!(split(&four, false).pin_rows.len(), 1);
+        assert_eq!(split(&four, false).list, Vec::<Row>::new());
+        assert_eq!(split(&Strip::default(), false), Split::default());
         // Without pins there is no tile row.
         let plain = strip_of(
             vec![tab_n(1, false, false), tab_n(2, false, false)],
             Some(1),
         );
-        assert!(split(&plain).pin_rows.is_empty());
-        assert_eq!(ids(&plain, &split(&plain).list), [1, 2]);
+        assert!(split(&plain, false).pin_rows.is_empty());
+        assert_eq!(ids(&plain, &tabs_of(&split(&plain, false).list)), [1, 2]);
     }
 
     #[test]
     fn selected_row_index() {
         let mut strip = six_pins_four_tabs();
         // Tab 9 is the third list row: the six pins do not count.
-        assert_eq!(selected_index(&strip), Some(2));
+        assert_eq!(selected_index(&strip, false), Some(2));
         strip.selected = Some(TabId(7));
-        assert_eq!(selected_index(&strip), Some(0));
+        assert_eq!(selected_index(&strip, false), Some(0));
         strip.selected = Some(TabId(10));
-        assert_eq!(selected_index(&strip), Some(3));
+        assert_eq!(selected_index(&strip, false), Some(3));
         // A pin is a tile, not a row.
         strip.selected = Some(TabId(3));
-        assert_eq!(selected_index(&strip), None);
+        assert_eq!(selected_index(&strip, false), None);
         // Nothing selected, a tab that is not there, and an empty strip.
         strip.selected = None;
-        assert_eq!(selected_index(&strip), None);
+        assert_eq!(selected_index(&strip, false), None);
         strip.selected = Some(TabId(99));
-        assert_eq!(selected_index(&strip), None);
-        assert_eq!(selected_index(&Strip::default()), None);
+        assert_eq!(selected_index(&strip, false), None);
+        assert_eq!(selected_index(&Strip::default(), false), None);
         // It agrees with the split: the row at that index is the selected tab.
         let strip = six_pins_four_tabs();
-        let at = selected_index(&strip).and_then(|i| split(&strip).list.get(i).copied());
+        let at = selected_index(&strip, false)
+            .and_then(|i| split(&strip, false).list.get(i).map(|r| r.first()));
         assert_eq!(
             at.and_then(|i| strip.tabs.get(i)).map(|t| t.id),
             strip.selected
+        );
+    }
+
+    /// #28: with split view on, a pair is one list row (the live list, and a parked Space's, which
+    /// `other_layer` draws from the same `split`), and the selected row counts it once; with the
+    /// flag off it is two rows, as before.
+    #[test]
+    fn a_pair_is_one_row_of_the_list_with_split_view_on() {
+        let mut strip = six_pins_four_tabs();
+        // Tabs 7 and 8 (positions 6 and 7) are a pair; 10 is selected.
+        strip.splits = vec![emblem_domain::tabs::TabPair::new(TabId(7), TabId(8), 500)];
+        strip.selected = Some(TabId(10));
+        let on = split(&strip, true);
+        assert_eq!(
+            on.list,
+            [Row::Pair { left: 6, right: 7 }, Row::Tab(8), Row::Tab(9)]
+        );
+        assert_eq!(on.pin_rows, split(&strip, false).pin_rows);
+        assert_eq!(selected_index(&strip, true), Some(2));
+        assert_eq!(selected_index(&strip, false), Some(3));
+        // Either page selected: the pair's row.
+        strip.selected = Some(TabId(8));
+        assert_eq!(selected_index(&strip, true), Some(0));
+        assert_eq!(selected_index(&strip, false), Some(1));
+        assert_eq!(tabs_of(&split(&strip, false).list), [6, 7, 8, 9]);
+        // The row's drag is one `tab.move` of its left page.
+        assert_eq!(
+            split_view::drop_command(&strip, TabId(7), Row::Tab(9)),
+            Some(("tab.move", json!({ "id": 7, "to": 9 })))
         );
     }
 
@@ -1113,35 +1186,38 @@ mod tests {
     fn the_list_scrolls_when_the_selection_or_the_count_changes_and_not_otherwise() {
         let strip = many(500, 7);
         // The first frame scrolls to the selected row (tab 7, the 7th row: no pin before it).
-        let (key, first) = scroll_step(None, &strip);
+        let (key, first) = scroll_step(None, &strip, false);
         assert_eq!(first, Some(6));
         // A frame where nothing changed scrolls nothing.
-        let (again, none) = scroll_step(Some(key), &strip);
+        let (again, none) = scroll_step(Some(key), &strip, false);
         assert_eq!((again, none), (key, None));
         // ⌘1 to ⌘9, ⌃Tab and a click select another tab: scroll to it. Tab 495 is the 446th row
         // (49 pins before it are not rows).
         let moved = many(500, 495);
-        let (key, row) = scroll_step(Some(again), &moved);
+        let (key, row) = scroll_step(Some(again), &moved, false);
         assert_eq!(row, Some(495 - 49 - 1));
-        assert_eq!(selected_index(&moved), row);
+        assert_eq!(selected_index(&moved, false), row);
         // A new tab changes the count (and the selection): scroll to it, the last row.
         let mut grown = many(500, 499);
         grown.tabs.push(tab_n(501, false, false));
         grown.selected = Some(TabId(501));
-        let (key, row) = scroll_step(Some(key), &grown);
+        let (key, row) = scroll_step(Some(key), &grown, false);
         assert_eq!(row, Some(grown.tabs.len() - 50 - 1));
         // The count alone changing (a tab closed elsewhere) scrolls to the still selected tab.
         let mut fewer = grown.clone();
         fewer.tabs.remove(3);
-        assert_eq!(scroll_step(Some(key), &fewer).1, selected_index(&fewer));
+        assert_eq!(
+            scroll_step(Some(key), &fewer, false).1,
+            selected_index(&fewer, false)
+        );
         // A pinned tab is selected: nothing to scroll to, but the key moves on, so the next frame
         // does not scroll either.
         let pinned = many(500, 10);
-        let (key, row) = scroll_step(Some(key), &pinned);
+        let (key, row) = scroll_step(Some(key), &pinned, false);
         assert_eq!(row, None);
-        assert_eq!(scroll_step(Some(key), &pinned), (key, None));
+        assert_eq!(scroll_step(Some(key), &pinned, false), (key, None));
         // An empty strip has nothing selected.
-        assert_eq!(scroll_step(None, &Strip::default()).1, None);
+        assert_eq!(scroll_step(None, &Strip::default(), false).1, None);
     }
 
     /// Review Focus 5 at 500 tabs: the pure part of the list stays cheap and exact, and every
@@ -1149,11 +1225,11 @@ mod tests {
     #[test]
     fn five_hundred_tabs_make_four_hundred_fifty_rows_of_one_height() {
         let strip = many(500, 499);
-        let got = split(&strip);
+        let got = split(&strip, false);
         assert_eq!(got.list.len(), 450);
         assert_eq!(got.pin_rows.len(), 13);
         assert_eq!(got.pin_rows.iter().flatten().count(), 50);
-        assert_eq!(selected_index(&strip), Some(449));
+        assert_eq!(selected_index(&strip, false), Some(449));
         assert_eq!(ROW_PITCH, SIDE_ROW_H + ROW_GAP);
     }
 
@@ -1224,7 +1300,7 @@ mod tests {
         let strip = many(500, 130);
         // Tab 130 is the 13th pin: row 3 (the fourth row, hidden under the three that show).
         assert_eq!(pin_row_to_scroll(None, &strip), Some(3));
-        let (key, _) = scroll_step(None, &strip);
+        let (key, _) = scroll_step(None, &strip, false);
         assert_eq!(pin_row_to_scroll(Some(key), &strip), None);
         // A pin in the first row, or a tab that is not a pin: nothing past row 0 / no row.
         assert_eq!(pin_row_to_scroll(None, &many(500, 20)), Some(0));
@@ -1237,7 +1313,7 @@ mod tests {
     fn the_pin_block_is_three_rows_at_most() {
         assert_eq!(PINS_MAX_H, 3. * PIN_H + 2. * 6. + 8.);
         let pins = strip_of((1..=100).map(|n| tab_n(n, true, false)).collect(), Some(1));
-        assert_eq!(split(&pins).pin_rows.len(), 25);
+        assert_eq!(split(&pins, false).pin_rows.len(), 25);
     }
 
     /// L1: the top row's size comes from the plan: the lights' room when they are there, the row of
@@ -1298,7 +1374,7 @@ mod tests {
         assert_eq!(ROW_PITCH, SIDE_ROW_H + ROW_GAP);
         let source = include_str!("sidebar.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
-        let rows = &production[production.find("fn rows(").unwrap()..];
+        let rows = &production[production.find("fn list_row(").unwrap()..];
         let rows: String = rows[..rows.find("/// The \"+ New Tab\" row").unwrap()]
             .split_whitespace()
             .collect();

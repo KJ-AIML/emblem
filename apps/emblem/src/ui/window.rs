@@ -2291,7 +2291,11 @@ impl Render for WindowView {
         // The list scrolls to the selected tab when the selection or the tab count changes, and
         // on no other frame (`sidebar::scroll_step`).
         let pin_row = sidebar::pin_row_to_scroll(self.scroll_key, &state.strip);
-        let (key, row) = sidebar::scroll_step(self.scroll_key, &state.strip);
+        let (key, row) = sidebar::scroll_step(
+            self.scroll_key,
+            &state.strip,
+            state.settings.flags.split_view,
+        );
         self.scroll_key = Some(key);
         if let Some(pin_row) = pin_row {
             // GPUI takes the request in the block's prepaint, where the block's own size and

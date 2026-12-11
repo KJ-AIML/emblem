@@ -395,6 +395,107 @@ pub fn resize_command(permille: u16) -> (&'static str, Value) {
     ("split.resize", json!({ "permille": permille }))
 }
 
+// ---- a pair as one row ---------------------------------------------------------------------------
+
+/// A row of a tab list (the sidebar's list, its other Space's layer, the top strip): one tab, or a
+/// pair drawn as one (positions in the whole strip, left first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Tab(usize),
+    Pair { left: usize, right: usize },
+}
+
+impl Row {
+    /// The row's first position in the strip.
+    pub fn first(self) -> usize {
+        match self {
+            Row::Tab(i) | Row::Pair { left: i, .. } => i,
+        }
+    }
+
+    /// The row's last position in the strip.
+    pub fn last(self) -> usize {
+        match self {
+            Row::Tab(i) | Row::Pair { right: i, .. } => i,
+        }
+    }
+
+    pub fn holds(self, index: usize) -> bool {
+        (self.first()..=self.last()).contains(&index)
+    }
+}
+
+/// The positions `indices` (in the strip's order) as rows: with `split_on`, a pair whose two pages
+/// are next to each other among them is one row; with the flag off every tab is its own row (a
+/// pair is drawn as two plain tabs).
+pub fn rows(strip: &Strip, split_on: bool, indices: &[usize]) -> Vec<Row> {
+    let mut out = Vec::with_capacity(indices.len());
+    let mut i = 0;
+    while let Some(&index) = indices.get(i) {
+        let pair = split_on
+            .then(|| strip.tabs.get(index))
+            .flatten()
+            .and_then(|t| strip.splits.iter().find(|p| p.left == t.id));
+        let next = indices.get(i + 1).copied();
+        match (pair, next) {
+            (Some(p), Some(n))
+                if n == index + 1 && strip.tabs.get(n).is_some_and(|t| t.id == p.right) =>
+            {
+                out.push(Row::Pair {
+                    left: index,
+                    right: n,
+                });
+                i += 2;
+            }
+            _ => {
+                out.push(Row::Tab(index));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The tab a click on a pair row selects: the page used last (the newer `last_used`; the left one
+/// on a tie).
+pub fn pair_click_target(left: &Tab, right: &Tab) -> TabId {
+    if right.last_used > left.last_used {
+        right.id
+    } else {
+        left.id
+    }
+}
+
+/// The `to` of the one `tab.move` a drop onto `onto` sends for the tab (or the pair, by its left
+/// page) at `from`: where `onto` starts when the dragged row comes from below it, where it ends
+/// when it comes from above, so the dragged row lands beside `onto`, never between a pair's pages.
+/// For a one-tab row this is the row's own position, as before split view.
+pub fn drop_to(from: Option<usize>, onto: Row) -> usize {
+    match from {
+        Some(from) if from < onto.first() => onto.last(),
+        _ => onto.first(),
+    }
+}
+
+/// The one command a drop of the dragged row (a tab, or a pair by its left page: the engine moves
+/// the partner with it) onto `onto` sends: `tab.move {id, to}` (`drop_to`). Nothing for a drop on
+/// its own row.
+pub fn drop_command(strip: &Strip, dragged: TabId, onto: Row) -> Option<(&'static str, Value)> {
+    let from = strip.position(dragged);
+    if from.is_some_and(|f| onto.holds(f)) {
+        return None;
+    }
+    Some((
+        "tab.move",
+        json!({ "id": dragged.0, "to": drop_to(from, onto) }),
+    ))
+}
+
+/// The label of a pair row: "Left | Right".
+pub fn pair_label(left: &str, right: &str) -> String {
+    format!("{left} | {right}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,5 +775,69 @@ mod tests {
         );
         assert_eq!(anchor_rect(&s, false, area(), None), area());
         assert_eq!(anchor_rect(&paired(1, 350), true, area(), None), area());
+    }
+
+    #[test]
+    fn a_pair_is_one_row_with_the_flag_and_two_without() {
+        let s = paired(1, 500);
+        let all: Vec<usize> = (0..4).collect();
+        assert_eq!(
+            rows(&s, true, &all),
+            [Row::Tab(0), Row::Pair { left: 1, right: 2 }, Row::Tab(3)]
+        );
+        assert_eq!(
+            rows(&s, false, &all),
+            [Row::Tab(0), Row::Tab(1), Row::Tab(2), Row::Tab(3)]
+        );
+        // A page missing from the rows (a pin's place) is no pair row.
+        assert_eq!(
+            rows(&s, true, &[0, 1, 3]),
+            [Row::Tab(0), Row::Tab(1), Row::Tab(3)]
+        );
+        let row = Row::Pair { left: 1, right: 2 };
+        assert!(row.holds(1) && row.holds(2) && !row.holds(3));
+    }
+
+    #[test]
+    fn a_pair_row_selects_the_page_used_last_and_drops_beside_its_neighbour() {
+        let (a, b) = (web(2, 5), web(3, 9));
+        assert_eq!(pair_click_target(&a, &b), TabId(3));
+        assert_eq!(pair_click_target(&web(2, 9), &web(3, 5)), TabId(2));
+        assert_eq!(pair_click_target(&web(2, 7), &web(3, 7)), TabId(2));
+        let pair = Row::Pair { left: 1, right: 2 };
+        // A tab from above lands after the pair; from below, before it: never between its pages.
+        assert_eq!(drop_to(Some(0), pair), 2);
+        assert_eq!(drop_to(Some(3), pair), 1);
+        // A one-tab row: its own position, as before.
+        assert_eq!(drop_to(Some(0), Row::Tab(3)), 3);
+        assert_eq!(drop_to(Some(5), Row::Tab(3)), 3);
+        assert_eq!(drop_to(None, pair), 1);
+        assert_eq!(pair_label("Left", "Right"), "Left | Right");
+    }
+
+    /// Dragging a pair's row is one `tab.move` of its left page; a tab dropped on the pair's row is
+    /// one `tab.move` beside it; a drop on its own row is nothing.
+    #[test]
+    fn a_drop_is_one_tab_move() {
+        let s = paired(1, 500);
+        let pair = Row::Pair { left: 1, right: 2 };
+        assert_eq!(
+            drop_command(&s, TabId(2), Row::Tab(3)),
+            Some(("tab.move", json!({ "id": 2, "to": 3 })))
+        );
+        assert_eq!(
+            drop_command(&s, TabId(2), Row::Tab(0)),
+            Some(("tab.move", json!({ "id": 2, "to": 0 })))
+        );
+        assert_eq!(
+            drop_command(&s, TabId(4), pair),
+            Some(("tab.move", json!({ "id": 4, "to": 1 })))
+        );
+        assert_eq!(
+            drop_command(&s, TabId(1), pair),
+            Some(("tab.move", json!({ "id": 1, "to": 2 })))
+        );
+        assert_eq!(drop_command(&s, TabId(3), pair), None);
+        assert_eq!(drop_command(&s, TabId(4), Row::Tab(3)), None);
     }
 }

@@ -250,20 +250,35 @@ pub fn tab_row(
 ) -> AnyElement {
     let selected = state.strip.selected;
     icons.prune(state);
-    let tabs: Vec<AnyElement> = state
-        .strip
-        .tabs
-        .iter()
-        .enumerate()
-        .map(|(index, t)| {
-            let at = Place {
-                index,
-                selected: selected == Some(t.id),
-                look: Look::Top,
-            };
-            tab(t, at, theme, icons.of(state, t), browser, &root)
-        })
-        .collect();
+    let strip = &state.strip;
+    let all: Vec<usize> = (0..strip.tabs.len()).collect();
+    // With split view on, a pair is one tab of the strip (#28).
+    let tabs: Vec<AnyElement> =
+        crate::ui::split_view::rows(strip, state.settings.flags.split_view, &all)
+            .into_iter()
+            .filter_map(|row| match row {
+                crate::ui::split_view::Row::Tab(index) => {
+                    let t = strip.tabs.get(index)?;
+                    let at = Place {
+                        index,
+                        selected: selected == Some(t.id),
+                        look: Look::Top,
+                    };
+                    Some(tab(t, at, theme, icons.of(state, t), browser, &root))
+                }
+                crate::ui::split_view::Row::Pair { left, right } => {
+                    let (l, r) = (strip.tabs.get(left)?, strip.tabs.get(right)?);
+                    let at = PairPlace {
+                        left,
+                        right,
+                        selected: selected.is_some_and(|s| s == l.id || s == r.id),
+                        look: Look::Top,
+                    };
+                    let favicons = (icons.of(state, l), icons.of(state, r));
+                    Some(pair_tab((l, r), at, theme, favicons, browser, &root))
+                }
+            })
+            .collect();
     let new_tab = {
         let (browser, root) = (browser.clone(), root.clone());
         div()
@@ -630,30 +645,21 @@ fn is_asleep(t: &Tab) -> bool {
     !t.life.has_view() && !matches!(t.life, Life::Active | Life::Internal) && !t.is_blank()
 }
 
-pub(super) fn tab(
+/// The tile of `t` in `look`: the site's icon (16 points, 18 pinned, inside the tile's square,
+/// round in the sidebar), or what stands for the site (`stand_in`) when there is none or GPUI
+/// cannot decode it.
+fn tile(
     t: &Tab,
-    at: Place,
+    look: Look,
     theme: Theme,
     favicon: Option<Arc<Image>>,
-    browser: &Entity<Browser>,
-    root: &WeakEntity<WindowView>,
+    ink: gpui::Rgba,
 ) -> AnyElement {
-    let Place {
-        index,
-        selected,
-        look,
-    } = at;
-    let id = t.id;
-    let ink = if is_asleep(t) && !selected {
-        theme.ink_dim
-    } else {
-        theme.ink
-    };
     let tint = tints(look, theme);
     let tile_size = tile_size(look, t.pinned);
     let inks = (ink, theme.ink_dim);
     let stand = stand_in(t);
-    let tile = match favicon {
+    match favicon {
         // The icon, 16 points (18 pinned) inside the tile's square, round in the sidebar; what
         // stands for the site if GPUI cannot decode it.
         Some(image) => {
@@ -685,7 +691,30 @@ pub(super) fn tab(
             tint.tile,
             inks,
         ),
+    }
+}
+
+pub(super) fn tab(
+    t: &Tab,
+    at: Place,
+    theme: Theme,
+    favicon: Option<Arc<Image>>,
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+) -> AnyElement {
+    let Place {
+        index,
+        selected,
+        look,
+    } = at;
+    let id = t.id;
+    let ink = if is_asleep(t) && !selected {
+        theme.ink_dim
+    } else {
+        theme.ink
     };
+    let tint = tints(look, theme);
+    let tile = tile(t, look, theme, favicon, ink);
     let title: SharedString = match label(t, false) {
         Label::Title(s) | Label::Site { registrable: s, .. } => s.into(),
     };
@@ -896,6 +925,206 @@ fn private_dot(theme: Theme) -> AnyElement {
         .size(px(5.))
         .rounded_full()
         .bg(theme.ink_dim)
+        .into_any_element()
+}
+
+/// Where a pair's row sits and how it is drawn (split view, #28): the strip positions of its two
+/// pages, whether one of them is selected, the look.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PairPlace {
+    pub left: usize,
+    pub right: usize,
+    pub selected: bool,
+    pub look: Look,
+}
+
+/// The text of `t` in a pair's row: its title, or what stands for one.
+fn title_of(t: &Tab) -> String {
+    match label(t, false) {
+        Label::Title(s) | Label::Site { registrable: s, .. } => s,
+    }
+}
+
+/// Closes both pages of a pair from its row: `split.closeBoth` when it is the pair on screen,
+/// else each page (`tab.close`).
+fn close_pair(
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+    pair: (TabId, TabId),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let state = browser.read(cx).state();
+    let on_screen = crate::ui::split_view::shown(&state.strip, state.settings.flags.split_view)
+        .is_some_and(|s| s.pair.left == pair.0 && s.pair.right == pair.1);
+    if on_screen {
+        run(browser, root, "split.closeBoth", json!({}), window, cx);
+    } else {
+        for id in [pair.1, pair.0] {
+            run(
+                browser,
+                root,
+                "tab.close",
+                json!({ "id": id.0 }),
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+/// A pair drawn as one row (split view, #28): both tiles and "Left | Right", truncated. A click
+/// selects the page used last (`split_view::pair_click_target`), a middle click or the × closes
+/// both, dragging the row moves the pair (one `tab.move` of its left page, which the engine moves
+/// with its partner), and a tab dropped on it lands beside the pair, never between its pages.
+pub(super) fn pair_tab(
+    (l, r): (&Tab, &Tab),
+    at: PairPlace,
+    theme: Theme,
+    favicons: (Option<Arc<Image>>, Option<Arc<Image>>),
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+) -> AnyElement {
+    let PairPlace {
+        left,
+        right,
+        selected,
+        look,
+    } = at;
+    let row = crate::ui::split_view::Row::Pair { left, right };
+    let ids = (l.id, r.id);
+    let asleep = is_asleep(l) && is_asleep(r);
+    let ink = if asleep && !selected {
+        theme.ink_dim
+    } else {
+        theme.ink
+    };
+    let tint = tints(look, theme);
+    let hover = tint.hover;
+    let side = look == Look::Side;
+    let title: SharedString = crate::ui::split_view::pair_label(&title_of(l), &title_of(r)).into();
+    let target = crate::ui::split_view::pair_click_target(l, r);
+    let group = SharedString::from(format!("pair-{}", l.id.0));
+    let (select, middle, drop) = (
+        (browser.clone(), root.clone()),
+        (browser.clone(), root.clone()),
+        (browser.clone(), root.clone()),
+    );
+    let dragged = DraggedTab {
+        id: l.id,
+        title: title.clone(),
+        theme,
+    };
+    let close = {
+        let (browser, root) = (browser.clone(), root.clone());
+        div()
+            .id(("close-pair", l.id.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(if side { CLOSE_BOX } else { 16. }))
+            .rounded(px(if side { ICON_R + 1. } else { 4. }))
+            .text_color(theme.ink_dim)
+            .when(side, |d| {
+                let (rest, raised) = close_opacity();
+                d.absolute()
+                    .right(px(SIDE_PAD_X))
+                    .top(px(CLOSE_TOP))
+                    .opacity(rest)
+                    .group_hover(group.clone(), move |s| s.opacity(raised))
+            })
+            .hover(move |s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                guard_hook(move |_: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    close_pair(&browser, &root, ids, window, cx);
+                }),
+            )
+            .child(if side {
+                icon(Icon::Close, px(CLOSE_GLYPH), Hsla::from(theme.ink_dim)).into_any_element()
+            } else {
+                "\u{00d7}".into_any_element()
+            })
+    };
+    div()
+        .id(("pair", l.id.0))
+        .group(group)
+        .flex()
+        .items_center()
+        .gap(px(CONTENT_GAP))
+        .h(px(look.height()))
+        .rounded(px(look.radius()))
+        .text_color(ink)
+        .when(side, |d| {
+            d.border_1().border_color(if selected {
+                tint.ring
+            } else {
+                Hsla::transparent_black()
+            })
+        })
+        .when(selected, |d| d.bg(tint.selected))
+        .hover(move |s| {
+            let s = if selected { s } else { s.bg(hover) };
+            if side {
+                s.pr(px(row_pad_right(true)))
+            } else {
+                s
+            }
+        })
+        .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                run(
+                    &select.0,
+                    &select.1,
+                    "tab.select",
+                    json!({ "id": target.0 }),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                close_pair(&middle.0, &middle.1, ids, window, cx);
+            }),
+        )
+        // The drag's closure only builds the drag's view from a clone: no body to guard.
+        .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
+        .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
+            let asked =
+                crate::ui::split_view::drop_command(&drop.0.read(cx).state().strip, d.id, row);
+            if let Some((id, params)) = asked {
+                run(&drop.0, &drop.1, id, params, window, cx);
+            }
+        }))
+        .px(px(if side { SIDE_PAD_X } else { 6. }))
+        .when(side, |d| d.w_full())
+        .when(!side, |d| {
+            grow_top_tab(d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
+        })
+        .child(tile(l, look, theme, favicons.0, ink))
+        .child(tile(r, look, theme, favicons.1, ink))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(if side { 13. } else { 12. }))
+                        .child(title),
+                ),
+        )
+        .child(close)
         .into_any_element()
 }
 
@@ -1311,10 +1540,11 @@ mod tests {
                     );
                 }
             }
-            // The one hook that is not: the drag builds its view from a clone, and says so.
+            // The hooks that are not: the drag builds its view from a clone, and says so (a tab's
+            // and a split pair's row, #28).
             let drags = production.matches(".on_drag(").count();
             assert!(
-                drags <= usize::from(name == "tab_row.rs"),
+                drags <= 2 * usize::from(name == "tab_row.rs"),
                 "{name}: {drags} drags"
             );
         }
@@ -1432,8 +1662,8 @@ mod tests {
         assert_eq!(icon_radius(Look::Top, 26.), ICON_R);
         // The row builds both through it, and the favicon is clipped by it.
         let source = include_str!("tab_row.rs");
-        let row = &source[source.find("pub(super) fn tab(").unwrap()..];
-        let row = &row[..row.find("let title: SharedString").unwrap()];
+        let row = &source[source.find("fn tile(").unwrap()..];
+        let row = &row[..row.find("pub(super) fn tab(").unwrap()];
         assert!(
             row.contains(".rounded(px(icon_radius(look, side)))"),
             "{row}"
@@ -1527,8 +1757,9 @@ mod tests {
     fn the_tile_is_drawn_from_the_stand_in_and_a_digit_of_an_address_is_never_a_letter() {
         let source = include_str!("tab_row.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
-        let row = &production[production.find("pub(super) fn tab(").unwrap()..];
+        let row = &production[production.find("fn tile(").unwrap()..];
         assert!(row.contains("let stand = stand_in(t);"), "{row}");
+        assert!(production.contains("let tile = tile(t, look, theme, favicon, ink);"));
         assert!(
             !production.contains("letter_tile"),
             "the old square tile is gone"
