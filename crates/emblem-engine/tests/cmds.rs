@@ -4484,6 +4484,13 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("vault.compared", &[Surface::Internal]),
     ("vault.imported", &[Surface::Internal]),
     ("vault.expire", &[Surface::Internal]),
+    // #28: split view, behind the `split_view` flag: the window and the script socket both.
+    ("split.open", &[Surface::Ui, Surface::Script]),
+    ("split.focus", &[Surface::Ui, Surface::Script]),
+    ("split.swap", &[Surface::Ui, Surface::Script]),
+    ("split.separate", &[Surface::Ui, Surface::Script]),
+    ("split.closeBoth", &[Surface::Ui, Surface::Script]),
+    ("split.resize", &[Surface::Ui, Surface::Script]),
 ];
 
 #[test]
@@ -4499,9 +4506,62 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 129);
+    assert_eq!(registry.len(), 135);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
+    Ok(())
+}
+
+/// #28 Task 0 (R6): with the `split_view` flag off every split command answers `Unavailable` and
+/// says where the switch is; with it on, each is past the flag and answers "not built yet".
+#[test]
+fn split_commands_are_unavailable_until_the_flag_is_on_and_then_not_built_yet() -> Res<()> {
+    let calls = [
+        ("split.open", json!({})),
+        ("split.open", json!({ "tab": 1 })),
+        ("split.focus", json!({ "side": "left" })),
+        ("split.focus", json!({ "side": "right" })),
+        ("split.focus", json!({ "side": "other" })),
+        ("split.swap", json!({})),
+        ("split.separate", json!({})),
+        ("split.closeBoth", json!({})),
+        ("split.resize", json!({ "permille": 300 })),
+    ];
+    let mut w = World::test_world()?;
+    w.restore(&unpinned(&pages(2)), Some(0))?;
+    for (id, params) in &calls {
+        for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
+            let err = got
+                .err()
+                .ok_or_else(|| format!("{id} ran with the flag off"))?;
+            assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
+            assert_eq!(
+                err.message, "Turn on Split view in Settings > Tabs.",
+                "{id}"
+            );
+        }
+    }
+    let before = w.state().strip.clone();
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.split_view", "value": true }),
+    )?;
+    for (id, params) in &calls {
+        for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
+            let err = got
+                .err()
+                .ok_or_else(|| format!("{id} ran in the skeleton"))?;
+            assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
+            assert!(
+                err.message.contains("not built yet"),
+                "{id}: {}",
+                err.message
+            );
+        }
+    }
+    // Nothing changed: no pair, the same tabs and selection.
+    assert_eq!(w.state().strip, before);
+    assert!(w.state().strip.splits.is_empty());
     Ok(())
 }
 

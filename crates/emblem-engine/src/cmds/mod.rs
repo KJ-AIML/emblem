@@ -64,7 +64,9 @@
 //!   With no feed or key in the build nothing runs at all (R6);
 //! - `vault` (P4, behind the `passwords` flag): the sixteen `vault.*` commands, UI or internal only
 //!   (R3: `Registry::build` refuses one on the script surface), and what the forms script reports
-//!   (`vault::on_web_event`, from `tab.webEvent`).
+//!   (`vault::on_web_event`, from `tab.webEvent`);
+//! - `split` (#28, behind the `split_view` flag): the six `split.*` commands (`split.open`,
+//!   `focus`, `swap`, `separate`, `closeBoth`, `resize`), UI and SCRIPT; two pages side by side.
 //!
 //! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
@@ -95,6 +97,7 @@ mod session;
 mod settings;
 mod shield;
 mod spaces;
+mod split;
 mod tab;
 mod tab_menu;
 mod tabs;
@@ -112,6 +115,7 @@ pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
 pub use reader::{NO_READER_MESSAGE, page_script as reader_page_script};
+pub use split::{CANT_SPLIT_MESSAGE, NO_SPLIT_MESSAGE, SplitShown};
 pub use tab_menu::markdown_link;
 pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,
@@ -158,6 +162,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         spaces::all(),
         profiles::all(),
         vault::all(),
+        split::all(),
     ]
 }
 
@@ -400,7 +405,7 @@ mod tests {
     fn every_module_of_commands_has_its_group() {
         // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`): a
         // module whose `all()` is left out of `all()` has no command.
-        assert_eq!(all().len(), 25);
+        assert_eq!(all().len(), 26);
     }
 
     #[test]

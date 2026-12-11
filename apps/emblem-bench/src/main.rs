@@ -107,6 +107,12 @@ space.enterIndex
 space.next
 space.prev
 tab.moveToSpace
+split.open
+split.focus
+split.swap
+split.separate
+split.closeBoth
+split.resize
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.
