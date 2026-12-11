@@ -66,6 +66,11 @@ pub struct Flags {
     /// hides WebAuthn from every site, so security keys used as a second factor are refused too
     /// (review M3, accepted as a limit the Settings text states).
     pub passwords: bool,
+    /// Split view (#28): two pages side by side in one window, Tabs > Split Current Page (⌥⌘N).
+    /// Off by default (R6): with it off there is no menu item and no key (the chords reach the
+    /// page), and saved pairs are drawn as two plain tabs and kept; the split commands answer
+    /// `Unavailable`.
+    pub split_view: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -118,6 +123,8 @@ struct Stored {
     tab_switching: bool,
     #[serde(deserialize_with = "flag")]
     passwords: bool,
+    #[serde(deserialize_with = "flag")]
+    split_view: bool,
 }
 
 impl From<Stored> for Flags {
@@ -134,6 +141,7 @@ impl From<Stored> for Flags {
             web_inspector: stored.web_inspector,
             tab_switching: stored.tab_switching,
             passwords: stored.passwords,
+            split_view: stored.split_view,
         }
     }
 }
@@ -152,6 +160,10 @@ fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     ))
 }
 
+/// The Mac's Settings text for `flags.split_view` (plan decision 1). The PC words are in the
+/// app's `os_copy::field_help` (D-20).
+pub const SPLIT_VIEW_HELP: &str = "Show two pages side by side: Tabs > Split Current Page (⌥⌘N). Both pages stay live while they are on screen, so a split costs one more page in memory.";
+
 impl Flags {
     /// Every flag as `(name, getter)`, in field order. The name is the field name. A test below
     /// keeps this list in step with the struct.
@@ -168,6 +180,7 @@ impl Flags {
             ("web_inspector", |f| f.web_inspector),
             ("tab_switching", |f| f.tab_switching),
             ("passwords", |f| f.passwords),
+            ("split_view", |f| f.split_view),
         ];
         ALL
     }
@@ -256,6 +269,13 @@ impl Flags {
                 Section::Privacy,
                 "Passwords",
                 "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain). While it is on, sites cannot offer passkeys or security keys in Emblem.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.split_view",
+                Section::Tabs,
+                "Split view",
+                SPLIT_VIEW_HELP,
                 FieldKind::Bool,
             ),
         ];
@@ -516,6 +536,33 @@ mod tests {
             field.help,
             "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain). While it is on, sites cannot offer passkeys or security keys in Emblem."
         );
+        assert!(!field.needs_restart);
+        assert_eq!(field.warning, None);
+    }
+
+    #[test]
+    fn split_view_defaults_false_with_its_settings_switch() {
+        // R6: split view is off until the person turns it on.
+        assert!(!Flags::default().split_view);
+        assert!(!crate::Settings::default().flags.split_view);
+        assert_eq!(Flags::all().last().map(|(n, _)| *n), Some("split_view"));
+        assert_eq!(Flags::all().len(), 12);
+        for bad in [r#"{}"#, r#"{"split_view":"yes"}"#, r#"{"split_view":1}"#] {
+            let flags: Flags = serde_json::from_str(bad).unwrap();
+            assert!(!flags.split_view, "{bad}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"split_view":true}"#).unwrap();
+        assert!(on.split_view);
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.split_view")
+            .expect("a Settings field for split view");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.section, Section::Tabs);
+        assert_eq!(field.label, "Split view");
+        assert_eq!(field.help, SPLIT_VIEW_HELP);
+        assert!(field.help.contains("(⌥⌘N)"));
         assert!(!field.needs_restart);
         assert_eq!(field.warning, None);
     }

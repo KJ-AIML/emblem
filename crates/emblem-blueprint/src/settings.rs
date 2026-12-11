@@ -759,6 +759,7 @@ mod tests {
                 web_inspector: true,
                 tab_switching: true,
                 passwords: true,
+                split_view: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();
