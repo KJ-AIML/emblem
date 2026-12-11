@@ -14,16 +14,24 @@
 //! Split view in Settings > Tabs."). Without a pair on screen: `Unavailable` "No split view on
 //! screen."; a pin, an internal page or a reader: `Unavailable` "This tab can't be split."
 //!
-//! **Task 0 skeleton:** the specs, params and policy are final; every body answers `Unavailable`
-//! "not built yet". Stream A writes the bodies (plan `2026-12-11-emblem-split-view-plan.md`).
+//! The pair lives in the strip on screen (`Strip::splits`, plan decisions 2 and 3); its focused
+//! page is the selected tab. Every command acts on the pair on screen (`BrowserState::shown_pair`),
+//! so none of them names a window (#29). The state keeps both pages `Active` while they are on
+//! screen (`BrowserState::settle_on_screen`); a command here wakes a page that has no view, as a
+//! selection does (`wake_partner`). Plan `2026-12-11-emblem-split-view-plan.md`, decision 5.
 
-use emblem_domain::BrowserState;
+use emblem_domain::tabs::{PAIR_EVEN, TabPair};
+use emblem_domain::{BrowserState, Event, Tab, TabOrigin};
 use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::NoParams;
-use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
+use super::tab::{close_tab_events, open_tab, script_tab_room};
+use super::window::give_field_the_keyboard;
+use super::{NoParams, select_and_wake, target, wake, wake_partner, wake_partner_anyway};
+use crate::{
+    Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surface, Surfaces, spec,
+};
 
 const UI_SCRIPT: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
 
@@ -38,9 +46,6 @@ pub const NO_SPLIT_MESSAGE: &str = "No split view on screen.";
 
 /// What `split.open` says of a pin, an internal page or a reader.
 pub const CANT_SPLIT_MESSAGE: &str = "This tab can't be split.";
-
-/// What every body says in the Task 0 skeleton.
-const NOT_BUILT: &str = "split view is not built yet";
 
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
@@ -62,12 +67,33 @@ fn split_on(s: &BrowserState) -> Result<(), DisabledReason> {
     }
 }
 
-/// The Task 0 answer of every body.
-fn not_built<T>() -> Result<Outcome<T>, CmdError> {
-    Err(CmdError::new(ErrorCode::Unavailable, NOT_BUILT))
+fn no_split() -> CmdError {
+    CmdError::new(ErrorCode::Unavailable, NO_SPLIT_MESSAGE)
 }
 
-/// What the split commands answer: the pair on screen after the command.
+fn cant_split() -> CmdError {
+    CmdError::new(ErrorCode::Unavailable, CANT_SPLIT_MESSAGE)
+}
+
+/// The pair on screen and its focused page (the selected tab); `Unavailable` "No split view on
+/// screen." without one. For a script on a real world a private pair is none (R4, `target`).
+fn shown<'a>(ctx: &Ctx<'a>) -> Result<(TabPair, &'a Tab), CmdError> {
+    let focused = target(ctx, None).map_err(|_| no_split())?;
+    let pair = ctx.state().shown_pair().copied().ok_or_else(no_split)?;
+    Ok((pair, focused))
+}
+
+/// The flag turned on (`settings.set`) with the selected tab in a pair: the partner is on screen
+/// again and wakes. The state the command reads has the flag off still.
+pub(super) fn wake_partner_on_flag(ctx: &mut Ctx<'_>) {
+    let strip = &ctx.state().strip;
+    if let Some(selected) = strip.selected {
+        wake_partner_anyway(ctx, strip, selected, None);
+    }
+}
+
+/// What the split commands answer: the pair on screen after the command. `window.probe` shows it
+/// as `split`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SplitShown {
     pub left: TabId,
@@ -76,6 +102,18 @@ pub struct SplitShown {
     pub permille: u16,
     /// The page that has the toolbar and the keyboard (the selected tab).
     pub focused: TabId,
+}
+
+impl SplitShown {
+    /// `pair` with `focused` the page that has the keyboard.
+    pub fn of(pair: &TabPair, focused: TabId) -> SplitShown {
+        SplitShown {
+            left: pair.left,
+            right: pair.right,
+            permille: pair.permille,
+            focused,
+        }
+    }
 }
 
 /// `{ tab? }`: the tab to pair with the selected one; a new blank one when left out.
@@ -118,8 +156,31 @@ impl Command for SplitOpen {
         ]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: OpenParams) -> Result<Outcome<SplitShown>, CmdError> {
-        not_built()
+    fn run(ctx: &mut Ctx<'_>, p: OpenParams) -> Result<Outcome<SplitShown>, CmdError> {
+        let st = ctx.state();
+        let selected = target(ctx, None)?;
+        // A pair on screen already: its right page takes the focus.
+        if let Some(pair) = st.shown_pair().copied() {
+            if selected.id != pair.right
+                && let Some(right) = st.strip.get(pair.right)
+            {
+                select_and_wake(ctx, right);
+            }
+            return Ok(Outcome::Ready(SplitShown::of(&pair, pair.right)));
+        }
+        if !st.strip.can_split(selected.id) {
+            return Err(cant_split());
+        }
+        let right = match p.tab {
+            None => open_blank_beside(ctx, selected)?,
+            Some(id) => pair_with(ctx, selected, id)?,
+        };
+        Ok(Outcome::Ready(SplitShown {
+            left: selected.id,
+            right,
+            permille: PAIR_EVEN,
+            focused: right,
+        }))
     }
 }
 
@@ -174,8 +235,19 @@ impl Command for SplitFocus {
         ]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: FocusParams) -> Result<Outcome<SplitShown>, CmdError> {
-        not_built()
+    fn run(ctx: &mut Ctx<'_>, p: FocusParams) -> Result<Outcome<SplitShown>, CmdError> {
+        let (pair, focused) = shown(ctx)?;
+        let to = match p.side {
+            Side::Left => pair.left,
+            Side::Right => pair.right,
+            Side::Other => pair.partner(focused.id).ok_or_else(no_split)?,
+        };
+        if to != focused.id {
+            let tab = ctx.state().strip.get(to).ok_or_else(no_split)?;
+            // Both pages are on screen already: only a page without a view (a crashed one) wakes.
+            select_and_wake(ctx, tab);
+        }
+        Ok(Outcome::Ready(SplitShown::of(&pair, to)))
     }
 }
 
@@ -202,8 +274,11 @@ impl Command for SplitSwap {
         )]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<SplitShown>, CmdError> {
-        not_built()
+    fn run(ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<SplitShown>, CmdError> {
+        let (pair, focused) = shown(ctx)?;
+        ctx.emit(Event::SplitSwapped { tab: focused.id });
+        let swapped = TabPair::new(pair.right, pair.left, PAIR_EVEN * 2 - pair.permille);
+        Ok(Outcome::Ready(SplitShown::of(&swapped, focused.id)))
     }
 }
 
@@ -230,8 +305,11 @@ impl Command for SplitSeparate {
         )]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<()>, CmdError> {
-        not_built()
+    fn run(ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<()>, CmdError> {
+        let (_, focused) = shown(ctx)?;
+        // The focused page stays selected; the state steps the other one back to `Background`.
+        ctx.emit(Event::SplitSeparated { tab: focused.id });
+        Ok(Outcome::Ready(()))
     }
 }
 
@@ -258,8 +336,36 @@ impl Command for SplitCloseBoth {
         )]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<()>, CmdError> {
-        not_built()
+    fn run(ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<()>, CmdError> {
+        let (pair, focused) = shown(ctx)?;
+        let strip = &ctx.state().strip;
+        let partner = pair
+            .partner(focused.id)
+            .and_then(|id| strip.get(id))
+            .ok_or_else(no_split)?;
+        // The window is never left with no tab (as `tab.close` of the last one).
+        let last_of_the_window = ctx.surface() == Surface::Ui && strip.tabs.len() == 2;
+        // The partner first, then the focused page: each goes to the reopen list where it was, so
+        // two reopens bring them back side by side (as two plain tabs).
+        close_tab_events(ctx, partner);
+        close_tab_events(ctx, focused);
+        // The strip picks the neighbour when the events are applied; work it out the same way.
+        let mut after = strip.clone();
+        after.close(partner.id);
+        after.close(focused.id);
+        after.pairs_hold();
+        if let Some(next) = after.selected_tab() {
+            ctx.emit(Event::TabSelected {
+                id: next.id,
+                at: ctx.now(),
+            });
+            wake(ctx, None, next);
+            wake_partner(ctx, &after, next.id, None);
+        } else if last_of_the_window {
+            open_tab(ctx, None, false, false)?;
+            give_field_the_keyboard(ctx);
+        }
+        Ok(Outcome::Ready(()))
     }
 }
 
@@ -300,7 +406,73 @@ impl Command for SplitResize {
         ]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: ResizeParams) -> Result<Outcome<SplitShown>, CmdError> {
-        not_built()
+    fn run(ctx: &mut Ctx<'_>, p: ResizeParams) -> Result<Outcome<SplitShown>, CmdError> {
+        let (pair, focused) = shown(ctx)?;
+        ctx.emit(Event::SplitResized {
+            tab: focused.id,
+            permille: p.permille,
+        });
+        let resized = TabPair::new(pair.left, pair.right, p.permille);
+        Ok(Outcome::Ready(SplitShown::of(&resized, focused.id)))
     }
+}
+
+/// `split.open {}`: a blank tab of the same kind as `selected` (private or not), opened right of it,
+/// paired with it, selected, and the address field given the keyboard. No web view: a blank tab
+/// gets one with its first address (P6). A script's is a bench tab (R4), within the script's cap.
+/// Answers the new tab.
+fn open_blank_beside(ctx: &mut Ctx<'_>, selected: &Tab) -> Result<TabId, CmdError> {
+    let bench = ctx.surface() == Surface::Script;
+    if bench {
+        script_tab_room(ctx)?;
+    }
+    let id = ctx.next_tab_id();
+    let mut tab = Tab::new(id, ctx.now());
+    tab.private = selected.private;
+    if bench {
+        tab.origin = TabOrigin::Bench;
+    }
+    // `TabOpened` puts it right after the selected tab, which is in no pair.
+    ctx.emit(Event::TabOpened(tab));
+    ctx.emit(Event::SplitMade {
+        left: selected.id,
+        right: id,
+    });
+    ctx.emit(Event::TabSelected { id, at: ctx.now() });
+    give_field_the_keyboard(ctx);
+    Ok(id)
+}
+
+/// `split.open {tab}`: `tab` is put right of `selected` (out of any pair it was in), paired with
+/// it, selected and woken. Refused for the selected tab itself, a tab that may not be split, or a
+/// tab of the other kind (private next to normal). Answers `tab`.
+fn pair_with(ctx: &mut Ctx<'_>, selected: &Tab, id: TabId) -> Result<TabId, CmdError> {
+    let strip = &ctx.state().strip;
+    let other = target(ctx, Some(id))?;
+    if other.id == selected.id || !strip.can_split(other.id) || other.private != selected.private {
+        return Err(cant_split());
+    }
+    if strip.pair_of(other.id).is_some() {
+        ctx.emit(Event::SplitSeparated { tab: other.id });
+    }
+    let (Some(at), Some(from)) = (strip.position(selected.id), strip.position(other.id)) else {
+        return Err(cant_split());
+    };
+    // `TabMoved`'s `to` is where the tab ends: right after the selected tab.
+    let to = if from > at { at + 1 } else { at };
+    if from != to {
+        ctx.emit(Event::TabMoved { id: other.id, to });
+    }
+    ctx.emit(Event::SplitMade {
+        left: selected.id,
+        right: other.id,
+    });
+    ctx.emit(Event::TabSelected {
+        id: other.id,
+        at: ctx.now(),
+    });
+    // The selected tab is on screen already; `tab` wakes as a selected tab does. (Not its old
+    // partner: that pair is gone.)
+    wake(ctx, Some(selected), other);
+    Ok(other.id)
 }

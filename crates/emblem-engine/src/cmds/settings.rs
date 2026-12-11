@@ -186,7 +186,15 @@ impl Command for SettingsSet {
         if old.flags.passwords != new.flags.passwords {
             super::vault::on_flag_change(ctx, new.flags.passwords);
         }
+        // Split view (#28) turned on with the selected tab in a pair: its partner is on screen
+        // again, and wakes (after the event: `wake_partner` reads the flag from the state, so it
+        // is asked with the flag as it will be). Turned off, the state steps the partner back to
+        // `Background` itself (`BrowserState::settle_on_screen`), and it sleeps by the timer.
+        let split_turned_on = !old.flags.split_view && new.flags.split_view;
         ctx.emit(Event::SettingsChanged(new));
+        if split_turned_on {
+            super::split::wake_partner_on_flag(ctx);
+        }
         if let Some(effect) = effect {
             ctx.effect(effect);
         }
