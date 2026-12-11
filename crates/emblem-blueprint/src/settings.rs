@@ -167,6 +167,12 @@ pub struct Settings {
     /// Sites (registrable domains, `example.com`) whose pages may open a tab without a click or
     /// a key first (inv #9: the pop-up ledger). Added by "Always allow" (`popup.allowSite`).
     pub popup_sites: BTreeSet<String>,
+    /// Sites (exact hosts, `meet.google.com`) that may use the camera (#80): added by **Allow**
+    /// on a page's question in a normal tab, while `flags.site_permissions` is on. Removing one
+    /// makes the site ask again.
+    pub camera_sites: BTreeSet<String>,
+    /// The same for the microphone.
+    pub microphone_sites: BTreeSet<String>,
     /// How wide the sidebar is, in points: 200 until the person drags its edge
     /// (`window.setSidebarWidth`). Read within 180 to 420 (`clamp_sidebar_width`); a value that is
     /// not a whole number takes the default. Not on the Settings page: it has no control there, the
@@ -199,6 +205,8 @@ impl Default for Settings {
             keep_awake_hosts: BTreeSet::new(),
             space_motion: SpaceMotion::default(),
             popup_sites: BTreeSet::new(),
+            camera_sites: BTreeSet::new(),
+            microphone_sites: BTreeSet::new(),
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             welcome_shown: false,
             new_tab: NewTabSettings::default(),
@@ -281,6 +289,20 @@ impl Settings {
                 Section::Privacy,
                 "Sites that may open pop-ups",
                 "These sites may open a tab without a click first. Pop-ups from any other site are blocked until you allow them.",
+                FieldKind::HostSet,
+            ),
+            FieldMeta::new(
+                "camera_sites",
+                Section::Privacy,
+                "Sites that may use the camera",
+                "Added when you choose Allow on a site's question (\"Let sites ask for the camera and microphone\" must be on). Remove a site and it asks again.",
+                FieldKind::HostSet,
+            ),
+            FieldMeta::new(
+                "microphone_sites",
+                Section::Privacy,
+                "Sites that may use the microphone",
+                "Added when you choose Allow on a site's question (\"Let sites ask for the camera and microphone\" must be on). Remove a site and it asks again.",
                 FieldKind::HostSet,
             ),
             FieldMeta::new(
@@ -370,6 +392,10 @@ struct Stored {
     space_motion: Option<SpaceMotion>,
     #[serde(deserialize_with = "tolerant")]
     popup_sites: Option<BTreeSet<String>>,
+    #[serde(deserialize_with = "tolerant")]
+    camera_sites: Option<BTreeSet<String>>,
+    #[serde(deserialize_with = "tolerant")]
+    microphone_sites: Option<BTreeSet<String>>,
     /// Read as the widest whole number there is, so a width past `u32` is clamped, not defaulted.
     #[serde(deserialize_with = "tolerant")]
     sidebar_width: Option<u64>,
@@ -399,6 +425,8 @@ impl From<Stored> for Settings {
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
             space_motion: stored.space_motion.unwrap_or(default.space_motion),
             popup_sites: stored.popup_sites.unwrap_or(default.popup_sites),
+            camera_sites: stored.camera_sites.unwrap_or(default.camera_sites),
+            microphone_sites: stored.microphone_sites.unwrap_or(default.microphone_sites),
             sidebar_width: stored
                 .sidebar_width
                 .map_or(default.sidebar_width, clamp_sidebar_width),
@@ -731,6 +759,8 @@ mod tests {
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
             space_motion: SpaceMotion::Fade,
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),
+            camera_sites: BTreeSet::from(["meet.example".to_owned()]),
+            microphone_sites: BTreeSet::from(["call.example".to_owned()]),
             sidebar_width: 300,
             welcome_shown: true,
             new_tab: NewTabSettings {
@@ -759,6 +789,7 @@ mod tests {
                 web_inspector: true,
                 tab_switching: true,
                 passwords: true,
+                site_permissions: true,
             },
         };
         let json = serde_json::to_string(&s).unwrap();

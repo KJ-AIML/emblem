@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use emblem_domain::{DialogAnswer, popups};
 use emblem_primitives::{DialogId, SiteUrl, SurfaceId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
@@ -29,7 +30,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
     ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral,
-    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2ScriptDialogOpeningEventArgs,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2ScriptDialogOpeningEventArgs,
     ICoreWebView2ServerCertificateErrorDetectedEventArgs,
 };
 use windows::core::{HSTRING, PCWSTR};
@@ -68,6 +70,12 @@ pub(crate) enum Handler {
         deferral: ICoreWebView2Deferral,
         on_accept: Box<dyn FnOnce() -> Option<PathBuf>>,
         on_cancel: Box<dyn FnOnce()>,
+    },
+    /// A page's camera or microphone request (#80): **Allow** (`Accept`) allows it; anything
+    /// else, or a drop, denies it.
+    Permission {
+        args: ICoreWebView2PermissionRequestedEventArgs,
+        deferral: ICoreWebView2Deferral,
     },
     #[cfg(test)]
     Fake(Box<dyn FnOnce(&DialogAnswer)>),
@@ -190,6 +198,16 @@ impl Once {
                     }
                 }
                 // SAFETY: completes the deferral once so WebView2 proceeds or cancels cleanly.
+                let _done = unsafe { deferral.Complete() };
+            }
+            Handler::Permission { args, deferral } => {
+                let state = match answer {
+                    DialogAnswer::Accept => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                    _ => COREWEBVIEW2_PERMISSION_STATE_DENY,
+                };
+                // SAFETY: sets the permission decision on live args held by the deferral.
+                let _set = unsafe { args.SetState(state) };
+                // SAFETY: completes the deferral once so the page's `getUserMedia` settles.
                 let _done = unsafe { deferral.Complete() };
             }
             #[cfg(test)]

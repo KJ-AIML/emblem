@@ -50,7 +50,7 @@ pub mod zoom;
 pub use address::{Intent, MAX_PAGE_NAME_CHARS, Search, Suggestion, interpret, rank, search};
 pub use bookmarks::{BookmarkError, BookmarkTree};
 pub use clean_link::strip_click_ids;
-pub use dialogs::{Dialog, DialogAnswer, DialogKind, Secret};
+pub use dialogs::{Capture, Device, Dialog, DialogAnswer, DialogKind, Secret};
 pub use downloads::{DownloadEntry, DownloadState, Downloads};
 pub use events::Event;
 pub use find::{FindError, FindQuery, FindStatus, FindStep};

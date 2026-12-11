@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
 use crate::curtain::{HiddenRule, PendingPick};
-use crate::dialogs::Dialog;
+use crate::dialogs::{Capture, Dialog};
 use crate::downloads::{DownloadEntry, DownloadState};
 use crate::icons::{IconKey, Png};
 use crate::popups::BlockedPopup;
@@ -184,6 +184,17 @@ pub enum Event {
     /// download_allow`). Never written.
     DownloadSiteAllowed {
         private: bool,
+        site: String,
+    },
+    /// The person chose **Allow** on a page's camera or microphone question (#80) for the site
+    /// `site` (`dialogs::capture_site`, an exact host) in a tab that is `private` (or not): it may
+    /// use `what` from now on without asking. From a normal tab it goes into
+    /// `Settings::camera_sites` / `microphone_sites` and is written (`Record::Settings`); from a
+    /// private tab it is kept for this run only, for private tabs (`BrowserState::capture_allow`),
+    /// and never written (R4).
+    CaptureSiteAllowed {
+        private: bool,
+        what: Capture,
         site: String,
     },
     /// The person took one page out of the history (`history.remove`); `key` is its
@@ -429,6 +440,9 @@ impl Event {
         };
         match self {
             Event::TabOpened(tab) => tab.persistence(),
+            // A normal tab's **Allow** is a settings change; a private tab's stays in this run.
+            Event::CaptureSiteAllowed { private: true, .. } => Persistence::Never,
+            Event::CaptureSiteAllowed { private: false, .. } => Persistence::Always,
             Event::SettingsChanged(_)
             | Event::ShieldPaused { .. }
             | Event::PopupSiteAllowed { .. }

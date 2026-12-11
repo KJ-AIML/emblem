@@ -90,6 +90,7 @@ Legend: ✅ done and driven at least once · 🟡 done in code, not driven with 
 | Private tabs, profiles, nothing on disk (R4) | ✅ | 🟡 | G-10 |
 | "Can't reach <host>" notice | ✅ | 🟡 | |
 | Pop-ups, JavaScript dialogs, Basic Auth, certificate warnings, permissions denied | ✅ | 🟡 | |
+| Camera and microphone asked per site (`flags.site_permissions`, off by default; #80): one decision in shared code (`cmds/dialog.rs`), each engine holds the request | 🟡 (built, CI-compiled; not run on a Mac yet) | 🟡 (built and unit-tested; not run against a real camera yet) | #80 |
 | Find, page zoom | ✅ | 🟡 | D-11 |
 | Downloads (list, cancel, notices) | ✅ | 🟡 | D-13 |
 | Default web browser and links from other apps | ✅ | 🟡 | D-15 |

@@ -15,6 +15,11 @@
 //!   machine itself: `localhost`, `127.0.0.0/8` and `::1` (`cert_excused`). Anything else asks;
 //!   **Visit anyway (this site)** lets the site's registrable domain through for the rest of this
 //!   run only (`BrowserState::cert_bypass`): it is never written.
+//! - **Camera and microphone (#80).** A page that asks for them waits as `Permission`, behind
+//!   the `site_permissions` flag (off: refused at once, as before). **Allow** lets the site (its
+//!   exact host, `capture_site`) use what it asked for: written in `Settings::camera_sites` /
+//!   `microphone_sites` from a normal tab, for this run only from a private one
+//!   (`BrowserState::capture_allow`). **Don't allow** answers this request only.
 //! - **Secrets.** The password of a sign-in travels as a `Secret`, whose `Debug` never shows it,
 //!   and is never in the state or an event: it goes from the answer straight to the web engine.
 
@@ -58,6 +63,56 @@ pub enum DialogKind {
     /// script's `location = …` to an attachment). **Download** or **Cancel**; **Download** lets
     /// that site download without asking for the rest of the run, in tabs of the same privacy.
     Download { site: String, name: String },
+    /// "<site> wants to use your camera / microphone / camera and microphone": a page called
+    /// `getUserMedia` (#80). **Allow** or **Don't allow**; **Allow** lets that site use them from
+    /// then on (`Settings::camera_sites`, `microphone_sites`; a private tab's, this run only).
+    Permission { what: Capture },
+}
+
+/// What a page asks to capture: one device, or both at once (WebKit asks for both in one request;
+/// WebView2 asks once per device).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Capture {
+    Camera,
+    Microphone,
+    CameraAndMicrophone,
+}
+
+/// One capture device, as the person allows it per site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Device {
+    Camera,
+    Microphone,
+}
+
+impl Capture {
+    /// The devices it asks for.
+    pub fn devices(self) -> &'static [Device] {
+        match self {
+            Capture::Camera => &[Device::Camera],
+            Capture::Microphone => &[Device::Microphone],
+            Capture::CameraAndMicrophone => &[Device::Camera, Device::Microphone],
+        }
+    }
+
+    /// The words the window uses: "camera", "microphone", "camera and microphone".
+    pub fn words(self) -> &'static str {
+        match self {
+            Capture::Camera => "camera",
+            Capture::Microphone => "microphone",
+            Capture::CameraAndMicrophone => "camera and microphone",
+        }
+    }
+}
+
+/// The site a capture choice is kept for: the exact host of `origin` in the form every host list of
+/// the settings holds (`shield::plain_host`: lower case, no trailing dot), so `meet.google.com`,
+/// not `google.com`: a choice for one host never lets another of the same domain in. `None` for an
+/// origin with no such host (a `file:` or opaque frame, an IPv6 literal): such a page is refused.
+pub fn capture_site(origin: &SiteUrl) -> Option<String> {
+    crate::shield::plain_host(origin.host_str()?)
 }
 
 impl DialogKind {
@@ -71,6 +126,7 @@ impl DialogKind {
             DialogKind::CertError { .. } => "certError",
             DialogKind::External { .. } => "external",
             DialogKind::Download { .. } => "download",
+            DialogKind::Permission { .. } => "permission",
         }
     }
 
@@ -105,6 +161,7 @@ impl DialogKind {
                 site: clip(&site),
                 name: clip(&name),
             },
+            permission @ DialogKind::Permission { .. } => permission,
         }
     }
 }
