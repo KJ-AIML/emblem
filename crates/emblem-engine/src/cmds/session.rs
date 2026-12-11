@@ -1,12 +1,13 @@
 //! `session.restore`: the strip at start, from the session document the store kept.
 
+use emblem_domain::tabs::PAIR_EVEN;
 use emblem_domain::{BrowserState, Event, SessionDoc, Strip, Tab};
 use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::select_and_wake_in;
+use super::{select_and_wake_in, wake_partner};
 use crate::{Access, CmdError, Command, CommandSpec, Ctx, Example, Kind, Outcome, Surfaces, spec};
 
 pub(super) fn all() -> Vec<CommandSpec> {
@@ -37,7 +38,8 @@ pub(crate) struct Restored {
 /// - Every tab comes back as a `Record` with a fresh id, `last_used` now, pins first.
 /// - The selected tab is the document's; with none, the first unpinned tab, or the first tab
 ///   when all are pinned. With no tab at all, one blank tab is opened.
-/// - R1: only the selected tab gets a web view (`CreateView`); 50 restored tabs make one view.
+/// - R1: only the selected tab gets a web view (`CreateView`); 50 restored tabs make one view. In
+///   split view (#28) a selected page of a pair brings its partner on screen, and both get one.
 /// - **Spaces (P5).** The document keeps the tabs of every space (`SessionDoc::capture_all`); an
 ///   old one is the first space's. Each space the state has (`BrowserState::spaces`, which the app
 ///   loads from the profile) gets its strip, made by entering it and opening its tabs, so every
@@ -158,6 +160,9 @@ impl Command for SessionRestore {
             .get(show)
             .unwrap_or_else(|| st.spaces.current_space());
         select_and_wake_in(ctx, chosen, space);
+        // Split view (#28): a restored selection in a pair shows both pages, so both wake (two
+        // views: one per page on screen).
+        wake_partner(ctx, &strip, chosen.id, Some(space));
         Ok(Outcome::Ready(Restored {
             tabs: strip.tabs.len(),
             selected: chosen.id,
@@ -165,9 +170,22 @@ impl Command for SessionRestore {
     }
 }
 
-/// Opens each tab of `strip`, in order, in the current space.
+/// Opens each tab of `strip`, in order, in the current space, and makes its pairs again (split
+/// view, #28: `SplitMade` is an even split, so a share of its own follows as `SplitResized`).
 fn open_strip(ctx: &mut Ctx<'_>, strip: &Strip) {
     for tab in &strip.tabs {
         ctx.emit(Event::TabOpened(tab.clone()));
+    }
+    for pair in &strip.splits {
+        ctx.emit(Event::SplitMade {
+            left: pair.left,
+            right: pair.right,
+        });
+        if pair.permille != PAIR_EVEN {
+            ctx.emit(Event::SplitResized {
+                tab: pair.left,
+                permille: pair.permille,
+            });
+        }
     }
 }

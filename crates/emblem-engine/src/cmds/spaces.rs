@@ -211,6 +211,10 @@ fn arrive(ctx: &mut Ctx<'_>, space: &Space, sleep_pins: bool) -> Option<TabId> {
                 at: now,
             });
             wake_in(ctx, tab, space);
+            // Split view (#28): the pair it is a page of is on screen again, both pages.
+            if let Some(strip) = strip {
+                super::wake_partner(ctx, strip, tab.id, Some(space));
+            }
             shown(ctx, tab)
         }
         None => Some(open_blank_in(ctx)),
@@ -900,10 +904,16 @@ impl Command for TabMoveToSpace {
         let from = st.spaces.current_space();
         let was_selected = st.strip.selected == Some(tab.id);
         // The neighbour that will be shown, worked out as the strip will (`Strip::take`).
+        // Split view (#28): the other page of the pair on screen stays, and is selected.
+        let partner = st.strip.on_screen(st.settings.flags.split_view).partner;
+        let mut after = st.strip.clone();
         let next: Option<Tab> = if was_selected {
-            let mut after = st.strip.clone();
             after.take(tab.id);
-            after.selected_tab().cloned()
+            after.pairs_hold();
+            partner
+                .and_then(|p| after.get(p))
+                .or_else(|| after.selected_tab())
+                .cloned()
         } else {
             None
         };
@@ -950,6 +960,7 @@ impl Command for TabMoveToSpace {
                         at: ctx.now(),
                     });
                     wake(ctx, None, &next);
+                    super::wake_partner(ctx, &after, next.id, None);
                 }
                 // The window is never left with no tab, as when the last tab is closed; a script's
                 // call leaves the strip as it is.

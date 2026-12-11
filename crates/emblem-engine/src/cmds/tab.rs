@@ -57,7 +57,7 @@ pub(crate) const MAX_SCRIPT_TABS: usize = 64;
 /// `MAX_SCRIPT_TABS` already. Counted from the strips of every space (the shown one and the parked
 /// ones: a script that goes from space to space has one cap, not one for each), so there is no
 /// counter to keep in step with closes, crashes and restores.
-fn script_tab_room(ctx: &Ctx<'_>) -> Result<(), CmdError> {
+pub(super) fn script_tab_room(ctx: &Ctx<'_>) -> Result<(), CmdError> {
     let kept = ctx
         .state()
         .tabs_everywhere()
@@ -366,17 +366,26 @@ pub(super) fn close_tab(ctx: &mut Ctx<'_>, tab: &Tab) {
         // The strip picks the neighbour when the event is applied; work it out the same way.
         let mut after = strip.clone();
         after.close(tab.id);
+        after.pairs_hold();
+        // Split view (#28): the other page of the pair on screen, which is on screen already.
+        let partner = ctx
+            .state()
+            .strip
+            .on_screen(ctx.state().settings.flags.split_view)
+            .partner
+            .and_then(|p| after.get(p));
         // The tab a page opened it, or (a reader) the tab it was made from.
         let from = tab
             .opener
             .or_else(|| ctx.state().readers.of_tab(tab.id).map(|page| page.source));
         let opener = from.and_then(|o| after.get(o));
-        if let Some(next) = opener.or_else(|| after.selected_tab()) {
+        if let Some(next) = partner.or(opener).or_else(|| after.selected_tab()) {
             ctx.emit(Event::TabSelected {
                 id: next.id,
                 at: ctx.now(),
             });
             wake(ctx, None, next);
+            super::wake_partner(ctx, &after, next.id, None);
         }
     }
 }
@@ -817,7 +826,8 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
     }
     // What the page waits on is answered now: the new load may never commit.
     dialog::drop_dialogs(ctx, tab);
-    let selected = ctx.state().strip.selected == Some(tab.id);
+    // On screen: the selected tab, or its partner in split view (#28), loads at once.
+    let selected = ctx.state().on_screen(tab.id);
     ctx.emit(Event::TabNavigated {
         id: tab.id,
         url: url.clone(),
@@ -1016,7 +1026,7 @@ impl Command for TabReload {
                     Effect::Reload { tab: tab.id }
                 });
             }
-        } else if ctx.state().strip.selected == Some(tab.id)
+        } else if ctx.state().on_screen(tab.id)
             && let Some(effect) = wake_effect(ctx.state(), tab)
         {
             ctx.effect(effect);
@@ -1279,7 +1289,7 @@ impl Command for TabWebEvent {
                 }
                 WebEvent::ContentCrashed { tab } => {
                     if let Some(t) = find(tab) {
-                        on_crash(ctx, t, state.strip.selected == Some(tab));
+                        on_crash(ctx, t, state.on_screen(tab));
                     }
                 }
                 _ => {}
@@ -1372,7 +1382,7 @@ impl Command for TabWebEvent {
                     ctx.emit(Event::PickEnded { tab });
                 }
                 if let Some(t) = find(tab) {
-                    on_crash(ctx, t, state.strip.selected == Some(tab));
+                    on_crash(ctx, t, state.on_screen(tab));
                 }
             }
             WebEvent::IconLinks { tab, page, links } => {
@@ -1542,7 +1552,9 @@ fn is_about(url: &SiteUrl) -> bool {
 /// R5: what a crash of `tab`'s page does (see `TabWebEvent`). `Crashed` always means "no view",
 /// in the state and in the web engine, so the view is destroyed whenever the tab becomes
 /// `Crashed`; a later wake makes a clean one (`wake_effect`).
-fn on_crash(ctx: &mut Ctx<'_>, tab: &Tab, selected: bool) {
+/// `on_screen` is whether the tab is on screen (`BrowserState::on_screen`: the selected tab, or its
+/// partner in split view): only such a tab gets the one automatic reload.
+fn on_crash(ctx: &mut Ctx<'_>, tab: &Tab, on_screen: bool) {
     if !tab.life.has_view() {
         // A record, a sleeping or a crashed tab has no view whose page could crash: a late
         // report.
@@ -1560,7 +1572,7 @@ fn on_crash(ctx: &mut Ctx<'_>, tab: &Tab, selected: bool) {
     }
     // A reading view cannot be reloaded (it refuses every load after its first): it rests as
     // `Crashed`, and the next wake makes a new one from the page the state keeps.
-    if selected && !tab.reload_spent && !tab.is_reader() {
+    if on_screen && !tab.reload_spent && !tab.is_reader() {
         // The one automatic reload, on the view it has: the tab stays `Active`, so it goes to
         // the background, sleeps and moves in its history like any other tab.
         ctx.emit(Event::TabCrashReloaded(tab.id));
