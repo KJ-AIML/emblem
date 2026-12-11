@@ -183,7 +183,10 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement 
     let (browser, host) = (browser.clone(), host.clone());
     canvas(
         move |bounds, _, cx| {
-            trampoline::guard(|| want(&browser, &host, Frame::of(bounds), cx));
+            trampoline::guard(|| {
+                let slot = Frame::anchor(browser.read(cx).state(), bounds);
+                want(&browser, &host, slot, cx);
+            });
         },
         |_, (), _, _| {},
     )
@@ -749,5 +752,37 @@ mod tests {
         let mut state = BrowserState::default();
         state.vault.prompt = Some(prompt("https://example.com", "t4-user", false));
         assert!(shown_prompt(&state).is_none(), "tab 2 is not selected");
+    }
+
+    /// #28: in a split the bar covers the top of the focused pane only, never the partner's page.
+    #[test]
+    fn in_a_split_the_bar_covers_the_focused_pane() {
+        use emblem_domain::tabs::TabPair;
+        let mut state = BrowserState::default();
+        for id in [1, 2] {
+            state
+                .strip
+                .tabs
+                .push(emblem_domain::Tab::new(TabId(id), Millis(0)));
+        }
+        state.strip.selected = Some(TabId(2));
+        state.strip.splits = vec![TabPair::new(TabId(1), TabId(2), 500)];
+        state.settings.flags.split_view = true;
+        state.vault.prompt = Some(prompt("https://example.com", "t4-user", false));
+        let b = gpui::Bounds::new(
+            gpui::point(gpui::px(220.), gpui::px(52.)),
+            gpui::size(gpui::px(808.), gpui::px(600.)),
+        );
+        let want = want_of(&state, Frame::anchor(&state, b)).unwrap();
+        // The right pane: after the left one (400) and the 8 point gap, under the marker band.
+        assert_eq!(
+            want.frame,
+            Frame {
+                x: 220. + 400. + crate::ui::split_view::GAP,
+                y: 52. + crate::ui::split_view::MARKER_H,
+                w: 400.,
+                h: BAR_H
+            }
+        );
     }
 }

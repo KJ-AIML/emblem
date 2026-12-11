@@ -33,8 +33,17 @@
 //! for a blank tab), and the slot's last child, `newtab::NewTabSlot`, draws the page for it. A
 //! pop-up with no address yet holds a live document of its own and is not a blank tab: its view is
 //! placed and the page is not drawn (`newtab::shows`).
+//!
+//! **Split view (#28).** While a pair is on screen (`split_view::shown`) the same one reconcile
+//! places both pages, each in its pane (`split_view::placements`), and hides the rest: two
+//! canvases would each hide the other's page. The slot draws what GPUI owns of a split, all of it
+//! in room no page covers: the 8 pt divider gap between the panes (drag it; one `split.resize` on
+//! release, a double-click evens it), the 2 pt focus marker band above each pane, the strip
+//! "This page is asking something. Click to answer." over the top of an unfocused page that waits
+//! on a dialog, and an unfocused blank pane's "Empty page. Click to type an address."; the new-tab
+//! page only ever in the focused pane. With the flag off, or no pair, the slot is as it was.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -42,11 +51,14 @@ use crate::platform::sys::{HostView, trampoline};
 use emblem_domain::Strip;
 use emblem_primitives::SurfaceId;
 use gpui::{
-    App, Bounds, Entity, FocusHandle, Hsla, KeyDownEvent, Pixels, canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, CursorStyle, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Window, canvas, div, prelude::*, px,
 };
 
-use crate::app::Browser;
+use crate::app::{Browser, with_browser};
+use crate::ui::layout::Rect;
 use crate::ui::pages::{newtab, settings};
+use crate::ui::split_view::{self, Content, Divider, Side};
 
 /// The window's `HostView`, shared by the window and the slot's canvas.
 pub type SharedHost = Rc<RefCell<Option<HostView>>>;
@@ -63,6 +75,63 @@ pub struct Radii {
     pub native: f32,
 }
 
+/// The divider of a split, kept by the window across frames: the drag going on (view state: the
+/// panes follow it live, and the state hears one `split.resize` on release) and the slot's width
+/// as the last frame measured it (what a drag shares out).
+#[derive(Clone, Default)]
+pub struct DividerHold {
+    pub drag: Rc<RefCell<Divider>>,
+    width: Rc<Cell<f32>>,
+}
+
+impl DividerHold {
+    /// The split a drag shows now, while one is going.
+    pub fn live(&self) -> Option<u16> {
+        self.drag.try_borrow().ok().and_then(|d| d.live())
+    }
+}
+
+/// The colours of what the slot draws of a split.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitLook {
+    /// The focus marker's line.
+    pub marker: Hsla,
+    /// The words of the asking strip and of an empty pane.
+    pub ink_dim: Hsla,
+    /// The divider's grip and the asking strip's ground.
+    pub grip: Hsla,
+}
+
+/// What the slot draws of a split this frame, read from the state by the window
+/// (`SplitSlot::of`). `shown` is `None` with no pair on screen (or the flag off): one page.
+#[derive(Clone)]
+pub struct SplitSlot {
+    shown: Option<split_view::Shown>,
+    contents: [Content; 2],
+    /// The unfocused page waits on a dialog.
+    asking: bool,
+    divider: DividerHold,
+    look: SplitLook,
+}
+
+impl SplitSlot {
+    pub fn of(state: &emblem_domain::BrowserState, divider: &DividerHold, look: SplitLook) -> Self {
+        let strip = &state.strip;
+        let shown = split_view::shown(strip, state.settings.flags.split_view);
+        let contents = shown.map_or([Content::Page; 2], |s| split_view::contents(strip, s));
+        let asking = shown
+            .and_then(|s| strip.get(s.partner_tab()))
+            .is_some_and(split_view::asking);
+        SplitSlot {
+            shown,
+            contents,
+            asking,
+            divider: divider.clone(),
+            look,
+        }
+    }
+}
+
 /// The slot element. `page` is the internal page to draw (`pages::slot_page`), `None` when
 /// the selected tab is a web page (or there is none).
 pub fn page_slot(
@@ -72,12 +141,15 @@ pub fn page_slot(
     background: Hsla,
     radii: Radii,
     page: Option<gpui::AnyElement>,
+    split: SplitSlot,
 ) -> impl IntoElement {
     let newtab = newtab::NewTabSlot::new(browser, host, focus);
+    let measured = split.divider.width.clone();
+    let place_hold = split.divider.clone();
     let browser = browser.clone();
     let host = host.clone();
     let keys = focus.clone();
-    slot_sizing(div())
+    let slot = slot_sizing(div())
         .id("page-slot")
         .track_focus(focus)
         // Tab from the page itself (the slot has the keyboard, no control of the page has) goes to
@@ -108,22 +180,268 @@ pub fn page_slot(
         .child(crate::ui::offer_list::anchor(&browser, &host))
         // P4 (V-M5): the save prompt covers the slot's top; it never takes room from the page.
         .child(crate::ui::save_prompt::anchor(&browser, &host))
-        .child(
+        .child({
             // It only measures the slot and reconciles the web views; it draws nothing.
+            let (browser, host) = (browser.clone(), host.clone());
             canvas(
                 move |bounds, _, cx| {
-                    trampoline::guard(|| place_pages(&browser, &host, bounds, radii.native, cx));
+                    trampoline::guard(|| {
+                        measured.set(f32::from(bounds.size.width));
+                        place_pages(&browser, &host, bounds, radii.native, place_hold.live(), cx);
+                    });
                 },
                 |_, (), _, _| {},
             )
             .absolute()
             .top_0()
             .left_0()
-            .size_full(),
+            .size_full()
+        });
+    match split.shown {
+        None => slot
+            .children(page)
+            // P6-D: the new-tab page, for a blank tab (nothing for any other).
+            .child(newtab)
+            .into_any_element(),
+        Some(shown) => slot
+            .child(split_panes(&browser, shown, &split, radii, page, newtab))
+            .children(drag_layer(&browser, &split.divider))
+            .into_any_element(),
+    }
+}
+
+/// The two panes of the pair on screen, the divider's gap between them and a marker band above
+/// each, laid out by flex so that they are exactly `split_view::panes` of the slot's bounds (the
+/// left pane grows by `permille`, the right one by the rest, from no basis; the gap is fixed).
+fn split_panes(
+    browser: &Entity<Browser>,
+    shown: split_view::Shown,
+    split: &SplitSlot,
+    radii: Radii,
+    page: Option<AnyElement>,
+    newtab: newtab::NewTabSlot,
+) -> AnyElement {
+    let permille = split
+        .divider
+        .live()
+        .unwrap_or(shown.pair.permille)
+        .clamp(emblem_domain::tabs::PAIR_MIN, emblem_domain::tabs::PAIR_MAX);
+    let mut focused_body: Vec<AnyElement> = page.into_iter().collect();
+    focused_body.push(newtab.into_any_element());
+    let mut focused_body = Some(focused_body);
+    let mut pane = |side: Side| {
+        let index = usize::from(side == Side::Right);
+        let content = split.contents.get(index).copied().unwrap_or(Content::Page);
+        let focused = side == shown.focused;
+        let body = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .rounded_bl(px(radii.gpui))
+            .rounded_br(px(radii.gpui));
+        let body = if focused {
+            body.children(focused_body.take().unwrap_or_default())
+        } else {
+            body.when(split.asking, |d| {
+                d.child(asking_strip(browser, side, split.look))
+            })
+            .when(content == Content::Empty, |d| {
+                d.child(empty_pane(browser, side, split.look))
+            })
+        };
+        let grow = if side == Side::Left {
+            f32::from(permille)
+        } else {
+            f32::from(1000 - permille)
+        };
+        let mut column = div()
+            .id(("split-pane", index))
+            .flex()
+            .flex_col()
+            .flex_basis(px(0.))
+            .min_w(px(0.))
+            .h_full()
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(split_view::MARKER_H))
+                    .when(focused, |d| d.bg(split.look.marker)),
+            )
+            .child(body);
+        column.style().flex_grow = Some(grow);
+        column.style().flex_shrink = Some(1.);
+        column
+    };
+    let left = pane(Side::Left);
+    let right = pane(Side::Right);
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .flex_row()
+        .child(left)
+        .child(divider(browser, permille, &split.divider, split.look))
+        .child(right)
+        .into_any_element()
+}
+
+/// Runs `split.*` from the slot, through `Browser::ui` (what the person should hear of a refusal
+/// goes to the notice bar).
+fn run(browser: &Entity<Browser>, (id, params): (&'static str, serde_json::Value), cx: &mut App) {
+    with_browser(browser, cx, |b, cx| {
+        b.ui(id, params, cx);
+    });
+}
+
+/// The divider: the gap between the panes, with a grip in its middle. A press starts a drag (the
+/// panes follow it live; `drag_layer` hears the moves), a double-click evens the split.
+fn divider(
+    browser: &Entity<Browser>,
+    permille: u16,
+    hold: &DividerHold,
+    look: SplitLook,
+) -> AnyElement {
+    let (browser, hold) = (browser.clone(), hold.clone());
+    div()
+        .id("split-divider")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(split_view::GAP))
+        .h_full()
+        .cursor(CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            MouseButton::Left,
+            move |e: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                trampoline::guard(|| {
+                    cx.stop_propagation();
+                    let width = hold.width.get();
+                    let asked = hold.drag.try_borrow_mut().ok().and_then(|mut d| {
+                        d.press(e.click_count, f32::from(e.position.x), permille, width)
+                    });
+                    if let Some(permille) = asked {
+                        run(&browser, split_view::resize_command(permille), cx);
+                    }
+                    window.refresh();
+                });
+            },
         )
-        .children(page)
-        // P6-D: the new-tab page, for a blank tab (nothing for any other).
-        .child(newtab)
+        .child(div().w(px(2.)).h(px(32.)).rounded(px(1.)).bg(look.grip))
+        .into_any_element()
+}
+
+/// While the divider is held: a transparent layer over the slot that takes the moves and the
+/// release. The press began on GPUI's own view, so AppKit sends it the drag even over a page.
+fn drag_layer(browser: &Entity<Browser>, hold: &DividerHold) -> Option<AnyElement> {
+    let dragging = hold.drag.try_borrow().is_ok_and(|d| d.is_dragging());
+    if !dragging {
+        return None;
+    }
+    let (moved, up, up_out) = (hold.clone(), hold.clone(), hold.clone());
+    let (b_moved, b_up, b_out) = (browser.clone(), browser.clone(), browser.clone());
+    Some(
+        div()
+            .id("split-drag")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_move(move |e: &MouseMoveEvent, window, cx| {
+                trampoline::guard(|| {
+                    let down = e.pressed_button == Some(MouseButton::Left);
+                    let out = moved
+                        .drag
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut d| d.moved(f32::from(e.position.x), down));
+                    if let Some((redraw, set)) = out {
+                        if let Some(permille) = set {
+                            run(&b_moved, split_view::resize_command(permille), cx);
+                        }
+                        if redraw {
+                            window.refresh();
+                        }
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, window, cx| {
+                trampoline::guard(|| released(&b_up, &up, window, cx));
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, window, cx| {
+                trampoline::guard(|| released(&b_out, &up_out, window, cx));
+            })
+            .into_any_element(),
+    )
+}
+
+/// The divider's button went up: the drag's one `split.resize`.
+fn released(browser: &Entity<Browser>, hold: &DividerHold, window: &mut Window, cx: &mut App) {
+    let set = hold
+        .drag
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut d| d.release());
+    if let Some(permille) = set {
+        run(browser, split_view::resize_command(permille), cx);
+    }
+    window.refresh();
+}
+
+/// The strip over an unfocused page that waits on a dialog: it takes the pane's top
+/// `ASKING_H` (the page is placed under it), and a click focuses that page, whose dialog the
+/// banner then shows.
+fn asking_strip(browser: &Entity<Browser>, side: Side, look: SplitLook) -> AnyElement {
+    let browser = browser.clone();
+    div()
+        .id(("split-asking", usize::from(side == Side::Right)))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h(px(split_view::ASKING_H))
+        .bg(look.grip.opacity(0.25))
+        .text_size(px(12.))
+        .text_color(look.ink_dim)
+        .cursor(CursorStyle::PointingHand)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
+            trampoline::guard(|| run(&browser, split_view::focus_command(side), cx));
+        })
+        .child(split_view::ASKING_TEXT)
+        .into_any_element()
+}
+
+/// An unfocused blank pane: the card's ground (the slot's) and one line; a click focuses it, and
+/// the new-tab page comes up there with its box.
+fn empty_pane(browser: &Entity<Browser>, side: Side, look: SplitLook) -> AnyElement {
+    let browser = browser.clone();
+    div()
+        .id(("split-empty", usize::from(side == Side::Right)))
+        .flex()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .items_center()
+        .justify_center()
+        .px(px(12.))
+        .text_size(px(13.))
+        .text_color(look.ink_dim)
+        .cursor(CursorStyle::PointingHand)
+        .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, _, cx| {
+            trampoline::guard(|| run(&browser, split_view::focus_command(side), cx));
+        })
+        .child(split_view::EMPTY_TEXT)
+        .into_any_element()
 }
 
 /// How the slot takes its room in the column it ends (the card under the toolbar, the notice and
@@ -150,6 +468,14 @@ pub trait Pages {
     fn focus_gpui(&self) -> bool;
 }
 
+/// What the slot's reconcile needs besides: placing a page at a rect (false when the web engine
+/// has no view for it), hiding one, and which are placed.
+pub trait Placing: Pages {
+    fn place(&mut self, surface: SurfaceId, rect: Rect) -> bool;
+    fn hide(&mut self, surface: SurfaceId);
+    fn surfaces(&self) -> Vec<SurfaceId>;
+}
+
 impl Pages for HostView {
     fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
         HostView::prune(self, live);
@@ -163,6 +489,54 @@ impl Pages for HostView {
     fn focus_gpui(&self) -> bool {
         HostView::focus_gpui(self)
     }
+}
+
+/// The window's `HostView` with the web engine's views: `place_with` places a surface's view at
+/// bounds when the engine has one (the view's type is each OS's, so it is the caller's closure).
+struct LivePages<'a, F: FnMut(&mut HostView, SurfaceId, Bounds<Pixels>) -> bool> {
+    host: &'a mut HostView,
+    place_with: F,
+}
+
+impl<F: FnMut(&mut HostView, SurfaceId, Bounds<Pixels>) -> bool> Pages for LivePages<'_, F> {
+    fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
+        self.host.prune(live);
+    }
+    fn page_has_focus(&self) -> Option<SurfaceId> {
+        self.host.page_has_focus()
+    }
+    fn focus_page(&self, surface: SurfaceId) -> bool {
+        self.host.focus_page(surface)
+    }
+    fn focus_gpui(&self) -> bool {
+        self.host.focus_gpui()
+    }
+}
+
+impl<F: FnMut(&mut HostView, SurfaceId, Bounds<Pixels>) -> bool> Placing for LivePages<'_, F> {
+    fn place(&mut self, surface: SurfaceId, rect: Rect) -> bool {
+        (self.place_with)(self.host, surface, bounds_of(rect))
+    }
+    fn hide(&mut self, surface: SurfaceId) {
+        self.host.hide(surface);
+    }
+    fn surfaces(&self) -> Vec<SurfaceId> {
+        self.host.surfaces()
+    }
+}
+
+/// GPUI bounds as a layout rect, and back.
+pub fn rect_of(b: Bounds<Pixels>) -> Rect {
+    Rect {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        w: f32::from(b.size.width),
+        h: f32::from(b.size.height),
+    }
+}
+
+fn bounds_of(r: Rect) -> Bounds<Pixels> {
+    Bounds::new(gpui::point(px(r.x), px(r.y)), gpui::size(px(r.w), px(r.h)))
 }
 
 /// The surfaces that may stay in the window: a tab holds them and the web engine still has
@@ -195,6 +569,38 @@ pub fn prune_and_refocus(
     }
 }
 
+/// The one reconcile of the slot (see the module docs): prune what is not `live`, place each of
+/// `wanted` (one page, or a pair's two, the focused first), hide every other placed page, and if
+/// the page that had the keyboard is no longer on screen, give it to `keyboard_to` (the focused
+/// page; GPUI when it has none or cannot take it). A page on screen that has the keyboard keeps
+/// it: a click in the partner's page made it first responder, and its `split.focus` follows.
+pub fn reconcile(
+    pages: &mut impl Placing,
+    live: &BTreeSet<SurfaceId>,
+    wanted: &[(SurfaceId, Rect)],
+    keyboard_to: Option<SurfaceId>,
+) {
+    let had_keyboard = pages.page_has_focus();
+    pages.prune(live);
+    for (surface, rect) in wanted {
+        pages.place(*surface, *rect);
+    }
+    let on_screen = |s: SurfaceId| wanted.iter().any(|(w, _)| *w == s);
+    for surface in pages.surfaces() {
+        if !on_screen(surface) {
+            pages.hide(surface);
+        }
+    }
+    if let Some(lost) = had_keyboard
+        && !on_screen(lost)
+    {
+        let moved = keyboard_to.is_some_and(|s| pages.focus_page(s));
+        if !moved {
+            pages.focus_gpui();
+        }
+    }
+}
+
 /// I1: runs from the window's observer of the browser (every engine notify: a command, a web
 /// event, a timer, the memory pressure, the tick), outside paint, so a page the engine slept,
 /// closed or lost leaves the window even when GPUI paints nothing (a hidden or minimized
@@ -213,12 +619,13 @@ pub fn prune_pages(browser: &Entity<Browser>, host: &SharedHost, cx: &App) {
     prune_and_refocus(host, &live, selected);
 }
 
-/// See the module docs.
+/// See the module docs. `live_split` is the split a divider drag shows, while one is going.
 fn place_pages(
     browser: &Entity<Browser>,
     host: &SharedHost,
     bounds: Bounds<Pixels>,
     native_radius: f32,
+    live_split: Option<u16>,
     cx: &App,
 ) {
     let Ok(mut host) = host.try_borrow_mut() else {
@@ -233,31 +640,26 @@ fn place_pages(
     // The toolbar (or the strip) is above the page: only its bottom corners are rounded.
     host.set_round_top(false);
     let b = browser.read(cx);
-    let strip = &b.state().strip;
-    let selected = newtab::placed_surface(strip);
+    let state = b.state();
+    let strip = &state.strip;
+    let wanted = split_view::placements(
+        strip,
+        state.settings.flags.split_view,
+        rect_of(bounds),
+        live_split,
+    );
     let live = live_surfaces(strip, |s| b.wk().native_view(s).is_some());
-    let had_keyboard = host.page_has_focus();
-
-    host.prune(&live);
-    if let Some(surface) = selected
-        && let Some(view) = b.wk().native_view(surface)
-    {
-        host.place(surface, view, bounds);
-    }
-    for surface in host.surfaces() {
-        if Some(surface) != selected {
-            host.hide(surface);
-        }
-    }
-    // The page that had the keyboard is gone from view: the selected page takes it.
-    if let Some(lost) = had_keyboard
-        && Some(lost) != selected
-    {
-        let moved = selected.is_some_and(|s| host.focus_page(s));
-        if !moved {
-            host.focus_gpui();
-        }
-    }
+    let mut pages = LivePages {
+        host,
+        place_with: |host: &mut HostView, surface, bounds| match b.wk().native_view(surface) {
+            Some(view) => {
+                host.place(surface, view, bounds);
+                true
+            }
+            None => false,
+        },
+    };
+    reconcile(&mut pages, &live, &wanted, newtab::placed_surface(strip));
 }
 
 #[cfg(test)]
@@ -288,6 +690,10 @@ mod tests {
         focus: Cell<Option<SurfaceId>>,
         gpui_focused: Cell<bool>,
         pruned: RefCell<Vec<BTreeSet<SurfaceId>>>,
+        /// The surfaces the web engine has a view for (what `place` can place).
+        views: BTreeSet<SurfaceId>,
+        hidden: RefCell<BTreeSet<SurfaceId>>,
+        rects: RefCell<std::collections::BTreeMap<SurfaceId, Rect>>,
     }
 
     impl Pages for FakePages {
@@ -311,6 +717,37 @@ mod tests {
         fn focus_gpui(&self) -> bool {
             self.gpui_focused.set(true);
             true
+        }
+    }
+
+    /// The fake as the reconcile sees it: placing needs a view (`views`), and records where.
+    impl Placing for FakePages {
+        fn place(&mut self, surface: SurfaceId, rect: Rect) -> bool {
+            if !self.views.contains(&surface) {
+                return false;
+            }
+            self.placed.insert(surface);
+            self.hidden.borrow_mut().remove(&surface);
+            self.rects.borrow_mut().insert(surface, rect);
+            true
+        }
+        fn hide(&mut self, surface: SurfaceId) {
+            self.hidden.borrow_mut().insert(surface);
+        }
+        fn surfaces(&self) -> Vec<SurfaceId> {
+            self.placed.iter().copied().collect()
+        }
+    }
+
+    impl FakePages {
+        /// The placed pages that are not hidden.
+        fn visible(&self) -> BTreeSet<SurfaceId> {
+            let hidden = self.hidden.borrow();
+            self.placed
+                .iter()
+                .filter(|s| !hidden.contains(s))
+                .copied()
+                .collect()
         }
     }
 
@@ -363,5 +800,116 @@ mod tests {
         let live = live_surfaces(&strip, |s| s != SurfaceId(30));
         assert_eq!(live, BTreeSet::from([SurfaceId(10)]));
         assert!(live_surfaces(&Strip::default(), |_| true).is_empty());
+    }
+
+    // ---- split view (#28): the one reconcile ------------------------------------------------
+
+    use emblem_domain::Life;
+    use emblem_domain::tabs::TabPair;
+    use emblem_primitives::SiteUrl;
+
+    /// Tabs 1..=4, web pages with views (surface = 10 × id), 2 and 3 paired, `selected` selected.
+    fn paired(selected: u64) -> Strip {
+        let tabs = (1..=4)
+            .map(|id| {
+                let mut t = Tab::new(TabId(id), Millis(id));
+                t.life = Life::Active;
+                t.url = SiteUrl::parse(&format!("https://site{id}.example/")).ok();
+                t.surface = Some(SurfaceId(10 * id));
+                t
+            })
+            .collect();
+        Strip {
+            tabs,
+            selected: Some(TabId(selected)),
+            splits: vec![TabPair::new(TabId(2), TabId(3), 400)],
+            ..Strip::default()
+        }
+    }
+
+    fn area() -> Rect {
+        Rect {
+            x: 200.,
+            y: 40.,
+            w: 808.,
+            h: 600.,
+        }
+    }
+
+    /// The fake with every tab's view placed once (as after a few tab switches), the keyboard on
+    /// `focus`.
+    fn all_placed(focus: Option<u64>) -> FakePages {
+        let mut pages = placed(&[10, 20, 30, 40], focus);
+        pages.views = pages.placed.clone();
+        pages
+    }
+
+    /// One frame of the slot's reconcile for `strip`, as `place_pages` runs it.
+    fn frame(pages: &mut FakePages, strip: &Strip, split_on: bool) {
+        let wanted = split_view::placements(strip, split_on, area(), None);
+        let live = live_surfaces(strip, |s| pages.views.contains(&s));
+        reconcile(pages, &live, &wanted, newtab::placed_surface(strip));
+    }
+
+    #[test]
+    fn the_reconcile_places_both_pages_of_the_pair_and_hides_the_rest() {
+        let strip = paired(3);
+        let mut pages = all_placed(Some(30));
+        frame(&mut pages, &strip, true);
+        assert_eq!(
+            pages.visible(),
+            BTreeSet::from([SurfaceId(20), SurfaceId(30)])
+        );
+        let cut = split_view::panes(area(), 400, Side::Right);
+        assert_eq!(pages.rects.borrow()[&SurfaceId(20)], cut.left);
+        assert_eq!(pages.rects.borrow()[&SurfaceId(30)], cut.right);
+        // Nothing is pruned that a tab still holds; the keyboard stays where it was.
+        assert_eq!(pages.placed.len(), 4);
+        assert_eq!(pages.focus.get(), Some(SurfaceId(30)));
+        assert!(!pages.gpui_focused.get());
+    }
+
+    /// Focus moving from one pane to the other never hides the partner, frame after frame.
+    #[test]
+    fn the_partner_is_never_hidden_while_the_pair_is_on_screen() {
+        let mut pages = all_placed(Some(30));
+        for selected in [3, 2, 3, 2] {
+            frame(&mut pages, &paired(selected), true);
+            assert!(pages.visible().contains(&SurfaceId(20)), "{selected}");
+            assert!(pages.visible().contains(&SurfaceId(30)), "{selected}");
+            assert!(!pages.hidden.borrow().contains(&SurfaceId(20)));
+            assert!(!pages.hidden.borrow().contains(&SurfaceId(30)));
+        }
+        // Leaving the pair hides both of its pages.
+        frame(&mut pages, &paired(4), true);
+        assert_eq!(pages.visible(), BTreeSet::from([SurfaceId(40)]));
+    }
+
+    #[test]
+    fn with_the_flag_off_only_the_selected_page_is_placed_over_the_whole_slot() {
+        let mut pages = all_placed(None);
+        frame(&mut pages, &paired(3), false);
+        assert_eq!(pages.visible(), BTreeSet::from([SurfaceId(30)]));
+        assert_eq!(pages.rects.borrow()[&SurfaceId(30)], area());
+    }
+
+    /// A keyboard on a page that is hidden goes to the focused page; one on the partner (a click
+    /// made it first responder, its `split.focus` follows) is left alone.
+    #[test]
+    fn a_keyboard_lost_from_a_hidden_page_goes_to_the_focused_one() {
+        let mut pages = all_placed(Some(40));
+        frame(&mut pages, &paired(2), true);
+        assert_eq!(pages.focus.get(), Some(SurfaceId(20)));
+        let mut pages = all_placed(Some(30));
+        frame(&mut pages, &paired(2), true);
+        assert_eq!(pages.focus.get(), Some(SurfaceId(30)));
+        assert!(!pages.gpui_focused.get());
+        // The focused page is a blank tab (the new-tab page): GPUI takes it.
+        let mut strip = paired(2);
+        strip.tabs[1] = Tab::new(TabId(2), Millis(0));
+        let mut pages = all_placed(Some(40));
+        frame(&mut pages, &strip, true);
+        assert!(pages.gpui_focused.get());
+        assert_eq!(pages.visible(), BTreeSet::from([SurfaceId(30)]));
     }
 }
