@@ -74,7 +74,16 @@ pub struct SessionTab {
     pub name: Option<String>,
 }
 
-/// The persisted tabs of one parked space: the same two fields as the document's own, for the
+/// A split-view pair (#28) as the session keeps it: indices into the same strip's SAVED `tabs`
+/// (after private, bench and unkept tabs are left out), and the left page's share of the width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SessionPair {
+    pub left: usize,
+    pub right: usize,
+    pub permille: u16,
+}
+
+/// The persisted tabs of one parked space: the same fields as the document's own, for the
 /// space `id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSpace {
@@ -82,6 +91,9 @@ pub struct SessionSpace {
     pub tabs: Vec<SessionTab>,
     /// An index into `tabs`, as for the document's own.
     pub selected: Option<usize>,
+    /// The space's split-view pairs, as for the document's own. Not written when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SessionPair>,
 }
 
 /// The session: the persisted tabs in strip order (pinned first) and which one was selected.
@@ -103,6 +115,11 @@ pub struct SessionDoc {
     /// Not written when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<SessionSpace>,
+    /// The current space's split-view pairs (#28), by index into `tabs`. Not written when there
+    /// are none, so a document without a pair is byte for byte what it was before split view.
+    /// Task 0: `capture` writes none and `from_json` does not read them yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SessionPair>,
 }
 
 fn is_first_space(id: &SpaceId) -> bool {
@@ -118,6 +135,7 @@ impl Default for SessionDoc {
             selected: None,
             current_space: SpaceId::FIRST,
             spaces: Vec::new(),
+            splits: Vec::new(),
         }
     }
 }
@@ -167,6 +185,7 @@ impl SessionDoc {
             selected,
             current_space: SpaceId::FIRST,
             spaces: Vec::new(),
+            splits: Vec::new(),
         }
     }
 
@@ -188,6 +207,7 @@ impl SessionDoc {
                     id: *id,
                     tabs: one.tabs,
                     selected: one.selected,
+                    splits: one.splits,
                 }
             })
             .filter(|space| !space.tabs.is_empty())
@@ -323,6 +343,7 @@ impl SessionDoc {
             selected,
             current_space,
             spaces,
+            splits: Vec::new(),
         })
     }
 }
@@ -448,7 +469,12 @@ fn read_space(entry: Value) -> Option<SessionSpace> {
     };
     let selected = fields.get("selected").and_then(read_index);
     let (tabs, selected) = read_tabs(entries, selected);
-    Some(SessionSpace { id, tabs, selected })
+    Some(SessionSpace {
+        id,
+        tabs,
+        selected,
+        splits: Vec::new(),
+    })
 }
 
 /// One entry of `tabs`, or `None` if it is to be dropped.
@@ -1415,6 +1441,49 @@ mod tests {
         assert_eq!(doc.spaces[0].selected, Some(1));
         assert_eq!(hosts(&doc.spaces[1].tabs), ["e.example"]);
         assert_eq!(doc.spaces[1].selected, None);
+    }
+
+    /// Split view (#28), Task 0: a document with no pair is byte for byte what 0.1.3 wrote (no
+    /// `splits` key anywhere), and it reads back to the same document and the same bytes.
+    #[test]
+    fn a_document_without_splits_round_trips_byte_identically() {
+        let doc = SessionDoc::capture_all(&spread());
+        assert!(doc.splits.is_empty());
+        assert!(doc.spaces.iter().all(|s| s.splits.is_empty()));
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("splits"), "{text}");
+        let back = SessionDoc::from_json(&bytes).unwrap();
+        assert_eq!(back, doc);
+        assert_eq!(serde_json::to_vec(&back).unwrap(), bytes);
+        // The same holds for the plainest document, and for 0.1.3's own text.
+        let plain = br#"{"version":1,"tabs":[{"url":"https://a.example/","title":"A","pinned":false}],"selected":0}"#;
+        let read = SessionDoc::from_json(plain).unwrap();
+        assert_eq!(serde_json::to_vec(&read).unwrap(), plain.to_vec());
+    }
+
+    /// Task 0: `splits` in a document (a later build's) is not read yet, and costs no tab.
+    #[test]
+    fn the_reader_ignores_splits_for_now_and_keeps_both_tabs() {
+        let text = br#"{"version":1,"tabs":[{"url":"https://a.example/"},{"url":"https://b.example/"}],"selected":1,"splits":[{"left":0,"right":1,"permille":400}],"current_space":2,"spaces":[{"id":1,"tabs":[{"url":"https://c.example/"}],"selected":0,"splits":"bad"}]}"#;
+        let doc = SessionDoc::from_json(text).unwrap();
+        assert_eq!(hosts(&doc.tabs), ["a.example", "b.example"]);
+        assert_eq!(doc.selected, Some(1));
+        assert!(doc.splits.is_empty());
+        assert_eq!(doc.spaces.len(), 1);
+        assert!(doc.spaces[0].splits.is_empty());
+        // A pair, when there is one, is written under `splits` with its indices.
+        let mut with_pair = doc.clone();
+        with_pair.splits.push(SessionPair {
+            left: 0,
+            right: 1,
+            permille: 400,
+        });
+        let json = serde_json::to_value(&with_pair).unwrap();
+        assert_eq!(
+            json["splits"],
+            serde_json::json!([{ "left": 0, "right": 1, "permille": 400 }])
+        );
     }
 
     /// P6: a space's accent colour is the registry's (`SpacesDoc`), not the session's: the session

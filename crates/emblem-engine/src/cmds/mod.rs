@@ -242,6 +242,7 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
         tabs: strip.tabs.iter().filter(|t| !t.private).cloned().collect(),
         selected: strip.selected_tab().filter(|t| !t.private).map(|t| t.id),
         closed: Vec::new(),
+        splits: Vec::new(),
     })
 }
 

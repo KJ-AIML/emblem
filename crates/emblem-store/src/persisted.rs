@@ -229,7 +229,11 @@ impl Persisted<Record> {
             | Event::TabNavigated { .. }
             | Event::TabTitle { .. }
             | Event::TabRenamed { .. }
-            | Event::TabMovedToSpace { .. } => Record::Session(SessionDoc::capture_all(state)),
+            | Event::TabMovedToSpace { .. }
+            | Event::SplitMade { .. }
+            | Event::SplitSeparated { .. }
+            | Event::SplitSwapped { .. }
+            | Event::SplitResized { .. } => Record::Session(SessionDoc::capture_all(state)),
             Event::Visited { url, .. } | Event::VisitTitled { url, .. } => Record::Visit {
                 key: History::key(url),
                 entry: state.history.get(url)?.clone(),
@@ -609,10 +613,30 @@ mod tests {
                 title: "secret".to_owned(),
                 at: Millis(9),
             },
+            // Split view (#28): a pair with a private page, either side, is never written.
+            Event::SplitMade {
+                left: TabId(1),
+                right: id,
+            },
+            Event::SplitMade {
+                left: id,
+                right: TabId(1),
+            },
+            Event::SplitSeparated { tab: id },
+            Event::SplitSwapped { tab: id },
+            Event::SplitResized {
+                tab: id,
+                permille: 300,
+            },
             Event::TabClosed(id),
         ];
         for e in events {
             assert_eq!(b.emit(e.clone()), None, "{e:?}");
+            assert_eq!(
+                Persisted::from_event(&e, &BrowserState::default()),
+                None,
+                "{e:?} about no tab"
+            );
         }
     }
 
@@ -628,6 +652,29 @@ mod tests {
             panic!("a rename writes the session");
         };
         assert_eq!(doc.tabs[0].name.as_deref(), Some("Mine"));
+    }
+
+    #[test]
+    fn a_user_pairs_split_events_write_the_session() {
+        // Split view (#28): the pair is saved with its space, so each change writes the session.
+        let mut b = Browser::new();
+        assert!(b.open(1, "https://a.test/", "a", false).is_some());
+        assert!(b.open(2, "https://b.test/", "b", false).is_some());
+        for e in [
+            Event::SplitMade {
+                left: TabId(1),
+                right: TabId(2),
+            },
+            Event::SplitSwapped { tab: TabId(1) },
+            Event::SplitResized {
+                tab: TabId(2),
+                permille: 300,
+            },
+            Event::SplitSeparated { tab: TabId(1) },
+        ] {
+            let written = b.emit(e.clone()).map(Persisted::into_inner);
+            assert!(matches!(written, Some(Record::Session(_))), "{e:?}");
+        }
     }
 
     #[test]

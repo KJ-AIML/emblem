@@ -402,6 +402,26 @@ pub enum Event {
     /// The `passwords` flag went off: the index, the offer, the prompt and the tracker are dropped.
     /// Runtime only.
     VaultOff,
+    /// Split view (#28): `left` and `right` are a pair now, shown side by side at an even split.
+    /// Written with the session (the pair is saved with its space), unless a page is private.
+    SplitMade {
+        left: TabId,
+        right: TabId,
+    },
+    /// The pair `tab` was in is two plain tabs again. Written with the session.
+    SplitSeparated {
+        tab: TabId,
+    },
+    /// The two pages of the pair `tab` is in changed sides. Written with the session.
+    SplitSwapped {
+        tab: TabId,
+    },
+    /// The left page of the pair `tab` is in takes `permille` thousandths of the width now
+    /// (clamped to `PAIR_MIN ..= PAIR_MAX`). Written with the session.
+    SplitResized {
+        tab: TabId,
+        permille: u16,
+    },
 }
 
 impl Event {
@@ -489,7 +509,16 @@ impl Event {
             | Event::IconStored { tab: id, .. }
             | Event::HiddenAdded { tab: id, .. }
             | Event::TabMovedToSpace { tab: id, .. }
-            | Event::DownloadStarted { tab: id, .. } => of_tab(id),
+            | Event::DownloadStarted { tab: id, .. }
+            | Event::SplitSeparated { tab: id }
+            | Event::SplitSwapped { tab: id }
+            | Event::SplitResized { tab: id, .. } => of_tab(id),
+            // A pair's two pages are both private or both not while it holds; asking both means a
+            // private page can never make a pair written (R4).
+            Event::SplitMade { left, right } => match (of_tab(left), of_tab(right)) {
+                (Persistence::Always, Persistence::Always) => Persistence::Always,
+                _ => Persistence::Never,
+            },
             Event::DownloadProgress { .. } => Persistence::Never,
             Event::DownloadChanged { id, .. } | Event::DownloadRemoved { id } => {
                 if state.downloads.written.contains(id) {
@@ -581,6 +610,41 @@ mod tests {
                 },
             },
         ]
+    }
+
+    #[test]
+    fn split_events_are_written_by_their_pages_or_never() {
+        // Tab 1 is a user tab, 2 private, 3 bench (`state()`); 99 is unknown.
+        let st = state();
+        let made = |l, r| Event::SplitMade {
+            left: TabId(l),
+            right: TabId(r),
+        };
+        let about = |id: u64| {
+            let tab = TabId(id);
+            [
+                Event::SplitSeparated { tab },
+                Event::SplitSwapped { tab },
+                Event::SplitResized { tab, permille: 300 },
+            ]
+        };
+        let mut user = tab(4, Life::Background, 0);
+        user.url = Some(url("https://example.org/"));
+        let mut st_two = st.clone();
+        st_two.strip.tabs.push(user);
+        assert_eq!(made(1, 4).persistence(&st_two), Persistence::Always);
+        for e in about(1) {
+            assert_eq!(e.persistence(&st), Persistence::Always, "{e:?}");
+        }
+        // A private or a bench page, on either side, or an unknown tab: never written.
+        for (l, r) in [(1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (1, 99), (99, 1)] {
+            assert_eq!(made(l, r).persistence(&st), Persistence::Never, "{l} {r}");
+        }
+        for id in [2, 3, 99] {
+            for e in about(id) {
+                assert_eq!(e.persistence(&st), Persistence::Never, "{e:?}");
+            }
+        }
     }
 
     #[test]

@@ -452,6 +452,20 @@ impl BrowserState {
         self.strip.selected_tab()?.dialogs.first()
     }
 
+    /// Is `id` on screen (split view, #28)? The selected tab of the strip on screen, plus its
+    /// partner in a pair while `split_view` is on. With this and `Strip::on_screen`, the only
+    /// place that says which tabs are `Active` (R1). Skeleton: the selected tab alone.
+    pub fn on_screen(&self, id: TabId) -> bool {
+        self.strip
+            .on_screen(self.settings.flags.split_view)
+            .contains(id)
+    }
+
+    /// Drops the pairs that no longer hold and makes the on-screen tabs with a view `Active` and
+    /// every other tab with a view `Background` (split view, #28; plan decision 4). Skeleton: does
+    /// nothing, and `apply` does not call it yet.
+    pub fn settle_on_screen(&mut self) {}
+
     /// Changes the state as `e` says. An event about a tab that is not there changes nothing.
     pub fn apply(&mut self, e: &Event) {
         match e {
@@ -487,6 +501,20 @@ impl BrowserState {
                 }
             }
             Event::TabMoved { id, to } => self.strip.move_to(*id, *to),
+            // Split view (#28): the strip on screen's pairs. Task 0 stubs refuse every change.
+            Event::SplitMade { left, right } => {
+                self.strip
+                    .make_pair(*left, *right, crate::tabs::split::PAIR_EVEN);
+            }
+            Event::SplitSeparated { tab } => {
+                self.strip.separate(*tab);
+            }
+            Event::SplitSwapped { tab } => {
+                self.strip.swap_pair(*tab);
+            }
+            Event::SplitResized { tab, permille } => {
+                self.strip.resize_pair(*tab, *permille);
+            }
             Event::TabPinned { id, pinned: true } => self.strip.pin(*id),
             Event::TabPinned { id, pinned: false } => self.strip.unpin(*id),
             Event::TabNavigated { id, url } => {
@@ -528,7 +556,7 @@ impl BrowserState {
             Event::TabLife { id, life, surface } => {
                 // Only the strip on screen has a selected tab that is `Active`: a parked strip
                 // remembers its selection, but its tabs are all `Background` when they have a view.
-                let selected = self.strip.selected == Some(*id);
+                let selected = self.on_screen(*id);
                 if let Some(tab) = self.tab_mut(*id) {
                     // A late event must not strand a view: with a view, the selected tab is
                     // `Active` and every other tab `Background` (the only life `tick` sleeps).

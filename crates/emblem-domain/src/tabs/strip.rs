@@ -42,6 +42,9 @@ pub struct Strip {
     /// not kept here (`Tab::persistence` is `Never`), so no list in the state holds a private
     /// URL after its tab is closed.
     pub closed: Vec<ClosedTab>,
+    /// Split view (#28): the pairs of tabs shown side by side (`split::TabPair`). Kept in the
+    /// state whatever the `split_view` flag; only a pair that holds stays (`Strip::pairs_hold`).
+    pub splits: Vec<super::TabPair>,
 }
 
 impl Strip {
