@@ -131,6 +131,9 @@ pub struct Input {
     pub full_screen: bool,
     /// The width the sidebar asks for; `plan` clamps it.
     pub sidebar_w: f32,
+    /// Split view (#28): the left page's share of the page area, in thousandths, while a pair is
+    /// on screen; `None` for one page. Task 0: read by nothing yet (one page rect either way).
+    pub split: Option<u16>,
 }
 
 /// A rectangle in window points.
@@ -140,6 +143,24 @@ pub struct Rect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+/// The rects the pages are placed in: one, or two side by side in a split (left first). A fixed
+/// pair rather than a `Vec`, so `Plan` stays `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pages {
+    pub first: Rect,
+    pub second: Option<Rect>,
+}
+
+impl Pages {
+    /// One page in `rect`.
+    pub fn one(rect: Rect) -> Pages {
+        Pages {
+            first: rect,
+            second: None,
+        }
+    }
 }
 
 /// Where everything goes.
@@ -153,6 +174,9 @@ pub struct Plan {
     pub toolbar: Option<Rect>,
     /// What the page itself covers: the card under the toolbar (the whole card in Top mode).
     pub page: Rect,
+    /// Split view (#28): where each page on screen goes inside `page`. Task 0: always one rect,
+    /// `page` itself.
+    pub pages: Pages,
     /// The room the traffic lights take at the window's top-left, or `None` where there are none
     /// to make room for (full screen, or Windows which uses right-side caption buttons).
     pub traffic_room: Option<Rect>,
@@ -266,6 +290,7 @@ pub fn plan_for(i: Input, chrome: Chrome) -> Plan {
             card: Rect { x: 0., y: 0., w, h },
             toolbar: None,
             page: Rect { x: 0., y: 0., w, h },
+            pages: Pages::one(Rect { x: 0., y: 0., w, h }),
             traffic_room,
             sidebar_header_h: 0.,
             toolbar_leading_w: 0.,
@@ -318,6 +343,7 @@ pub fn plan_for(i: Input, chrome: Chrome) -> Plan {
         card,
         toolbar,
         page,
+        pages: Pages::one(page),
         traffic_room,
         sidebar_header_h: if sidebar_w.is_some() {
             sidebar_header_h
@@ -352,11 +378,45 @@ mod tests {
             folded: false,
             full_screen: false,
             sidebar_w: SIDEBAR_W,
+            split: None,
         }
     }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    /// #28 Task 0: one page rect, the page itself, in every mode and on both OSes; a split asked
+    /// for changes nothing yet.
+    #[test]
+    fn the_plan_has_one_page_rect_without_a_split() {
+        for chrome in [Chrome::Mac, Chrome::Windows] {
+            for (left, folded, full_screen) in [
+                (true, false, false),
+                (true, true, false),
+                (false, false, false),
+                (true, false, true),
+            ] {
+                let i = Input {
+                    left,
+                    folded,
+                    full_screen,
+                    ..input(1200., 800.)
+                };
+                let p = plan_for(i, chrome);
+                assert_eq!(p.pages.first, p.page, "{i:?}");
+                assert_eq!(p.pages.second, None, "{i:?}");
+                assert_eq!(p.pages, Pages::one(p.page));
+                let asked = plan_for(
+                    Input {
+                        split: Some(500),
+                        ..i
+                    },
+                    chrome,
+                );
+                assert_eq!(asked, p, "{i:?}");
+            }
+        }
     }
 
     #[test]
@@ -742,6 +802,7 @@ mod tests {
                             folded,
                             full_screen,
                             sidebar_w,
+                            split: None,
                         });
                         finite_and_sane(&p, &format!("{w}x{h} {left} {folded} {full_screen}"));
                         let g = p.gaps((w, h));

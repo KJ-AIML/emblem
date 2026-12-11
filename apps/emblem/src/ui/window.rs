@@ -1118,6 +1118,7 @@ impl WindowView {
                     .resize
                     .live
                     .unwrap_or_else(|| f32_of(state.settings.sidebar_width)),
+                split: None,
             },
             layout::Chrome::current(),
         );
@@ -2772,6 +2773,7 @@ mod tests {
             folded: false,
             full_screen: false,
             sidebar_w: layout::SIDEBAR_W,
+            split: None,
         });
         assert!(!plan.squeezed && plan.sidebar.is_some(), "{plan:?}");
         assert!(plan.card.w >= layout::MIN_CARD_W, "{plan:?}");
@@ -2844,6 +2846,7 @@ mod tests {
                 folded,
                 full_screen,
                 sidebar_w: layout::SIDEBAR_W,
+                split: None,
             },
             chrome,
         )
@@ -3159,6 +3162,7 @@ mod tests {
             folded: true,
             full_screen: false,
             sidebar_w: 208.,
+            split: None,
         });
         assert_eq!(toolbar_bottom(&none), 0.);
         // The window: `render` keeps the toolbar's bottom, `peek_show` places the panel by it.
@@ -3444,6 +3448,7 @@ mod tests {
                     folded,
                     full_screen: false,
                     sidebar_w,
+                    split: None,
                 });
                 let strip = top_drag_height(&plan, (width, 800.), true);
                 assert!(strip >= 3., "folded {folded}, width {width}: {strip}");
@@ -3458,6 +3463,7 @@ mod tests {
             folded: true,
             full_screen: true,
             sidebar_w: 240.,
+            split: None,
         });
         assert_eq!(top_drag_height(&full, (1200., 800.), true), 0.);
         let top = layout::plan(layout::Input {
@@ -3466,6 +3472,7 @@ mod tests {
             folded: false,
             full_screen: false,
             sidebar_w: 240.,
+            split: None,
         });
         assert_eq!(top_drag_height(&top, (1200., 800.), false), 0.);
     }

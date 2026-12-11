@@ -1558,6 +1558,7 @@ pub fn every_key_flag_on() -> Flags {
         spaces: true,
         web_inspector: true,
         tab_switching: true,
+        split_view: true,
         ..Flags::default()
     }
 }

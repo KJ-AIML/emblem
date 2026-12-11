@@ -301,6 +301,54 @@ mod tests {
         );
     }
 
+    /// #28 (D-06): with `split_view` on, Ctrl+Alt+N is Split Current Page; Ctrl+Left/Right stay
+    /// with the page (word moves in its text fields), flag on or off. Off, Ctrl+Alt+N reaches the
+    /// page too.
+    #[test]
+    fn split_view_takes_ctrl_alt_n_and_never_ctrl_arrows() {
+        let km = pc();
+        let off = Flags::default();
+        let on = Flags {
+            split_view: true,
+            ..Flags::default()
+        };
+        assert_eq!(
+            match_key(&km, &on, 0x4E, true, true, false),
+            Some(AccelAction::Command {
+                id: "split.open",
+                params: None,
+            })
+        );
+        assert_eq!(match_key(&km, &off, 0x4E, true, true, false), None);
+        for flags in [&off, &on] {
+            for vk in [0x25_u32, 0x27] {
+                assert_eq!(
+                    match_key(&km, flags, vk, true, false, false),
+                    None,
+                    "{vk:#x}"
+                );
+                assert_eq!(
+                    match_key(&km, flags, vk, true, false, true),
+                    None,
+                    "{vk:#x}"
+                );
+            }
+        }
+        // Ctrl+Alt+Left/Right stay Space prev/next (with spaces on), whatever split view says.
+        let both = Flags {
+            spaces: true,
+            split_view: true,
+            ..Flags::default()
+        };
+        assert_eq!(
+            match_key(&km, &both, 0x25, true, true, false),
+            Some(AccelAction::Command {
+                id: "space.prev",
+                params: None,
+            })
+        );
+    }
+
     #[test]
     fn page_editing_and_plain_typing_stay_with_the_page() {
         let km = pc();

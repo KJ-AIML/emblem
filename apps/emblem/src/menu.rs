@@ -16,7 +16,8 @@
 //!   to the Top / to the Sidebar, the Show Bookmarks Bar check. Recently Visited and Recently
 //!   Closed (History) and All Bookmarks (Bookmarks) are submenus built empty and filled when they
 //!   open (`menu_lists`, decision 10). The Web Inspector's three items show only with `web_inspector`
-//!   on, Search Tabs… only with `tab_switching` on.
+//!   on, Search Tabs… only with `tab_switching` on, and the seven split-view items (#28) only with
+//!   `split_view` on.
 //! - **Window**: Minimize ⌘M, Zoom, Bring All to Front. GPUI names a menu called "Window" as
 //!   `NSApp.windowsMenu`, so AppKit appends the list of windows.
 //! - **Help**: nothing of its own. `emblem_sys_mac::set_help_menu` names it `NSApp.helpMenu`, so
@@ -116,6 +117,8 @@ pub struct MenuModel {
     pub inspector_on: bool,
     /// `tab_switching` is on: Tabs has Search Tabs….
     pub switching_on: bool,
+    /// `split_view` is on (#28): Tabs has the split-view items.
+    pub split_on: bool,
 }
 
 impl MenuModel {
@@ -133,6 +136,7 @@ impl MenuModel {
             bookmarks_bar: false,
             inspector_on: false,
             switching_on: false,
+            split_on: false,
         }
     }
 
@@ -146,6 +150,7 @@ impl MenuModel {
             bookmarks_bar: flags.bookmarks_bar,
             inspector_on: flags.web_inspector,
             switching_on: flags.tab_switching,
+            split_on: flags.split_view,
             ..MenuModel::off()
         };
         if !flags.spaces {
@@ -173,13 +178,15 @@ impl MenuModel {
 }
 
 impl MenuModel {
-    /// The flags that gate keys (`spaces`, `web_inspector`, `tab_switching`), as the model shows
-    /// them; every other flag off. `app` binds the keys for these, and again when they change.
+    /// The flags that gate keys (`spaces`, `web_inspector`, `tab_switching`, `split_view`), as
+    /// the model shows them; every other flag off. `app` binds the keys for these, and again when
+    /// they change.
     pub fn key_flags(&self) -> Flags {
         Flags {
             spaces: self.on,
             web_inspector: self.inspector_on,
             tab_switching: self.switching_on,
+            split_view: self.split_on,
             ..Flags::default()
         }
     }
@@ -379,6 +386,30 @@ pub fn open_card_item(item: &OpenSpaceCard, open: impl FnOnce(CardKind)) {
     open(item.kind);
 }
 
+/// Focus Other Page's params (`split.focus`): no key on either OS.
+pub(crate) const FOCUS_OTHER_PARAMS: &str = r#"{"side":"other"}"#;
+
+/// **Tabs**' split-view items (#28), with `split_view` on: Split Current Page ⌥⌘N, Focus Left
+/// Page ⌃←, Focus Right Page ⌃→, Focus Other Page, Swap Pages, Separate Split Tabs, Close Both
+/// Pages. Always enabled: without a pair on screen they answer "No split view on screen."
+fn split_items() -> [MenuItem; 7] {
+    [
+        bound("Split Current Page", "split.open", "cmd-alt-n"),
+        bound("Focus Left Page", "split.focus", "ctrl-left"),
+        bound("Focus Right Page", "split.focus", "ctrl-right"),
+        MenuItem::action(
+            "Focus Other Page",
+            RunCommand {
+                id: "split.focus",
+                params: Some(FOCUS_OTHER_PARAMS),
+            },
+        ),
+        command("Swap Pages", "split.swap"),
+        command("Separate Split Tabs", "split.separate"),
+        command("Close Both Pages", "split.closeBoth"),
+    ]
+}
+
 fn tab_number(name: &'static str, n: u8) -> MenuItem {
     bound(name, "tab.selectIndex", &format!("cmd-{n}"))
 }
@@ -535,6 +566,10 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
     ];
     if model.switching_on {
         tabs.push(MenuItem::action("Search Tabs\u{2026}", SearchTabs));
+    }
+    if model.split_on {
+        tabs.push(MenuItem::separator());
+        tabs.extend(split_items());
     }
     tabs.extend([
         MenuItem::separator(),
@@ -709,6 +744,7 @@ mod tests {
         let mut full = state(true, &names, 0, &["Personal", "Work", "Play"], 1);
         full.settings.flags.web_inspector = true;
         full.settings.flags.tab_switching = true;
+        full.settings.flags.split_view = true;
         bar(&full)
     }
 
@@ -775,6 +811,15 @@ mod tests {
             Box::new(OpenSpaceCard {
                 kind: CardKind::DeleteProfile,
             }),
+            // Split view (#28): Search has keys for Split Current Page and Focus Left/Right Page
+            // only.
+            Box::new(RunCommand {
+                id: "split.focus",
+                params: Some(FOCUS_OTHER_PARAMS),
+            }),
+            Box::new(RunCommand::new("split.swap")),
+            Box::new(RunCommand::new("split.separate")),
+            Box::new(RunCommand::new("split.closeBoth")),
         ]
     }
 
@@ -1409,6 +1454,75 @@ mod tests {
         assert!(!has(&st, "View", "Web Inspector"));
     }
 
+    /// #28: with `split_view` off the bar is today's, line for line; with it on, Tabs has the
+    /// seven split items in order after Search Tabs…'s group, then a separator, and nothing else
+    /// of the bar changes.
+    #[test]
+    fn the_split_items_show_only_with_split_view() {
+        let off = BrowserState::default();
+        let was: Vec<String> = TODAYS_MENUS.iter().map(|l| (*l).to_owned()).collect();
+        assert_eq!(tree(&bar(&off)), was);
+        let mut on = off.clone();
+        on.settings.flags.split_view = true;
+        let tabs = menu_tree(&on, "Tabs");
+        let at = tabs
+            .iter()
+            .position(|l| l.starts_with("Previous Tab"))
+            .unwrap();
+        assert_eq!(
+            tabs[at + 1..at + 10],
+            [
+                "-",
+                r#"Split Current Page = split.open"#,
+                r#"Focus Left Page = split.focus {"side":"left"}"#,
+                r#"Focus Right Page = split.focus {"side":"right"}"#,
+                r#"Focus Other Page = split.focus {"side":"other"}"#,
+                "Swap Pages = split.swap",
+                "Separate Split Tabs = split.separate",
+                "Close Both Pages = split.closeBoth",
+                "-",
+            ]
+            .map(str::to_owned)
+        );
+        assert_eq!(tabs[at + 10], r#"Tab 1 = tab.selectIndex {"index":1}"#);
+        // Only Tabs grew, by eight lines (seven items and a separator).
+        let with = tree(&bar(&on));
+        assert_eq!(with.len(), was.len() + 8);
+        let without_split: Vec<String> = with
+            .iter()
+            .filter(|l| !l.contains("split."))
+            .cloned()
+            .collect();
+        let mut expected = was.clone();
+        let sep = expected
+            .iter()
+            .position(|l| l.starts_with("Previous Tab"))
+            .unwrap();
+        expected.insert(sep + 1, "-".to_owned());
+        assert_eq!(without_split, expected);
+        // The model shows it, rebuilds the bar for it, and binds its keys.
+        assert!(MenuModel::of(&on).split_on);
+        assert_ne!(MenuModel::of(&on), MenuModel::of(&off));
+        assert!(MenuModel::of(&on).key_flags().split_view);
+        assert!(!MenuModel::of(&off).key_flags().split_view);
+        let chords = |st: &BrowserState| -> Vec<&'static str> {
+            crate::app::global_bindings_for(&Keymap::default(), &MenuModel::of(st).key_flags())
+                .into_iter()
+                .map(|(accelerator, _)| accelerator)
+                .collect()
+        };
+        for chord in ["cmd-alt-n", "ctrl-left", "ctrl-right"] {
+            assert!(
+                !chords(&off).contains(&chord),
+                "{chord} bound with the flag off"
+            );
+            assert!(
+                chords(&on).contains(&chord),
+                "{chord} not bound with the flag on"
+            );
+        }
+    }
+
     #[test]
     fn the_p3e_words_and_flags_rebuild_the_bar_and_nothing_else_does() {
         let base = BrowserState::default();
@@ -1772,11 +1886,12 @@ mod tests {
     #[test]
     fn no_chord_is_bound_twice_across_the_menus() {
         // For each combination of the flags that gate a key.
-        for bits in 0..8_u8 {
+        for bits in 0..16_u8 {
             let flags = Flags {
                 spaces: bits & 1 != 0,
                 web_inspector: bits & 2 != 0,
                 tab_switching: bits & 4 != 0,
+                split_view: bits & 8 != 0,
                 ..Flags::default()
             };
             let bindings = crate::app::global_bindings_for(&Keymap::default(), &flags);
@@ -1964,6 +2079,8 @@ mod tests {
         ),
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
         ("window.setNewTab", "the new-tab page's Customize drawer"),
+        // #28: the divider between the two pages of a split (a drag; a double-click evens it).
+        ("split.resize", "dragging the divider between the two pages"),
     ];
 
     /// P5's: the space and profile commands that no menu item runs. Each is a window command (S1

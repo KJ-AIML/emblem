@@ -1263,6 +1263,7 @@ mod tests {
             folded: false,
             full_screen,
             sidebar_w: 240.,
+            split: None,
         };
         assert_eq!(
             traffic_row_size(plan(input(false)).traffic_room),

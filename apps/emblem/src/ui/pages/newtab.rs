@@ -615,6 +615,7 @@ fn page_width(window: &Window, state: &BrowserState) -> f32 {
         folded: state.sidebar_folded,
         full_screen: crate::platform::sys::is_full_screen(window),
         sidebar_w: count(usize::try_from(state.settings.sidebar_width).unwrap_or(usize::MAX)),
+        split: None,
     })
     .card
     .w

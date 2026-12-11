@@ -268,6 +268,7 @@ pub fn share(browser: &mut Browser, url: &SiteUrl, cx: &mut Context<Browser>) {
                         folded,
                         full_screen: crate::platform::sys::is_full_screen(window),
                         sidebar_w,
+                        split: None,
                     });
                     let (x, y) = share_point(&plan, left);
                     let anchor =
@@ -338,6 +339,7 @@ mod tests {
             folded: false,
             full_screen: false,
             sidebar_w: layout::SIDEBAR_W,
+            split: None,
         };
         let plan = layout::plan(input(true));
         let (x, y) = share_point(&plan, true);

@@ -143,6 +143,9 @@ pub fn field_help(field: &'static FieldMeta, pc: bool) -> &'static str {
         "flags.tab_switching" => {
             "Ctrl+K searches your open tabs. Ctrl+Tab goes back to the tab you used last; hold Ctrl and press Tab again to go further back."
         }
+        "flags.split_view" => {
+            "Show two pages side by side: Emblem menu > Split Current Page (Ctrl+Alt+N). Both pages stay live while they are on screen, so a split costs one more page in memory."
+        }
         "flags.passwords" => {
             "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in Windows Credential Manager). While it is on, sites cannot offer passkeys or security keys in Emblem."
         }
@@ -233,6 +236,27 @@ mod tests {
             assert_eq!(field_help(field, false), field.help);
             assert_eq!(field_warning(field, false), field.warning);
         }
+    }
+
+    /// #28 (D-06, D-20): the split-view switch names the PC's own menu and key; the Mac keeps
+    /// the blueprint's ⌥⌘N text.
+    #[test]
+    fn the_split_view_help_names_each_oss_menu_and_key() {
+        let field = Settings::every_field()
+            .find(|f| f.key == "flags.split_view")
+            .expect("a split view switch");
+        let pc = field_help(field, true);
+        assert!(
+            pc.contains("Emblem menu > Split Current Page (Ctrl+Alt+N)"),
+            "{pc}"
+        );
+        assert_no_mac_words(field.key, pc);
+        assert_eq!(field_help(field, false), field.help);
+        assert!(
+            field
+                .help
+                .contains("Tabs > Split Current Page (\u{2325}\u{2318}N)")
+        );
     }
 
     #[test]
