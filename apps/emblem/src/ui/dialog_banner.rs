@@ -175,6 +175,23 @@ pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
             buttons: vec![("Cancel", Choice::Cancel), ("Download", Choice::Accept)],
             warning: false,
         },
+        // #80: named by its exact host, the key **Allow** is kept under (`capture_site`), so the
+        // person sees which site they let in (`meet.google.com`, not `google.com`).
+        DialogKind::Permission { what } => {
+            let host = emblem_domain::dialogs::capture_site(&dialog.origin).unwrap_or(site);
+            Look {
+                title: format!("{host} wants to use your {}", what.words()),
+                detail: Some(
+                    "Allow keeps this for the site; change it in Settings > Privacy.".to_owned(),
+                ),
+                inputs: Inputs::None,
+                buttons: vec![
+                    ("Don\u{2019}t Allow", Choice::Cancel),
+                    ("Allow", Choice::Accept),
+                ],
+                warning: false,
+            }
+        }
     }
 }
 
@@ -431,6 +448,33 @@ mod download_look {
         let look = look(&dialog, None);
         assert!(look.title.contains("files.example") && look.title.contains("x.bin"));
         assert_eq!(look.buttons.last(), Some(&("Download", Choice::Accept)));
+    }
+
+    /// #80: the question names the exact host (what **Allow** is kept for) and what is asked;
+    /// **Allow** is the answer Enter gives, **Don't Allow** a cancel.
+    #[test]
+    fn a_camera_question_names_the_host_and_the_devices() {
+        let dialog = Dialog {
+            id: DialogId(2),
+            kind: DialogKind::Permission {
+                what: emblem_domain::Capture::CameraAndMicrophone,
+            },
+            origin: SiteUrl::parse("https://meet.google.com/").unwrap(),
+        };
+        let look = look(&dialog, None);
+        assert_eq!(
+            look.title,
+            "meet.google.com wants to use your camera and microphone"
+        );
+        assert_eq!(
+            look.buttons,
+            [
+                ("Don\u{2019}t Allow", Choice::Cancel),
+                ("Allow", Choice::Accept)
+            ]
+        );
+        let params = answer_params(DialogId(2), &dialog.kind, Choice::Accept, "", "");
+        assert_eq!(params, serde_json::json!({ "id": 2, "answer": "accept" }));
     }
 }
 

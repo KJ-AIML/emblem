@@ -317,6 +317,7 @@ impl BrowserState {
             downloads: _,
             downloads_dropped: _,
             download_allow: _,
+            capture_allow: _,
             readers: _,
             curtain: _,
             curtain_tabs: _,
@@ -706,6 +707,8 @@ mod tests {
         );
         old.cert_bypass.insert((false, "old.test".to_owned()));
         old.download_allow.insert((false, "old.test".to_owned()));
+        old.capture_allow
+            .insert((crate::Device::Camera, "old.test".to_owned()));
         old.bookmarks
             .add(
                 crate::BookmarkTree::BAR,
@@ -743,6 +746,10 @@ mod tests {
                 && new.history.entries.len() == 1
         );
         assert!(new.cert_bypass.is_empty() && new.download_allow.is_empty());
+        assert!(
+            new.capture_allow.is_empty(),
+            "a private Allow stays with its profile"
+        );
         assert_eq!(new.bookmarks.len(), crate::BookmarkTree::new().len());
         // What a view of the history or the bookmarks asks "did it change" with has moved.
         assert_eq!(new.history_rev, 10);

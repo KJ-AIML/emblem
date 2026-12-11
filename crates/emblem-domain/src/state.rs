@@ -8,7 +8,7 @@ use emblem_primitives::{IdGen, Millis, SpaceId, TabId};
 use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
 use crate::curtain::{Curtain, PendingPick};
-use crate::dialogs::{self, Dialog};
+use crate::dialogs::{self, Capture, Device, Dialog};
 use crate::downloads::{DownloadState, Downloads};
 use crate::events::Event;
 use crate::history::History;
@@ -134,6 +134,10 @@ pub struct BrowserState {
     /// (`Event::DownloadSiteAllowed`), each for private tabs (`true`) or for the others. Never
     /// written.
     pub download_allow: BTreeSet<(bool, String)>,
+    /// What private tabs may capture this run, per site (`Event::CaptureSiteAllowed` from a private
+    /// tab, #80): a private **Allow** never goes into the settings (R4) and never lets a normal tab
+    /// in; a normal tab's is in `Settings::camera_sites` / `microphone_sites`. Never written.
+    pub capture_allow: BTreeSet<(Device, String)>,
     /// The reading pages (reading mode): the HTML each reader tab shows, kept so the tab can sleep
     /// (its view is destroyed) and wake (rebuilt from this) under R1. Runtime only: never written,
     /// private tabs' included (R4); gone with the tab.
@@ -201,6 +205,7 @@ impl Default for BrowserState {
             downloads: Downloads::default(),
             downloads_dropped: Vec::new(),
             download_allow: BTreeSet::new(),
+            capture_allow: BTreeSet::new(),
             readers: Readers::default(),
             curtain: Curtain::default(),
             curtain_tabs: BTreeMap::new(),
@@ -444,6 +449,24 @@ impl BrowserState {
             self.parked.entry(space).or_default()
         };
         dest.push_moved(moved);
+    }
+
+    /// May `site` (`dialogs::capture_site`) capture everything `what` asks for, in a tab that is
+    /// `private` (or not), without asking (#80)? A normal tab reads the settings' lists; a private
+    /// tab reads what was allowed in private tabs this run, and never the settings (a private tab
+    /// must not show that a site was allowed before, nor a normal tab what a private one allowed).
+    pub fn capture_allowed(&self, private: bool, site: &str, what: Capture) -> bool {
+        what.devices().iter().all(|device| {
+            if private {
+                self.capture_allow.contains(&(*device, site.to_owned()))
+            } else {
+                let sites = match device {
+                    Device::Camera => &self.settings.camera_sites,
+                    Device::Microphone => &self.settings.microphone_sites,
+                };
+                sites.contains(site)
+            }
+        })
     }
 
     /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
@@ -757,6 +780,23 @@ impl BrowserState {
             }
             Event::DownloadSiteAllowed { private, site } => {
                 self.download_allow.insert((*private, site.clone()));
+            }
+            Event::CaptureSiteAllowed {
+                private,
+                what,
+                site,
+            } => {
+                for device in what.devices() {
+                    if *private {
+                        self.capture_allow.insert((*device, site.clone()));
+                    } else {
+                        let sites = match device {
+                            Device::Camera => &mut self.settings.camera_sites,
+                            Device::Microphone => &mut self.settings.microphone_sites,
+                        };
+                        sites.insert(site.clone());
+                    }
+                }
             }
             Event::ReaderOpened {
                 source,

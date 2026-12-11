@@ -182,7 +182,8 @@ impl Persisted<Record> {
     /// - `Visited` and `VisitTitled` give `Record::Visit` from the history entry of that page
     ///   (after the visit, or after the title was set); `None` if the history does not have the
     ///   page (an `about:` page, a key that is too long, a title for a page never visited).
-    /// - `SettingsChanged` gives `Record::Settings`. So do `ShieldPaused` and `PopupSiteAllowed`:
+    /// - `SettingsChanged` gives `Record::Settings`. So do `ShieldPaused`, `PopupSiteAllowed` and a
+    ///   normal tab's `CaptureSiteAllowed` (a private tab's is `Never`, #80):
     ///   the hosts where the Shield is paused and the sites allowed to open pop-ups are part of
     ///   `Settings`.
     /// - `IconStored` gives `Record::Icon`, from the event itself (only for a tab that may
@@ -236,7 +237,9 @@ impl Persisted<Record> {
             },
             Event::SettingsChanged(_)
             | Event::ShieldPaused { .. }
-            | Event::PopupSiteAllowed { .. } => Record::Settings(state.settings.clone()),
+            | Event::PopupSiteAllowed { .. }
+            // Only a normal tab's: a private tab's is `Never` and never reaches this match (R4).
+            | Event::CaptureSiteAllowed { .. } => Record::Settings(state.settings.clone()),
             // The fetch of a page that was loading when the history was cleared: the state did not
             // keep it, and the store must not write it (`BrowserState::icon_is_stale`).
             Event::IconStored { key, at, .. } if state.icon_is_stale(key, *at) => return None,

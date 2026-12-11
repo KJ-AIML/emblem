@@ -16,8 +16,8 @@ use emblem_blueprint::{
 };
 use emblem_domain::shield::{content_rules_hash, rule_list_id};
 use emblem_domain::{
-    BrowserState, DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, IconKey, IconLink,
-    Life, Tab, TabOrigin,
+    BrowserState, Capture, DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, IconKey,
+    IconLink, Life, Tab, TabOrigin,
 };
 use emblem_engine::{
     Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome,
@@ -7118,6 +7118,246 @@ fn gestureless_download_asks_first_and_allow_is_per_site_and_privacy() -> Res<()
     w.web_event(download_dialog(p, 5, "files.example")?)?;
     assert_eq!(w.tab(a)?.dialogs.len(), 1);
     assert_eq!(w.tab(p)?.dialogs.len(), 1);
+    Ok(())
+}
+
+// ---- camera and microphone (#80) -----------------------------------------------------------------
+
+fn capture_dialog(tab: TabId, id: u64, origin: &str, what: Capture) -> Res<WebEvent> {
+    Ok(WebEvent::Dialog {
+        tab,
+        id: DialogId(id),
+        kind: DialogKind::Permission { what },
+        origin: url(origin)?,
+    })
+}
+
+/// A world with `flags.site_permissions` on (`on`) or off, and a normal tab on Meet.
+fn capture_world(on: bool) -> Res<(World, TabId)> {
+    let mut settings = Settings::default();
+    settings.flags.site_permissions = on;
+    let mut w = World::with_state(BrowserState {
+        settings,
+        ..BrowserState::default()
+    })?;
+    let a = w.open(json!({ "url": "https://meet.example/abc" }))?;
+    Ok((w, a))
+}
+
+fn last_answer(w: &World) -> Option<&(DialogId, DialogAnswer)> {
+    w.web.dialog_answers.last()
+}
+
+#[test]
+fn capture_is_refused_at_once_while_the_flag_is_off() -> Res<()> {
+    let (mut w, a) = capture_world(false)?;
+    let written = w.host.persisted.len();
+    w.web_event(capture_dialog(
+        a,
+        1,
+        "https://meet.example/",
+        Capture::CameraAndMicrophone,
+    )?)?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(1), DialogAnswer::Cancel)));
+    assert!(w.tab(a)?.dialogs.is_empty(), "nothing is asked (R6)");
+    assert!(w.state().settings.camera_sites.is_empty());
+    assert_eq!(w.host.persisted.len(), written);
+    Ok(())
+}
+
+#[test]
+fn capture_asks_and_allow_is_kept_for_that_exact_site() -> Res<()> {
+    let (mut w, a) = capture_world(true)?;
+    w.web_event(capture_dialog(
+        a,
+        1,
+        "https://meet.example/",
+        Capture::Camera,
+    )?)?;
+    let probe = w.script("window.probe", json!({}))?;
+    assert_eq!(probe["tabs"][0]["dialogs"], json!(["permission"]));
+    // Don't allow: this request only; nothing is kept, and the next request asks again.
+    w.ui("dialog.answer", json!({ "id": 1, "answer": "cancel" }))?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(1), DialogAnswer::Cancel)));
+    assert!(w.state().settings.camera_sites.is_empty());
+    w.web_event(capture_dialog(
+        a,
+        2,
+        "https://meet.example/",
+        Capture::Camera,
+    )?)?;
+    assert_eq!(w.tab(a)?.dialogs.len(), 1, "asked again");
+    // Allow: the page gets it, and the site is in the settings, written.
+    w.ui("dialog.answer", json!({ "id": 2, "answer": "accept" }))?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(2), DialogAnswer::Accept)));
+    assert_eq!(
+        w.state().settings.camera_sites,
+        BTreeSet::from(["meet.example".to_owned()])
+    );
+    assert!(w.state().settings.microphone_sites.is_empty());
+    assert!(matches!(
+        w.host.persisted.last(),
+        Some(Record::Settings(s)) if s.camera_sites.contains("meet.example")
+    ));
+    // The camera again: no question. The microphone, or the camera for another host of the same
+    // domain: a question.
+    w.web_event(capture_dialog(
+        a,
+        3,
+        "https://MEET.example./",
+        Capture::Camera,
+    )?)?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(3), DialogAnswer::Accept)));
+    assert!(w.tab(a)?.dialogs.is_empty());
+    w.web_event(capture_dialog(
+        a,
+        4,
+        "https://meet.example/",
+        Capture::Microphone,
+    )?)?;
+    w.web_event(capture_dialog(
+        a,
+        5,
+        "https://other.meet.example/",
+        Capture::Camera,
+    )?)?;
+    assert_eq!(w.tab(a)?.dialogs.len(), 2);
+    // Taking the site off the list in Settings: it asks again.
+    w.ui("dialog.answer", json!({ "id": 4, "answer": "cancel" }))?;
+    w.ui("dialog.answer", json!({ "id": 5, "answer": "cancel" }))?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "camera_sites", "value": [] }),
+    )?;
+    w.web_event(capture_dialog(
+        a,
+        6,
+        "https://meet.example/",
+        Capture::Camera,
+    )?)?;
+    assert_eq!(w.tab(a)?.dialogs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn allowing_both_answers_the_other_question_of_that_site() -> Res<()> {
+    // WebView2 asks once per device: Meet's camera and microphone wait as two questions.
+    let (mut w, a) = capture_world(true)?;
+    w.web_event(capture_dialog(
+        a,
+        1,
+        "https://meet.example/",
+        Capture::Camera,
+    )?)?;
+    w.web_event(capture_dialog(
+        a,
+        2,
+        "https://meet.example/",
+        Capture::Microphone,
+    )?)?;
+    w.web_event(capture_dialog(
+        a,
+        3,
+        "https://other.example/",
+        Capture::Microphone,
+    )?)?;
+    // Allow the camera: the microphone still asks.
+    w.ui("dialog.answer", json!({ "id": 1, "answer": "accept" }))?;
+    let waiting: Vec<u64> = w.tab(a)?.dialogs.iter().map(|d| d.id.0).collect();
+    assert_eq!(waiting, [2, 3]);
+    // Allow the microphone: only that site's question goes.
+    w.ui("dialog.answer", json!({ "id": 2, "answer": "accept" }))?;
+    let waiting: Vec<u64> = w.tab(a)?.dialogs.iter().map(|d| d.id.0).collect();
+    assert_eq!(waiting, [3]);
+    // A request for both (WebKit's) after that: no question.
+    w.web_event(capture_dialog(
+        a,
+        4,
+        "https://meet.example/",
+        Capture::CameraAndMicrophone,
+    )?)?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(4), DialogAnswer::Accept)));
+    // And one Allow on a request for both answers a camera question waiting in another tab.
+    let b = w.open(json!({ "url": "https://call.example/" }))?;
+    w.web_event(capture_dialog(
+        b,
+        5,
+        "https://call.example/",
+        Capture::Camera,
+    )?)?;
+    w.web_event(capture_dialog(
+        a,
+        6,
+        "https://call.example/",
+        Capture::CameraAndMicrophone,
+    )?)?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.ui("dialog.answer", json!({ "id": 6, "answer": "accept" }))?;
+    assert!(w.tab(b)?.dialogs.is_empty());
+    assert!(
+        w.web
+            .dialog_answers
+            .contains(&(DialogId(5), DialogAnswer::Accept))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_private_tabs_allow_is_kept_for_the_run_only_and_apart() -> Res<()> {
+    let (mut w, a) = capture_world(true)?;
+    let p: TabId = serde_json::from_value(w.ui("tab.newPrivate", json!({}))?["id"].clone())?;
+    w.ui("tab.navigate", json!({ "url": "https://meet.example/" }))?;
+    let written = w.host.persisted.len();
+    w.web_event(capture_dialog(
+        p,
+        1,
+        "https://meet.example/",
+        Capture::Camera,
+    )?)?;
+    w.ui("dialog.answer", json!({ "id": 1, "answer": "accept" }))?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(1), DialogAnswer::Accept)));
+    // R4: not in the settings, nothing written.
+    assert!(w.state().settings.camera_sites.is_empty());
+    assert_eq!(w.host.persisted.len(), written);
+    // Private tabs: no question now. A normal tab: still asked.
+    w.web_event(capture_dialog(
+        p,
+        2,
+        "https://meet.example/",
+        Capture::Camera,
+    )?)?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(2), DialogAnswer::Accept)));
+    w.web_event(capture_dialog(
+        a,
+        3,
+        "https://meet.example/",
+        Capture::Camera,
+    )?)?;
+    assert_eq!(w.tab(a)?.dialogs.len(), 1);
+    // And a normal tab's Allow does not reach a private tab.
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.ui("dialog.answer", json!({ "id": 3, "answer": "accept" }))?;
+    w.web_event(capture_dialog(
+        p,
+        4,
+        "https://meet.example/",
+        Capture::Microphone,
+    )?)?;
+    assert_eq!(w.tab(p)?.dialogs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_page_with_no_host_is_refused() -> Res<()> {
+    let (mut w, a) = capture_world(true)?;
+    w.web_event(capture_dialog(
+        a,
+        1,
+        "file:///Users/x/call.html",
+        Capture::Camera,
+    )?)?;
+    assert_eq!(last_answer(&w), Some(&(DialogId(1), DialogAnswer::Cancel)));
+    assert!(w.tab(a)?.dialogs.is_empty());
     Ok(())
 }
 

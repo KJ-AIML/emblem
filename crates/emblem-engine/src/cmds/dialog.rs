@@ -23,13 +23,15 @@
 //! What an answer does (`answer`): the dialog leaves its queue (`DialogClosed`); a page's dialog
 //! gets `AnswerDialog`; `Download` with `Accept` also lets the site download without asking for
 //! the run, in tabs of the same privacy (`DownloadSiteAllowed`); `External` with `Accept` is
-//! `OpenExternal {confirmed: true}`; `CertError` with `Accept` (**Visit anyway**) also lets the
+//! `OpenExternal {confirmed: true}`; `Permission` (camera, microphone, #80) with `Accept` lets the
+//! site use them from then on (`CaptureSiteAllowed`, `let_site_capture`); `CertError` with
+//! `Accept` (**Visit anyway**) also lets the
 //! site through for the run, in tabs of the same privacy only (`CertBypassed`, never written), and
 //! accepts the other certificate errors of that site that wait in such tabs. The password of a
 //! sign-in goes from the params to the effect only (`Secret`): never into an event, the state or a
 //! log.
 
-use emblem_domain::dialogs::{self, Dialog, DialogAnswer, DialogKind};
+use emblem_domain::dialogs::{self, Capture, Device, Dialog, DialogAnswer, DialogKind};
 use emblem_domain::{BrowserState, Event, ExternalUrl, Life, Tab, popups};
 use emblem_primitives::{DialogId, DisabledReason, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
@@ -66,6 +68,20 @@ pub(super) fn on_dialog(
         && cert_let_through(ctx.state(), &origin, t.private)
     {
         return reply(ctx, DialogAnswer::Accept);
+    }
+    // Camera and microphone (#80): refused while the flag is off (R6), and for a page with no
+    // host to keep a choice for; let through at once for a site already allowed, in a tab of the
+    // same kind; asked otherwise.
+    if let DialogKind::Permission { what } = &kind {
+        let state = ctx.state();
+        let Some(site) =
+            dialogs::capture_site(&origin).filter(|_| state.settings.flags.site_permissions)
+        else {
+            return reply(ctx, DialogAnswer::Cancel);
+        };
+        if state.capture_allowed(t.private, &site, *what) {
+            return reply(ctx, DialogAnswer::Accept);
+        }
     }
     // A site the person let download this run, in a tab of the same kind: no question.
     if let DialogKind::Download { site, .. } = &kind
@@ -222,6 +238,16 @@ fn answer(ctx: &mut Ctx<'_>, p: AnswerParams) -> Result<Outcome<()>, CmdError> {
             let private = state.strip.get(tab).is_some_and(|t| t.private);
             let_site_download(ctx, private, site, dialog.id);
         }
+        (DialogKind::Permission { what }, DialogAnswer::Accept) => {
+            ctx.effect(Effect::AnswerDialog {
+                id: dialog.id,
+                answer: DialogAnswer::Accept,
+            });
+            let private = state.strip.get(tab).is_some_and(|t| t.private);
+            if let Some(site) = dialogs::capture_site(&dialog.origin) {
+                let_site_capture(ctx, private, *what, &site, dialog.id);
+            }
+        }
         (_, answer) => ctx.effect(Effect::AnswerDialog {
             id: dialog.id,
             answer,
@@ -256,6 +282,64 @@ fn let_site_download(ctx: &mut Ctx<'_>, private: bool, site: &str, answered: Dia
                 });
             }
         }
+    }
+}
+
+/// **Allow** on a camera or microphone question (#80) of `site` in a tab that is `private` (or
+/// not): the site may use `what` from now on, in tabs of that kind (`CaptureSiteAllowed`: written
+/// from a normal tab, this run only from a private one), and every other such question of that
+/// site waiting in a tab of that kind that is now fully allowed (what was allowed before, with
+/// `what`) is accepted with it. (The event is applied after the command, so the state does not
+/// hold the new choice yet.)
+fn let_site_capture(
+    ctx: &mut Ctx<'_>,
+    private: bool,
+    what: Capture,
+    site: &str,
+    answered: DialogId,
+) {
+    let state = ctx.state();
+    if !state.capture_allowed(private, site, what) {
+        ctx.emit(Event::CaptureSiteAllowed {
+            private,
+            what,
+            site: site.to_owned(),
+        });
+    }
+    let allowed_now = |w: Capture| {
+        w.devices().iter().all(|device| {
+            what.devices().contains(device) || state.capture_allowed(private, site, single(*device))
+        })
+    };
+    for t in state.strip.tabs.iter().filter(|t| t.private == private) {
+        for d in &t.dialogs {
+            let covered = match &d.kind {
+                DialogKind::Permission { what: w } => {
+                    d.id != answered
+                        && dialogs::capture_site(&d.origin).as_deref() == Some(site)
+                        && allowed_now(*w)
+                }
+                _ => false,
+            };
+            if covered {
+                ctx.emit(Event::DialogClosed {
+                    tab: t.id,
+                    id: d.id,
+                });
+                ctx.effect(Effect::AnswerDialog {
+                    id: d.id,
+                    answer: DialogAnswer::Accept,
+                });
+            }
+        }
+    }
+}
+
+/// The request for `device` alone.
+fn single(device: Device) -> Capture {
+    match device {
+        Device::Camera => Capture::Camera,
+        Device::Microphone => Capture::Microphone,
     }
 }
 

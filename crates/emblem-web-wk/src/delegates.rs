@@ -19,21 +19,21 @@
 //! | `webViewDidClose:` (UI, `window.close()`)          | `CloseRequested`; for a pending view: it is dropped (`Popups::close_by_page`) |
 //! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
 //! | `webView:didReceiveAuthenticationChallenge:completionHandler:` | HTTP Basic or Digest: `Dialog {BasicAuth}`; a server trust: let through (this machine, a site let through this run), default handling (trusted), or `Dialog {CertError}` (`dialog`); anything else: default handling |
-//! | camera, microphone, location (UI; two public methods, below) | nothing: the delegate denies (camera and microphone after macOS's own question, below) |
+//! | camera, microphone (UI) | `Dialog {Permission}` (#80): the handler is kept (`dialog::Desk`); the engine refuses at once while `flags.site_permissions` is off, grants an allowed site, else asks the person |
+//! | location (UI) | nothing: the delegate denies |
 //!
-//! **Camera, microphone, screen and location: Emblem never grants them** (R6: nothing in Emblem
-//! turns them on). Two public delegate methods answer deny, once:
-//! - `webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:` (camera,
-//!   microphone). Without it WebKit's default is its own prompt; with it the page is refused. **But
-//!   not without a question in the bundle:** WebKit asks macOS (TCC, `requestAVCaptureAccessForType`)
-//!   before it asks the delegate whenever the app's camera/microphone status is still unknown, and
-//!   the bundle's `Info.plist` has `NSCameraUsageDescription` / `NSMicrophoneUsageDescription`
-//!   (`xtask/src/bundle.rs`). So the first `getUserMedia` of any page on a machine raises macOS's
-//!   own "Emblem would like to access the camera" sheet; whatever the person answers, this method
-//!   then denies the page, and an OK leaves Emblem listed with camera access in System Settings for
-//!   no use. Dropping the usage sentences is an owner decision (a TCC request without the sentence
-//!   ends the process, so it needs WebKit's refusal before the request confirmed first): see the
-//!   devlog's "Still open".
+//! **Camera and microphone (#80).** `webView:requestMediaCapturePermissionForOrigin:
+//! initiatedByFrame:type:decisionHandler:` keeps its handler as a dialog (`Handler::Permission`)
+//! and the engine answers it: **Allow** grants, anything else (and a drop) denies. With
+//! `flags.site_permissions` off the engine refuses at once, as before (R6). **macOS asks first:**
+//! WebKit asks macOS (TCC, `requestAVCaptureAccessForType`) before it asks the delegate whenever the
+//! app's camera/microphone status is still unknown, and the bundle's `Info.plist` has
+//! `NSCameraUsageDescription` / `NSMicrophoneUsageDescription` (`xtask/src/bundle.rs`). So the
+//! first `getUserMedia` of any page on a machine raises macOS's own "Emblem would like to access
+//! the camera" sheet, and then Emblem's own question for the site. A **Don't Allow** there leaves
+//! WebKit to refuse the page without asking the delegate.
+//!
+//! **Screen and location: Emblem never grants them** (R6). One public delegate method answers deny:
 //! - `webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:` (location,
 //!   public on this macOS). It only makes WebKit's own default explicit: with no location method
 //!   WebKit on macOS completes the request with "no", and a "no" never starts CoreLocation, so no
@@ -101,7 +101,7 @@ use block2::RcBlock;
 use emblem_domain::ExternalUrl;
 use emblem_domain::dialogs::{self, cert_excused};
 use emblem_domain::popups::GESTURE_WINDOW_MS;
-use emblem_domain::{DialogKind, LoadFailure};
+use emblem_domain::{Capture, DialogKind, LoadFailure};
 use emblem_engine::WebEvent;
 use emblem_primitives::SurfaceId;
 use emblem_primitives::{SiteUrl, TabId};
@@ -145,7 +145,7 @@ pub(crate) const NO_TAB: TabId = TabId(0);
 /// The middle mouse button, as `WKNavigationAction.buttonNumber` counts (AppKit's numbering).
 const MIDDLE_BUTTON: isize = 2;
 
-/// What the delegate answers a page asking for the camera, the microphone or the location: deny
+/// What the delegate answers a page asking for the location: deny
 /// (R6; module docs).
 const PERMISSION: WKPermissionDecision = WKPermissionDecision::Deny;
 
@@ -915,18 +915,37 @@ define_class!(
     unsafe impl WKUIDelegate for Delegate {
         // SAFETY: `- webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:
         // decisionHandler:` as objc2-web-kit declares it (the shipping extended encoding,
-        // `@?<v@?q>` for the block, agrees on macOS 27.2 build 26B123). Answered deny (R6, module
-        // docs): WebKit asks it after macOS's own camera/microphone question.
+        // `@?<v@?q>` for the block, agrees on macOS 27.2 build 26B123). The handler is held and
+        // the engine asked (`DialogKind::Permission`, #80; module docs): it refuses at once while
+        // `flags.site_permissions` is off (R6), grants an allowed site at once, else asks the
+        // person. WebKit asks it after macOS's own camera/microphone question.
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
         fn media_capture(
             &self,
             _web: &WKWebView,
-            _origin: &WKSecurityOrigin,
+            origin: &WKSecurityOrigin,
             _frame: &WKFrameInfo,
-            _kind: WKMediaCaptureType,
+            kind: WKMediaCaptureType,
             decide: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
         ) {
-            wk::guard(|| decide.call((PERMISSION,)));
+            // Held first, so whatever goes wrong below the drop still answers it (a denial).
+            let once = Once::new(Handler::Permission(decide.copy()));
+            wk::guard(|| {
+                let what = if kind == WKMediaCaptureType::Camera {
+                    Capture::Camera
+                } else if kind == WKMediaCaptureType::Microphone {
+                    Capture::Microphone
+                } else {
+                    Capture::CameraAndMicrophone
+                };
+                // No host (an opaque origin): `ask` answers with a cancel, a denial.
+                self.ask(
+                    once,
+                    DialogKind::Permission { what },
+                    security_origin(origin),
+                    None,
+                );
+            });
         }
 
         // SAFETY: `- webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:`;
@@ -1934,6 +1953,24 @@ fn origin_of(web: &WKWebView, frame: &WKFrameInfo) -> Option<SiteUrl> {
     page.and_then(|u| crate::text::url_text(&u).ok())
         .and_then(|u| SiteUrl::parse(&u).ok())
         .or_else(|| SiteUrl::parse("about:blank").ok())
+}
+
+/// The site WebKit names for a camera or microphone request (#80): `scheme://host[:port]/`, or
+/// `None` when the origin has no host (opaque, `file:`), which is then refused.
+fn security_origin(origin: &WKSecurityOrigin) -> Option<SiteUrl> {
+    // SAFETY: property reads of a live `WKSecurityOrigin` on the main thread (a delegate call).
+    let (scheme, host, port) = unsafe {
+        (
+            origin.protocol().to_string(),
+            origin.host().to_string(),
+            origin.port(),
+        )
+    };
+    let port = u16::try_from(port).ok().filter(|p| *p != 0);
+    if host.is_empty() {
+        return None;
+    }
+    origin_for(&scheme, &host, port)
 }
 
 /// `scheme://host[:port]/` as a `SiteUrl` (an IPv6 host in brackets).
