@@ -67,7 +67,11 @@ impl Render for SidebarPanel {
         // The list scrolls to the selected tab when the panel first draws it and when the
         // selection or the tab count changes, as the window's does.
         let pin_row = sidebar::pin_row_to_scroll(self.scroll_key, &state.strip);
-        let (key, row) = sidebar::scroll_step(self.scroll_key, &state.strip);
+        let (key, row) = sidebar::scroll_step(
+            self.scroll_key,
+            &state.strip,
+            state.settings.flags.split_view,
+        );
         self.scroll_key = Some(key);
         if let Some(pin_row) = pin_row {
             // As the window's: asked again on the next frame, once the block has been laid out.

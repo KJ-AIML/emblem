@@ -38,7 +38,7 @@
 
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
-use crate::ui::{toolbar, win_caption, win_menu};
+use crate::ui::{split_view, toolbar, win_caption, win_menu};
 
 /// `n` points as an `f32`, for a constant: `as` is not allowed in this code base and `f32::from`
 /// is not `const`, so it counts. The sidebar's limits are the blueprint's (one source) and are a
@@ -132,7 +132,7 @@ pub struct Input {
     /// The width the sidebar asks for; `plan` clamps it.
     pub sidebar_w: f32,
     /// Split view (#28): the left page's share of the page area, in thousandths, while a pair is
-    /// on screen; `None` for one page. Task 0: read by nothing yet (one page rect either way).
+    /// on screen; `None` for one page. It fills `Plan::pages` (`split_view::panes`).
     pub split: Option<u16>,
 }
 
@@ -174,8 +174,10 @@ pub struct Plan {
     pub toolbar: Option<Rect>,
     /// What the page itself covers: the card under the toolbar (the whole card in Top mode).
     pub page: Rect,
-    /// Split view (#28): where each page on screen goes inside `page`. Task 0: always one rect,
-    /// `page` itself.
+    /// Split view (#28): where each page on screen goes inside `page`: `page` itself with no
+    /// split, else the two panes `split_view::panes` cuts it into (left first; the gap and the
+    /// marker bands are between and above them). The page slot cuts its own measured bounds the
+    /// same way; this is the plan's view of it (the new-tab page's width reads it).
     pub pages: Pages,
     /// The room the traffic lights take at the window's top-left, or `None` where there are none
     /// to make room for (full screen, or Windows which uses right-side caption buttons).
@@ -248,6 +250,20 @@ fn asked_sidebar(v: f32) -> f32 {
     }
 }
 
+/// The rects of the pages in `page`: one, or the two panes of a split at `split` thousandths.
+fn pages_in(page: Rect, split: Option<u16>) -> Pages {
+    match split {
+        None => Pages::one(page),
+        Some(permille) => {
+            let panes = split_view::panes(page, permille, split_view::Side::Left);
+            Pages {
+                first: panes.left,
+                second: Some(panes.right),
+            }
+        }
+    }
+}
+
 /// Where everything goes for macOS chrome (see the module docs). Pure, total and never negative.
 pub fn plan(i: Input) -> Plan {
     plan_for(i, Chrome::Mac)
@@ -290,7 +306,7 @@ pub fn plan_for(i: Input, chrome: Chrome) -> Plan {
             card: Rect { x: 0., y: 0., w, h },
             toolbar: None,
             page: Rect { x: 0., y: 0., w, h },
-            pages: Pages::one(Rect { x: 0., y: 0., w, h }),
+            pages: pages_in(Rect { x: 0., y: 0., w, h }, i.split),
             traffic_room,
             sidebar_header_h: 0.,
             toolbar_leading_w: 0.,
@@ -343,7 +359,7 @@ pub fn plan_for(i: Input, chrome: Chrome) -> Plan {
         card,
         toolbar,
         page,
-        pages: Pages::one(page),
+        pages: pages_in(page, i.split),
         traffic_room,
         sidebar_header_h: if sidebar_w.is_some() {
             sidebar_header_h
@@ -386,8 +402,8 @@ mod tests {
         Rect { x, y, w, h }
     }
 
-    /// #28 Task 0: one page rect, the page itself, in every mode and on both OSes; a split asked
-    /// for changes nothing yet.
+    /// #28: one page rect, the page itself, in every mode and on both OSes; a split asked for cuts
+    /// it into its two panes and changes nothing else.
     #[test]
     fn the_plan_has_one_page_rect_without_a_split() {
         for chrome in [Chrome::Mac, Chrome::Windows] {
@@ -407,6 +423,7 @@ mod tests {
                 assert_eq!(p.pages.first, p.page, "{i:?}");
                 assert_eq!(p.pages.second, None, "{i:?}");
                 assert_eq!(p.pages, Pages::one(p.page));
+                // A split cuts the page into two panes and changes nothing else.
                 let asked = plan_for(
                     Input {
                         split: Some(500),
@@ -414,7 +431,17 @@ mod tests {
                     },
                     chrome,
                 );
-                assert_eq!(asked, p, "{i:?}");
+                let panes = split_view::panes(p.page, 500, split_view::Side::Left);
+                assert_eq!(asked.pages.first, panes.left, "{i:?}");
+                assert_eq!(asked.pages.second, Some(panes.right), "{i:?}");
+                assert_eq!(
+                    Plan {
+                        pages: p.pages,
+                        ..asked
+                    },
+                    p,
+                    "{i:?}"
+                );
             }
         }
     }

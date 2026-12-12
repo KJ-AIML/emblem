@@ -39,7 +39,8 @@ use serde_json::json;
 
 use crate::app::{Browser, with_browser};
 use crate::ui::dialog_banner::click_counts;
-use crate::ui::page_slot::SharedHost;
+use crate::ui::page_slot::{self, SharedHost};
+use crate::ui::split_view;
 use crate::ui::theme::Theme;
 
 /// The list is at least this wide, and at most that (Search's `Accounts.swift`).
@@ -74,6 +75,24 @@ impl Frame {
             y: f32::from(b.origin.y),
             w: f32::from(b.size.width),
             h: f32::from(b.size.height),
+        }
+    }
+
+    /// What the overlays over the page (this list, the save prompt) anchor on, from the page
+    /// slot's bounds `b`: the slot, or while a pair is on screen the focused pane (#28: the page
+    /// the offer or the prompt is for is the focused one, and its coordinates are its pane's).
+    pub(crate) fn anchor(state: &BrowserState, b: Bounds<Pixels>) -> Frame {
+        let r = split_view::anchor_rect(
+            &state.strip,
+            state.settings.flags.split_view,
+            page_slot::rect_of(b),
+            None,
+        );
+        Frame {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
         }
     }
 
@@ -259,7 +278,10 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement 
     let (browser, host) = (browser.clone(), host.clone());
     canvas(
         move |bounds, _, cx| {
-            trampoline::guard(|| want(&browser, &host, Frame::of(bounds), cx));
+            trampoline::guard(|| {
+                let slot = Frame::anchor(browser.read(cx).state(), bounds);
+                want(&browser, &host, slot, cx);
+            });
         },
         |_, (), _, _| {},
     )
@@ -734,5 +756,38 @@ mod tests {
             h: 600.,
         };
         assert_eq!(want_of(&state, slot), None);
+    }
+
+    /// #28: with a pair on screen the list anchors on the focused pane, whose page the offer's
+    /// field rect is relative to; with the flag off, on the whole slot.
+    #[test]
+    fn the_anchor_is_the_focused_pane_in_a_split() {
+        use emblem_domain::tabs::TabPair;
+        let mut state = BrowserState::default();
+        for id in [1, 2] {
+            state
+                .strip
+                .tabs
+                .push(emblem_domain::Tab::new(TabId(id), Millis(0)));
+        }
+        state.strip.selected = Some(TabId(2));
+        state.strip.splits = vec![TabPair::new(TabId(1), TabId(2), 250)];
+        let b = Bounds::new(
+            gpui::point(px(220.), px(52.)),
+            gpui::size(px(808.), px(600.)),
+        );
+        let whole = Frame::of(b);
+        assert_eq!(Frame::anchor(&state, b), whole, "flag off: the slot");
+        state.settings.flags.split_view = true;
+        let pane = split_view::panes(page_slot::rect_of(b), 250, split_view::Side::Right).right;
+        let got = Frame::anchor(&state, b);
+        assert_eq!(
+            (got.x, got.y, got.w, got.h),
+            (pane.x, pane.y, pane.w, pane.h)
+        );
+        state.strip.selected = Some(TabId(1));
+        let pane = split_view::panes(page_slot::rect_of(b), 250, split_view::Side::Left).left;
+        assert_eq!(Frame::anchor(&state, b).w, pane.w);
+        assert_eq!(Frame::anchor(&state, b).x, 220.);
     }
 }

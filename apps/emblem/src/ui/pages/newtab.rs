@@ -84,6 +84,7 @@ use crate::ui::layout;
 use crate::ui::mark;
 use crate::ui::notice::Notice;
 use crate::ui::page_slot::SharedHost;
+use crate::ui::split_view;
 use crate::ui::suggestions::{self, Line};
 use crate::ui::tab_row::{Stand, is_machine_host};
 use crate::ui::text_input::{InputEvent, TextInput};
@@ -606,19 +607,31 @@ pub fn metrics_for(page_w: f32, tiles: usize, compact: bool, drawer_open: bool) 
 }
 
 /// The page area's width now: the card of the window's plan (the same inputs as the window's own
-/// frame, but for a sidebar being dragged).
+/// frame, but for a sidebar being dragged), or in a split (#28) the focused pane's, where the page
+/// is drawn (`focused_width`).
 fn page_width(window: &Window, state: &BrowserState) -> f32 {
     let viewport = window.viewport_size();
-    layout::plan(layout::Input {
+    let shown = split_view::shown(&state.strip, state.settings.flags.split_view);
+    let plan = layout::plan(layout::Input {
         window: (f32::from(viewport.width), f32::from(viewport.height)),
         left: state.settings.tabs_position == TabsPosition::Left,
         folded: state.sidebar_folded,
         full_screen: crate::platform::sys::is_full_screen(window),
         sidebar_w: count(usize::try_from(state.settings.sidebar_width).unwrap_or(usize::MAX)),
-        split: None,
-    })
-    .card
-    .w
+        split: shown.map(|s| s.pair.permille),
+    });
+    focused_width(&plan, shown.map(|s| s.focused))
+}
+
+/// The width the page is drawn in: the card's, or with a pair on screen the focused pane's (the
+/// page is only ever drawn in the focused pane: one `NewTabSlot` per window, and it draws for the
+/// selected tab, which is the focused page; an unfocused blank pane is the page slot's).
+pub fn focused_width(plan: &layout::Plan, focused: Option<split_view::Side>) -> f32 {
+    match (focused, plan.pages.second) {
+        (Some(split_view::Side::Left), Some(_)) => plan.pages.first.w,
+        (Some(split_view::Side::Right), Some(right)) => right.w,
+        _ => plan.card.w,
+    }
 }
 
 // ---- Atelier Drawer pure mutations ------------------------------------------------------------
@@ -4019,6 +4032,31 @@ mod tests {
         assert!(add_shortcut(&added, "Dup", "https://docs.rs/").is_err());
         assert!(add_shortcut(&added, "Bad", "javascript:alert(1)").is_err());
         assert!(add_shortcut(&added, "Bad", "not a url").is_err());
+    }
+
+    /// #28: in a split the page is laid out for the focused pane's width, not the card's.
+    #[test]
+    fn in_a_split_the_page_is_as_wide_as_the_focused_pane() {
+        let input = layout::Input {
+            window: (1200., 800.),
+            left: true,
+            folded: false,
+            full_screen: false,
+            sidebar_w: layout::SIDEBAR_W,
+            split: None,
+        };
+        let one = layout::plan(input);
+        assert_eq!(focused_width(&one, None), one.card.w);
+        let split = layout::plan(layout::Input {
+            split: Some(300),
+            ..input
+        });
+        let room = split.card.w - split_view::GAP;
+        let left = focused_width(&split, Some(split_view::Side::Left));
+        let right = focused_width(&split, Some(split_view::Side::Right));
+        assert!((left - room * 0.3).abs() < 0.01);
+        assert!((right - room * 0.7).abs() < 0.01);
+        assert!(metrics(right, 8).card_w > metrics(left, 8).card_w);
     }
 
     #[test]
