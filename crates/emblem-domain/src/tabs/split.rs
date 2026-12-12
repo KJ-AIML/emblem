@@ -223,7 +223,11 @@ impl Strip {
         }
         let right_tab = self.tabs.remove(r);
         let left_tab = self.tabs.remove(l);
-        let start = if id == pair.right {
+        // Dragged down (`to` past the left page), the pair takes the target's place from above, as
+        // one dragged tab does: its right page ends at `to`, so dropping it on the next row moves it
+        // one row down, not two (the row sends the target's index, as for a single tab). Dragged up,
+        // the named page ends at `to`.
+        let start = if id == pair.right || to > l {
             to.saturating_sub(1)
         } else {
             to
@@ -485,7 +489,10 @@ mod tests {
         // The right page named: it ends at `to`, its partner right before it.
         s.move_keeping_pairs(TabId(3), 1);
         assert_eq!(ids(&s), [2, 3, 1, 4, 5, 6]);
+        // Dragged down onto the row at index 2 (tab 1): the pair takes its place, tab 1 moves up.
         s.move_keeping_pairs(TabId(2), 2);
+        assert_eq!(ids(&s), [1, 2, 3, 4, 5, 6]);
+        s.move_keeping_pairs(TabId(2), 3);
         assert_eq!(ids(&s), [1, 4, 2, 3, 5, 6]);
         // A plain tab dropped between the pages goes after the pair.
         s.move_keeping_pairs(TabId(6), 3);
@@ -499,7 +506,7 @@ mod tests {
         assert_eq!(ids(&s), [5, 2, 3, 4, 1, 6]);
         // A pair dropped inside another pair: the other pair is put back together before it.
         assert!(s.make_pair(TabId(4), TabId(1), PAIR_EVEN));
-        s.move_keeping_pairs(TabId(2), 2);
+        s.move_keeping_pairs(TabId(2), 3);
         assert_eq!(ids(&s), [5, 4, 1, 2, 3, 6]);
         assert!(!s.pairs_hold(), "both pairs hold");
         assert_eq!(s.splits.len(), 2);

@@ -97,11 +97,9 @@ impl Shown {
 /// The pair `strip` shows, with `split_on` the `split_view` flag: the pair the selected tab is a
 /// page of. `None` with the flag off, with no selection, or when the selected tab is in no pair.
 pub fn shown(strip: &Strip, split_on: bool) -> Option<Shown> {
-    if !split_on {
-        return None;
-    }
+    // The domain's one rule for "the pair on screen" (flag on, the selected tab in a pair).
+    let pair = *strip.shown_pair(split_on)?;
     let selected = strip.selected?;
-    let pair = *strip.splits.iter().find(|p| p.contains(selected))?;
     let focused = if pair.left == selected {
         Side::Left
     } else {

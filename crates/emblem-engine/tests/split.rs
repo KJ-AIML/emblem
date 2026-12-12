@@ -254,6 +254,7 @@ fn unavailable(r: Result<Value, EngineError>, message: &str) -> Res<()> {
 const A: &str = "https://a.example/";
 const B: &str = "https://b.example/";
 const C: &str = "https://c.example/";
+const D: &str = "https://d.example/";
 
 // ---- split.open ---------------------------------------------------------------------------------
 
@@ -481,6 +482,32 @@ fn closing_one_page_selects_the_other_and_ends_the_pair() -> Res<()> {
     assert_eq!(w.life(r2)?, Life::Active);
     assert_eq!(w.pair(), None);
     assert_eq!(w.life(c)?, Life::Background);
+    Ok(())
+}
+
+/// The sidebar drops a pair's row as it drops one tab: `to` is the index of the row it lands on.
+/// Dragged down onto the next row, the pair takes that row's place (one row down, not two);
+/// dragged up, it lands where the row was.
+#[test]
+fn a_pair_row_dropped_on_a_row_takes_its_place_both_ways() -> Res<()> {
+    let mut w = W::on()?;
+    let (l, r) = w.split_pages(A, B)?;
+    let c = w.open(C)?;
+    let d = w.open(D)?;
+    w.ui("tab.move", json!({ "id": c.0, "to": 2 }))?;
+    w.ui("tab.move", json!({ "id": d.0, "to": 3 }))?;
+    assert_eq!(w.ids(), [l, r, c, d]);
+    // Down onto c (index 2): c moves up, the pair takes its place.
+    w.ui("tab.move", json!({ "id": l.0, "to": 2 }))?;
+    assert_eq!(w.ids(), [c, l, r, d]);
+    // Down onto d (index 3).
+    w.ui("tab.move", json!({ "id": l.0, "to": 3 }))?;
+    assert_eq!(w.ids(), [c, d, l, r]);
+    // Up onto c (index 0).
+    w.ui("tab.move", json!({ "id": l.0, "to": 0 }))?;
+    assert_eq!(w.ids(), [l, r, c, d]);
+    w.select(l)?;
+    assert_eq!(w.pair(), Some((l, r, 500)));
     Ok(())
 }
 
