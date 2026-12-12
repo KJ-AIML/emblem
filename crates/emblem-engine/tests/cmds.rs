@@ -4512,10 +4512,12 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
     Ok(())
 }
 
-/// #28 Task 0 (R6): with the `split_view` flag off every split command answers `Unavailable` and
-/// says where the switch is; with it on, each is past the flag and answers "not built yet".
+/// #28 (R6): with the `split_view` flag off every split command answers `Unavailable` and says
+/// where the switch is, and changes nothing; with it on each is past the flag: without a pair on
+/// screen every one but `split.open` says so, and `split.open` makes one. (The behaviour itself:
+/// `tests/split.rs`.)
 #[test]
-fn split_commands_are_unavailable_until_the_flag_is_on_and_then_not_built_yet() -> Res<()> {
+fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
     let calls = [
         ("split.open", json!({})),
         ("split.open", json!({ "tab": 1 })),
@@ -4529,6 +4531,7 @@ fn split_commands_are_unavailable_until_the_flag_is_on_and_then_not_built_yet() 
     ];
     let mut w = World::test_world()?;
     w.restore(&unpinned(&pages(2)), Some(0))?;
+    let before = w.state().strip.clone();
     for (id, params) in &calls {
         for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
             let err = got
@@ -4541,27 +4544,22 @@ fn split_commands_are_unavailable_until_the_flag_is_on_and_then_not_built_yet() 
             );
         }
     }
-    let before = w.state().strip.clone();
+    assert_eq!(w.state().strip, before, "nothing changed");
     w.ui(
         "settings.set",
         json!({ "key": "flags.split_view", "value": true }),
     )?;
-    for (id, params) in &calls {
+    for (id, params) in calls.iter().filter(|(id, _)| *id != "split.open") {
         for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
-            let err = got
-                .err()
-                .ok_or_else(|| format!("{id} ran in the skeleton"))?;
+            let err = got.err().ok_or_else(|| format!("{id} ran with no pair"))?;
             assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
-            assert!(
-                err.message.contains("not built yet"),
-                "{id}: {}",
-                err.message
-            );
+            assert_eq!(err.message, cmds::NO_SPLIT_MESSAGE, "{id}");
         }
     }
-    // Nothing changed: no pair, the same tabs and selection.
-    assert_eq!(w.state().strip, before);
     assert!(w.state().strip.splits.is_empty());
+    let shown = w.ui("split.open", json!({}))?;
+    assert_eq!(w.state().strip.splits.len(), 1);
+    assert_eq!(shown["focused"], json!(w.selected().map(|t| t.0)));
     Ok(())
 }
 

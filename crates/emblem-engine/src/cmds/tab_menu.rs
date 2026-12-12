@@ -28,7 +28,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::tab::{Opened, close_tab_events, open_tab_sharing};
-use super::{MaybeTab, select_and_wake, target};
+use super::{MaybeTab, target, wake};
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, spec,
 };
@@ -256,8 +256,13 @@ impl Command for TabCloseOthers {
         }
         // The tab that stays is selected first, so closing the selected one among the others has
         // no neighbour to pick and wake (it would be a view made for nothing, R1).
+        // Not its split-view partner (#28): every other tab closes, the partner too.
         if ctx.state().strip.selected != Some(keep.id) {
-            select_and_wake(ctx, keep);
+            ctx.emit(Event::TabSelected {
+                id: keep.id,
+                at: ctx.now(),
+            });
+            wake(ctx, None, keep);
         }
         for tab in &going {
             close_tab_events(ctx, tab);

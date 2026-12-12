@@ -18,7 +18,7 @@ use crate::profiles::Profiles;
 use crate::reader::Readers;
 use crate::shield::Rule;
 use crate::spaces::Spaces;
-use crate::tabs::{Life, LoadFailed, Pressure, Strip, Tab};
+use crate::tabs::{Life, LoadFailed, OnScreen, Pressure, Strip, Tab, TabPair};
 use crate::update::UpdateRuntime;
 use crate::vault::{self, VaultState};
 use crate::zoom::Zoom;
@@ -454,23 +454,56 @@ impl BrowserState {
 
     /// Is `id` on screen (split view, #28)? The selected tab of the strip on screen, plus its
     /// partner in a pair while `split_view` is on. With this and `Strip::on_screen`, the only
-    /// place that says which tabs are `Active` (R1). Skeleton: the selected tab alone.
+    /// place that says which tabs are `Active` (R1).
     pub fn on_screen(&self, id: TabId) -> bool {
         self.strip
             .on_screen(self.settings.flags.split_view)
             .contains(id)
     }
 
-    /// Drops the pairs that no longer hold and makes the on-screen tabs with a view `Active` and
-    /// every other tab with a view `Background` (split view, #28; plan decision 4). Skeleton: does
-    /// nothing, and `apply` does not call it yet.
-    pub fn settle_on_screen(&mut self) {}
+    /// The pair on screen (split view, #28): the selected tab's, with the `split_view` flag on.
+    /// `None` shows the selected tab alone. The window draws from this.
+    pub fn shown_pair(&self) -> Option<&TabPair> {
+        self.strip.shown_pair(self.settings.flags.split_view)
+    }
+
+    /// Does any strip, the one on screen or a parked one, hold a pair?
+    fn any_pair(&self) -> bool {
+        !self.strip.splits.is_empty() || self.parked.values().any(|s| !s.splits.is_empty())
+    }
+
+    /// Drops the pairs that no longer hold, in every strip, and makes the on-screen tabs with a
+    /// view `Active` and every other tab with a view `Background` (split view, #28; plan decision
+    /// 4): the one rule for selection, close, move, a space change and the flag turning off.
+    /// `apply` runs it only while some strip has (or just had) a pair, so with no pair it costs
+    /// nothing. Written per strip, so several windows (#29) can run it for each.
+    pub fn settle_on_screen(&mut self) {
+        let split_on = self.settings.flags.split_view;
+        for strip in self.parked.values_mut() {
+            strip.pairs_hold();
+            settle_strip(strip, OnScreen::default());
+        }
+        self.strip.pairs_hold();
+        let on = self.strip.on_screen(split_on);
+        settle_strip(&mut self.strip, on);
+    }
 
     /// Changes the state as `e` says. An event about a tab that is not there changes nothing.
     pub fn apply(&mut self, e: &Event) {
+        // Split view (#28): a state with a pair before or after the event is settled after it.
+        let paired = self.any_pair();
+        self.apply_event(e);
+        if paired || self.any_pair() {
+            self.settle_on_screen();
+        }
+    }
+
+    fn apply_event(&mut self, e: &Event) {
+        let split_on = self.settings.flags.split_view;
         match e {
             Event::TabOpened(tab) => {
-                self.strip.insert_after_selected(tab.clone());
+                // After the pair on screen, never between its pages (plan decision 3).
+                self.strip.insert_after_on_screen(tab.clone(), split_on);
             }
             Event::TabClosed(id) => {
                 // In whichever space the tab is: a parked tab closes into its own strip's list.
@@ -492,16 +525,21 @@ impl BrowserState {
             }
             Event::TabSelected { id, at } => {
                 self.vault.on_selected(*id);
-                let before = self.strip.selected;
+                // Every tab on screen before and after is in use until now (a split's partner
+                // too), so its time to sleep counts from here.
+                let before = self.strip.on_screen(split_on);
                 if self.strip.select(*id) {
-                    if let Some(left) = before {
-                        self.strip.touch(left, *at);
+                    let after = self.strip.on_screen(split_on);
+                    for tab in before.iter().chain(after.iter()) {
+                        self.strip.touch(tab, *at);
                     }
-                    self.strip.touch(*id, *at);
                 }
             }
+            // With split view on, a pair moves as one and nothing lands between its pages (plan
+            // decision 3).
+            Event::TabMoved { id, to } if split_on => self.strip.move_keeping_pairs(*id, *to),
             Event::TabMoved { id, to } => self.strip.move_to(*id, *to),
-            // Split view (#28): the strip on screen's pairs. Task 0 stubs refuse every change.
+            // Split view (#28): the strip on screen's pairs.
             Event::SplitMade { left, right } => {
                 self.strip
                     .make_pair(*left, *right, crate::tabs::split::PAIR_EVEN);
@@ -931,6 +969,20 @@ impl BrowserState {
     }
 }
 
+/// `settle_on_screen` for one strip: the tabs `on` names that have a view are `Active`, every other
+/// tab with a view is `Background`.
+fn settle_strip(strip: &mut Strip, on: OnScreen) {
+    for tab in &mut strip.tabs {
+        if tab.life.has_view() {
+            tab.life = if on.contains(tab.id) {
+                Life::Active
+            } else {
+                Life::Background
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -944,6 +996,131 @@ mod tests {
 
     fn life(st: &BrowserState, n: u64) -> Life {
         st.strip.get(TabId(n)).unwrap().life
+    }
+
+    /// Split view (#28, plan decision 4): the two pages of the pair on screen are `Active` with the
+    /// flag on, whatever moved the selection; off screen (another tab, another space, the flag off,
+    /// the pair separated) they are `Background`, and the pair goes when it stops holding.
+    #[test]
+    fn the_pair_on_screen_is_two_active_tabs_and_nothing_else_is() {
+        let mut st = BrowserState::default();
+        st.settings.flags.split_view = true;
+        for n in 1..=3 {
+            open(&mut st, n, Life::Background);
+        }
+        let select = |st: &mut BrowserState, n| {
+            st.apply(&Event::TabSelected {
+                id: TabId(n),
+                at: Millis(n * 10),
+            })
+        };
+        select(&mut st, 1);
+        st.apply(&Event::SplitMade {
+            left: TabId(1),
+            right: TabId(2),
+        });
+        assert_eq!((life(&st, 1), life(&st, 2)), (Life::Active, Life::Active));
+        assert!(st.on_screen(TabId(2)) && !st.on_screen(TabId(3)));
+        assert_eq!(st.shown_pair().map(|p| p.permille), Some(500));
+        // Focus moves inside the pair: both stay.
+        select(&mut st, 2);
+        assert_eq!((life(&st, 1), life(&st, 2)), (Life::Active, Life::Active));
+        // A late `TabLife` for the partner keeps it `Active`.
+        st.apply(&Event::TabLife {
+            id: TabId(1),
+            life: Life::Background,
+            surface: Some(emblem_primitives::SurfaceId(1)),
+        });
+        assert_eq!(life(&st, 1), Life::Active);
+        // Off the pair: both `Background`, both used until now.
+        select(&mut st, 3);
+        assert_eq!(
+            (life(&st, 1), life(&st, 2), life(&st, 3)),
+            (Life::Background, Life::Background, Life::Active)
+        );
+        assert_eq!(st.strip.get(TabId(1)).unwrap().last_used, Millis(30));
+        select(&mut st, 1);
+        // The flag off: the partner steps back; on again: it is on screen again.
+        let mut off = st.settings.clone();
+        off.flags.split_view = false;
+        st.apply(&Event::SettingsChanged(off.clone()));
+        assert_eq!(
+            (life(&st, 1), life(&st, 2)),
+            (Life::Active, Life::Background)
+        );
+        assert_eq!(
+            st.strip.splits.len(),
+            1,
+            "the pair is kept with the flag off"
+        );
+        off.flags.split_view = true;
+        st.apply(&Event::SettingsChanged(off));
+        assert_eq!((life(&st, 1), life(&st, 2)), (Life::Active, Life::Active));
+        // A ⌘T from the pair lands after it.
+        open(&mut st, 4, Life::Record);
+        assert_eq!(crate::tabs::fixtures::ids(&st.strip), [1, 2, 4, 3]);
+        // Separated: the partner steps back.
+        st.apply(&Event::SplitSeparated { tab: TabId(2) });
+        assert!(st.strip.splits.is_empty());
+        assert_eq!(
+            (life(&st, 1), life(&st, 2)),
+            (Life::Active, Life::Background)
+        );
+        // Made again, then a page closed: the pair is gone.
+        st.apply(&Event::SplitMade {
+            left: TabId(1),
+            right: TabId(2),
+        });
+        assert_eq!(life(&st, 2), Life::Active);
+        st.apply(&Event::TabClosed(TabId(1)));
+        assert!(st.strip.splits.is_empty());
+        assert_eq!(st.strip.selected, Some(TabId(2)));
+        assert_eq!(life(&st, 2), Life::Active);
+    }
+
+    #[test]
+    fn a_parked_pair_has_no_active_page() {
+        let mut st = BrowserState::default();
+        st.settings.flags.split_view = true;
+        st.spaces = crate::Spaces::from_parts(
+            vec![
+                crate::Space {
+                    id: SpaceId::FIRST,
+                    name: "A".to_owned(),
+                    icon: "💼".to_owned(),
+                    shares_sign_ins: true,
+                    accent: 0,
+                },
+                crate::Space {
+                    id: SpaceId::from_raw(2),
+                    name: "B".to_owned(),
+                    icon: "💼".to_owned(),
+                    shares_sign_ins: true,
+                    accent: 0,
+                },
+            ],
+            SpaceId::FIRST,
+        );
+        open(&mut st, 1, Life::Background);
+        open(&mut st, 2, Life::Background);
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(0),
+        });
+        st.apply(&Event::SplitMade {
+            left: TabId(1),
+            right: TabId(2),
+        });
+        st.apply(&Event::SpaceEntered {
+            space: SpaceId::from_raw(2),
+        });
+        let parked = &st.parked[&SpaceId::FIRST];
+        assert!(parked.tabs.iter().all(|t| t.life == Life::Background));
+        assert_eq!(parked.splits.len(), 1);
+        st.apply(&Event::SpaceEntered {
+            space: SpaceId::FIRST,
+        });
+        assert_eq!((life(&st, 1), life(&st, 2)), (Life::Active, Life::Active));
     }
 
     fn hidden(tab: u64, host: &str, selector: &str) -> Event {

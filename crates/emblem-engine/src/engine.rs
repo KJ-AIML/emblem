@@ -27,7 +27,8 @@
 //!    `RestoreView` or `AdoptView` answers with goes into the tab as one more event,
 //!    `Event::TabLife`; an effect
 //!    that starts a page load and was accepted marks the tab loading, `Event::TabLoading`. A
-//!    `RestoreView` of the selected tab that the web engine refuses is followed by a
+//!    `RestoreView` of a tab on screen (the selected one, or its partner in split view) that the web
+//!    engine refuses is followed by a
 //!    `CreateView` of its URL, so the tab on screen loads fresh instead of staying asleep; when
 //!    the restore came with a `Navigate` of that tab right after it, the `CreateView` is made at
 //!    the navigation's URL and the `Navigate` is not run (one load, of the new page).
@@ -428,6 +429,11 @@ impl Engine {
         let Some(left) = before.filter(|left| Some(*left) != self.state.strip.selected) else {
             return;
         };
+        // Split view (#28): focus that moved to the other page of the pair left nothing; the page
+        // is still on screen.
+        if self.state.on_screen(left) {
+            return;
+        }
         // Reading mode is the same page seen another way: the reader tab takes the selection when
         // it opens, and the person did not leave the page. Nothing floats over the article they
         // asked to read. Every other move off the page (a tab, an internal page, a new tab) is
@@ -879,7 +885,7 @@ impl Engine {
     }
 
     /// A `RestoreView` that did not happen leaves its tab `Sleeping`, with no view. When that tab
-    /// is the selected one it would sit on screen with nothing in it, so it loads its URL in a
+    /// is on screen (the selected one, or its partner in split view) it would sit on screen with nothing in it, so it loads its URL in a
     /// fresh view instead (`CreateView`, which `run_effect` handles like any other: the surface
     /// becomes `Event::TabLife`, so the state and the web engine still agree). Only once: a
     /// refused `CreateView` is reported and the tab stays asleep.
@@ -897,7 +903,11 @@ impl Engine {
         let Effect::RestoreView { tab } = effect else {
             return false;
         };
-        let Some(t) = self.state.strip.selected_tab().filter(|t| t.id == *tab) else {
+        // On screen: the selected tab, or its partner in split view (#28).
+        if !self.state.on_screen(*tab) {
+            return false;
+        }
+        let Some(t) = self.state.strip.get(*tab) else {
             return false;
         };
         if t.life != Life::Sleeping {

@@ -276,6 +276,11 @@ pub(crate) struct Probe {
     /// save prompt is up, where the list is and how many rows it has. Never a site or a username.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault: Option<ProbeVault>,
+    /// Split view (#28): the pair on screen (`{left, right, permille, focused}`), absent when there
+    /// is none (the flag off, or the selected tab alone). Absent too for a private pair outside a
+    /// test world (R4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<super::SplitShown>,
 }
 
 /// The vault's facts in `window.probe` (test worlds).
@@ -290,8 +295,8 @@ pub(crate) struct ProbeVault {
     pub prompt_open: bool,
 }
 
-/// `window.probe {}`, SCRIPT, a query: the tabs, in order, which one is selected, and the
-/// downloads (`{id, name, state}`). R4: a private tab is left out (and is not named as the
+/// `window.probe {}`, SCRIPT, a query: the tabs, in order, which one is selected, the
+/// downloads (`{id, name, state}`), and the split-view pair on screen (`split`, when there is one). R4: a private tab is left out (and is not named as the
 /// selection), and so is its download, unless the world is a test world.
 pub(crate) struct WindowProbe;
 
@@ -357,11 +362,17 @@ impl Command for WindowProbe {
                 prompt_open: st.vault.prompt.is_some(),
             }
         });
+        let split = st
+            .shown_pair()
+            .zip(st.strip.selected_tab())
+            .filter(|(_, focused)| shown(focused.private))
+            .map(|(pair, focused)| super::SplitShown::of(pair, focused.id));
         Ok(Outcome::Ready(Probe {
             tabs,
             selected,
             downloads,
             vault,
+            split,
         }))
     }
 }

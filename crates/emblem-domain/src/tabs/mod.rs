@@ -18,7 +18,7 @@ use crate::popups::BlockedPopup;
 pub use find_open::find_open;
 pub use lifecycle::{Pressure, Transition, on_select, tick};
 pub use recent::recent_ring;
-pub use split::{OnScreen, PAIR_MAX, PAIR_MIN, TabPair};
+pub use split::{OnScreen, PAIR_EVEN, PAIR_MAX, PAIR_MIN, TabPair};
 pub use strip::{CLOSED_CAP, ClosedTab, Strip};
 
 /// Who opened a tab.
@@ -41,7 +41,9 @@ pub enum Life {
     /// Restored and never opened: a URL and a title, no web view. Also a blank tab (no URL: ⌘T),
     /// which gets its view with its first navigation (`Tab::is_blank`).
     Record,
-    /// On screen, with a web view. At most one tab, the selected one.
+    /// On screen, with a web view: the selected tab of the strip on screen, and, in split view
+    /// (#28, with the `split_view` flag on), its partner. At most two tabs (`BrowserState::on_screen`
+    /// says which).
     Active,
     /// Off screen, with a web view that the web engine throttles.
     Background,
