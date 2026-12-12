@@ -95,6 +95,9 @@ pub(crate) enum Handler {
         done: RcBlock<dyn Fn(*mut objc2_foundation::NSURL)>,
         place: Option<Place>,
     },
+    /// A page's camera and/or microphone request (#80): **Allow** (`Accept`) grants it; anything
+    /// else, or a drop, denies it.
+    Permission(RcBlock<dyn Fn(objc2_web_kit::WKPermissionDecision)>),
 }
 
 /// What picks a download's file when it may go ahead.
@@ -162,6 +165,13 @@ impl Once {
                     .as_ref()
                     .map_or(std::ptr::null_mut(), |u| Retained::as_ptr(u).cast_mut());
                 done.call((ptr,));
+            }
+            Handler::Permission(decide) => {
+                let decision = match answer {
+                    DialogAnswer::Accept => objc2_web_kit::WKPermissionDecision::Grant,
+                    _ => objc2_web_kit::WKPermissionDecision::Deny,
+                };
+                decide.call((decision,));
             }
         }
         true
@@ -593,6 +603,35 @@ mod tests {
         }));
         let default = NSURLSessionAuthChallengeDisposition::PerformDefaultHandling.0;
         assert_eq!(seen.take(), [(default, true)]);
+    }
+
+    /// #80: a camera or microphone request is granted only by **Allow**; any other answer, and a
+    /// drop (the tab closed, the view went), deny it; either way exactly once.
+    #[test]
+    fn a_capture_request_is_granted_only_by_allow() {
+        use objc2_web_kit::WKPermissionDecision;
+        let decided = |answer: Option<DialogAnswer>| {
+            let seen = Rc::new(Cell::new(Vec::new()));
+            let log = Rc::clone(&seen);
+            let block = RcBlock::new(move |d: WKPermissionDecision| {
+                wk::guard(|| {
+                    let mut v = log.take();
+                    v.push(d.0);
+                    log.set(v);
+                })
+            });
+            let decide: RcBlock<dyn Fn(WKPermissionDecision)> = block;
+            let mut once = Once::new(Handler::Permission(decide));
+            if let Some(answer) = answer {
+                once.answer(&answer);
+            }
+            drop(once);
+            seen.take()
+        };
+        let (grant, deny) = (WKPermissionDecision::Grant.0, WKPermissionDecision::Deny.0);
+        assert_eq!(decided(Some(DialogAnswer::Accept)), [grant]);
+        assert_eq!(decided(Some(DialogAnswer::Cancel)), [deny]);
+        assert_eq!(decided(None), [deny], "the drop denies");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use emblem_domain::dialogs::cert_excused;
 use emblem_domain::popups::{self, ExternalUrl};
-use emblem_domain::{DialogKind, FindQuery, FindStep, LoadFailure};
+use emblem_domain::{Capture, DialogKind, FindQuery, FindStep, LoadFailure};
 use emblem_engine::{PipAnswer, WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -25,6 +25,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
     COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
     COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_SCRIPT_DIALOG_KIND,
@@ -34,7 +35,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
     ICoreWebView2, ICoreWebView2_4, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_16,
     ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2NavigationCompletedEventArgs2,
+    ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2PermissionRequestedEventArgs3,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
@@ -1995,24 +1997,36 @@ fn register_event_handlers(
         let _ok = unsafe { webview.add_ScriptDialogOpening(&handler, &mut token) };
     }
 
-    // 10. PermissionRequested -> deny all (R6) except MULTIPLE_AUTOMATIC_DOWNLOADS, which Emblem
-    //     gates itself via `DialogKind::Download` and per-view caps inside `DownloadStarting`.
+    // 10. PermissionRequested -> camera and microphone: `DialogKind::Permission`, held on a
+    //     deferral until the engine answers (#80: it refuses at once while
+    //     `flags.site_permissions` is off, R6, and lets an allowed site through); never saved in
+    //     WebView2's profile, so Emblem's settings stay the only record. MULTIPLE_AUTOMATIC_DOWNLOADS
+    //     is allowed (Emblem gates it itself via `DialogKind::Download` and per-view caps inside
+    //     `DownloadStarting`). Everything else is denied (R6).
     {
+        let weak = Rc::downgrade(rc);
         let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
             wv::guard(|| {
-                if let Some(args) = args {
-                    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-                    // SAFETY: reads `PermissionKind` from live `PermissionRequested` args.
-                    let _k = unsafe { args.PermissionKind(&mut kind) };
-                    let state = if kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
-                    {
-                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
-                    } else {
-                        COREWEBVIEW2_PERMISSION_STATE_DENY
-                    };
-                    // SAFETY: sets permission decision on live args (R6).
-                    let _ok = unsafe { args.SetState(state) };
-                }
+                let Some(args) = args else { return };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                // SAFETY: reads `PermissionKind` from live `PermissionRequested` args.
+                let _k = unsafe { args.PermissionKind(&mut kind) };
+                let what = match kind {
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_CAMERA => Capture::Camera,
+                    k if k == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => Capture::Microphone,
+                    k => {
+                        let state =
+                            if k == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS {
+                                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                            } else {
+                                COREWEBVIEW2_PERMISSION_STATE_DENY
+                            };
+                        // SAFETY: sets permission decision on live args (R6).
+                        let _ok = unsafe { args.SetState(state) };
+                        return;
+                    }
+                };
+                ask_permission(&weak, args, what);
             });
             Ok(())
         }));
@@ -2502,6 +2516,68 @@ fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
 }
 
 /// Runs an operation against a live WebView2 controller/webview.
+/// A page's camera or microphone request (#80, step 10 of `register_event_handlers`): kept on a
+/// deferral in the `Desk` and sent to the engine as `DialogKind::Permission`, which answers it
+/// (`Effect::AnswerDialog`: refused at once while the flag is off or for a site with no host,
+/// allowed at once for a site already allowed, else after the person's answer). Denied at once
+/// when the request names no origin a person could judge, or the view is going. WebView2 is told
+/// not to save the answer in its profile, so the next request asks Emblem again.
+fn ask_permission(
+    weak: &std::rc::Weak<RefCell<ViewInner>>,
+    args: ICoreWebView2PermissionRequestedEventArgs,
+    what: Capture,
+) {
+    let deny = |args: &ICoreWebView2PermissionRequestedEventArgs| {
+        // SAFETY: denies the request on live `PermissionRequested` args.
+        let _ok = unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+    };
+    let Some(rc) = weak.upgrade() else {
+        return deny(&args);
+    };
+    let mut raw_uri = PWSTR::null();
+    // SAFETY: reads the requesting frame's URI, freed by `take_pwstr`.
+    let uri_ok = unsafe { args.Uri(&mut raw_uri) }.is_ok();
+    let uri = if uri_ok && !raw_uri.is_null() {
+        take_pwstr(raw_uri)
+    } else {
+        String::new()
+    };
+    let Some(origin) = dialog::dialog_origin(&uri) else {
+        return deny(&args);
+    };
+    let (inactive, surface, desk) = {
+        let inner = rc.borrow();
+        (inner.inactive(), inner.surface, inner.desk.upgrade())
+    };
+    let Some(desk) = desk.filter(|_| !inactive) else {
+        return deny(&args);
+    };
+    if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+        // SAFETY: Emblem's settings are the record; WebView2 must not keep its own (#80).
+        let _ok = unsafe { args3.SetSavesInProfile(false) };
+    }
+    // SAFETY: takes a deferral on live args so the UI thread is not blocked while the person
+    // decides.
+    let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+        return deny(&args);
+    };
+    let once = Once::new(Handler::Permission { args, deferral });
+    let Some(id) = desk.hold(surface, once, None) else {
+        return; // past the cap: `hold` answered it with a cancel (a denial)
+    };
+    if !emit_or_hold(
+        &rc,
+        WebEvent::Dialog {
+            tab: PENDING_TAB,
+            id,
+            kind: DialogKind::Permission { what },
+            origin,
+        },
+    ) {
+        desk.answer(id, &emblem_domain::DialogAnswer::Cancel);
+    }
+}
+
 fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
     let (inactive, webview, controller, environment, events, profile_dir, desk, surface) = {
         let mut inner = rc.borrow_mut();

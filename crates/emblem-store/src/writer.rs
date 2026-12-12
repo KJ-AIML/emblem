@@ -91,7 +91,7 @@ type Job = Box<dyn FnOnce(&Store) + Send>;
 /// What the handle sends to the thread.
 enum WriterMsg {
     /// A record to write in the next window.
-    Record(Persisted<Record>),
+    Record(Box<Persisted<Record>>),
     /// Clear the history from `since` on, and compact (see the module docs).
     ClearHistory { since: Millis },
     /// Write what is pending, then run the job on the store (see `WriterHandle::with_store`).
@@ -347,7 +347,7 @@ impl Core {
             };
             match msg {
                 Some(WriterMsg::Record(record)) => {
-                    self.pending.add(record);
+                    self.pending.add(*record);
                     if window_end.is_none() {
                         window_end = self.next_window();
                     }
@@ -483,7 +483,7 @@ impl WriterHandle {
         let msg = match record.get() {
             // A clear is not coalesced with the records around it: it is done in order.
             Record::HistoryCleared { since } => WriterMsg::ClearHistory { since: *since },
-            _ => WriterMsg::Record(record),
+            _ => WriterMsg::Record(Box::new(record)),
         };
         // `Err` only when the thread is gone, and then there is nobody to give it to.
         let _ = self.tx.send(msg);
@@ -951,7 +951,8 @@ mod tests {
         };
         let record = session_record("flood");
         for _ in 0..100_000 {
-            tx.send(WriterMsg::Record(record.clone())).unwrap();
+            tx.send(WriterMsg::Record(Box::new(record.clone())))
+                .unwrap();
         }
         tx.send(WriterMsg::Shutdown).unwrap();
         core.run(&rx).unwrap();

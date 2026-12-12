@@ -66,6 +66,11 @@ pub struct Flags {
     /// hides WebAuthn from every site, so security keys used as a second factor are refused too
     /// (review M3, accepted as a limit the Settings text states).
     pub passwords: bool,
+    /// Site permissions (#80): a page that asks for the camera or the microphone gets a question
+    /// (**Allow** / **Don't allow**), and **Allow** is kept for that site
+    /// (`Settings::camera_sites`, `microphone_sites`). Off by default (R6): with it off every such
+    /// request is refused at once, as before.
+    pub site_permissions: bool,
     /// Split view (#28): two pages side by side in one window, Tabs > Split Current Page (⌥⌘N).
     /// Off by default (R6): with it off there is no menu item and no key (the chords reach the
     /// page), and saved pairs are drawn as two plain tabs and kept; the split commands answer
@@ -124,6 +129,8 @@ struct Stored {
     #[serde(deserialize_with = "flag")]
     passwords: bool,
     #[serde(deserialize_with = "flag")]
+    site_permissions: bool,
+    #[serde(deserialize_with = "flag")]
     split_view: bool,
 }
 
@@ -141,6 +148,7 @@ impl From<Stored> for Flags {
             web_inspector: stored.web_inspector,
             tab_switching: stored.tab_switching,
             passwords: stored.passwords,
+            site_permissions: stored.site_permissions,
             split_view: stored.split_view,
         }
     }
@@ -180,6 +188,7 @@ impl Flags {
             ("web_inspector", |f| f.web_inspector),
             ("tab_switching", |f| f.tab_switching),
             ("passwords", |f| f.passwords),
+            ("site_permissions", |f| f.site_permissions),
             ("split_view", |f| f.split_view),
         ];
         ALL
@@ -269,6 +278,13 @@ impl Flags {
                 Section::Privacy,
                 "Passwords",
                 "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in your Mac's keychain). While it is on, sites cannot offer passkeys or security keys in Emblem.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.site_permissions",
+                Section::Privacy,
+                "Let sites ask for the camera and microphone",
+                "A site that wants your camera or microphone (a video call) asks first; what you allow is kept for that site, under \"Sites that may use the camera\" and \"Sites that may use the microphone\". Off: every site is refused.",
                 FieldKind::Bool,
             ),
             FieldMeta::new(
@@ -541,12 +557,38 @@ mod tests {
     }
 
     #[test]
+    fn site_permissions_defaults_false_with_its_settings_switch() {
+        // R6 (#80): until the person turns it on, every camera and microphone request is refused.
+        assert!(!Flags::default().site_permissions);
+        assert!(!crate::Settings::default().flags.site_permissions);
+        for bad in [
+            r#"{}"#,
+            r#"{"site_permissions":"yes"}"#,
+            r#"{"site_permissions":1}"#,
+            r#"{"site_permissions":null}"#,
+        ] {
+            let flags: Flags = serde_json::from_str(bad).unwrap();
+            assert!(!flags.site_permissions, "{bad}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"site_permissions":true}"#).unwrap();
+        assert!(on.site_permissions);
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.site_permissions")
+            .expect("a Settings field for site_permissions");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.section, Section::Privacy);
+        assert!(!field.needs_restart);
+    }
+
+    #[test]
     fn split_view_defaults_false_with_its_settings_switch() {
         // R6: split view is off until the person turns it on.
         assert!(!Flags::default().split_view);
         assert!(!crate::Settings::default().flags.split_view);
         assert_eq!(Flags::all().last().map(|(n, _)| *n), Some("split_view"));
-        assert_eq!(Flags::all().len(), 12);
+        assert_eq!(Flags::all().len(), 13);
         for bad in [r#"{}"#, r#"{"split_view":"yes"}"#, r#"{"split_view":1}"#] {
             let flags: Flags = serde_json::from_str(bad).unwrap();
             assert!(!flags.split_view, "{bad}");

@@ -9859,8 +9859,8 @@ fn commits(h: &H, tab: TabId) -> usize {
     h.count(|e| matches!(e, WebEvent::Committed { tab: t, .. } if *t == tab))
 }
 
-/// Task 10 carry-over, R6 (Task 17, fix round 1): the view's UI delegate answers a page's request
-/// for the camera or the microphone, and for the location, "deny", once, through the two public
+/// Task 10 carry-over, R6 (Task 17, fix round 1; #80): the view's UI delegate answers a page's request
+/// for the location "deny", once, and takes the camera and microphone request to the engine, through the two public
 /// methods (`webView:requestMediaCapturePermissionForOrigin:...`, whose absence means WebKit's own
 /// prompt; `webView:requestGeolocationPermissionForOrigin:...`, explicit: WebKit's macOS default is
 /// already deny). It does not answer the three private selectors that ask the same (screen capture
@@ -9874,7 +9874,7 @@ fn media_and_location_are_denied_by_the_delegate(mtm: MainThreadMarker, port: u1
     use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
     use objc2::{msg_send, sel};
     use objc2_foundation::NSInteger;
-    use objc2_web_kit::{WKMediaCaptureType, WKPermissionDecision, WKUIDelegate};
+    use objc2_web_kit::{WKPermissionDecision, WKUIDelegate};
     let Some(mut h) = H::new(mtm, port, r) else {
         return;
     };
@@ -9905,27 +9905,18 @@ fn media_and_location_are_denied_by_the_delegate(mtm: MainThreadMarker, port: u1
         Some(answer.borrow().clone())
     };
     let deny = WKPermissionDecision::Deny.0;
-    for kind in [
-        WKMediaCaptureType::Camera,
-        WKMediaCaptureType::Microphone,
-        WKMediaCaptureType::CameraAndMicrophone,
-    ] {
-        let got = asked(
+    // Camera and microphone (#80): the delegate answers the public method (so WebKit never shows
+    // its own prompt), but the answer is the engine's (`DialogKind::Permission`: refused while
+    // `flags.site_permissions` is off, else the person's), so it is not called here with a stand-in
+    // origin. The hold-and-answer is `dialog::tests::a_capture_request_is_granted_only_by_allow`;
+    // the decision is the engine's tests (`capture_*`).
+    r.check(
+        "camera / microphone: the delegate answers the public method",
+        delegate.respondsToSelector(
             sel!(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:),
-            &|| {
-                // SAFETY: the delegate answers this selector (checked); the handler reads neither the
-                // origin nor the frame, so a plain object stands in; the block outlives the call.
-                let () = unsafe {
-                    msg_send![&*delegate, webView: &*web, requestMediaCapturePermissionForOrigin: &*stand_in, initiatedByFrame: &*stand_in, type: kind, decisionHandler: &*decision]
-                };
-            },
-        );
-        r.check(
-            &format!("camera / microphone {}: denied once", kind.0),
-            got.as_deref() == Some(&[deny][..]),
-            format!("{got:?}"),
-        );
-    }
+        ),
+        String::new(),
+    );
     let got = asked(
         sel!(webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:),
         &|| {
