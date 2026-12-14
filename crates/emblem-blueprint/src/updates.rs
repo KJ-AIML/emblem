@@ -26,6 +26,21 @@
 pub const FEED_URL: &str =
     "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json";
 
+/// The Windows update feed, `appcast-win.json`: same host, same JSON shape, and the same minisign
+/// key (`UPDATE_KEY`), pointing at the Windows portable zip (`Emblem-X-win-x64.zip`). Keeping the
+/// Windows feed separate leaves every installed Mac copy's `appcast.json` untouched.
+pub const FEED_URL_WINDOWS: &str =
+    "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast-win.json";
+
+/// The update feed address for the current operating system.
+pub const fn feed_url() -> &'static str {
+    if cfg!(windows) {
+        FEED_URL_WINDOWS
+    } else {
+        FEED_URL
+    }
+}
+
 /// The only hosts, besides the feed's own, that an update request may be REDIRECTED to (ADR-008,
 /// R2 widened for `Purpose::Update` only). GitHub Releases answers a release asset on `github.com`
 /// with a redirect to its download CDN; these are the CDN's names (today's first, the older two
@@ -61,11 +76,23 @@ mod tests {
     /// public one never does (R3).
     #[test]
     fn the_constants_are_never_a_secret_key() {
-        for text in [FEED_URL, UPDATE_KEY] {
+        for text in [FEED_URL, FEED_URL_WINDOWS, UPDATE_KEY] {
             assert!(!text.contains("secret key"));
             assert!(!text.contains('\n'));
             assert!(text.len() < 200);
         }
+    }
+
+    #[test]
+    fn feed_url_picks_the_current_platform() {
+        assert!(FEED_URL.ends_with("/appcast.json"));
+        assert!(FEED_URL_WINDOWS.ends_with("/appcast-win.json"));
+        let expected = if cfg!(windows) {
+            FEED_URL_WINDOWS
+        } else {
+            FEED_URL
+        };
+        assert_eq!(feed_url(), expected);
     }
 
     /// The redirect allow-list is a short list of exact, lower-case DNS names: no scheme, port,

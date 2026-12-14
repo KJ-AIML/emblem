@@ -243,3 +243,22 @@ xattr -lr /Applications/Emblem.app | grep quarantine
 The second command must print nothing (Emblem removed the mark). The first tells whether macOS marks the downloaded zip at all: write down what it says (`com.apple.quarantine` or only `com.apple.provenance`), and tell whoever maintains Emblem. If the second command prints anything, the first update would be blocked by Gatekeeper: do not release.
 
 **Also check App Management (macOS 13 and later; not verified here).** macOS may stop an app that is only ad-hoc signed from replacing its own bundle in `/Applications`, however the swap is done. If it does, the swap fails safe (the old app is left as it was, Emblem starts as before, and the build is marked as tried, so it is not downloaded again), but **updates would never apply**. After the update above, open Emblem: Settings must say the new version and build, and `/Applications` must now hold `Emblem.app.previous` beside the new app. If it still says the old build, the update was refused (and `Updates/<build>.tried` now exists in `~/Library/Application Support/Emblem/`): do not release until that is solved. Two remedies are possible, **neither verified here**: a signing identity (a Developer ID-signed app may be let through where an ad-hoc one is not; untested), or a person's one-time permission in System Settings > Privacy & Security > App Management.
+
+## Windows (`appcast-win.json`)
+
+Windows uses a separate feed on the **same** GitHub release, with the same JSON shape and the same minisign key (`UPDATE_KEY`), so the Mac's `appcast.json` is never touched:
+
+- **Feed URL:** `https://github.com/KJ-AIML/emblem/releases/latest/download/appcast-win.json` (`FEED_URL_WINDOWS` in `crates/emblem-blueprint/src/updates.rs`, chosen by `feed_url()`).
+- **Archive:** `Emblem-<version>-win-x64.zip` (top folder `Emblem/`, `/` separators, no Unix symlinks, no NTFS reserved device names, no `:` ADS names, no trailing dots or spaces).
+- **`min_os`:** `10.0.19045` (Windows 10 22H2).
+- **Running version:** compiled in from `CARGO_PKG_VERSION` (`build_of`), enabled only for an installed copy (`…\Emblem\emblem.exe` outside `target\`).
+- **Publishing a Windows release (owner, on macOS):** after the Windows build uploads `Emblem-<version>-win-x64.zip` and `SHA256SUMS-win.txt` to release `v<version>`, run:
+
+```sh
+scripts/publish-win.sh <version> ~/Secure/emblem-update.key "Release notes."
+```
+
+The script downloads the zip and checksums, verifies SHA-256, writes `appcast-win.json`, signs both with `minisign -S` (never `-l`), checks both against `UPDATE_KEY`, and uploads `Emblem-<version>-win-x64.zip.minisig` first and `appcast-win.json` + `appcast-win.json.minisig` last.
+
+- **First update:** Windows copies of 0.1.4 and earlier have no updater; install the first version with the updater by hand once, and subsequent releases update themselves.
+- **Swap & rollback:** on Windows the swap runs at the next launch using a temp copy of the new `emblem.exe` (`%TEMP%\emblem-update-<build>.exe --finish-update …`), which waits for the old process to exit, renames the old install to `.old-<build>`, moves the staged `Emblem\` in place, and rolls back automatically if a file is held open. Copies placed manually in `%ProgramFiles%` or `%ProgramFiles(x86)%` are offered updates but never downloaded or replaced.

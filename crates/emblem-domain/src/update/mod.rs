@@ -34,7 +34,7 @@ mod testsign;
 
 pub use archive::{
     ArchiveRefusal, Limits, MAX_COMPONENT_BYTES, MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_NAME_BYTES,
-    MAX_RATIO, MAX_TOTAL_BYTES, RATIO_FLOOR, Totals, entry_mode, entry_path,
+    MAX_RATIO, MAX_TOTAL_BYTES, NameRules, RATIO_FLOOR, Totals, entry_mode, entry_path,
 };
 pub use bundle::{BundleInfo, BundleMismatch, MAX_PLIST_BYTES, check_bundle, read_info};
 pub use feed::{
@@ -47,9 +47,12 @@ pub use state::{
     UpdateStep,
 };
 
-/// The name of the app folder at the top of the archive (what `ditto -c -k --keepParent` of
+/// The name of the app folder at the top of the macOS archive (what `ditto -c -k --keepParent` of
 /// `Emblem.app` writes) and of the bundle that is swapped in.
 pub const APP_DIR: &str = "Emblem.app";
+
+/// The name of the app folder at the top of the Windows portable archive (`Emblem-X-win-x64.zip`).
+pub const APP_DIR_WINDOWS: &str = "Emblem";
 
 /// The bundle id the update's `Info.plist` must carry: ours.
 pub const BUNDLE_ID: &str = "app.emblem.Emblem";

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use emblem_domain::update::{
     APP_DIR, ArchiveRefusal, BundleMismatch, Limits, MAX_ARCHIVE_BYTES, MAX_NAME_BYTES,
-    MAX_PLIST_BYTES, Offer, Totals, check_bundle, entry_mode, entry_path, read_info,
+    MAX_PLIST_BYTES, NameRules, Offer, Totals, check_bundle, entry_mode, entry_path, read_info,
 };
 use flate2::Crc;
 use flate2::read::DeflateDecoder;
@@ -120,7 +120,7 @@ fn unpack_from<R: Read + Seek>(
     let mut totals = Totals::new(limits);
     for entry in &entries {
         totals.add_entry()?;
-        let (parts, is_dir) = entry_path(&entry.name)?;
+        let (parts, is_dir) = entry_path(&entry.name, APP_DIR, NameRules::Mac)?;
         let mode = entry_mode(entry.mode, is_dir)?;
         let mut path = into.to_path_buf();
         let (last, parents) = parts.split_last().ok_or(ArchiveRefusal::EmptyName)?;

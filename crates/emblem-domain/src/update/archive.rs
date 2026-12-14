@@ -1,11 +1,16 @@
 //! The rules every entry of an update archive must meet before anything is written (an archive is
 //! hostile input, even a signed one: the signature says who made it, not that it is safe to
 //! unpack). Pure: names, modes and sizes in, a verdict out. The zip reading and the extraction are
-//! `emblem-sys-mac`'s (`unpack`), and it asks these questions of every entry.
+//! the platform crate's (`emblem-sys-mac` / `emblem-sys-win` `unpack`), and it asks these questions
+//! of every entry.
 //!
 //! The rules (each has a test):
 //! - a name is relative, has no empty, `.` or `..` component, no NUL, backslash or control
-//!   character, at most 1,024 bytes (255 per component), and lies inside `Emblem.app/`;
+//!   character, at most 1,024 bytes (255 per component), and lies inside the platform's root folder
+//!   (`Emblem.app/` on macOS, `Emblem/` on Windows);
+//! - under `NameRules::Windows`, also no reserved NTFS device names (`CON`, `PRN`, `AUX`, `NUL`,
+//!   `COM1`..`COM9`, `LPT1`..`LPT9`, with or without an extension), no `:` (alternate data stream),
+//!   and no trailing `.` or space;
 //! - only a regular file or a directory: a link, a device, a socket, a fifo is refused, never
 //!   skipped, so the whole archive is refused;
 //! - the mode that is kept is the executable bit and nothing else: files are `0644` or `0755`,
@@ -13,7 +18,15 @@
 //! - at most `MAX_ENTRIES` entries, `MAX_TOTAL_BYTES` unpacked in all, `MAX_ENTRY_BYTES` for one,
 //!   and no entry that expands more than `MAX_RATIO` times (once it is past `RATIO_FLOOR`).
 
-use super::APP_DIR;
+/// Platform-specific filename rules for archive entry validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameRules {
+    /// macOS / APFS rules (`Emblem.app/`).
+    Mac,
+    /// Windows / NTFS rules (`Emblem/`): also refuses reserved device names, `:` (ADS), and
+    /// trailing dots or spaces.
+    Windows,
+}
 
 /// The most entries an archive may have.
 pub const MAX_ENTRIES: usize = 5_000;
@@ -53,6 +66,8 @@ pub enum ArchiveRefusal {
     EmptyComponent,
     #[error("an entry is outside the app folder")]
     OutsideApp,
+    #[error("an entry's name is not allowed on Windows")]
+    WindowsName,
     #[error("an entry is not a regular file or a folder")]
     NotAFileOrDirectory,
     #[error("an entry's kind disagrees with its name")]
@@ -75,9 +90,40 @@ pub enum ArchiveRefusal {
     Io,
 }
 
+fn is_windows_forbidden_component(part: &str) -> bool {
+    if part.contains(':') || part.ends_with('.') || part.ends_with(' ') {
+        return true;
+    }
+    let stem = part.split('.').next().unwrap_or(part).trim_end();
+    if stem.eq_ignore_ascii_case("con")
+        || stem.eq_ignore_ascii_case("prn")
+        || stem.eq_ignore_ascii_case("aux")
+        || stem.eq_ignore_ascii_case("nul")
+        || stem.eq_ignore_ascii_case("conin$")
+        || stem.eq_ignore_ascii_case("conout$")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4 {
+        let prefix_ok = bytes
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"com") || p.eq_ignore_ascii_case(b"lpt"));
+        let digit_ok = bytes.get(3).is_some_and(|&d| matches!(d, b'1'..=b'9'));
+        if prefix_ok && digit_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// The parts of an entry's name, and whether it names a folder (a trailing `/`). `parts` starts
-/// with `Emblem.app`.
-pub fn entry_path(name: &str) -> Result<(Vec<&str>, bool), ArchiveRefusal> {
+/// with `root` (`"Emblem.app"` on macOS, `"Emblem"` on Windows).
+pub fn entry_path<'a>(
+    name: &'a str,
+    root: &str,
+    rules: NameRules,
+) -> Result<(Vec<&'a str>, bool), ArchiveRefusal> {
     if name.is_empty() {
         return Err(ArchiveRefusal::EmptyName);
     }
@@ -109,10 +155,13 @@ pub fn entry_path(name: &str) -> Result<(Vec<&str>, bool), ArchiveRefusal> {
             other if other.len() > MAX_COMPONENT_BYTES => {
                 return Err(ArchiveRefusal::NameTooLong);
             }
+            other if rules == NameRules::Windows && is_windows_forbidden_component(other) => {
+                return Err(ArchiveRefusal::WindowsName);
+            }
             other => parts.push(other),
         }
     }
-    if parts.first().copied() != Some(APP_DIR) {
+    if parts.first().copied() != Some(root) {
         return Err(ArchiveRefusal::OutsideApp);
     }
     // macOS metadata that `ditto` writes beside a file with extended attributes (the runbook's
@@ -225,6 +274,7 @@ impl Totals {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{APP_DIR, APP_DIR_WINDOWS};
     use super::*;
 
     #[test]
@@ -253,7 +303,48 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(entry_path(name), Ok((parts, dir)), "{name}");
+            assert_eq!(
+                entry_path(name, APP_DIR, NameRules::Mac),
+                Ok((parts, dir)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_root_and_ntfs_name_rules() {
+        assert_eq!(
+            entry_path("Emblem/emblem.exe", APP_DIR_WINDOWS, NameRules::Windows),
+            Ok((vec!["Emblem", "emblem.exe"], false))
+        );
+        assert_eq!(
+            entry_path(
+                "Emblem/WebView2Loader.dll",
+                APP_DIR_WINDOWS,
+                NameRules::Windows
+            ),
+            Ok((vec!["Emblem", "WebView2Loader.dll"], false))
+        );
+        assert_eq!(
+            entry_path("Emblem.app/emblem.exe", APP_DIR_WINDOWS, NameRules::Windows),
+            Err(ArchiveRefusal::OutsideApp)
+        );
+        assert_eq!(
+            entry_path("Emblem/com10.txt", APP_DIR_WINDOWS, NameRules::Windows),
+            Ok((vec!["Emblem", "com10.txt"], false))
+        );
+        for bad in ["CON", "nul.txt", "COM1", "lpt9.dll", "a:b", "x.", "x "] {
+            let win_name = format!("Emblem/{bad}");
+            assert_eq!(
+                entry_path(&win_name, APP_DIR_WINDOWS, NameRules::Windows),
+                Err(ArchiveRefusal::WindowsName),
+                "refused under Windows rules: {win_name:?}"
+            );
+            let mac_name = format!("Emblem.app/{bad}");
+            assert!(
+                entry_path(&mac_name, APP_DIR, NameRules::Mac).is_ok(),
+                "accepted under Mac rules: {mac_name:?}"
+            );
         }
     }
 
@@ -296,7 +387,7 @@ mod tests {
         ];
         for (name, want) in rows {
             assert_eq!(
-                entry_path(name).map(|(p, d)| (p.len(), d)),
+                entry_path(name, APP_DIR, NameRules::Mac).map(|(p, d)| (p.len(), d)),
                 Err(want),
                 "{name:?}"
             );

@@ -87,6 +87,13 @@ pub fn bundle_facts(bundle: &Path) -> Option<(String, u32)> {
     Some((info.short_version, build_of(&info.bundle_version)?))
 }
 
+/// The running version and build compiled into this binary (`CARGO_PKG_VERSION`), used on Windows
+/// where there is no macOS `Info.plist`.
+pub fn compiled_bundle_facts() -> Option<(String, u32)> {
+    let version = env!("CARGO_PKG_VERSION");
+    Some((version.to_owned(), build_of(version)?))
+}
+
 /// What `plan` decides from.
 #[derive(Debug, Clone)]
 pub struct Inputs<'a> {
@@ -276,7 +283,12 @@ pub fn launch_update(
         sweep_beside_the_app(&profile, &target);
         return Launch::Start;
     }
-    let Some((version, build)) = bundle_facts(&target) else {
+    let facts = if cfg!(windows) {
+        compiled_bundle_facts()
+    } else {
+        bundle_facts(&target)
+    };
+    let Some((version, build)) = facts else {
         return Launch::Start;
     };
     let os = crate::platform::sys::os::os_version().unwrap_or(OsVersion {
@@ -618,22 +630,57 @@ mod tests {
     /// Run this (`cargo test -p emblem`) after filling them, before building the release.
     #[test]
     fn the_blueprints_constants_are_both_empty_or_both_usable() {
-        let (feed, key) = (emblem_blueprint::FEED_URL, emblem_blueprint::UPDATE_KEY);
-        let made = UpdateConfig::new(feed, key, false);
-        if feed.trim().is_empty() && key.trim().is_empty() {
-            assert_eq!(made, Ok(None), "both empty is updates off");
-            return;
+        let key = emblem_blueprint::UPDATE_KEY;
+        for feed in [
+            emblem_blueprint::FEED_URL,
+            emblem_blueprint::FEED_URL_WINDOWS,
+        ] {
+            let made = UpdateConfig::new(feed, key, false);
+            if feed.trim().is_empty() && key.trim().is_empty() {
+                assert_eq!(made, Ok(None), "both empty is updates off");
+                continue;
+            }
+            assert!(
+                !feed.trim().is_empty() && !key.trim().is_empty(),
+                "FEED_URL and UPDATE_KEY are filled together or not at all"
+            );
+            let config = made
+                .unwrap_or_else(|e| panic!("the blueprint's feed and key are not usable: {e}"))
+                .expect("both are filled, so there is a config");
+            assert_eq!(config.feed().scheme(), "https", "the feed must be https");
+            assert!(config.signature_url().is_some());
+            assert!(!config.loopback_http());
         }
-        assert!(
-            !feed.trim().is_empty() && !key.trim().is_empty(),
-            "FEED_URL and UPDATE_KEY are filled together or not at all"
+    }
+
+    #[test]
+    fn windows_install_path_with_compiled_version_enables_updates_and_target_path_does_not() {
+        let key = key();
+        let installed = Path::new("/Users/me/AppData/Local/Programs/Emblem/emblem.exe");
+        let in_target = Path::new("/Users/me/emblem/target/release/emblem.exe");
+        let facts = compiled_bundle_facts();
+        assert!(facts.is_some());
+        let bundle_installed = is_installed_app(installed).then(|| facts.clone()).flatten();
+        let bundle_target = is_installed_app(in_target).then(|| facts.clone()).flatten();
+        let on = plan_for(
+            &real(),
+            emblem_blueprint::FEED_URL_WINDOWS,
+            &key,
+            bundle_installed,
+            None,
         );
-        let config = made
-            .unwrap_or_else(|e| panic!("the blueprint's feed and key are not usable: {e}"))
-            .expect("both are filled, so there is a config");
-        assert_eq!(config.feed().scheme(), "https", "the feed must be https");
-        assert!(config.signature_url().is_some());
-        assert!(!config.loopback_http());
+        assert_eq!(
+            on.config.as_ref().map(|c| c.feed().as_str()),
+            Some(emblem_blueprint::FEED_URL_WINDOWS)
+        );
+        let off = plan_for(
+            &real(),
+            emblem_blueprint::FEED_URL_WINDOWS,
+            &key,
+            bundle_target,
+            None,
+        );
+        assert!(off.config.is_none());
     }
 
     #[test]

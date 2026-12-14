@@ -155,7 +155,7 @@ fn main() -> ExitCode {
             &world,
             exe.as_deref(),
             &home,
-            emblem_blueprint::FEED_URL,
+            emblem_blueprint::feed_url(),
             emblem_blueprint::UPDATE_KEY,
             &again,
         ) {
@@ -325,11 +325,17 @@ fn start(
     // Updates (F15): on only with a feed and a key (the blueprint's, in the real world and an
     // installed bundle; a debug build's test world has its own). Otherwise nothing runs (R6).
     let exe = std::env::current_exe().ok();
+    #[cfg(not(windows))]
     let bundle = exe
         .as_deref()
         .filter(|e| world_args::is_installed_app(e))
         .and_then(crate::platform::sys::relaunch::bundle_path)
         .and_then(|b| updater::bundle_facts(&b));
+    #[cfg(windows)]
+    let bundle = exe
+        .as_deref()
+        .filter(|e| world_args::is_installed_app(e))
+        .and_then(|_| updater::compiled_bundle_facts());
     let os = crate::platform::sys::os::os_version().unwrap_or(emblem_domain::update::OsVersion {
         major: 0,
         minor: 0,
@@ -337,7 +343,7 @@ fn start(
     });
     let setup = updater::plan(&updater::Inputs {
         world,
-        feed: emblem_blueprint::FEED_URL,
+        feed: emblem_blueprint::feed_url(),
         key: emblem_blueprint::UPDATE_KEY,
         bundle,
         injected: injected.as_ref(),
