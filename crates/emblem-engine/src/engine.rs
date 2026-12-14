@@ -307,7 +307,8 @@ impl Engine {
         let ran = catch_unwind(AssertUnwindSafe(
             || -> Result<(Outcome<Value>, CtxOutput), EngineError> {
                 let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone())
-                    .with_stopwatch(self.stopwatch.clone());
+                    .with_stopwatch(self.stopwatch.clone())
+                    .with_caps(web.capabilities());
                 let outcome = (spec.run)(&mut ctx, params)?;
                 Ok((outcome, ctx.finish()))
             },

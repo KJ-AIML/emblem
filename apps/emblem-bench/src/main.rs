@@ -107,6 +107,13 @@ space.enterIndex
 space.next
 space.prev
 tab.moveToSpace
+agent.capabilities
+agent.snapshot
+agent.act
+agent.fillForm
+agent.waitFor
+agent.handleDialog
+agent.findRefs
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.

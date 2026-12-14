@@ -70,6 +70,7 @@ a command by name, so an agent cannot reach the window's own commands or the tes
 | `list_tabs` | none | Id, title, address, life and `selected` of each tab, in an untrusted block. | `window.probe` |
 | `find` | `tab`, `text` | How many matches the text has on the page, which is current, whether the count was capped. The highlights are taken off again before it answers: a find is never left open. | `page.find`, then always `page.findEnd` |
 | `close_tab` | `tab` | Closes a tab. | `tab.close` |
+| `capabilities` | none | Reports the active web engine, OS, mode (`test`), and per-capability flags supported by this Emblem instance. | `agent.capabilities` |
 
 `tab` is the number `open_tab` and `list_tabs` give. `screenshot` selects the tab it pictures
 (`tab.select`) because the app can only picture a page that is on screen; a picture that fails because
