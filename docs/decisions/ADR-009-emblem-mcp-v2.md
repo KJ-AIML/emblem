@@ -67,7 +67,7 @@ Even in a test world, web pages loaded by the browser are **untrusted input**. A
 
 Controls in Phase 0–1:
 
-- **Profile isolation (R9, ADR-004 decision 3):** `emblem-mcp` requires `--world NAME` (a valid test-world name) and refuses the real profile and the unnamed `dev` world before touching any socket. Automated runs target loopback fixtures (`127.0.0.1`), never public sites or the real profile.
+- **Profile isolation (R9, ADR-004 decision 3):** `emblem-mcp` requires `--world NAME` (a valid test-world name) and refuses the real profile and the unnamed `dev` world before touching any socket. The engine enforces this too: every `agent.*` command except `agent.capabilities` is unavailable outside a test world (`!state.world_is_test`), so no other script-socket client on an opted-in real profile can invoke them. Automated runs target loopback fixtures (`127.0.0.1`), never public sites or the real profile.
 - **Local peer authentication:** the script socket and `emblem-mcp` verify the peer user id (`getpeereid` on Unix) before exchanging bytes, and enforce the socket's existing connection, in-flight, and line-size caps.
 - **Untrusted content framing:** every page-derived string returned by any MCP tool — page text, titles, URLs, accessibility names, element values, dialog text, snapshot trees, and action diffs — is wrapped in a per-block nonce-delimited `UNTRUSTED PAGE CONTENT` block. Screenshots are preceded by the untrusted-content warning.
 - **Isolated world & host-drawn marks:** snapshot extraction, ref storage, and screenshot mark rendering happen outside the page's main JS world and DOM, so a page cannot forge refs, tamper with the ref map, or detect host-drawn overlays.
