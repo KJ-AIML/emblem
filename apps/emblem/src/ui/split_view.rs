@@ -475,18 +475,42 @@ pub fn drop_to(from: Option<usize>, onto: Row) -> usize {
     }
 }
 
-/// The one command a drop of the dragged row (a tab, or a pair by its left page: the engine moves
-/// the partner with it) onto `onto` sends: `tab.move {id, to}` (`drop_to`). Nothing for a drop on
-/// its own row.
+/// The one command a drop of the dragged row (a tab, or either half of a pair — normalised to its
+/// left page so the engine moves the pair as one row both ways) onto `onto` sends: `tab.move
+/// {id, to}` (`drop_to`). Nothing for a drop on its own row.
 pub fn drop_command(strip: &Strip, dragged: TabId, onto: Row) -> Option<(&'static str, Value)> {
-    let from = strip.position(dragged);
+    let moved = strip.pair_of(dragged).map_or(dragged, |p| p.left);
+    let from = strip.position(moved);
     if from.is_some_and(|f| onto.holds(f)) {
         return None;
     }
     Some((
         "tab.move",
-        json!({ "id": dragged.0, "to": drop_to(from, onto) }),
+        json!({ "id": moved.0, "to": drop_to(from, onto) }),
     ))
+}
+
+/// The one command a drop onto one half (`target_half`) of a sidebar pair row (`onto`) sends:
+/// - dragging the partner half onto this half swaps the pair (`split.swap {tab}`);
+/// - dropping a half onto itself does nothing;
+/// - dropping any other tab or pair onto either half keeps the pair row's rule (`drop_command`:
+///   lands beside the pair, never between its pages).
+pub fn pair_half_drop_command(
+    strip: &Strip,
+    dragged: TabId,
+    target_half: TabId,
+    onto: Row,
+) -> Option<(&'static str, Value)> {
+    if dragged == target_half {
+        return None;
+    }
+    if strip
+        .pair_of(target_half)
+        .is_some_and(|p| p.partner(target_half) == Some(dragged))
+    {
+        return Some(("split.swap", json!({ "tab": target_half.0 })));
+    }
+    drop_command(strip, dragged, onto)
 }
 
 /// The label of a pair row: "Left | Right".
@@ -837,5 +861,57 @@ mod tests {
         );
         assert_eq!(drop_command(&s, TabId(3), pair), None);
         assert_eq!(drop_command(&s, TabId(4), Row::Tab(3)), None);
+        // Dragging the right half of a pair onto another row normalises to the pair's left page so
+        // the whole pair moves cleanly both up and down.
+        assert_eq!(
+            drop_command(&s, TabId(3), Row::Tab(0)),
+            Some(("tab.move", json!({ "id": 2, "to": 0 })))
+        );
+        assert_eq!(
+            drop_command(&s, TabId(3), Row::Tab(3)),
+            Some(("tab.move", json!({ "id": 2, "to": 3 })))
+        );
+        // On [A(1), B(2), L(3), R(4)], dragging the right half R onto plain row B (index 1, above
+        // the pair) sends `tab.move {id: L, to: 1}` and lands [A, L, R, B] (not [L, R, A, B]).
+        let mut above = Strip {
+            tabs: (1..=4).map(|id| web(id, id)).collect(),
+            selected: Some(TabId(3)),
+            splits: vec![TabPair::new(TabId(3), TabId(4), 500)],
+            ..Strip::default()
+        };
+        assert_eq!(
+            drop_command(&above, TabId(4), Row::Tab(1)),
+            Some(("tab.move", json!({ "id": 3, "to": 1 })))
+        );
+        above.move_keeping_pairs(TabId(3), 1);
+        let order: Vec<TabId> = above.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(order, [TabId(1), TabId(3), TabId(4), TabId(2)]);
+    }
+
+    /// Dragging one half of a sidebar pair row onto the other half swaps the pair; dropping a half
+    /// on itself does nothing; dropping any other tab onto either half still lands beside the pair.
+    #[test]
+    fn dragging_one_half_of_a_pair_row_onto_the_other_swaps_the_pair() {
+        let s = paired(1, 500);
+        let pair = Row::Pair { left: 1, right: 2 };
+        assert_eq!(
+            pair_half_drop_command(&s, TabId(2), TabId(3), pair),
+            Some(("split.swap", json!({ "tab": 3 })))
+        );
+        assert_eq!(
+            pair_half_drop_command(&s, TabId(3), TabId(2), pair),
+            Some(("split.swap", json!({ "tab": 2 })))
+        );
+        assert_eq!(pair_half_drop_command(&s, TabId(2), TabId(2), pair), None);
+        assert_eq!(pair_half_drop_command(&s, TabId(3), TabId(3), pair), None);
+        // An unrelated tab dropped on either half still lands beside the pair, never inside it.
+        assert_eq!(
+            pair_half_drop_command(&s, TabId(1), TabId(2), pair),
+            Some(("tab.move", json!({ "id": 1, "to": 2 })))
+        );
+        assert_eq!(
+            pair_half_drop_command(&s, TabId(4), TabId(3), pair),
+            Some(("tab.move", json!({ "id": 4, "to": 1 })))
+        );
     }
 }
