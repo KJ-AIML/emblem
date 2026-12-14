@@ -32,6 +32,12 @@ pub const AGENT_TEST_WORLD_ONLY: &str = "agent commands work only in a test worl
 /// Message returned when a ref is no longer valid in the current document (ADR-009 decision 2).
 pub const STALE_REF_MESSAGE: &str = "stale-ref: take a new snapshot";
 
+/// Message returned when `agent.snapshot { since }` names an unknown or evicted snapshot id.
+pub const STALE_SNAPSHOT_MESSAGE: &str = "stale-snapshot: take a new snapshot";
+
+/// Message returned when `agent.snapshot { frame }` names a frame that is not tracked.
+pub const FRAME_NOT_FOUND_MESSAGE: &str = "frame-not-found: unknown frame";
+
 /// Default character budget for `agent.snapshot`.
 pub const DEFAULT_SNAPSHOT_CHARS: usize = 20_000;
 
@@ -159,6 +165,16 @@ pub enum SnapshotMode {
     Full,
 }
 
+/// Summary of a child frame included in a multi-frame `agent.snapshot` (ADR-009 Slice 1b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrameSummary {
+    pub frame_id: String,
+    pub url: String,
+    pub title: String,
+    pub ref_count: usize,
+}
+
 /// Typed output of `agent.snapshot` (ADR-009).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -170,6 +186,14 @@ pub struct AgentSnapshotOutput {
     pub tree: String,
     pub ref_count: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<FrameSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
 }
 
 /// Parameters for `agent.snapshot`.
@@ -189,59 +213,155 @@ struct AgentSnapshotParams {
     since: Option<String>,
 }
 
-/// Validates a ref identifier (`e<N>`, 1..=9 digits).
-pub fn is_valid_ref(ref_id: &str) -> bool {
-    let Some(digits) = ref_id.strip_prefix('e') else {
-        return false;
-    };
-    !digits.is_empty()
-        && digits.len() <= 9
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits != "0"
+fn is_positive_digits(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_digit()) && s != "0"
 }
 
-/// Builds the isolated-world JavaScript invocation for `agent.snapshot`.
-/// Arguments are serialized as JSON data, never hand-spliced into code.
+/// Validates a frame identifier (`"main"` or `"f<M>"`, positive integer).
+pub fn is_valid_frame_id(frame: &str) -> bool {
+    frame == "main"
+        || frame
+            .strip_prefix('f')
+            .is_some_and(|digits| is_positive_digits(digits, 6))
+}
+
+/// Parses a snapshot identifier (`"s<N>"`) into its positive integer sequence number.
+pub fn parse_snapshot_id(id: &str) -> Option<u32> {
+    let digits = id.strip_prefix('s')?;
+    if !is_positive_digits(digits, 9) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// Validates a ref identifier (`e<N>` or `f<M>:e<N>`, positive integers).
+pub fn is_valid_ref(ref_id: &str) -> bool {
+    let local = match ref_id.split_once(':') {
+        Some((frame, rest)) => {
+            if frame == "main" || !is_valid_frame_id(frame) {
+                return false;
+            }
+            rest
+        }
+        None => ref_id,
+    };
+    local
+        .strip_prefix('e')
+        .is_some_and(|digits| is_positive_digits(digits, 9))
+}
+
+/// Builds the isolated-world JavaScript invocation for `agent.snapshot` on the main frame.
 pub fn agent_snapshot_script(mode: SnapshotMode, ref_id: Option<&str>, max_chars: usize) -> String {
+    agent_snapshot_script_for_frame(mode, ref_id, max_chars, "")
+}
+
+/// Builds the isolated-world JavaScript invocation for `agent.snapshot` with an optional
+/// `ref_prefix` (empty for the main frame, `"f1:"` for child frame `f1`).
+/// Arguments are serialized as JSON data, never hand-spliced into code.
+pub fn agent_snapshot_script_for_frame(
+    mode: SnapshotMode,
+    ref_id: Option<&str>,
+    max_chars: usize,
+    ref_prefix: &str,
+) -> String {
     let opts = serde_json::json!({
         "mode": mode,
         "refId": ref_id,
         "maxChars": max_chars,
+        "refPrefix": ref_prefix,
     });
     format!("({AGENT_SNAPSHOT_JS})({opts})")
 }
 
-/// Parses and validates the JSON string returned by `agent_snapshot_script` in the isolated world.
-pub(crate) fn agent_snapshot_answer(
+/// Parses and validates the JSON string returned by `Effect::AgentSnapshot` (either a single-frame
+/// `AgentSnapshotOutput` or a multi-frame `{ main, frames }` envelope), stitching child frames
+/// into the combined tree and enforcing `max_chars`.
+pub(crate) fn parse_agent_snapshot_payload(
     raw: &str,
     max_chars: usize,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<AgentSnapshotOutput, EngineError> {
     #[derive(Deserialize)]
     struct ScriptError {
         error: String,
     }
+    #[derive(Deserialize)]
+    struct ChildFramePayload {
+        frame_id: String,
+        snapshot: AgentSnapshotOutput,
+    }
+    #[derive(Deserialize)]
+    struct MultiFrameEnvelope {
+        main: AgentSnapshotOutput,
+        frames: Vec<ChildFramePayload>,
+    }
+
     if let Ok(err) = serde_json::from_str::<ScriptError>(raw) {
         if err.error.starts_with("stale-ref:") {
             return Err(EngineError::new(ErrorCode::NotFound, STALE_REF_MESSAGE));
         }
+        if err.error.starts_with("frame-not-found:") {
+            return Err(EngineError::new(
+                ErrorCode::NotFound,
+                FRAME_NOT_FOUND_MESSAGE,
+            ));
+        }
         return Err(EngineError::new(ErrorCode::WebEngine, err.error));
     }
-    let mut out: AgentSnapshotOutput = serde_json::from_str(raw).map_err(|e| {
-        EngineError::new(
-            ErrorCode::WebEngine,
-            format!("malformed agent.snapshot payload: {e}"),
-        )
-    })?;
-    // Host-side backstop if the script's tree exceeds max_chars without setting truncated.
-    if !out.truncated && out.tree.chars().count() > max_chars {
+
+    let mut out = if let Ok(multi) = serde_json::from_str::<MultiFrameEnvelope>(raw) {
+        let mut combined = multi.main;
+        for child in multi.frames {
+            let summary = FrameSummary {
+                frame_id: child.frame_id.clone(),
+                url: child.snapshot.url.clone(),
+                title: child.snapshot.title.clone(),
+                ref_count: child.snapshot.ref_count,
+            };
+            combined.ref_count = combined.ref_count.saturating_add(child.snapshot.ref_count);
+            combined.frames.push(summary);
+            if !combined.tree.is_empty() {
+                combined.tree.push('\n');
+            }
+            let title_part = if child.snapshot.title.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {}",
+                    serde_json::to_string(&child.snapshot.title).unwrap_or_default()
+                )
+            };
+            let url_json = serde_json::to_string(&child.snapshot.url).unwrap_or_default();
+            combined.tree.push_str(&format!(
+                "- iframe{title_part} [frame={}] [url={url_json}]:",
+                child.frame_id
+            ));
+            for line in child.snapshot.tree.lines() {
+                combined.tree.push_str("\n  ");
+                combined.tree.push_str(line);
+            }
+            if child.snapshot.truncated {
+                combined.truncated = true;
+            }
+        }
+        combined
+    } else {
+        serde_json::from_str::<AgentSnapshotOutput>(raw).map_err(|e| {
+            EngineError::new(
+                ErrorCode::WebEngine,
+                format!("malformed agent.snapshot payload: {e}"),
+            )
+        })?
+    };
+
+    // Host-side backstop if the stitched tree exceeds max_chars.
+    if out.tree.chars().count() > max_chars {
         let cut: String = out.tree.chars().take(max_chars).collect();
         out.tree = format!(
             "{cut}\n... [truncated at {max_chars} chars; pass ref_id or a higher max_chars to inspect more]"
         );
         out.truncated = true;
     }
-    serde_json::to_value(out)
-        .map_err(|e| EngineError::new(ErrorCode::Internal, format!("snapshot answer: {e}")))
+    Ok(out)
 }
 
 struct AgentSnapshot;
@@ -282,12 +402,30 @@ impl Command for AgentSnapshot {
                 "agent.snapshot is not supported by this engine",
             ));
         }
-        if p.frame.is_some() || p.since.is_some() {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "frames and snapshot diffs land in Slice 1b",
-            ));
+        if let Some(ref frame) = p.frame {
+            if !is_valid_frame_id(frame) {
+                return Err(CmdError::bad_params(
+                    "frame must be \"main\" or f<N> (a positive integer frame id)",
+                ));
+            }
+            if frame != "main" && !ctx.caps().agent_frames {
+                return Err(CmdError::new(
+                    ErrorCode::Unavailable,
+                    "agent.snapshot frames are not supported by this engine",
+                ));
+            }
         }
+        let since = match p.since {
+            Some(ref s) => {
+                let Some(seq) = parse_snapshot_id(s) else {
+                    return Err(CmdError::bad_params(
+                        "since must be s<N> (a snapshot_id from a previous snapshot)",
+                    ));
+                };
+                Some(seq)
+            }
+            None => None,
+        };
         let max_chars = p.max_chars.unwrap_or(DEFAULT_SNAPSHOT_CHARS);
         if max_chars == 0 || max_chars > MAX_SNAPSHOT_CHARS {
             return Err(CmdError::bad_params(format!(
@@ -298,7 +436,7 @@ impl Command for AgentSnapshot {
             && !is_valid_ref(ref_id)
         {
             return Err(CmdError::bad_params(
-                "ref_id must be e<N> (a positive integer ref from snapshot)",
+                "ref_id must be e<N> or f<M>:e<N> (a ref from snapshot)",
             ));
         }
         let tab = target(ctx, Some(p.id))?;
@@ -307,10 +445,14 @@ impl Command for AgentSnapshot {
         let reply = ctx.pending(Wait::AgentSnapshot {
             tab: tab.id,
             max_chars,
+            since,
         });
-        ctx.effect(Effect::Eval {
+        ctx.effect(Effect::AgentSnapshot {
             tab: tab.id,
-            script: agent_snapshot_script(mode, p.ref_id.as_deref(), max_chars),
+            mode,
+            ref_id: p.ref_id,
+            frame: p.frame,
+            max_chars,
             reply,
             max_units: MAX_SNAPSHOT_EVAL_UNITS,
         });

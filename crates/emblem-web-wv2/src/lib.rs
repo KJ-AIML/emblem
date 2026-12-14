@@ -1245,6 +1245,13 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
+            Effect::AgentSnapshot { reply, .. } => {
+                (self.events)(WebEvent::EvalResult {
+                    reply: *reply,
+                    value: Err("agent.snapshot is not supported on WebView2 yet".to_owned()),
+                });
+                Ok(None)
+            }
             Effect::Screenshot { tab, name, reply } => {
                 self.run_on_view(
                     *tab,

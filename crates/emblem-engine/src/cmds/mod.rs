@@ -78,6 +78,7 @@
 //! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 
 mod agent;
+mod agent_diff;
 mod bookmark;
 mod curtain;
 mod dialog;
@@ -104,12 +105,15 @@ mod vault;
 mod window;
 mod zoom;
 
-pub(crate) use agent::agent_snapshot_answer;
+pub(crate) use agent::parse_agent_snapshot_payload;
 pub use agent::{
     AGENT_TEST_WORLD_ONLY, AgentCapabilitiesAnswer, AgentCapabilityFlags, AgentSnapshotOutput,
-    DEFAULT_SNAPSHOT_CHARS, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS, NOT_BUILT_YET,
-    SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, SnapshotMode, agent_snapshot_script, is_valid_ref,
+    DEFAULT_SNAPSHOT_CHARS, FRAME_NOT_FOUND_MESSAGE, FrameSummary, MAX_SNAPSHOT_CHARS,
+    MAX_SNAPSHOT_EVAL_UNITS, NOT_BUILT_YET, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE,
+    STALE_SNAPSHOT_MESSAGE, SnapshotMode, agent_snapshot_script, agent_snapshot_script_for_frame,
+    is_valid_frame_id, is_valid_ref, parse_snapshot_id,
 };
+pub use agent_diff::diff_trees;
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;

@@ -90,3 +90,47 @@ pub fn large_fixture(count: usize) -> String {
     html.push_str("</ul></body></html>");
     html
 }
+
+/// Same-origin iframe child fixture for Slice 1b (`WKFrameInfo` + multi-frame snapshot).
+pub const IFRAME_CHILD_SAME_ORIGIN: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Address Frame</title></head>
+<body>
+  <h2>Address</h2>
+  <label for="street">Street</label>
+  <input id="street" type="text" value="123 Main St">
+  <button type="button">Save address</button>
+</body>
+</html>
+"#;
+
+/// Cross-origin iframe child fixture (served on `localhost` while host is on `127.0.0.1`).
+pub const IFRAME_CHILD_CROSS_ORIGIN: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Payment Frame</title></head>
+<body>
+  <h2>Payment</h2>
+  <label for="pin">Card PIN</label>
+  <input id="pin" type="password" value="4242">
+  <button type="button">Authorize</button>
+</body>
+</html>
+"#;
+
+/// Host page containing one same-origin iframe (`127.0.0.1`) and one cross-origin iframe
+/// (`localhost`) on `port`.
+pub fn iframes_host_fixture(port: u16) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Iframes Host</title></head>
+<body>
+  <h1>Checkout Frames</h1>
+  <button type="button">Main continue</button>
+  <iframe id="same" title="Address" src="http://127.0.0.1:{port}/agent/frame-same"></iframe>
+  <iframe id="cross" title="Payment" src="http://localhost:{port}/agent/frame-cross"></iframe>
+</body>
+</html>
+"#
+    )
+}

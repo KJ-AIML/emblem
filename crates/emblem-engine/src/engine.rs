@@ -55,7 +55,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -182,6 +182,9 @@ fn downloads_page_shown(state: &BrowserState) -> bool {
     })
 }
 
+/// Maximum recent `agent.snapshot` trees retained per tab for `since` diffs (ADR-009 Slice 1b).
+const MAX_SAVED_SNAPSHOTS_PER_TAB: usize = 8;
+
 /// The registry, the state and the replies still owed. See the module docs for what `execute`
 /// does.
 pub struct Engine {
@@ -191,6 +194,10 @@ pub struct Engine {
     /// The replies that have not been answered, with what each waits for. A reply leaves this
     /// map when it is resolved, so an answer that comes twice resolves once.
     waits: BTreeMap<ReplyId, Wait>,
+    /// Recent `agent.snapshot` `(snapshot_id, full_tree)` per tab for host-side `since` diffs.
+    agent_snapshots: BTreeMap<TabId, VecDeque<(String, String)>>,
+    /// Monotonic host-side sequence number for `agent.snapshot` ids (`s1`, `s2`, …).
+    next_agent_snapshot_seq: u32,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
@@ -212,6 +219,8 @@ impl Engine {
             state,
             clock,
             waits: BTreeMap::new(),
+            agent_snapshots: BTreeMap::new(),
+            next_agent_snapshot_seq: 0,
             effect_errors: Vec::new(),
             watching_downloads: false,
             inspector_flag,
@@ -524,6 +533,7 @@ impl Engine {
         host: &mut dyn Host,
     ) {
         self.effect_errors.clear();
+        self.agent_snapshots.clear();
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -858,6 +868,7 @@ impl Engine {
             | Effect::Back { tab }
             | Effect::Forward { tab }
             | Effect::Eval { tab, .. }
+            | Effect::AgentSnapshot { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -991,6 +1002,7 @@ impl Engine {
     /// hang.
     fn unanswerable_reply(&self, effect: &Effect) -> Option<ReplyId> {
         let (Effect::Eval { reply, .. }
+        | Effect::AgentSnapshot { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
@@ -1011,9 +1023,57 @@ impl Engine {
         }
     }
 
+    /// Parses, caches, and optionally diffs (`since`) an `agent.snapshot` result (ADR-009 1b).
+    fn finish_agent_snapshot(
+        &mut self,
+        tab: TabId,
+        raw: &str,
+        max_chars: usize,
+        since: Option<u32>,
+    ) -> Result<Value, EngineError> {
+        let mut out = crate::cmds::parse_agent_snapshot_payload(raw, max_chars)?;
+        self.next_agent_snapshot_seq = self.next_agent_snapshot_seq.saturating_add(1);
+        let snap_id = format!("s{}", self.next_agent_snapshot_seq);
+        out.snapshot_id = snap_id.clone();
+
+        // Save full tree before applying `since` diff so subsequent diffs can target this snapshot.
+        let prev_tree = since.and_then(|seq| {
+            let want = format!("s{seq}");
+            self.agent_snapshots
+                .get(&tab)?
+                .iter()
+                .find(|(id, _)| id == &want)
+                .map(|(_, tree)| tree.clone())
+        });
+
+        let ring = self.agent_snapshots.entry(tab).or_default();
+        if ring.len() >= MAX_SAVED_SNAPSHOTS_PER_TAB {
+            ring.pop_front();
+        }
+        ring.push_back((snap_id, out.tree.clone()));
+
+        if let Some(seq) = since {
+            let Some(prev) = prev_tree else {
+                return Err(EngineError::new(
+                    ErrorCode::NotFound,
+                    crate::cmds::STALE_SNAPSHOT_MESSAGE,
+                ));
+            };
+            let (diff, changed, truncated) = crate::cmds::diff_trees(&prev, &out.tree, max_chars);
+            out.tree = diff;
+            out.since = Some(format!("s{seq}"));
+            out.changed = Some(changed);
+            out.truncated = truncated;
+        }
+
+        serde_json::to_value(out)
+            .map_err(|e| EngineError::new(ErrorCode::Internal, format!("snapshot answer: {e}")))
+    }
+
     /// Resolves every wait on `tab` (`Loaded`, `Eval`, `Find` or `Reader`) with an error: the tab is gone,
     /// or its page is, and nothing will answer them.
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
+        self.agent_snapshots.remove(&tab);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -1163,11 +1223,14 @@ impl Engine {
                         }
                     };
                 }
-                if let Some(Wait::AgentSnapshot { max_chars, .. }) =
-                    self.take_wait(*reply, |w| matches!(w, Wait::AgentSnapshot { .. }))
+                if let Some(Wait::AgentSnapshot {
+                    tab,
+                    max_chars,
+                    since,
+                }) = self.take_wait(*reply, |w| matches!(w, Wait::AgentSnapshot { .. }))
                 {
                     let answer = match value {
-                        Ok(text) => crate::cmds::agent_snapshot_answer(text, max_chars),
+                        Ok(text) => self.finish_agent_snapshot(tab, text, max_chars, since),
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -1402,6 +1465,7 @@ impl Engine {
             }
             // The page went to another document: a search of the one that went has no answer.
             WebEvent::Committed { tab, .. } => {
+                self.agent_snapshots.remove(tab);
                 self.fail_find_waits_of(*tab, "the page navigated", host);
                 self.fail_pick_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
                 self.fail_pip_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);

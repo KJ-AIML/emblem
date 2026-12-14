@@ -4634,19 +4634,19 @@ fn agent_snapshot_lifecycle_validation_and_truncation() -> Res<()> {
         json!({ "id": tab_id, "max_chars": cmds::MAX_SNAPSHOT_CHARS + 1 }),
         json!({ "id": tab_id, "ref_id": "bad" }),
         json!({ "id": tab_id, "ref_id": "e0" }),
+        json!({ "id": tab_id, "frame": "bad" }),
+        json!({ "id": tab_id, "since": "bad" }),
     ] {
         let e = w.script("agent.snapshot", bad).unwrap_err();
         assert_eq!(e.code, ErrorCode::BadParams);
     }
-    for slice1b in [
-        json!({ "id": tab_id, "frame": "f1" }),
-        json!({ "id": tab_id, "since": "s1" }),
-    ] {
-        let e = w.script("agent.snapshot", slice1b).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Unavailable);
-    }
+    // Non-main frame requires `agent_frames` capability.
+    let e = w
+        .script("agent.snapshot", json!({ "id": tab_id, "frame": "f1" }))
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unavailable);
 
-    // 3. Pending lifecycle: Eval + Timer -> EvalResult -> typed AgentSnapshotOutput.
+    // 3. Pending lifecycle: AgentSnapshot + Timer -> EvalResult -> typed AgentSnapshotOutput.
     let pending = w.engine.execute(
         "agent.snapshot",
         json!({ "id": tab_id, "mode": "interactive", "max_chars": 500 }),
@@ -4659,7 +4659,7 @@ fn agent_snapshot_lifecycle_validation_and_truncation() -> Res<()> {
     };
     assert!(w.web.applied.iter().any(|e| matches!(
         e,
-        Effect::Eval { tab, reply: r, .. } if *tab == TabId(tab_id) && *r == reply
+        Effect::AgentSnapshot { tab, reply: r, .. } if *tab == TabId(tab_id) && *r == reply
     )));
     assert!(w.web.applied.iter().any(|e| matches!(
         e,
@@ -4779,6 +4779,223 @@ fn agent_snapshot_lifecycle_validation_and_truncation() -> Res<()> {
         .as_ref()
         .unwrap_err();
     assert_eq!(to_err.code, ErrorCode::Timeout);
+
+    Ok(())
+}
+
+/// ADR-009 Slice 1b: multi-frame snapshot stitching, `frame` filtering, host-side `since` diffs,
+/// and cache invalidation on navigation (`WebEvent::Committed`).
+#[test]
+fn agent_snapshot_frames_and_since_diffs() -> Res<()> {
+    let mut w = World::test_world()?;
+    w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
+        engine: emblem_engine::EngineKind::WebKit,
+        isolated_world: true,
+        agent_snapshot: true,
+        agent_frames: true,
+        ..Default::default()
+    });
+    let opened = w.script("tab.new", json!({ "url": "https://shop.test/" }))?;
+    let tab_id = opened["id"].as_u64().ok_or("tab id")?;
+
+    // 1. Multi-frame envelope stitches child frames into tree and sums ref_count.
+    let Outcome::Pending(r1) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    let multi_payload = json!({
+        "main": {
+            "snapshot_id": "s1",
+            "url": "https://shop.test/",
+            "title": "Checkout",
+            "mode": "interactive",
+            "tree": "- button \"Continue\" [ref=e1]",
+            "ref_count": 1,
+            "truncated": false
+        },
+        "frames": [
+            {
+                "frame_id": "f1",
+                "snapshot": {
+                    "snapshot_id": "s1",
+                    "url": "https://pay.test/card",
+                    "title": "Payment",
+                    "mode": "interactive",
+                    "tree": "- button \"Authorize\" [ref=f1:e1]",
+                    "ref_count": 1,
+                    "truncated": false
+                }
+            }
+        ]
+    })
+    .to_string();
+    w.web_event(WebEvent::EvalResult {
+        reply: r1,
+        value: Ok(multi_payload.clone()),
+    })?;
+    let out1: cmds::AgentSnapshotOutput = serde_json::from_value(
+        w.host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == r1)
+            .ok_or("r1")?
+            .1
+            .clone()?,
+    )?;
+    assert_eq!(out1.snapshot_id, "s1");
+    assert_eq!(out1.ref_count, 2);
+    assert_eq!(out1.frames.len(), 1);
+    assert_eq!(out1.frames[0].frame_id, "f1");
+    assert!(out1.tree.contains("- iframe \"Payment\" [frame=f1]"));
+    assert!(out1.tree.contains("  - button \"Authorize\" [ref=f1:e1]"));
+
+    // 2. `since: "s1"` with identical payload -> changed=false, "(no changes)".
+    let Outcome::Pending(r2) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id, "since": "s1" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: r2,
+        value: Ok(multi_payload),
+    })?;
+    let out2: cmds::AgentSnapshotOutput = serde_json::from_value(
+        w.host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == r2)
+            .ok_or("r2")?
+            .1
+            .clone()?,
+    )?;
+    assert_eq!(out2.snapshot_id, "s2");
+    assert_eq!(out2.since.as_deref(), Some("s1"));
+    assert_eq!(out2.changed, Some(false));
+    assert_eq!(out2.tree, "(no changes)");
+
+    // 3. `since: "s2"` after a change -> compact diff with `- ` and `+ `.
+    let Outcome::Pending(r3) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id, "since": "s2" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    let changed_payload = json!({
+        "main": {
+            "snapshot_id": "s3",
+            "url": "https://shop.test/",
+            "title": "Checkout",
+            "mode": "interactive",
+            "tree": "- button \"Place order\" [ref=e2]",
+            "ref_count": 1,
+            "truncated": false
+        },
+        "frames": [
+            {
+                "frame_id": "f1",
+                "snapshot": {
+                    "snapshot_id": "s3",
+                    "url": "https://pay.test/card",
+                    "title": "Payment",
+                    "mode": "interactive",
+                    "tree": "- button \"Authorize\" [ref=f1:e1]",
+                    "ref_count": 1,
+                    "truncated": false
+                }
+            }
+        ]
+    })
+    .to_string();
+    w.web_event(WebEvent::EvalResult {
+        reply: r3,
+        value: Ok(changed_payload.clone()),
+    })?;
+    let out3: cmds::AgentSnapshotOutput = serde_json::from_value(
+        w.host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == r3)
+            .ok_or("r3")?
+            .1
+            .clone()?,
+    )?;
+    assert_eq!(out3.since.as_deref(), Some("s2"));
+    assert_eq!(out3.changed, Some(true));
+    assert!(out3.tree.contains("- - button \"Continue\" [ref=e1]"));
+    assert!(out3.tree.contains("+ - button \"Place order\" [ref=e2]"));
+
+    // 4. Navigation clears cached snapshots so `since: "s3"` answers NotFound (stale-snapshot).
+    w.web_event(WebEvent::Committed {
+        tab: TabId(tab_id),
+        url: url("https://shop.test/done")?,
+    })?;
+    let Outcome::Pending(r4) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id, "since": "s3" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: r4,
+        value: Ok(changed_payload),
+    })?;
+    let stale_snap = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == r4)
+        .ok_or("r4")?
+        .1
+        .as_ref()
+        .unwrap_err();
+    assert_eq!(stale_snap.code, ErrorCode::NotFound);
+    assert_eq!(stale_snap.message, cmds::STALE_SNAPSHOT_MESSAGE);
+
+    // 5. Unknown frame error maps to NotFound with FRAME_NOT_FOUND_MESSAGE.
+    let Outcome::Pending(r5) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id, "frame": "f9" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: r5,
+        value: Ok(json!({ "error": cmds::FRAME_NOT_FOUND_MESSAGE }).to_string()),
+    })?;
+    let fnf = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == r5)
+        .ok_or("r5")?
+        .1
+        .as_ref()
+        .unwrap_err();
+    assert_eq!(fnf.code, ErrorCode::NotFound);
+    assert_eq!(fnf.message, cmds::FRAME_NOT_FOUND_MESSAGE);
 
     Ok(())
 }

@@ -23,6 +23,7 @@
   const mode = opts && opts.mode === "full" ? "full" : "interactive";
   const refFilter = opts && typeof opts.refId === "string" && opts.refId.length > 0 ? opts.refId : null;
   const maxChars = opts && typeof opts.maxChars === "number" && opts.maxChars > 0 ? opts.maxChars : 20000;
+  const refPrefix = opts && typeof opts.refPrefix === "string" ? opts.refPrefix : "";
 
   // Per-document isolated-world state. Invisible to the page's main world.
   let state = globalThis.__emblemAgent;
@@ -403,7 +404,7 @@
       state.refToEl.set(cached.ref, el);
       return cached.ref;
     }
-    const ref = "e" + state.nextRef++;
+    const ref = refPrefix + "e" + state.nextRef++;
     state.elToRef.set(el, { ref, role, name });
     state.refToEl.set(ref, el);
     return ref;
