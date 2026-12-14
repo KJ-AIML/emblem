@@ -78,13 +78,20 @@ pub struct SessionTab {
     pub name: Option<String>,
 }
 
+fn is_columns(axis: &crate::tabs::SplitAxis) -> bool {
+    *axis == crate::tabs::SplitAxis::Columns
+}
+
 /// A split-view pair (#28) as the session keeps it: indices into the same strip's SAVED `tabs`
-/// (after private, bench and unkept tabs are left out), and the left page's share of the width.
+/// (after private, bench and unkept tabs are left out), the first page's share, and the axis
+/// (written only when `Rows`, so `Columns` documents stay byte-identical).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SessionPair {
     pub left: usize,
     pub right: usize,
     pub permille: u16,
+    #[serde(default, skip_serializing_if = "is_columns")]
+    pub axis: crate::tabs::SplitAxis,
 }
 
 /// The persisted tabs of one parked space: the same fields as the document's own, for the
@@ -201,6 +208,7 @@ impl SessionDoc {
                     left,
                     right,
                     permille: pair.permille,
+                    axis: pair.axis,
                 })
             })
             .collect();
@@ -438,7 +446,7 @@ fn restore_strip(
     // rest: a pin, an internal page, pages the pins' move set apart, a page in a pair already).
     for pair in splits {
         if let (Some(left), Some(right)) = (id_at.get(pair.left), id_at.get(pair.right)) {
-            strip.make_pair(*left, *right, pair.permille);
+            strip.make_pair_with_axis(*left, *right, pair.permille, pair.axis);
         }
     }
     strip
@@ -459,6 +467,7 @@ impl SessionPair {
             left: self.left.checked_add(offset)?,
             right: self.right.checked_add(offset)?,
             permille: self.permille,
+            axis: self.axis,
         })
     }
 }
@@ -581,10 +590,15 @@ fn read_splits(value: Option<&Value>, kept_at: &[Option<usize>]) -> Vec<SessionP
             .map_or(PAIR_EVEN, |p| {
                 crate::tabs::split::clamp_permille(u16::try_from(p).unwrap_or(u16::MAX))
             });
+        let axis = match fields.get("axis").and_then(Value::as_str) {
+            Some("rows") => crate::tabs::SplitAxis::Rows,
+            _ => crate::tabs::SplitAxis::Columns,
+        };
         pairs.push(SessionPair {
             left,
             right,
             permille,
+            axis,
         });
     }
     pairs
@@ -1609,7 +1623,8 @@ mod tests {
             [SessionPair {
                 left: 0,
                 right: 1,
-                permille: 400
+                permille: 400,
+                axis: crate::tabs::SplitAxis::Columns,
             }]
         );
         assert_eq!(doc.spaces.len(), 1);
@@ -1663,12 +1678,14 @@ mod tests {
                 SessionPair {
                     left: 0,
                     right: 1,
-                    permille: PAIR_MAX_TEST
+                    permille: PAIR_MAX_TEST,
+                    axis: crate::tabs::SplitAxis::Columns,
                 },
                 SessionPair {
                     left: 4,
                     right: 5,
-                    permille: PAIR_EVEN
+                    permille: PAIR_EVEN,
+                    axis: crate::tabs::SplitAxis::Columns,
                 },
             ]
         );
@@ -1715,10 +1732,31 @@ mod tests {
             [SessionPair {
                 left: 1,
                 right: 2,
-                permille: 300
+                permille: 300,
+                axis: crate::tabs::SplitAxis::Columns,
             }]
         );
         let text = serde_json::to_string(&doc).unwrap();
+        assert!(
+            !text.contains("\"axis\""),
+            "Columns omits `axis` so old documents stay byte-identical: {text}"
+        );
+        // A Rows pair writes `"axis":"rows"` and round-trips back to Rows; an unknown axis falls
+        // back to Columns while keeping both tabs.
+        let mut s_rows = s.clone();
+        s_rows.splits[0].axis = crate::tabs::SplitAxis::Rows;
+        let rows_doc = SessionDoc::capture(&s_rows);
+        assert_eq!(rows_doc.splits[0].axis, crate::tabs::SplitAxis::Rows);
+        let rows_json = serde_json::to_string(&rows_doc).unwrap();
+        assert!(rows_json.contains("\"axis\":\"rows\""), "{rows_json}");
+        let parsed = SessionDoc::from_json(rows_json.as_bytes()).unwrap();
+        assert_eq!(parsed.splits[0].axis, crate::tabs::SplitAxis::Rows);
+        let restored = parsed.restore(&mut IdGen::default(), Millis(0));
+        assert_eq!(restored.splits[0].axis, crate::tabs::SplitAxis::Rows);
+        let bad_axis = br#"{"version":1,"tabs":[{"url":"https://a.example/"},{"url":"https://b.example/"}],"selected":0,"splits":[{"left":0,"right":1,"permille":400,"axis":"diagonal"}]}"#;
+        let fallback = SessionDoc::from_json(bad_axis).unwrap();
+        assert_eq!(fallback.splits[0].axis, crate::tabs::SplitAxis::Columns);
+        assert_eq!(hosts(&fallback.tabs), ["a.example", "b.example"]);
         assert!(
             !text.contains("p1.example") && !text.contains("secret"),
             "{text}"

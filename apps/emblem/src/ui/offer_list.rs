@@ -779,14 +779,26 @@ mod tests {
         let whole = Frame::of(b);
         assert_eq!(Frame::anchor(&state, b), whole, "flag off: the slot");
         state.settings.flags.split_view = true;
-        let pane = split_view::panes(page_slot::rect_of(b), 250, split_view::Side::Right).right;
+        let pane = split_view::panes(
+            page_slot::rect_of(b),
+            250,
+            emblem_domain::tabs::SplitAxis::Columns,
+            split_view::Side::Right,
+        )
+        .right;
         let got = Frame::anchor(&state, b);
         assert_eq!(
             (got.x, got.y, got.w, got.h),
             (pane.x, pane.y, pane.w, pane.h)
         );
         state.strip.selected = Some(TabId(1));
-        let pane = split_view::panes(page_slot::rect_of(b), 250, split_view::Side::Left).left;
+        let pane = split_view::panes(
+            page_slot::rect_of(b),
+            250,
+            emblem_domain::tabs::SplitAxis::Columns,
+            split_view::Side::Left,
+        )
+        .left;
         assert_eq!(Frame::anchor(&state, b).w, pane.w);
         assert_eq!(Frame::anchor(&state, b).x, 220.);
     }

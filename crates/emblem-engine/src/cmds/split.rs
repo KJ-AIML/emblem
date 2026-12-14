@@ -9,6 +9,8 @@
 //! - **`split.focus {side}`**: `left`, `right` or `other`: selects that page of the pair on screen.
 //! - **`split.swap {tab?}`**: the two pages change sides (the split becomes `1000 - permille`), on
 //!   screen or named by one of its pages.
+//! - **`split.rotate`**: flips the pair on screen between side-by-side (`columns`) and stacked
+//!   (`rows`), keeping the pages and share.
 //! - **`split.separate {tab?}`**: the pair is two plain tabs again, on screen or named by one of
 //!   its pages.
 //! - **`split.closeBoth`**: closes both pages (two closed entries, two reopens).
@@ -25,7 +27,7 @@
 //! screen (`BrowserState::settle_on_screen`); a command here wakes a page that has no view, as a
 //! selection does (`wake_partner`). Plan `2026-12-11-emblem-split-view-plan.md`, decision 5.
 
-use emblem_domain::tabs::{PAIR_EVEN, TabPair};
+use emblem_domain::tabs::{PAIR_EVEN, SplitAxis, TabPair};
 use emblem_domain::{BrowserState, Event, Tab, TabOrigin};
 use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
@@ -58,6 +60,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<SplitJoin>(),
         spec::<SplitFocus>(),
         spec::<SplitSwap>(),
+        spec::<SplitRotate>(),
         spec::<SplitSeparate>(),
         spec::<SplitCloseBoth>(),
         spec::<SplitResize>(),
@@ -98,16 +101,24 @@ pub(super) fn wake_partner_on_flag(ctx: &mut Ctx<'_>) {
     }
 }
 
+fn is_columns(axis: &SplitAxis) -> bool {
+    *axis == SplitAxis::Columns
+}
+
 /// What the split commands answer: the pair on screen after the command. `window.probe` shows it
 /// as `split`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SplitShown {
     pub left: TabId,
     pub right: TabId,
-    /// The left page's share of the width, in thousandths.
+    /// The left (or top) page's share of the shared axis, in thousandths.
     pub permille: u16,
     /// The page that has the toolbar and the keyboard (the selected tab).
     pub focused: TabId,
+    /// The split axis (`columns` or `rows`). Omitted when `columns` so existing wire shapes stay
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "is_columns")]
+    pub axis: SplitAxis,
 }
 
 impl SplitShown {
@@ -118,6 +129,7 @@ impl SplitShown {
             right: pair.right,
             permille: pair.permille,
             focused,
+            axis: pair.axis,
         }
     }
 }
@@ -186,6 +198,7 @@ impl Command for SplitOpen {
             right,
             permille: PAIR_EVEN,
             focused: right,
+            axis: SplitAxis::Columns,
         }))
     }
 }
@@ -442,8 +455,44 @@ impl Command for SplitSwap {
             }
         };
         ctx.emit(Event::SplitSwapped { tab: focused });
-        let swapped = TabPair::new(pair.right, pair.left, PAIR_EVEN * 2 - pair.permille);
+        let swapped = TabPair::with_axis(
+            pair.right,
+            pair.left,
+            PAIR_EVEN * 2 - pair.permille,
+            pair.axis,
+        );
         Ok(Outcome::Ready(SplitShown::of(&swapped, focused)))
+    }
+}
+
+/// `split.rotate`: see the module docs.
+pub(crate) struct SplitRotate;
+
+impl Command for SplitRotate {
+    const ID: &'static str = "split.rotate";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = NoParams;
+    type Output = SplitShown;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        split_on(s)
+    }
+
+    fn examples() -> Vec<Example<NoParams>> {
+        vec![Example::err(
+            NoParams {},
+            ErrorCode::Unavailable,
+            "split view is off. With it on and a pair on screen: flips between side-by-side (columns) and stacked (rows)",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<SplitShown>, CmdError> {
+        let (pair, focused) = shown(ctx)?;
+        ctx.emit(Event::SplitRotated { tab: focused.id });
+        let rotated = TabPair::with_axis(pair.left, pair.right, pair.permille, pair.axis.rotated());
+        Ok(Outcome::Ready(SplitShown::of(&rotated, focused.id)))
     }
 }
 
@@ -606,7 +655,7 @@ impl Command for SplitResize {
             tab: focused.id,
             permille: p.permille,
         });
-        let resized = TabPair::new(pair.left, pair.right, p.permille);
+        let resized = TabPair::with_axis(pair.left, pair.right, p.permille, pair.axis);
         Ok(Outcome::Ready(SplitShown::of(&resized, focused.id)))
     }
 }

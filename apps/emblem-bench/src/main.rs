@@ -111,6 +111,7 @@ split.open
 split.join
 split.focus
 split.swap
+split.rotate
 split.separate
 split.closeBoth
 split.resize

@@ -131,9 +131,9 @@ pub struct Input {
     pub full_screen: bool,
     /// The width the sidebar asks for; `plan` clamps it.
     pub sidebar_w: f32,
-    /// Split view (#28): the left page's share of the page area, in thousandths, while a pair is
-    /// on screen; `None` for one page. It fills `Plan::pages` (`split_view::panes`).
-    pub split: Option<u16>,
+    /// Split view (#28): the first page's share of the shared axis (in thousandths) and the axis,
+    /// while a pair is on screen; `None` for one page. It fills `Plan::pages` (`split_view::panes`).
+    pub split: Option<(u16, emblem_domain::tabs::SplitAxis)>,
 }
 
 /// A rectangle in window points.
@@ -250,12 +250,12 @@ fn asked_sidebar(v: f32) -> f32 {
     }
 }
 
-/// The rects of the pages in `page`: one, or the two panes of a split at `split` thousandths.
-fn pages_in(page: Rect, split: Option<u16>) -> Pages {
+/// The rects of the pages in `page`: one, or the two panes of a split at `split`.
+fn pages_in(page: Rect, split: Option<(u16, emblem_domain::tabs::SplitAxis)>) -> Pages {
     match split {
         None => Pages::one(page),
-        Some(permille) => {
-            let panes = split_view::panes(page, permille, split_view::Side::Left);
+        Some((permille, axis)) => {
+            let panes = split_view::panes(page, permille, axis, split_view::Side::Left);
             Pages {
                 first: panes.left,
                 second: Some(panes.right),
@@ -426,12 +426,17 @@ mod tests {
                 // A split cuts the page into two panes and changes nothing else.
                 let asked = plan_for(
                     Input {
-                        split: Some(500),
+                        split: Some((500, emblem_domain::tabs::SplitAxis::Columns)),
                         ..i
                     },
                     chrome,
                 );
-                let panes = split_view::panes(p.page, 500, split_view::Side::Left);
+                let panes = split_view::panes(
+                    p.page,
+                    500,
+                    emblem_domain::tabs::SplitAxis::Columns,
+                    split_view::Side::Left,
+                );
                 assert_eq!(asked.pages.first, panes.left, "{i:?}");
                 assert_eq!(asked.pages.second, Some(panes.right), "{i:?}");
                 assert_eq!(

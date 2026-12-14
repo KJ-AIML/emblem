@@ -234,6 +234,7 @@ impl Persisted<Record> {
             | Event::SplitMade { .. }
             | Event::SplitSeparated { .. }
             | Event::SplitSwapped { .. }
+            | Event::SplitRotated { .. }
             | Event::SplitResized { .. } => Record::Session(SessionDoc::capture_all(state)),
             Event::Visited { url, .. } | Event::VisitTitled { url, .. } => Record::Visit {
                 key: History::key(url),
@@ -627,6 +628,7 @@ mod tests {
             },
             Event::SplitSeparated { tab: id },
             Event::SplitSwapped { tab: id },
+            Event::SplitRotated { tab: id },
             Event::SplitResized {
                 tab: id,
                 permille: 300,
@@ -669,6 +671,7 @@ mod tests {
                 right: TabId(2),
             },
             Event::SplitSwapped { tab: TabId(1) },
+            Event::SplitRotated { tab: TabId(1) },
             Event::SplitResized {
                 tab: TabId(2),
                 permille: 300,
