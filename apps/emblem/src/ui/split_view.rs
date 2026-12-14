@@ -536,17 +536,31 @@ pub fn edge_band_height(row_height: f32) -> f32 {
     sane(row_height) * ROW_EDGE_BAND
 }
 
+/// Whether `dragged` and `target` may be joined into a split pair — mirrors `split.join`'s engine
+/// rules (`can_split` for both, same privacy, not the same tab). Used both to decide a drop and to
+/// gate the left/right half drag-over highlight so a refused join is never offered.
+pub fn can_join(strip: &Strip, dragged: TabId, target: TabId) -> bool {
+    if dragged == target || !strip.can_split(dragged) || !strip.can_split(target) {
+        return false;
+    }
+    matches!(
+        (strip.get(dragged), strip.get(target)),
+        (Some(a), Some(b)) if a.private == b.private
+    )
+}
+
 /// The one command a drop onto a sidebar plain tab row (`target` at `index`) in `zone` sends:
-/// - with `split_on` and `zone` in the middle band (`JoinLeft` / `JoinRight`): `split.join {tab,
-///   with, side}` (the engine refuses pins, internal pages, readers and mixed privacy with
-///   "This tab can't be split.");
-/// - in the top/bottom edge bands or with `split_on` false: `drop_command` (`tab.move`).
+/// - with `split_on`, `!whole_pair`, `can_join(strip, dragged, target)`, and `zone` in the middle
+///   band (`JoinLeft` / `JoinRight`): `split.join {tab, with, side}`;
+/// - otherwise (edge bands, flag off, dragging a whole pair row, or an unjoinable pair such as a
+///   pin, internal page, reader or mixed privacy): `drop_command` (`tab.move`).
 ///
 /// Nothing for a tab dropped on itself.
 pub fn tab_row_drop_command(
     strip: &Strip,
     split_on: bool,
     dragged: TabId,
+    whole_pair: bool,
     target: TabId,
     index: usize,
     zone: RowDropZone,
@@ -554,7 +568,7 @@ pub fn tab_row_drop_command(
     if dragged == target {
         return None;
     }
-    if split_on {
+    if split_on && !whole_pair && can_join(strip, dragged, target) {
         let side = match zone {
             RowDropZone::JoinLeft => Some("left"),
             RowDropZone::JoinRight => Some("right"),
@@ -982,46 +996,173 @@ mod tests {
 
         // Command mapping: middle band emits `split.join`, edges emit `tab.move`, self is None.
         let s = paired(1, 500);
+        assert!(can_join(&s, TabId(1), TabId(4)));
+        assert!(!can_join(&s, TabId(4), TabId(4)));
         assert_eq!(
-            tab_row_drop_command(&s, true, TabId(1), TabId(4), 3, RowDropZone::JoinLeft),
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(1),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::JoinLeft
+            ),
             Some(("split.join", json!({ "tab": 1, "with": 4, "side": "left" })))
         );
         assert_eq!(
-            tab_row_drop_command(&s, true, TabId(1), TabId(4), 3, RowDropZone::JoinRight),
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(1),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::JoinRight
+            ),
             Some((
                 "split.join",
                 json!({ "tab": 1, "with": 4, "side": "right" })
             ))
         );
         assert_eq!(
-            tab_row_drop_command(&s, true, TabId(1), TabId(4), 3, RowDropZone::ReorderAbove),
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(1),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::ReorderAbove
+            ),
             Some(("tab.move", json!({ "id": 1, "to": 3 })))
         );
         assert_eq!(
-            tab_row_drop_command(&s, true, TabId(1), TabId(4), 3, RowDropZone::ReorderBelow),
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(1),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::ReorderBelow
+            ),
             Some(("tab.move", json!({ "id": 1, "to": 3 })))
         );
         assert_eq!(
-            tab_row_drop_command(&s, false, TabId(1), TabId(4), 3, RowDropZone::JoinRight),
+            tab_row_drop_command(
+                &s,
+                false,
+                TabId(1),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::JoinRight
+            ),
             Some(("tab.move", json!({ "id": 1, "to": 3 })))
         );
         assert_eq!(
-            tab_row_drop_command(&s, true, TabId(4), TabId(4), 3, RowDropZone::JoinLeft),
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(4),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::JoinLeft
+            ),
             None
         );
-        // Dragging one half of an existing pair onto the middle band of a plain tab sends
-        // `split.join` for that half (the engine leaves its old pair first); dragging it to an edge
-        // reorders the whole pair by normalising to `pair.left`.
+        // Dragging a single half of an existing pair (`whole_pair = false`) onto the middle band of
+        // a plain tab leaves its old pair and joins; dragging the whole pair row (`whole_pair =
+        // true`) onto the middle band keeps the pair intact and reorders.
         assert_eq!(
-            tab_row_drop_command(&s, true, TabId(3), TabId(4), 3, RowDropZone::JoinRight),
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(3),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::JoinRight
+            ),
             Some((
                 "split.join",
                 json!({ "tab": 3, "with": 4, "side": "right" })
             ))
         );
         assert_eq!(
-            tab_row_drop_command(&s, true, TabId(3), TabId(4), 3, RowDropZone::ReorderBelow),
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(2),
+                true,
+                TabId(4),
+                3,
+                RowDropZone::JoinRight
+            ),
             Some(("tab.move", json!({ "id": 2, "to": 3 })))
         );
+        assert_eq!(
+            tab_row_drop_command(
+                &s,
+                true,
+                TabId(3),
+                false,
+                TabId(4),
+                3,
+                RowDropZone::ReorderBelow
+            ),
+            Some(("tab.move", json!({ "id": 2, "to": 3 })))
+        );
+
+        // Unjoinable tabs (pinned, internal page, reader, private/normal mix) are never offered a
+        // split: `can_join` is false and the middle band falls back to `tab.move`.
+        let mut pin = web(10, 10);
+        pin.pinned = true;
+        let mut internal = Tab::new(TabId(11), Millis(11));
+        internal.life = Life::Internal;
+        internal.url = SiteUrl::parse("emblem://settings").ok();
+        let mut reader = web(12, 12);
+        reader.url = SiteUrl::parse("emblem://reader?tab=1").ok();
+        let mut priv_tab = web(13, 13);
+        priv_tab.private = true;
+        let normal = web(14, 14);
+        let mixed = Strip {
+            tabs: vec![pin, internal, reader, priv_tab, normal],
+            selected: Some(TabId(14)),
+            ..Strip::default()
+        };
+        for bad in [TabId(10), TabId(11), TabId(12), TabId(13)] {
+            assert!(!can_join(&mixed, bad, TabId(14)), "bad={bad:?}");
+            assert!(!can_join(&mixed, TabId(14), bad), "bad={bad:?}");
+            assert_eq!(
+                tab_row_drop_command(
+                    &mixed,
+                    true,
+                    bad,
+                    false,
+                    TabId(14),
+                    4,
+                    RowDropZone::JoinLeft
+                ),
+                Some(("tab.move", json!({ "id": bad.0, "to": 4 }))),
+                "bad={bad:?}"
+            );
+            let idx = mixed.position(bad).unwrap();
+            assert_eq!(
+                tab_row_drop_command(
+                    &mixed,
+                    true,
+                    TabId(14),
+                    false,
+                    bad,
+                    idx,
+                    RowDropZone::JoinRight
+                ),
+                Some(("tab.move", json!({ "id": 14, "to": idx }))),
+                "bad={bad:?}"
+            );
+        }
     }
 }

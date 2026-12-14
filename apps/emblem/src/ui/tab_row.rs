@@ -193,6 +193,9 @@ pub struct DraggedTab {
     pub id: TabId,
     pub title: SharedString,
     theme: Theme,
+    /// True when dragging a whole pair row (`pair_tab`), false for a plain row or a single half
+    /// (`pair_half`): a whole pair row reorders and never breaks its pair to join another tab.
+    whole_pair: bool,
 }
 
 impl Render for DraggedTab {
@@ -737,6 +740,7 @@ pub(super) fn tab(
         id,
         title: title.clone(),
         theme,
+        whole_pair: false,
     };
     // A pinned tile of the sidebar rests on a ground of its own, so it reads as a tile.
     let pin = look == Look::Pin;
@@ -778,11 +782,17 @@ pub(super) fn tab(
                 }
             })
         })
-        .drag_over::<DraggedTab>(move |s, d, _, _| {
-            if split_drop || d.id == id {
-                s
-            } else {
-                s.bg(hover)
+        .drag_over::<DraggedTab>({
+            let browser = browser.clone();
+            move |s, d, _, cx| {
+                let joinable = split_drop
+                    && !d.whole_pair
+                    && crate::ui::split_view::can_join(&browser.read(cx).state().strip, d.id, id);
+                if d.id == id || joinable {
+                    s
+                } else {
+                    s.bg(hover)
+                }
             }
         })
         .on_mouse_down(
@@ -970,6 +980,7 @@ fn split_drop_zones(
                         &state.strip,
                         state.settings.flags.split_view,
                         d.id,
+                        d.whole_pair,
                         target,
                         index,
                         zone,
@@ -990,32 +1001,50 @@ fn split_drop_zones(
                 s.border_t_2().border_color(accent)
             }
         });
-    let left = zone("tab-drop-left", RowDropZone::JoinLeft)
-        .flex_1()
-        .h_full()
-        .drag_over::<DraggedTab>(move |s, d, _, _| {
-            if d.id == target {
-                s
-            } else {
-                s.bg(hover)
-                    .border_1()
-                    .border_color(accent)
-                    .rounded_l(px(radius))
-            }
-        });
-    let right = zone("tab-drop-right", RowDropZone::JoinRight)
-        .flex_1()
-        .h_full()
-        .drag_over::<DraggedTab>(move |s, d, _, _| {
-            if d.id == target {
-                s
-            } else {
-                s.bg(hover)
-                    .border_1()
-                    .border_color(accent)
-                    .rounded_r(px(radius))
-            }
-        });
+    let left = {
+        let browser = browser.clone();
+        zone("tab-drop-left", RowDropZone::JoinLeft)
+            .flex_1()
+            .h_full()
+            .drag_over::<DraggedTab>(move |s, d, _, cx| {
+                if d.whole_pair
+                    || !crate::ui::split_view::can_join(
+                        &browser.read(cx).state().strip,
+                        d.id,
+                        target,
+                    )
+                {
+                    s
+                } else {
+                    s.bg(hover)
+                        .border_1()
+                        .border_color(accent)
+                        .rounded_l(px(radius))
+                }
+            })
+    };
+    let right = {
+        let browser = browser.clone();
+        zone("tab-drop-right", RowDropZone::JoinRight)
+            .flex_1()
+            .h_full()
+            .drag_over::<DraggedTab>(move |s, d, _, cx| {
+                if d.whole_pair
+                    || !crate::ui::split_view::can_join(
+                        &browser.read(cx).state().strip,
+                        d.id,
+                        target,
+                    )
+                {
+                    s
+                } else {
+                    s.bg(hover)
+                        .border_1()
+                        .border_color(accent)
+                        .rounded_r(px(radius))
+                }
+            })
+    };
     let bottom = zone("tab-drop-bottom", RowDropZone::ReorderBelow)
         .w_full()
         .h(px(edge_h))
@@ -1172,6 +1201,7 @@ fn pair_half(
         id,
         title: title_of(t).into(),
         theme: hands.theme,
+        whole_pair: false,
     };
     div()
         .id(("pair-half", id.0))
@@ -1280,6 +1310,7 @@ pub(super) fn pair_tab(
         id: l.id,
         title: title.clone(),
         theme,
+        whole_pair: true,
     };
     let close = {
         let (browser, root) = (browser.clone(), root.clone());
