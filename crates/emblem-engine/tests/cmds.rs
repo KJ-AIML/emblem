@@ -4486,6 +4486,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("vault.expire", &[Surface::Internal]),
     // #28: split view, behind the `split_view` flag: the window and the script socket both.
     ("split.open", &[Surface::Ui, Surface::Script]),
+    ("split.join", &[Surface::Ui, Surface::Script]),
     ("split.focus", &[Surface::Ui, Surface::Script]),
     ("split.swap", &[Surface::Ui, Surface::Script]),
     ("split.separate", &[Surface::Ui, Surface::Script]),
@@ -4506,7 +4507,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 135);
+    assert_eq!(registry.len(), 136);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -4521,6 +4522,10 @@ fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
     let calls = [
         ("split.open", json!({})),
         ("split.open", json!({ "tab": 1 })),
+        (
+            "split.join",
+            json!({ "tab": 1, "with": 2, "side": "right" }),
+        ),
         ("split.focus", json!({ "side": "left" })),
         ("split.focus", json!({ "side": "right" })),
         ("split.focus", json!({ "side": "other" })),
@@ -4549,7 +4554,10 @@ fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
         "settings.set",
         json!({ "key": "flags.split_view", "value": true }),
     )?;
-    for (id, params) in calls.iter().filter(|(id, _)| *id != "split.open") {
+    for (id, params) in calls
+        .iter()
+        .filter(|(id, _)| !matches!(*id, "split.open" | "split.join"))
+    {
         for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
             let err = got.err().ok_or_else(|| format!("{id} ran with no pair"))?;
             assert_eq!(err.code, ErrorCode::Unavailable, "{id}");

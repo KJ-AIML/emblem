@@ -504,6 +504,7 @@ pub fn parts(
                         index,
                         selected: selected == Some(t.id),
                         look: Look::Pin,
+                        split_drop: false,
                     };
                     let icon = icons.borrow_mut().of(state, t);
                     Some(tab(t, at, theme, icon, browser, root))
@@ -566,6 +567,7 @@ pub fn other_layer(
                         index,
                         selected: selected == Some(t.id),
                         look: Look::Pin,
+                        split_drop: false,
                     };
                     let icon = icons.borrow_mut().of(state, t);
                     Some(tab(t, at, theme, icon, browser, root))
@@ -590,7 +592,15 @@ pub fn other_layer(
                     .w_full()
                     .h(px(ROW_PITCH))
                     .pb(px(ROW_GAP))
-                    .child(list_row(state, strip, row, theme, browser, root, icons)?)
+                    .child(list_row(
+                        (state, strip),
+                        row,
+                        false,
+                        theme,
+                        browser,
+                        root,
+                        icons,
+                    )?)
                     .into_any_element(),
             )
         })
@@ -630,9 +640,9 @@ pub fn other_layer(
 /// One row of a list of `strip` (the live one, or a parked Space's): a tab, or a pair drawn as one
 /// (#28). `None` for a position the strip no longer has.
 fn list_row(
-    state: &BrowserState,
-    strip: &Strip,
+    (state, strip): (&BrowserState, &Strip),
     row: Row,
+    dragging: bool,
     theme: Theme,
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
@@ -646,6 +656,7 @@ fn list_row(
                 index,
                 selected: selected == Some(t.id),
                 look: Look::Side,
+                split_drop: state.settings.flags.split_view && !t.pinned && dragging,
             };
             let icon = icons.borrow_mut().of(state, t);
             Some(tab(t, at, theme, icon, browser, root))
@@ -682,10 +693,19 @@ fn rows(
     let count = list.len();
     uniform_list("tab-list", count, move |range, _, cx| {
         let state = browser.read(cx).state();
+        let dragging = crate::ui::tab_row::has_active_drag(cx);
         range
             .filter_map(|row| {
                 let row = *list.get(row)?;
-                let element = list_row(state, &state.strip, row, theme, &browser, &root, &icons)?;
+                let element = list_row(
+                    (state, &state.strip),
+                    row,
+                    dragging,
+                    theme,
+                    &browser,
+                    &root,
+                    &icons,
+                )?;
                 Some(
                     div()
                         .w_full()

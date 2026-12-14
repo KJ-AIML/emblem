@@ -3,6 +3,9 @@
 //! - **`split.open {tab?}`**: pairs the selected tab with `tab`, or, without `tab`, with a blank
 //!   tab of the same kind opened right of it (after any pair), which it selects and gives the
 //!   address field. With a pair already on screen it focuses the right page.
+//! - **`split.join {tab, with, side}`**: pairs `tab` with `with` on `side` (`"left"` or `"right"`),
+//!   leaving any existing pair first; the two end up adjacent and paired with `tab` selected and on
+//!   screen (sidebar drag-onto-row).
 //! - **`split.focus {side}`**: `left`, `right` or `other`: selects that page of the pair on screen.
 //! - **`split.swap {tab?}`**: the two pages change sides (the split becomes `1000 - permille`), on
 //!   screen or named by one of its pages.
@@ -52,6 +55,7 @@ pub const CANT_SPLIT_MESSAGE: &str = "This tab can't be split.";
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<SplitOpen>(),
+        spec::<SplitJoin>(),
         spec::<SplitFocus>(),
         spec::<SplitSwap>(),
         spec::<SplitSeparate>(),
@@ -183,6 +187,125 @@ impl Command for SplitOpen {
             permille: PAIR_EVEN,
             focused: right,
         }))
+    }
+}
+
+/// Which side of the new pair `tab` takes in `split.join`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum JoinSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JoinParams {
+    /// The tab being placed into the pair (selected and on screen afterwards).
+    pub tab: TabId,
+    /// The tab it pairs with.
+    pub with: TabId,
+    /// Which side of the pair `tab` takes: `"left"` or `"right"`.
+    pub side: JoinSide,
+}
+
+/// `split.join {tab, with, side}`: see the module docs.
+pub(crate) struct SplitJoin;
+
+impl Command for SplitJoin {
+    const ID: &'static str = "split.join";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = UI_SCRIPT;
+    type Params = JoinParams;
+    type Output = SplitShown;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        split_on(s)
+    }
+
+    fn examples() -> Vec<Example<JoinParams>> {
+        vec![
+            Example::err(
+                JoinParams {
+                    tab: TabId(1),
+                    with: TabId(2),
+                    side: JoinSide::Right,
+                },
+                ErrorCode::Unavailable,
+                "split view is off. With it on: tab 1 moves right of tab 2, pairs with it, and is selected",
+            ),
+            Example::err(
+                JoinParams {
+                    tab: TabId(2),
+                    with: TabId(1),
+                    side: JoinSide::Left,
+                },
+                ErrorCode::Unavailable,
+                "with split view on: tab 2 moves left of tab 1, pairs with it, and is selected",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: JoinParams) -> Result<Outcome<SplitShown>, CmdError> {
+        let strip = &ctx.state().strip;
+        let tab = target(ctx, Some(p.tab))?;
+        let with = target(ctx, Some(p.with))?;
+        if tab.id == with.id
+            || !strip.can_split(tab.id)
+            || !strip.can_split(with.id)
+            || tab.private != with.private
+        {
+            return Err(cant_split());
+        }
+        let tab_pair = strip.pair_of(tab.id).copied();
+        let with_pair = strip.pair_of(with.id).copied();
+        if tab_pair.is_some() {
+            ctx.emit(Event::SplitSeparated { tab: tab.id });
+        }
+        if with_pair.is_some() && with_pair != tab_pair {
+            ctx.emit(Event::SplitSeparated { tab: with.id });
+        }
+        let (Some(at), Some(from)) = (strip.position(with.id), strip.position(tab.id)) else {
+            return Err(cant_split());
+        };
+        // `TabMoved`'s `to` is the post-removal index where `tab` ends: right beside `with` on the
+        // requested side.
+        let to = match p.side {
+            JoinSide::Left => {
+                if from > at {
+                    at
+                } else {
+                    at.saturating_sub(1)
+                }
+            }
+            JoinSide::Right => {
+                if from > at {
+                    at + 1
+                } else {
+                    at
+                }
+            }
+        };
+        if from != to {
+            ctx.emit(Event::TabMoved { id: tab.id, to });
+        }
+        let (left, right) = match p.side {
+            JoinSide::Left => (tab.id, with.id),
+            JoinSide::Right => (with.id, tab.id),
+        };
+        ctx.emit(Event::SplitMade { left, right });
+        ctx.emit(Event::TabSelected {
+            id: tab.id,
+            at: ctx.now(),
+        });
+        let prev = strip.selected_tab();
+        wake(ctx, prev, tab);
+        wake(ctx, prev, with);
+        Ok(Outcome::Ready(SplitShown::of(
+            &TabPair::new(left, right, PAIR_EVEN),
+            tab.id,
+        )))
     }
 }
 
