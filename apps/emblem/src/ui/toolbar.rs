@@ -129,6 +129,23 @@ pub fn geometry_with_right(width: f32, inset: f32, right_reserve: f32) -> Geomet
     }
 }
 
+/// The split buttons (Swap Pages, Separate Split Tabs) shown at the toolbar's right end while a
+/// split is on screen (#28): two buttons, kept `PILL_GAP` from the pill and `PAD_RIGHT` (plus the
+/// Windows caption buttons' `right_reserve`) from the edge.
+pub const SPLIT_BUTTONS_W: f32 = 2. * BUTTON + BUTTON_GAP;
+
+/// Do the split buttons fit after a pill at `pill` (left edge, width) in a toolbar `width` wide with
+/// `right_reserve` kept at its end? Without a pill they go where it would be, after the buttons.
+pub fn split_buttons_fit(
+    width: f32,
+    buttons_end: f32,
+    pill: Option<(f32, f32)>,
+    right_reserve: f32,
+) -> bool {
+    let after = pill.map_or(buttons_end, |(x, w)| x + w);
+    length(width) - after - length(right_reserve) >= PILL_GAP + SPLIT_BUTTONS_W + PAD_RIGHT
+}
+
 /// Reload, or stop while the page loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadSlot {
@@ -304,6 +321,38 @@ pub fn toolbar(
         ),
         button(who, reload.0, reload.1, reload.2, theme),
     ];
+    // Split view (#28): Swap Pages and Separate Split Tabs while a pair is on screen, at the right
+    // end where the page never covers them (the divider's gap between the panes is too narrow).
+    let split_on =
+        crate::ui::split_view::shown(&state.strip, state.settings.flags.split_view).is_some();
+    let split_buttons: Vec<AnyElement> =
+        if split_on && split_buttons_fit(width, place.buttons_end, place.pill, reserve) {
+            vec![
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(BUTTON_GAP))
+                    .child(button(
+                        who,
+                        "toolbar-split-swap",
+                        Icon::Swap,
+                        Some("split.swap"),
+                        theme,
+                    ))
+                    .child(button(
+                        who,
+                        "toolbar-split-separate",
+                        Icon::Unsplit,
+                        Some("split.separate"),
+                        theme,
+                    ))
+                    .into_any_element(),
+                div().flex_none().w(px(PAD_RIGHT)).into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        };
     let captions = crate::ui::win_caption::controls(theme, maximized);
     let row = div()
         .id("toolbar")
@@ -347,8 +396,12 @@ pub fn toolbar(
                     .child(field),
             )
             .child(grab(div()).flex_1().h_full())
+            .children(split_buttons)
             .children(captions),
-        _ => row.child(grab(div()).flex_1().h_full()).children(captions),
+        _ => row
+            .child(grab(div()).flex_1().h_full())
+            .children(split_buttons)
+            .children(captions),
     }
     .into_any_element()
 }
@@ -362,6 +415,29 @@ mod tests {
 
     fn pill(width: f32, inset: f32) -> Option<(f32, f32)> {
         geometry(width, inset).pill
+    }
+
+    /// The split buttons fit at the right end beside a centred pill, not where the pill already
+    /// reaches the edge, and the Windows caption buttons' room is kept.
+    #[test]
+    fn the_split_buttons_fit_beside_a_centred_pill_only() {
+        let g = geometry(1000., 0.);
+        assert!(split_buttons_fit(1000., g.buttons_end, g.pill, 0.));
+        // A left-anchored minimum pill in a narrow toolbar: no room after it.
+        // (340 wide: the pill is PILL_MIN_W at the gap after the buttons, 67 pt left after it.)
+        let narrow = geometry(340., 0.);
+        assert!(narrow.pill.is_some());
+        assert!(!split_buttons_fit(
+            340.,
+            narrow.buttons_end,
+            narrow.pill,
+            0.
+        ));
+        // Room taken by caption buttons counts.
+        assert!(!split_buttons_fit(1000., g.buttons_end, g.pill, 200.));
+        // No pill: after the buttons.
+        assert!(split_buttons_fit(400., 121., None, 0.));
+        assert!(!split_buttons_fit(150., 121., None, 0.));
     }
 
     /// The pill is centred in the toolbar when it fits, at most `PILL_MAX_W` wide.
@@ -587,6 +663,8 @@ mod tests {
             "tab.forward",
             "tab.reload",
             "tab.stop",
+            "split.swap",
+            "split.separate",
         ] {
             assert!(production.contains(command), "{command}");
             assert!(
@@ -597,13 +675,18 @@ mod tests {
     }
 
     /// P6 review layout L2: `toolbar` is handed the window's view (the click reports to it), and
-    /// every one of the four buttons is made with it.
+    /// every button is made with it: the four, and split view's two (#28).
     #[test]
     fn the_toolbar_is_handed_the_window_so_a_click_can_end_an_edit() {
         let source = include_str!("toolbar.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(production.contains("root: &WeakEntity<WindowView>,"));
-        assert_eq!(production.matches("            who,\n").count(), 3);
+        // The four buttons' three multi-line calls, and the two split buttons' (deeper).
+        assert_eq!(production.matches("            who,\n").count(), 5);
+        assert_eq!(
+            production.matches("                        who,\n").count(),
+            2
+        );
         assert!(production.contains("button(who, reload.0, reload.1, reload.2, theme)"));
         let window = include_str!("window.rs");
         let window = &window[..window.find("#[cfg(test)]").unwrap()];
