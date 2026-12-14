@@ -113,7 +113,10 @@ pub use agent::{
     STALE_SNAPSHOT_MESSAGE, SnapshotMode, agent_snapshot_script, agent_snapshot_script_for_frame,
     is_valid_frame_id, is_valid_ref, parse_snapshot_id,
 };
-pub use agent_diff::diff_trees;
+pub use agent_diff::{
+    MAX_SNAPSHOT_BYTES_PER_TAB, MAX_SNAPSHOT_BYTES_TOTAL, MAX_SNAPSHOTS_PER_TAB, SnapshotCache,
+    diff_trees,
+};
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;

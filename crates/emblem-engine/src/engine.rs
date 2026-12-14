@@ -55,7 +55,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -182,9 +182,6 @@ fn downloads_page_shown(state: &BrowserState) -> bool {
     })
 }
 
-/// Maximum recent `agent.snapshot` trees retained per tab for `since` diffs (ADR-009 Slice 1b).
-const MAX_SAVED_SNAPSHOTS_PER_TAB: usize = 8;
-
 /// The registry, the state and the replies still owed. See the module docs for what `execute`
 /// does.
 pub struct Engine {
@@ -194,8 +191,8 @@ pub struct Engine {
     /// The replies that have not been answered, with what each waits for. A reply leaves this
     /// map when it is resolved, so an answer that comes twice resolves once.
     waits: BTreeMap<ReplyId, Wait>,
-    /// Recent `agent.snapshot` `(snapshot_id, full_tree)` per tab for host-side `since` diffs.
-    agent_snapshots: BTreeMap<TabId, VecDeque<(String, String)>>,
+    /// Bounded per-tab snapshot cache (512 KiB/tab, 8 MiB engine-wide, R1) for `since` diffs.
+    agent_snapshots: crate::cmds::SnapshotCache,
     /// Monotonic host-side sequence number for `agent.snapshot` ids (`s1`, `s2`, …).
     next_agent_snapshot_seq: u32,
     /// What the web engine refused during the latest `execute`.
@@ -219,7 +216,7 @@ impl Engine {
             state,
             clock,
             waits: BTreeMap::new(),
-            agent_snapshots: BTreeMap::new(),
+            agent_snapshots: crate::cmds::SnapshotCache::default(),
             next_agent_snapshot_seq: 0,
             effect_errors: Vec::new(),
             watching_downloads: false,
@@ -1039,18 +1036,10 @@ impl Engine {
         // Save full tree before applying `since` diff so subsequent diffs can target this snapshot.
         let prev_tree = since.and_then(|seq| {
             let want = format!("s{seq}");
-            self.agent_snapshots
-                .get(&tab)?
-                .iter()
-                .find(|(id, _)| id == &want)
-                .map(|(_, tree)| tree.clone())
+            self.agent_snapshots.get(tab, &want).map(str::to_owned)
         });
 
-        let ring = self.agent_snapshots.entry(tab).or_default();
-        if ring.len() >= MAX_SAVED_SNAPSHOTS_PER_TAB {
-            ring.pop_front();
-        }
-        ring.push_back((snap_id, out.tree.clone()));
+        self.agent_snapshots.insert(tab, snap_id, out.tree.clone());
 
         if let Some(seq) = since {
             let Some(prev) = prev_tree else {
@@ -1073,7 +1062,7 @@ impl Engine {
     /// Resolves every wait on `tab` (`Loaded`, `Eval`, `Find` or `Reader`) with an error: the tab is gone,
     /// or its page is, and nothing will answer them.
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
-        self.agent_snapshots.remove(&tab);
+        self.agent_snapshots.remove_tab(tab);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -1465,7 +1454,7 @@ impl Engine {
             }
             // The page went to another document: a search of the one that went has no answer.
             WebEvent::Committed { tab, .. } => {
-                self.agent_snapshots.remove(tab);
+                self.agent_snapshots.remove_tab(*tab);
                 self.fail_find_waits_of(*tab, "the page navigated", host);
                 self.fail_pick_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
                 self.fail_pip_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
