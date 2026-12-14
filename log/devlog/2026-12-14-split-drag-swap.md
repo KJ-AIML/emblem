@@ -19,9 +19,10 @@ Branch: `split/next` (base: `feat/split-view`)
    - Updated `drop_command` to normalise `dragged` to `pair.left` whenever `dragged` is either half of a pair, so dragging the right half onto another row moves the whole pair identically to dragging the left half (both up and down).
    - Added pure unit test `dragging_one_half_of_a_pair_row_onto_the_other_swaps_the_pair` and right-half reorder assertions in `a_drop_is_one_tab_move`.
 
-3. **Sidebar pair row drag & drop (`apps/emblem/src/ui/tab_row.rs`)**
+3. **Sidebar pair row & plain tab row drag & drop (`apps/emblem/src/ui/tab_row.rs`)**
    - Each `pair_half` now starts a `DraggedTab` drag for its own page, highlights on `.drag_over` when its partner is dragged over it, and handles `.on_drop` through `guard_hook` (stopping propagation so the outer `pair_tab` drop handler never double-fires).
    - `pair_tab`'s `.drag_over` skips tinting the whole row when dragging one of its own halves so only the opposite half highlights during an in-row swap.
+   - Routed the plain tab row's `.on_drop` through `split_view::drop_command(&strip, d.id, Row::Tab(index))` (same path as `pair_tab`) so dragging a pair's right half onto a plain row above the pair normalises to `pair.left` and lands `[A, L, R, B]` instead of one row too high.
    - Updated `every_hook_of_the_rows_and_the_sidebar_is_guarded` drag bound from 2 to 3 in `tab_row.rs` (tab row, split pair row, split pair half).
 
 ## Mac & Windows

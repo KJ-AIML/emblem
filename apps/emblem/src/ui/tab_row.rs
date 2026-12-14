@@ -798,9 +798,13 @@ pub(super) fn tab(
         // The drag's closure only builds the drag's view from a clone: no body to guard.
         .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
         .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
-            if d.id != id {
-                let params = json!({ "id": d.id.0, "to": index });
-                run(&drop.0, &drop.1, "tab.move", params, window, cx);
+            let asked = crate::ui::split_view::drop_command(
+                &drop.0.read(cx).state().strip,
+                d.id,
+                crate::ui::split_view::Row::Tab(index),
+            );
+            if let Some((cmd, params)) = asked {
+                run(&drop.0, &drop.1, cmd, params, window, cx);
             }
         }));
     if t.pinned {

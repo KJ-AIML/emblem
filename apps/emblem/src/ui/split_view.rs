@@ -871,6 +871,21 @@ mod tests {
             drop_command(&s, TabId(3), Row::Tab(3)),
             Some(("tab.move", json!({ "id": 2, "to": 3 })))
         );
+        // On [A(1), B(2), L(3), R(4)], dragging the right half R onto plain row B (index 1, above
+        // the pair) sends `tab.move {id: L, to: 1}` and lands [A, L, R, B] (not [L, R, A, B]).
+        let mut above = Strip {
+            tabs: (1..=4).map(|id| web(id, id)).collect(),
+            selected: Some(TabId(3)),
+            splits: vec![TabPair::new(TabId(3), TabId(4), 500)],
+            ..Strip::default()
+        };
+        assert_eq!(
+            drop_command(&above, TabId(4), Row::Tab(1)),
+            Some(("tab.move", json!({ "id": 3, "to": 1 })))
+        );
+        above.move_keeping_pairs(TabId(3), 1);
+        let order: Vec<TabId> = above.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(order, [TabId(1), TabId(3), TabId(4), TabId(2)]);
     }
 
     /// Dragging one half of a sidebar pair row onto the other half swaps the pair; dropping a half
