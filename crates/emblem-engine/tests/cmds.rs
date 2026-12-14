@@ -4484,6 +4484,14 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("vault.compared", &[Surface::Internal]),
     ("vault.imported", &[Surface::Internal]),
     ("vault.expire", &[Surface::Internal]),
+    // ADR-009 (emblem-mcp v2): `agent.*` commands are SCRIPT-only.
+    ("agent.capabilities", &[Surface::Script]),
+    ("agent.snapshot", &[Surface::Script]),
+    ("agent.act", &[Surface::Script]),
+    ("agent.fillForm", &[Surface::Script]),
+    ("agent.waitFor", &[Surface::Script]),
+    ("agent.handleDialog", &[Surface::Script]),
+    ("agent.findRefs", &[Surface::Script]),
 ];
 
 #[test]
@@ -4499,9 +4507,72 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 129);
+    assert_eq!(registry.len(), 136);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
+    Ok(())
+}
+
+/// ADR-009 (Slice 0b): `agent.capabilities` reports the engine's declared capabilities on SCRIPT
+/// and is refused on UI; Phase 1 `agent.*` skeletons answer `Unavailable` ("not built yet").
+#[test]
+fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
+    let caps = emblem_engine::Capabilities {
+        engine: emblem_engine::EngineKind::WebKit,
+        isolated_world: true,
+        agent_snapshot: true,
+        ..Default::default()
+    };
+    let mut w = World::new()?;
+    w.web = FakeWeb::with_caps(caps);
+    // UI surface is refused for SCRIPT-only `agent.*` commands.
+    let ui_err = w.ui("agent.capabilities", json!({}));
+    assert_eq!(ui_err.map_err(|e| e.code), Err(ErrorCode::SurfaceDenied));
+
+    let got = w.script("agent.capabilities", json!({}))?;
+    assert_eq!(got["engine"], "webkit");
+    assert_eq!(got["os"], std::env::consts::OS);
+    assert_eq!(got["mode"], "real");
+    assert_eq!(got["capabilities"]["isolated_world"], true);
+    assert_eq!(got["capabilities"]["agent_snapshot"], true);
+    assert_eq!(got["capabilities"]["agent_frames"], false);
+    assert_eq!(got["capabilities"]["agent_trusted_input"], false);
+    assert_eq!(got["capabilities"]["agent_js_input"], false);
+    assert_eq!(got["capabilities"]["agent_screenshot_marks"], false);
+    assert_eq!(got["capabilities"]["agent_network_bodies"], false);
+    assert_eq!(got["capabilities"]["agent_console_native"], false);
+
+    // Test world reports mode "test".
+    let mut tw = World::test_world()?;
+    let tw_got = tw.script("agent.capabilities", json!({}))?;
+    assert_eq!(tw_got["mode"], "test");
+
+    // Phase 1 skeletons answer Unavailable ("not built yet") on SCRIPT and SurfaceDenied on UI.
+    let skeletons = [
+        ("agent.snapshot", json!({ "id": 1 })),
+        (
+            "agent.act",
+            json!({ "id": 1, "ref_id": "e1", "action": "click" }),
+        ),
+        (
+            "agent.fillForm",
+            json!({ "id": 1, "fields": [{ "ref_id": "e1", "value": "hi" }] }),
+        ),
+        ("agent.waitFor", json!({ "id": 1, "condition": "load" })),
+        ("agent.handleDialog", json!({ "id": 1, "accept": true })),
+        ("agent.findRefs", json!({ "id": 1, "query": "ok" })),
+    ];
+    for (id, params) in skeletons {
+        let ui_denied = tw.ui(id, params.clone());
+        assert_eq!(
+            ui_denied.map_err(|e| e.code),
+            Err(ErrorCode::SurfaceDenied),
+            "{id}"
+        );
+        let err = tw.script(id, params).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
+        assert_eq!(err.message, cmds::NOT_BUILT_YET, "{id}");
+    }
     Ok(())
 }
 

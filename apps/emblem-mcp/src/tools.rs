@@ -70,7 +70,7 @@ pub const MAX_PNG_BYTES: u64 = 5 << 20;
 /// Every command of the script socket that the tools send, and no other (a test pins it, and
 /// checks each is on the `Script` surface of the engine and none is for test worlds only).
 #[cfg(test)]
-pub const COMMANDS: [&str; 10] = [
+pub const COMMANDS: [&str; 11] = [
     "tab.new",
     "tab.navigate",
     "tab.wait",
@@ -81,6 +81,7 @@ pub const COMMANDS: [&str; 10] = [
     "tab.select",
     "page.screenshot",
     "tab.close",
+    "agent.capabilities",
 ];
 
 /// How many times `screenshot` asks for the picture when the page was not drawn yet.
@@ -362,6 +363,15 @@ pub fn definitions() -> Value {
                 "required": ["tab"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "capabilities",
+            "description": "Reports the browser engine, operating system, mode (test) and per-capability flags supported by this Emblem instance.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -409,6 +419,7 @@ impl Tools {
             "list_tabs" => self.list_tabs(args),
             "find" => self.find(args),
             "close_tab" => self.close_tab(args),
+            "capabilities" => self.capabilities(args),
             _ => Err("unknown tool".to_owned()),
         }
     }
@@ -717,6 +728,38 @@ impl Tools {
                 Err(e) => self.fail(&e),
             },
         )
+    }
+
+    fn capabilities(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &[])?;
+        let end = Instant::now() + self.limits.quick;
+        let reply = match self.rpc("agent.capabilities", json!({}), self.limits.quick, end) {
+            Ok(v) => v,
+            Err(e) => return Ok(self.fail(&e)),
+        };
+        let Some(engine) = reply.get("engine").and_then(Value::as_str) else {
+            return Ok(self.fail(&CallError::Malformed));
+        };
+        let Some(os) = reply.get("os").and_then(Value::as_str) else {
+            return Ok(self.fail(&CallError::Malformed));
+        };
+        let Some(mode) = reply.get("mode").and_then(Value::as_str) else {
+            return Ok(self.fail(&CallError::Malformed));
+        };
+        let Some(caps) = reply.get("capabilities").and_then(Value::as_object) else {
+            return Ok(self.fail(&CallError::Malformed));
+        };
+        if !caps.values().all(Value::is_boolean) {
+            return Ok(self.fail(&CallError::Malformed));
+        }
+        let body = json!({
+            "engine": engine,
+            "os": os,
+            "mode": mode,
+            "capabilities": caps,
+        })
+        .to_string();
+        Ok(success(body))
     }
 }
 

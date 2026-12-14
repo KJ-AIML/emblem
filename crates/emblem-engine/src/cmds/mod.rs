@@ -77,6 +77,7 @@
 //! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view. A
 //! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 
+mod agent;
 mod bookmark;
 mod curtain;
 mod dialog;
@@ -103,6 +104,7 @@ mod vault;
 mod window;
 mod zoom;
 
+pub use agent::{AgentCapabilitiesAnswer, AgentCapabilityFlags, NOT_BUILT_YET};
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;
@@ -158,6 +160,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         spaces::all(),
         profiles::all(),
         vault::all(),
+        agent::all(),
     ]
 }
 
@@ -397,9 +400,9 @@ mod tests {
 
     #[test]
     fn every_module_of_commands_has_its_group() {
-        // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`): a
-        // module whose `all()` is left out of `all()` has no command.
-        assert_eq!(all().len(), 25);
+        // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`,
+        // ADR-009 `agent`): a module whose `all()` is left out of `all()` has no command.
+        assert_eq!(all().len(), 26);
     }
 
     #[test]

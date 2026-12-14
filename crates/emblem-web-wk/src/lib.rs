@@ -189,6 +189,7 @@ impl WkEngine {
         let stores = Stores::new(world, mtm)?;
         let rule_store = open_rule_store(&profile_dir, mtm)?;
         let caps = Capabilities {
+            engine: emblem_engine::EngineKind::WebKit,
             content_rules: true,
             user_scripts_at_start: true,
             isolated_world: true,
@@ -200,6 +201,15 @@ impl WkEngine {
             // P4: the forms script (`forms`): sign-in fields, holds and fills.
             sign_in_forms: true,
             passkeys: false,
+            // ADR-009 (emblem-mcp v2): turned on slice by slice in Phase 1 (1a-1f).
+            agent_snapshot: false,
+            agent_frames: false,
+            agent_trusted_input: false,
+            agent_js_input: false,
+            agent_screenshot_marks: false,
+            // Public WKWebView API cannot inspect subresource bodies or native console.
+            agent_network_bodies: false,
+            agent_console_native: false,
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());

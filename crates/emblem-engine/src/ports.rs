@@ -19,11 +19,30 @@ use serde::{Deserialize, Serialize};
 use crate::effects::Effect;
 use crate::error::EngineError;
 
+/// Which web engine backs this browser instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    /// Apple WebKit (`WKWebView`, macOS).
+    WebKit,
+    /// Microsoft Edge WebView2 (Windows).
+    WebView2,
+    /// WPE WebKit (Linux, future).
+    Wpe,
+    /// In-memory fake engine (`emblem-testkit`).
+    Fake,
+    /// Engine did not declare its kind (default).
+    #[default]
+    Unknown,
+}
+
 /// What the web engine on this machine can do. A command whose `available` needs one checks the
 /// flag; the app fills it in at start. All `false` by default, so an engine that says nothing
 /// promises nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Capabilities {
+    /// Which web engine implements this port.
+    pub engine: EngineKind,
     /// Content-blocker rule lists (Shield).
     pub content_rules: bool,
     /// User scripts that run at document start.
@@ -49,6 +68,23 @@ pub struct Capabilities {
     pub sign_in_forms: bool,
     /// Passkeys (P4b). Always `false` in P4.
     pub passkeys: bool,
+    /// Isolated-world structured ARIA/DOM snapshot with stable refs (`agent.snapshot`, ADR-009).
+    pub agent_snapshot: bool,
+    /// Multi-frame snapshot traversal (`WKFrameInfo` on macOS, OOPIF CDP sessions on Windows).
+    pub agent_frames: bool,
+    /// Trusted input events (`isTrusted:true`) for `agent.act` (CDP `Input.*` on Windows; macOS
+    /// pending the Slice 1d native-input spike).
+    pub agent_trusted_input: bool,
+    /// Isolated-world synthetic JS input fallback (`isTrusted:false`) for `agent.act`.
+    pub agent_js_input: bool,
+    /// Host-drawn set-of-marks overlays rendered in Rust on screenshot PNGs, never in the DOM.
+    pub agent_screenshot_marks: bool,
+    /// Native subresource network headers and bodies (Phase 2: WebView2 CDP; unavailable via
+    /// public WKWebView API on macOS).
+    pub agent_network_bodies: bool,
+    /// Native console message capture without a page-world shim (Phase 2: WebView2 CDP;
+    /// unavailable via public WKWebView API on macOS).
+    pub agent_console_native: bool,
 }
 
 /// Why a vault port refused (P4). Its `Debug` shows no user data: an `OSStatus` at most.
