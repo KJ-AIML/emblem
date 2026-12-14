@@ -18,7 +18,10 @@ use std::rc::Rc;
 
 use block2::RcBlock;
 use emblem_engine::WebEvent;
-use emblem_engine::cmds::{FRAME_NOT_FOUND_MESSAGE, SnapshotMode, agent_snapshot_script_for_frame};
+use emblem_engine::cmds::{
+    AgentAction, FRAME_NOT_FOUND_MESSAGE, SnapshotMode, agent_act_script,
+    agent_snapshot_script_for_frame,
+};
 use emblem_primitives::ReplyId;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -392,4 +395,100 @@ pub(crate) fn snapshot_tab(
             },
         );
     }
+}
+
+/// Arguments for `act_on_tab`.
+pub(crate) struct ActRequest<'a> {
+    pub(crate) ref_id: &'a str,
+    pub(crate) action: AgentAction,
+    pub(crate) value: Option<&'a str>,
+    pub(crate) keys: Option<&'a str>,
+    pub(crate) checked: Option<bool>,
+    pub(crate) max_chars: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Executes `Effect::AgentAct` in `WKContentWorld` `"Emblem"` (JS path, `is_trusted: false`),
+/// routing `f<M>:e<N>` refs to their tracked `WKFrameInfo`, and then captures a fresh post-action
+/// snapshot so the engine can return a one-line result + short diff in a single round-trip.
+pub(crate) fn act_on_tab(
+    web: &Retained<WKWebView>,
+    delegate: &Retained<Delegate>,
+    world: &Retained<WKContentWorld>,
+    req: ActRequest<'_>,
+    events: crate::Events,
+) {
+    let target_frame = if let Some((fid, _)) = req.ref_id.split_once(':') {
+        match delegate.agent_frame(fid) {
+            Some(f) => Some(f),
+            None => {
+                let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+                events(WebEvent::EvalResult {
+                    reply: req.reply,
+                    value: Ok(err_json),
+                });
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let act_script = agent_act_script(req.ref_id, req.action, req.value, req.keys, req.checked);
+    let reply = req.reply;
+    let max_chars = req.max_chars;
+    let max_units = req.max_units;
+    let web_after = web.clone();
+    let del_after = delegate.clone();
+    let world_after = world.clone();
+
+    eval_in_frame(
+        web,
+        world,
+        target_frame.as_deref(),
+        &act_script,
+        max_units,
+        move |res| match res {
+            Err(e) => events(WebEvent::EvalResult {
+                reply,
+                value: Err(e),
+            }),
+            Ok(act_json) => {
+                if act_json.contains(r#""error":"#) {
+                    events(WebEvent::EvalResult {
+                        reply,
+                        value: Ok(act_json),
+                    });
+                    return;
+                }
+                let outer_events = Rc::clone(&events);
+                let combined: crate::Events = Rc::new(move |ev| {
+                    if let WebEvent::EvalResult { value, .. } = ev {
+                        let wrapped = value.map(|snap_json| {
+                            format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#)
+                        });
+                        outer_events(WebEvent::EvalResult {
+                            reply,
+                            value: wrapped,
+                        });
+                    }
+                });
+                snapshot_tab(
+                    &web_after,
+                    &del_after,
+                    &world_after,
+                    SnapshotRequest {
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars,
+                        reply,
+                        max_units,
+                    },
+                    combined,
+                );
+            }
+        },
+    );
 }

@@ -394,7 +394,18 @@
     const type = (el.getAttribute("type") || "").toLowerCase();
     if (type === "password") return true;
     const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-    if (ac === "one-time-code") return true;
+    if (ac) {
+      for (const tok of ac.trim().split(/\s+/)) {
+        if (
+          tok === "one-time-code" ||
+          tok === "cc-number" ||
+          tok === "cc-csc" ||
+          tok.startsWith("cc-exp")
+        ) {
+          return true;
+        }
+      }
+    }
     return false;
   }
 

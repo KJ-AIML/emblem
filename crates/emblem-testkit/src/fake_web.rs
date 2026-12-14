@@ -480,6 +480,7 @@ impl WebEngine for FakeWeb {
             | Effect::FocusField
             | Effect::Eval { .. }
             | Effect::AgentSnapshot { .. }
+            | Effect::AgentAct { .. }
             | Effect::Screenshot { .. }
             | Effect::Find { .. }
             | Effect::FindEnd { .. }

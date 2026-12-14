@@ -207,7 +207,7 @@ impl WkEngine {
             agent_snapshot: true,
             agent_frames: world.is_test(),
             agent_trusted_input: false,
-            agent_js_input: false,
+            agent_js_input: world.is_test(),
             agent_screenshot_marks: false,
             // Public WKWebView API cannot inspect subresource bodies or native console.
             agent_network_bodies: false,
@@ -951,6 +951,36 @@ impl WebEngine for WkEngine {
                         mode: *mode,
                         ref_id: ref_id.as_deref(),
                         frame: frame.as_deref(),
+                        max_chars: *max_chars,
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::AgentAct {
+                tab,
+                ref_id,
+                action,
+                value,
+                keys,
+                checked,
+                max_chars,
+                reply,
+                max_units,
+            } => {
+                let view = self.view(*tab)?;
+                agent_frames::act_on_tab(
+                    &view.web,
+                    &view.delegate,
+                    &self.content_world,
+                    agent_frames::ActRequest {
+                        ref_id,
+                        action: *action,
+                        value: value.as_deref(),
+                        keys: keys.as_deref(),
+                        checked: *checked,
                         max_chars: *max_chars,
                         reply: *reply,
                         max_units: *max_units,

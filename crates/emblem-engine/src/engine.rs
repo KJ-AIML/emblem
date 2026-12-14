@@ -540,6 +540,7 @@ impl Engine {
                     Wait::Loaded(_)
                         | Wait::Eval(_)
                         | Wait::AgentSnapshot { .. }
+                        | Wait::AgentAct { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -866,6 +867,7 @@ impl Engine {
             | Effect::Forward { tab }
             | Effect::Eval { tab, .. }
             | Effect::AgentSnapshot { tab, .. }
+            | Effect::AgentAct { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -1000,6 +1002,7 @@ impl Engine {
     fn unanswerable_reply(&self, effect: &Effect) -> Option<ReplyId> {
         let (Effect::Eval { reply, .. }
         | Effect::AgentSnapshot { reply, .. }
+        | Effect::AgentAct { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
@@ -1059,6 +1062,49 @@ impl Engine {
             .map_err(|e| EngineError::new(ErrorCode::Internal, format!("snapshot answer: {e}")))
     }
 
+    /// Parses `{ act, snapshot }` from `Effect::AgentAct`, caches the post-action snapshot,
+    /// computes a compact diff against the tab's prior cached snapshot, and returns
+    /// `AgentActOutput` (ADR-009 Slice 1c).
+    fn finish_agent_act(
+        &mut self,
+        tab: TabId,
+        raw: &str,
+        max_chars: usize,
+    ) -> Result<Value, EngineError> {
+        let (act, snap) = crate::cmds::parse_agent_act_payload(raw, max_chars)?;
+        let prev = self.agent_snapshots.latest(tab).map(str::to_owned);
+
+        self.next_agent_snapshot_seq = self.next_agent_snapshot_seq.saturating_add(1);
+        let snap_id = format!("s{}", self.next_agent_snapshot_seq);
+        self.agent_snapshots
+            .insert(tab, snap_id.clone(), snap.tree.clone());
+
+        let (diff, changed) = match prev {
+            Some(prev_tree) => {
+                let (d, ch, _) = crate::cmds::diff_trees(&prev_tree, &snap.tree, max_chars);
+                (d, ch)
+            }
+            None => ("(no prior snapshot)".to_owned(), true),
+        };
+
+        let dialog_opened = self
+            .state
+            .strip
+            .get(tab)
+            .is_some_and(|t| !t.dialogs.is_empty());
+        let out = crate::cmds::AgentActOutput {
+            summary: act.summary,
+            is_trusted: act.is_trusted,
+            snapshot_id: snap_id,
+            diff,
+            changed,
+            navigated: act.navigated,
+            dialog_opened,
+        };
+        serde_json::to_value(out)
+            .map_err(|e| EngineError::new(ErrorCode::Internal, format!("act answer: {e}")))
+    }
+
     /// Resolves every wait on `tab` (`Loaded`, `Eval`, `Find` or `Reader`) with an error: the tab is gone,
     /// or its page is, and nothing will answer them.
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
@@ -1072,6 +1118,7 @@ impl Engine {
                     Wait::Loaded(t)
                         | Wait::Eval(t)
                         | Wait::AgentSnapshot { tab: t, .. }
+                        | Wait::AgentAct { tab: t, .. }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1125,7 +1172,10 @@ impl Engine {
             .filter(|(_, w)| {
                 matches!(
                     w,
-                    Wait::Eval(t) | Wait::AgentSnapshot { tab: t, .. } if *t == tab
+                    Wait::Eval(t)
+                        | Wait::AgentSnapshot { tab: t, .. }
+                        | Wait::AgentAct { tab: t, .. }
+                        if *t == tab
                 )
             })
             .map(|(reply, _)| *reply)
@@ -1211,6 +1261,18 @@ impl Engine {
                             None
                         }
                     };
+                }
+                if let Some(Wait::AgentAct { tab, max_chars }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentAct { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => self.finish_agent_act(tab, text, max_chars),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
                 }
                 if let Some(Wait::AgentSnapshot {
                     tab,
@@ -1428,6 +1490,7 @@ impl Engine {
                         Wait::Loaded(_)
                         | Wait::Eval(_)
                         | Wait::AgentSnapshot { .. }
+                        | Wait::AgentAct { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {

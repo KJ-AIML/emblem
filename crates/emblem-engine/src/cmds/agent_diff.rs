@@ -69,6 +69,15 @@ impl SnapshotCache {
             .map(|(_, tree)| tree.as_str())
     }
 
+    /// Returns the most recently saved snapshot tree for `tab` (used by `agent.act` diffs).
+    pub fn latest(&self, tab: TabId) -> Option<&str> {
+        self.tabs
+            .get(&tab)?
+            .entries
+            .back()
+            .map(|(_, tree)| tree.as_str())
+    }
+
     /// Inserts `(snapshot_id, tree)` for `tab`, enforcing the per-tab count cap (8), per-tab byte
     /// budget (512 KiB), and engine-wide byte budget (8 MiB, dropping the oldest tab's ring).
     pub fn insert(&mut self, tab: TabId, snapshot_id: String, tree: String) {

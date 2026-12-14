@@ -191,6 +191,7 @@ const TESTS: &[&str] = &[
     "forms_handler_drops_floods_and_malformed_messages",
     "agent_snapshot_form_refs_and_truncation",
     "agent_snapshot_same_and_cross_origin_iframes",
+    "agent_act_js_path_form_combobox_shadow_and_payment_mask",
 ];
 
 const WORLD: &str = "wk-test";
@@ -280,6 +281,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/agent/act") {
+        return reply(&mut stream, emblem_testkit::agent_fixtures::ACT_FIXTURE);
+    }
     if path.starts_with("/agent/iframes") {
         let port = SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed);
         return reply(
@@ -5330,6 +5334,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_snapshot_same_and_cross_origin_iframes" => {
             agent_snapshot_same_and_cross_origin_iframes(mtm, port, r)
         }
+        "agent_act_js_path_form_combobox_shadow_and_payment_mask" => {
+            agent_act_js_path_form_combobox_shadow_and_payment_mask(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -5654,6 +5661,208 @@ fn agent_snapshot_same_and_cross_origin_iframes(mtm: MainThreadMarker, port: u16
             .as_deref()
             .is_ok_and(|s| s.contains(FRAME_NOT_FOUND_MESSAGE)),
         format!("{bad_raw:?}"),
+    );
+}
+
+/// ADR-009 Slice 1c: live WebKit verification of `Effect::AgentAct` (JS path, `is_trusted: false`)
+/// on ARIA combobox, Shadow DOM radio group, `<select>` state, 1-char counter (`"+"`), and payment
+/// fields (`cc-number`, `cc-csc`, `cc-exp`) masked as `"•••"`.
+fn agent_act_js_path_form_combobox_shadow_and_payment_mask(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    use emblem_engine::cmds::{
+        AgentAction, AgentSnapshotOutput, DEFAULT_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS,
+        STALE_REF_MESSAGE, SnapshotMode, agent_snapshot_script,
+    };
+
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    r.check(
+        "WkEngine reports agent_js_input=true and agent_trusted_input=false",
+        h.engine.capabilities().agent_js_input && !h.engine.capabilities().agent_trusted_input,
+        format!("{:?}", h.engine.capabilities()),
+    );
+
+    h.open(T1, "/agent/act", false);
+
+    // Initial snapshot to populate isolated-world refs and verify payment masking.
+    let init_raw = h.eval(
+        T1,
+        &agent_snapshot_script(SnapshotMode::Interactive, None, DEFAULT_SNAPSHOT_CHARS),
+    );
+    let init: Result<AgentSnapshotOutput, String> =
+        init_raw.and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()));
+    let Ok(snap0) = init else {
+        r.check("initial act fixture snapshot parsed", false, "parse failed");
+        return;
+    };
+    r.check(
+        "cc-number, cc-csc and cc-exp are masked as ••• in initial snapshot",
+        snap0
+            .tree
+            .contains(r#"textbox "Card number" [ref=e2] [value="•••"]"#)
+            && snap0
+                .tree
+                .contains(r#"textbox "Security code" [ref=e3] [value="•••"]"#)
+            && snap0
+                .tree
+                .contains(r#"textbox "Expiration" [ref=e4] [value="•••"]"#)
+            && !snap0.tree.contains("4000111122223333")
+            && !snap0.tree.contains("987")
+            && !snap0.tree.contains("12/29"),
+        snap0.tree.clone(),
+    );
+
+    let run_act = |h: &mut H,
+                   ref_id: &str,
+                   action: AgentAction,
+                   value: Option<&str>,
+                   keys: Option<&str>,
+                   checked: Option<bool>|
+     -> Result<serde_json::Value, String> {
+        h.next_reply += 1;
+        let reply = ReplyId(h.next_reply);
+        h.apply(Effect::AgentAct {
+            tab: T1,
+            ref_id: ref_id.to_owned(),
+            action,
+            value: value.map(str::to_owned),
+            keys: keys.map(str::to_owned),
+            checked,
+            max_chars: DEFAULT_SNAPSHOT_CHARS,
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        })?;
+        match h.wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply: r, .. } if *r == reply),
+        ) {
+            Some(WebEvent::EvalResult { value: Ok(s), .. }) => {
+                serde_json::from_str(&s).map_err(|e| format!("parse: {e} ({s})"))
+            }
+            Some(WebEvent::EvalResult { value: Err(e), .. }) => Err(e),
+            _ => Err("no EvalResult in 5 s".to_owned()),
+        }
+    };
+
+    // 1. Fill payment cc-number: never echoes plaintext in summary or post-action snapshot.
+    let fill_cc = run_act(
+        &mut h,
+        "e2",
+        AgentAction::Fill,
+        Some("4111222233334444"),
+        None,
+        None,
+    );
+    match fill_cc {
+        Ok(v) => {
+            let summary = v["act"]["summary"].as_str().unwrap_or_default();
+            let is_trusted = v["act"]["is_trusted"].as_bool().unwrap_or(true);
+            let snap_tree = v["snapshot"]["tree"].as_str().unwrap_or_default();
+            r.check(
+                "fill on cc-number masks value in summary & snapshot and sets is_trusted=false",
+                !is_trusted
+                    && summary.contains("•••")
+                    && !summary.contains("4111222233334444")
+                    && !snap_tree.contains("4111222233334444"),
+                v.to_string(),
+            );
+        }
+        Err(e) => r.check("fill cc-number succeeded", false, e),
+    }
+
+    // 2. Select "Japan" in Country <select> (e5): post-action snapshot shows [value="Japan"].
+    let sel = run_act(&mut h, "e5", AgentAction::Select, Some("Japan"), None, None);
+    match sel {
+        Ok(v) => {
+            let snap_tree = v["snapshot"]["tree"].as_str().unwrap_or_default();
+            r.check(
+                "select updates <select> value and selected option",
+                snap_tree.contains(r#"combobox "Country" [ref=e5] [value="Japan"]"#)
+                    && snap_tree.contains(r#"option "Japan" [ref=e6] [selected]"#),
+                snap_tree.to_owned(),
+            );
+        }
+        Err(e) => r.check("select Country succeeded", false, e),
+    }
+
+    // 3. Check "Agree" checkbox (e9).
+    let chk = run_act(&mut h, "e9", AgentAction::Check, None, None, Some(true));
+    match chk {
+        Ok(v) => {
+            let snap_tree = v["snapshot"]["tree"].as_str().unwrap_or_default();
+            r.check(
+                "check sets checkbox [checked]",
+                snap_tree.contains(r#"checkbox "Agree" [ref=e9] [checked]"#),
+                snap_tree.to_owned(),
+            );
+        }
+        Err(e) => r.check("check Agree succeeded", false, e),
+    }
+
+    // 4. ARIA combobox "Delivery speed" (e10): click to open, select "Express".
+    let _ = run_act(&mut h, "e10", AgentAction::Click, None, None, None);
+    let combo = run_act(
+        &mut h,
+        "e10",
+        AgentAction::Select,
+        Some("Express"),
+        None,
+        None,
+    );
+    match combo {
+        Ok(v) => {
+            let snap_tree = v["snapshot"]["tree"].as_str().unwrap_or_default();
+            r.check(
+                "ARIA combobox selects Express",
+                snap_tree.contains(
+                    r#"combobox "Delivery speed" [ref=e10] [expanded=false] [value="Express"]"#,
+                ),
+                snap_tree.to_owned(),
+            );
+        }
+        Err(e) => r.check("ARIA combobox select succeeded", false, e),
+    }
+
+    // 5. Click "+" button (e12) and verify 1-char counter becomes "2" in full snapshot.
+    let _ = run_act(&mut h, "e12", AgentAction::Click, None, None, None);
+    let full_after = h.eval(
+        T1,
+        &agent_snapshot_script(SnapshotMode::Full, None, DEFAULT_SNAPSHOT_CHARS),
+    );
+    r.check(
+        "clicking + button increments one-character counter to 2",
+        full_after
+            .as_deref()
+            .is_ok_and(|s| s.contains(r#"- text: \"2\""#)),
+        format!("{full_after:?}"),
+    );
+
+    // 6. Shadow DOM radio "Ribbon wrap" (e14): check moves [checked] onto e14.
+    let radio = run_act(&mut h, "e14", AgentAction::Check, None, None, Some(true));
+    match radio {
+        Ok(v) => {
+            let snap_tree = v["snapshot"]["tree"].as_str().unwrap_or_default();
+            r.check(
+                "Shadow DOM radio Ribbon wrap becomes [checked]",
+                snap_tree.contains(r#"radio "Ribbon wrap" [ref=e14] [checked]"#),
+                snap_tree.to_owned(),
+            );
+        }
+        Err(e) => r.check("Shadow DOM radio check succeeded", false, e),
+    }
+
+    // 7. Stale ref answers stale-ref.
+    let stale = run_act(&mut h, "e999", AgentAction::Click, None, None, None);
+    r.check(
+        "stale ref on agent.act answers stale-ref",
+        stale
+            .as_ref()
+            .is_ok_and(|v| v["error"].as_str() == Some(STALE_REF_MESSAGE)),
+        format!("{stale:?}"),
     );
 }
 

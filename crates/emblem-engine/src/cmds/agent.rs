@@ -50,8 +50,14 @@ pub const SNAPSHOT_TIMEOUT_MS: u64 = 10_000;
 /// Maximum UTF-16 units accepted from `Effect::Eval` for `agent.snapshot` (R1 backstop).
 pub const MAX_SNAPSHOT_EVAL_UNITS: usize = 1 << 18;
 
+/// How long `agent.act` waits for the isolated-world action + post-action snapshot.
+pub const ACT_TIMEOUT_MS: u64 = 10_000;
+
 /// The ported Playwright ARIA role/name and snapshot script (Apache-2.0).
 const AGENT_SNAPSHOT_JS: &str = include_str!("agent_snapshot.js");
+
+/// Isolated-world JS action dispatcher for `agent.act` (ADR-009 Slice 1c).
+const AGENT_ACT_JS: &str = include_str!("agent_act.js");
 
 fn agent_test_world_only(s: &BrowserState) -> Result<(), DisabledReason> {
     if s.world_is_test {
@@ -464,17 +470,117 @@ impl Command for AgentSnapshot {
     }
 }
 
-/// Parameters for `agent.act` (implemented in Slices 1c, 1d, 1g).
+// ---- agent.act --------------------------------------------------------------------------------
+
+/// Supported actions for `agent.act` (ADR-009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentAction {
+    Click,
+    Dblclick,
+    Hover,
+    Fill,
+    Select,
+    Check,
+    Press,
+    Scroll,
+    Focus,
+}
+
+/// Parameters for `agent.act`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct AgentActParams {
     id: TabId,
     ref_id: String,
-    action: String,
+    action: AgentAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keys: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_chars: Option<usize>,
+}
+
+/// Typed output of `agent.act` (ADR-009): one-line result + short diff + `is_trusted` honesty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentActOutput {
+    pub summary: String,
+    pub is_trusted: bool,
+    pub snapshot_id: String,
+    pub diff: String,
+    pub changed: bool,
+    pub navigated: bool,
+    pub dialog_opened: bool,
+}
+
+/// Raw JSON returned by `agent_act.js`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RawActResult {
+    pub summary: String,
+    pub is_trusted: bool,
+    pub navigated: bool,
+}
+
+/// Builds the isolated-world JavaScript invocation for `agent.act`.
+/// Arguments are serialized as JSON data, never hand-spliced into code.
+pub fn agent_act_script(
+    ref_id: &str,
+    action: AgentAction,
+    value: Option<&str>,
+    keys: Option<&str>,
+    checked: Option<bool>,
+) -> String {
+    let opts = serde_json::json!({
+        "refId": ref_id,
+        "action": action,
+        "value": value,
+        "keys": keys,
+        "checked": checked,
+    });
+    format!("({AGENT_ACT_JS})({opts})")
+}
+
+/// Parses the `{ act, snapshot }` JSON envelope returned by `Effect::AgentAct`.
+pub(crate) fn parse_agent_act_payload(
+    raw: &str,
+    max_chars: usize,
+) -> Result<(RawActResult, AgentSnapshotOutput), EngineError> {
+    #[derive(Deserialize)]
+    struct ScriptError {
+        error: String,
+    }
+    #[derive(Deserialize)]
+    struct ActEnvelope {
+        act: RawActResult,
+        snapshot: serde_json::Value,
+    }
+
+    if let Ok(err) = serde_json::from_str::<ScriptError>(raw) {
+        if err.error.starts_with("stale-ref:") {
+            return Err(EngineError::new(ErrorCode::NotFound, STALE_REF_MESSAGE));
+        }
+        if err.error.starts_with("frame-not-found:") {
+            return Err(EngineError::new(
+                ErrorCode::NotFound,
+                FRAME_NOT_FOUND_MESSAGE,
+            ));
+        }
+        return Err(EngineError::new(ErrorCode::WebEngine, err.error));
+    }
+
+    let env: ActEnvelope = serde_json::from_str(raw).map_err(|e| {
+        EngineError::new(
+            ErrorCode::WebEngine,
+            format!("malformed agent.act payload: {e}"),
+        )
+    })?;
+    let snap_raw = env.snapshot.to_string();
+    let snap = parse_agent_snapshot_payload(&snap_raw, max_chars)?;
+    Ok((env.act, snap))
 }
 
 struct AgentAct;
@@ -485,28 +591,87 @@ impl Command for AgentAct {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::SCRIPT;
     type Params = AgentActParams;
-    type Output = serde_json::Value;
+    type Output = AgentActOutput;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
         agent_test_world_only(s)
     }
 
     fn examples() -> Vec<Example<AgentActParams>> {
-        vec![Example::err(
+        vec![Example::ok(
             AgentActParams {
                 id: TabId(1),
                 ref_id: "e1".to_owned(),
-                action: "click".to_owned(),
+                action: AgentAction::Click,
                 value: None,
                 keys: None,
+                checked: None,
+                max_chars: None,
             },
-            ErrorCode::Unavailable,
-            "skeleton until Slice 1c lands",
+            "click element ref e1 on tab 1 and return one-line result plus diff",
         )]
     }
 
-    fn run(_ctx: &mut Ctx<'_>, _p: AgentActParams) -> Result<Outcome<serde_json::Value>, CmdError> {
-        Err(not_built_yet())
+    fn run(ctx: &mut Ctx<'_>, p: AgentActParams) -> Result<Outcome<AgentActOutput>, CmdError> {
+        let caps = ctx.caps();
+        if !caps.agent_js_input && !caps.agent_trusted_input {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "agent.act is not supported by this engine",
+            ));
+        }
+        if !is_valid_ref(&p.ref_id) {
+            return Err(CmdError::bad_params(
+                "ref_id must be e<N> or f<M>:e<N> (a ref from snapshot)",
+            ));
+        }
+        if p.ref_id.contains(':') && !caps.agent_frames {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "cross-frame agent.act is not supported by this engine",
+            ));
+        }
+        match p.action {
+            AgentAction::Fill | AgentAction::Select if p.value.is_none() => {
+                return Err(CmdError::bad_params(
+                    "fill and select actions require `value`",
+                ));
+            }
+            AgentAction::Press if p.keys.as_deref().is_none_or(str::is_empty) => {
+                return Err(CmdError::bad_params(
+                    "press action requires non-empty `keys`",
+                ));
+            }
+            _ => {}
+        }
+        let max_chars = p.max_chars.unwrap_or(DEFAULT_SNAPSHOT_CHARS);
+        if max_chars == 0 || max_chars > MAX_SNAPSHOT_CHARS {
+            return Err(CmdError::bad_params(format!(
+                "max_chars must be from 1 to {MAX_SNAPSHOT_CHARS}"
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentAct {
+            tab: tab.id,
+            max_chars,
+        });
+        ctx.effect(Effect::AgentAct {
+            tab: tab.id,
+            ref_id: p.ref_id,
+            action: p.action,
+            value: p.value,
+            keys: p.keys,
+            checked: p.checked,
+            max_chars,
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: ACT_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
     }
 }
 

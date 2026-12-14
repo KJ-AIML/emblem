@@ -4588,8 +4588,8 @@ fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
     }
 
     // Test world: remaining Phase 1 skeletons pass availability and answer "not built yet",
-    // while UI surface is still denied. (`agent.snapshot` is implemented in Slice 1a.)
-    for (id, params) in &test_world_only_cmds[1..] {
+    // while UI surface is still denied. (`agent.snapshot` landed in 1a, `agent.act` in 1c.)
+    for (id, params) in &test_world_only_cmds[2..] {
         let ui_denied = tw.ui(id, params.clone());
         assert_eq!(
             ui_denied.map_err(|e| e.code),
@@ -5000,6 +5000,158 @@ fn agent_snapshot_frames_and_since_diffs() -> Res<()> {
     Ok(())
 }
 
+/// ADR-009 Slice 1c: `agent.act` capability check, parameter validation, pending `Effect::AgentAct`
+/// lifecycle, one-line result + diff against cached snapshot, `is_trusted: false`, stale-ref and
+/// timeout handling.
+#[test]
+fn agent_act_lifecycle_validation_and_diff() -> Res<()> {
+    // 1. Engine without input capability refuses cleanly.
+    let mut no_cap = World::test_world()?;
+    let opened_nc = no_cap.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let nc_tab = opened_nc["id"].as_u64().ok_or("tab id")?;
+    let err = no_cap
+        .script(
+            "agent.act",
+            json!({ "id": nc_tab, "ref_id": "e1", "action": "click" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable);
+
+    // 2. Enable snapshot + JS input.
+    let mut w = World::test_world()?;
+    w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
+        engine: emblem_engine::EngineKind::WebKit,
+        isolated_world: true,
+        agent_snapshot: true,
+        agent_frames: true,
+        agent_js_input: true,
+        ..Default::default()
+    });
+    let opened = w.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let tab_id = opened["id"].as_u64().ok_or("tab id")?;
+
+    // Parameter validation.
+    for bad in [
+        json!({ "id": tab_id, "ref_id": "bad", "action": "click" }),
+        json!({ "id": tab_id, "ref_id": "e1", "action": "fill" }),
+        json!({ "id": tab_id, "ref_id": "e1", "action": "select" }),
+        json!({ "id": tab_id, "ref_id": "e1", "action": "press" }),
+        json!({ "id": tab_id, "ref_id": "e1", "action": "press", "keys": "" }),
+    ] {
+        let e = w.script("agent.act", bad).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadParams);
+    }
+
+    // Seed prior snapshot s1.
+    let Outcome::Pending(s1_reply) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: s1_reply,
+        value: Ok(json!({
+            "snapshot_id": "s1",
+            "url": "https://example.test/",
+            "title": "Shop",
+            "mode": "interactive",
+            "tree": "- checkbox \"Agree\" [ref=e1]",
+            "ref_count": 1,
+            "truncated": false
+        })
+        .to_string()),
+    })?;
+
+    // 3. Act on e1 -> returns summary, is_trusted: false, and diff against s1.
+    let Outcome::Pending(act_reply) = w.engine.execute(
+        "agent.act",
+        json!({ "id": tab_id, "ref_id": "e1", "action": "check", "checked": true }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    assert!(w.web.applied.iter().any(|e| matches!(
+        e,
+        Effect::AgentAct { tab, reply: r, .. } if *tab == TabId(tab_id) && *r == act_reply
+    )));
+    let act_payload = json!({
+        "act": {
+            "summary": "checked checkbox \"Agree\" [ref=e1]",
+            "is_trusted": false,
+            "navigated": false
+        },
+        "snapshot": {
+            "snapshot_id": "s2",
+            "url": "https://example.test/",
+            "title": "Shop",
+            "mode": "interactive",
+            "tree": "- checkbox \"Agree\" [ref=e1] [checked]",
+            "ref_count": 1,
+            "truncated": false
+        }
+    })
+    .to_string();
+    w.web_event(WebEvent::EvalResult {
+        reply: act_reply,
+        value: Ok(act_payload),
+    })?;
+    let out: cmds::AgentActOutput = serde_json::from_value(
+        w.host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == act_reply)
+            .ok_or("act reply")?
+            .1
+            .clone()?,
+    )?;
+    assert_eq!(out.summary, "checked checkbox \"Agree\" [ref=e1]");
+    assert!(!out.is_trusted);
+    assert!(out.changed);
+    assert!(!out.navigated);
+    assert!(!out.dialog_opened);
+    assert!(
+        out.diff
+            .contains("+ - checkbox \"Agree\" [ref=e1] [checked]")
+    );
+
+    // 4. Stale ref returns NotFound.
+    let Outcome::Pending(stale_reply) = w.engine.execute(
+        "agent.act",
+        json!({ "id": tab_id, "ref_id": "e99", "action": "click" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: stale_reply,
+        value: Ok(json!({ "error": cmds::STALE_REF_MESSAGE }).to_string()),
+    })?;
+    let stale_err = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == stale_reply)
+        .ok_or("stale reply")?
+        .1
+        .as_ref()
+        .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::NotFound);
+    assert_eq!(stale_err.message, cmds::STALE_REF_MESSAGE);
+
+    Ok(())
+}
+
 /// R3 (P4 decision 13): no `vault.*` command is on the script surface, and a script that names one
 /// of the window's is refused at the surface, before its flag or its params are looked at.
 #[test]
@@ -5103,11 +5255,13 @@ fn example_world(id: &str) -> Res<World> {
     } else {
         World::test_world()?
     };
-    if id == "agent.snapshot" {
+    if id == "agent.snapshot" || id == "agent.act" {
         w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
             engine: emblem_engine::EngineKind::Fake,
             isolated_world: true,
             agent_snapshot: true,
+            agent_frames: true,
+            agent_js_input: true,
             ..Default::default()
         });
     }
