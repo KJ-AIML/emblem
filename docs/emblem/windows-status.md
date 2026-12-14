@@ -35,7 +35,7 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 - **What was wrong:** `.occlude()` ended GPUI's hit test at the cover, so the sidebar's swipe (`.on_scroll`) heard nothing while that layer was under the pointer.
   - With Slide or Fade, one swipe changed Space 2–3 times.
   - With Follow, the drag let go where the incoming layer reached the pointer: near the left edge it never changed Space.
-- **Shipped in Mac 0.1.2:** this is in Mac `0.1.2` (`fcb557c`), the same code.
+- **Shipped in 0.1.3, not 0.1.2:** Mac `0.1.2` (`fcb557c`) still has `.occlude()`. The fix first ships in `v0.1.3` (tag at `5f705f1`, published 2026-12-11), for the Mac and Windows. The Mac trackpad check below was handed to the owner with a 3-Space test world: synthetic scrolls posted to one process never reach GPUI on the Mac, so a script cannot do it without taking the real cursor.
 - **Please check on a Mac trackpad,** with 3 Spaces:
   - Slide, Fade and Follow: one long two-finger swipe on the sidebar changes Space exactly once, the right way.
   - Follow, with the pointer near the sidebar's left edge: the list follows the fingers.
