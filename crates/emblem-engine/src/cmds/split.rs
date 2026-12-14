@@ -4,8 +4,10 @@
 //!   tab of the same kind opened right of it (after any pair), which it selects and gives the
 //!   address field. With a pair already on screen it focuses the right page.
 //! - **`split.focus {side}`**: `left`, `right` or `other`: selects that page of the pair on screen.
-//! - **`split.swap`**: the two pages change sides (the split becomes `1000 - permille`).
-//! - **`split.separate`**: the pair is two plain tabs again.
+//! - **`split.swap {tab?}`**: the two pages change sides (the split becomes `1000 - permille`), on
+//!   screen or named by one of its pages.
+//! - **`split.separate {tab?}`**: the pair is two plain tabs again, on screen or named by one of
+//!   its pages.
 //! - **`split.closeBoth`**: closes both pages (two closed entries, two reopens).
 //! - **`split.resize {permille}`**: the left page's share of the width, in thousandths, clamped to
 //!   `PAIR_MIN ..= PAIR_MAX` (the divider sends one on release, 500 on a double-click).
@@ -251,7 +253,16 @@ impl Command for SplitFocus {
     }
 }
 
-/// `split.swap`: see the module docs.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SwapParams {
+    /// A page of the pair to swap (the sidebar's pair row names its own pair, on screen or not).
+    /// Without it, the pair on screen.
+    #[serde(default)]
+    pub tab: Option<TabId>,
+}
+
+/// `split.swap {tab?}`: see the module docs.
 pub(crate) struct SplitSwap;
 
 impl Command for SplitSwap {
@@ -259,26 +270,57 @@ impl Command for SplitSwap {
     const KIND: Kind = Kind::Action;
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = UI_SCRIPT;
-    type Params = NoParams;
+    type Params = SwapParams;
     type Output = SplitShown;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
         split_on(s)
     }
 
-    fn examples() -> Vec<Example<NoParams>> {
-        vec![Example::err(
-            NoParams {},
-            ErrorCode::Unavailable,
-            "split view is off. With it on and a pair on screen: the two pages change sides",
-        )]
+    fn examples() -> Vec<Example<SwapParams>> {
+        vec![
+            Example::err(
+                SwapParams::default(),
+                ErrorCode::Unavailable,
+                "split view is off. With it on and a pair on screen: the two pages change sides",
+            ),
+            Example::err(
+                SwapParams {
+                    tab: Some(TabId(3)),
+                },
+                ErrorCode::Unavailable,
+                "split view is off. With it on: the pair tab 3 is in swaps sides, on screen or not",
+            ),
+        ]
     }
 
-    fn run(ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<SplitShown>, CmdError> {
-        let (pair, focused) = shown(ctx)?;
-        ctx.emit(Event::SplitSwapped { tab: focused.id });
+    fn run(ctx: &mut Ctx<'_>, p: SwapParams) -> Result<Outcome<SplitShown>, CmdError> {
+        let (pair, focused) = match p.tab {
+            // A pair of this strip, on screen or not (the sidebar's row); R4 through `target`.
+            Some(id) => {
+                let page = target(ctx, Some(id)).map_err(|_| no_split())?;
+                let pair = ctx
+                    .state()
+                    .strip
+                    .pair_of(page.id)
+                    .copied()
+                    .ok_or_else(no_split)?;
+                let focused = ctx
+                    .state()
+                    .strip
+                    .selected
+                    .filter(|s| pair.contains(*s))
+                    .unwrap_or(page.id);
+                (pair, focused)
+            }
+            None => {
+                let (pair, focused) = shown(ctx)?;
+                (pair, focused.id)
+            }
+        };
+        ctx.emit(Event::SplitSwapped { tab: focused });
         let swapped = TabPair::new(pair.right, pair.left, PAIR_EVEN * 2 - pair.permille);
-        Ok(Outcome::Ready(SplitShown::of(&swapped, focused.id)))
+        Ok(Outcome::Ready(SplitShown::of(&swapped, focused)))
     }
 }
 

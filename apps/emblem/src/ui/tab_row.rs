@@ -1021,11 +1021,14 @@ fn pair_button(
         .into_any_element()
 }
 
-/// One page of a sidebar pair row: its tile and title, selected by a press on it (the row's drag
-/// still starts from it), and its own × that closes that page only; the other page stays open as
-/// a plain tab (the engine takes the pair apart).
+/// One page of a sidebar pair row: its tile and title, selected by a press on it (a drag still
+/// starts from it — onto its partner to swap the pair, or onto another row to move the whole
+/// pair), and its own × that closes that page only; the other page stays open as a plain tab (the
+/// engine takes the pair apart).
 fn pair_half(
     t: &Tab,
+    partner: TabId,
+    row: crate::ui::split_view::Row,
     look: Look,
     favicon: Option<Arc<Image>>,
     ink: gpui::Rgba,
@@ -1034,6 +1037,13 @@ fn pair_half(
     let id = t.id;
     let group = SharedString::from(format!("pair-half-{}", id.0));
     let select = (hands.browser.clone(), hands.root.clone());
+    let drop = (hands.browser.clone(), hands.root.clone());
+    let hover = hands.hover;
+    let dragged = DraggedTab {
+        id,
+        title: title_of(t).into(),
+        theme: hands.theme,
+    };
     div()
         .id(("pair-half", id.0))
         .group(group.clone())
@@ -1043,6 +1053,13 @@ fn pair_half(
         .h_full()
         .items_center()
         .gap(px(6.))
+        .drag_over::<DraggedTab>(move |s, d, _, _| {
+            if d.id == partner {
+                s.rounded(px(ICON_R + 1.)).bg(hover)
+            } else {
+                s
+            }
+        })
         .on_mouse_down(
             MouseButton::Left,
             guard_hook(move |_: &MouseDownEvent, window, cx| {
@@ -1056,6 +1073,20 @@ fn pair_half(
                 );
             }),
         )
+        // The drag's closure only builds the drag's view from a clone: no body to guard.
+        .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
+        .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
+            cx.stop_propagation();
+            let asked = crate::ui::split_view::pair_half_drop_command(
+                &drop.0.read(cx).state().strip,
+                d.id,
+                id,
+                row,
+            );
+            if let Some((cmd, params)) = asked {
+                run(&drop.0, &drop.1, cmd, params, window, cx);
+            }
+        }))
         .child(tile(t, look, hands.theme, favicon, ink))
         .child(
             div()
@@ -1172,7 +1203,13 @@ pub(super) fn pair_tab(
         })
         .when(selected, |d| d.bg(tint.selected))
         .hover(move |s| if selected { s } else { s.bg(hover) })
-        .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(hover))
+        .drag_over::<DraggedTab>(move |s, d, _, _| {
+            if d.id == ids.0 || d.id == ids.1 {
+                s
+            } else {
+                s.bg(hover)
+            }
+        })
         // The top strip's row selects the page used last; in the sidebar each half selects its own.
         .when(!side, |d| {
             d.on_mouse_down(
@@ -1216,23 +1253,39 @@ pub(super) fn pair_tab(
                 browser,
                 root,
             };
-            d.child(pair_half(l, look, favicons.0.clone(), ink, hands))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(1.))
-                        .h(px(14.))
-                        .bg(theme.ink_dim)
-                        .opacity(0.35),
-                )
-                .child(pair_half(r, look, favicons.1.clone(), ink, hands))
-                .child(pair_button(
-                    ("unsplit", l.id.0),
-                    Icon::Unsplit,
-                    group.clone(),
-                    ("split.separate", json!({ "tab": l.id.0 })),
-                    hands,
-                ))
+            d.child(pair_half(
+                l,
+                r.id,
+                row,
+                look,
+                favicons.0.clone(),
+                ink,
+                hands,
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .bg(theme.ink_dim)
+                    .opacity(0.35),
+            )
+            .child(pair_half(
+                r,
+                l.id,
+                row,
+                look,
+                favicons.1.clone(),
+                ink,
+                hands,
+            ))
+            .child(pair_button(
+                ("unsplit", l.id.0),
+                Icon::Unsplit,
+                group.clone(),
+                ("split.separate", json!({ "tab": l.id.0 })),
+                hands,
+            ))
         })
         .when(!side, |d| {
             d.child(tile(l, look, theme, favicons.0.clone(), ink))
@@ -1670,10 +1723,10 @@ mod tests {
                 }
             }
             // The hooks that are not: the drag builds its view from a clone, and says so (a tab's
-            // and a split pair's row, #28).
+            // row, a split pair's row, and a split pair's half, #28).
             let drags = production.matches(".on_drag(").count();
             assert!(
-                drags <= 2 * usize::from(name == "tab_row.rs"),
+                drags <= 3 * usize::from(name == "tab_row.rs"),
                 "{name}: {drags} drags"
             );
         }

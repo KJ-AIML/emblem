@@ -485,6 +485,50 @@ fn closing_one_page_selects_the_other_and_ends_the_pair() -> Res<()> {
     Ok(())
 }
 
+/// The sidebar's pair row swaps its own pair, on screen or not (`split.swap {tab}`): the two pages
+/// change places in the strip and mirror their share, without moving the selection. A tab in no
+/// pair, or no tab, is refused.
+#[test]
+fn a_pair_row_swaps_its_own_pair_on_screen_or_not() -> Res<()> {
+    let mut w = W::on()?;
+    let (l, r) = w.split_pages(A, B)?;
+    w.ui("split.resize", json!({ "permille": 300 }))?;
+    let c = w.open(C)?;
+    w.select(c)?;
+    assert_eq!(w.pair(), None, "the pair is off screen");
+    assert_eq!(w.ids(), [l, r, c]);
+    // Off screen, named by its right page: the pages trade places and the share mirrors, while `c`
+    // stays selected.
+    let swapped = w.ui("split.swap", json!({ "tab": r.0 }))?;
+    assert_eq!(
+        swapped,
+        json!({ "left": r.0, "right": l.0, "permille": 700, "focused": r.0 })
+    );
+    assert_eq!(w.ids(), [r, l, c]);
+    assert_eq!(w.selected(), Some(c), "the selection does not move");
+    assert_eq!(w.state().strip.splits.len(), 1);
+    let stored = w.state().strip.splits[0];
+    assert_eq!((stored.left, stored.right, stored.permille), (r, l, 700));
+    // A tab in no pair, a tab that is not there: refused, nothing changes.
+    for id in [c.0, 999] {
+        unavailable(w.ui("split.swap", json!({ "tab": id })), NO_SPLIT_MESSAGE)?;
+    }
+    assert_eq!(w.ids(), [r, l, c]);
+    // On screen, named by the unfocused page (`r` while `l` is selected): swaps and keeps `l`
+    // focused.
+    w.select(l)?;
+    let on_screen = w.ui("split.swap", json!({ "tab": r.0 }))?;
+    assert_eq!(
+        on_screen,
+        json!({ "left": l.0, "right": r.0, "permille": 300, "focused": l.0 })
+    );
+    assert_eq!(w.ids(), [l, r, c]);
+    assert_eq!(w.selected(), Some(l));
+    assert_eq!(w.pair(), Some((l, r, 300)));
+    assert_eq!((w.life(l)?, w.life(r)?), (Life::Active, Life::Active));
+    Ok(())
+}
+
 /// The sidebar's pair row takes its own pair apart, on screen or not (`split.separate {tab}`):
 /// both pages stay open as plain tabs and the selection does not move. A tab in no pair, or no
 /// tab, is refused.
