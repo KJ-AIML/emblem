@@ -485,6 +485,41 @@ fn closing_one_page_selects_the_other_and_ends_the_pair() -> Res<()> {
     Ok(())
 }
 
+/// The sidebar's pair row takes its own pair apart, on screen or not (`split.separate {tab}`):
+/// both pages stay open as plain tabs and the selection does not move. A tab in no pair, or no
+/// tab, is refused.
+#[test]
+fn a_pair_row_separates_its_own_pair_on_screen_or_not() -> Res<()> {
+    let mut w = W::on()?;
+    let (l, r) = w.split_pages(A, B)?;
+    let c = w.open(C)?;
+    w.select(c)?;
+    assert_eq!(w.pair(), None, "the pair is off screen");
+    assert_eq!(w.state().strip.splits.len(), 1);
+    w.ui("split.separate", json!({ "tab": r.0 }))?;
+    assert!(w.state().strip.splits.is_empty());
+    assert_eq!(w.selected(), Some(c), "the selection does not move");
+    assert_eq!(w.ids().len(), 3, "both pages stay open");
+    // A tab in no pair, a tab that is not there: refused, nothing changes.
+    for id in [c.0, 999] {
+        let err = w
+            .ui("split.separate", json!({ "tab": id }))
+            .expect_err("no pair to take apart");
+        assert!(format!("{err}").contains("No split view"), "{err}");
+    }
+    // On screen, named by its left page: the same, the page stays selected and Active.
+    let (l2, r2) = w.split_pages(A, B)?;
+    w.select(l2)?;
+    assert!(w.pair().is_some());
+    w.ui("split.separate", json!({ "tab": l2.0 }))?;
+    assert_eq!(w.pair(), None);
+    assert_eq!(w.selected(), Some(l2));
+    assert_eq!(w.life(l2)?, Life::Active);
+    assert_ne!(w.life(r2)?, Life::Active, "the other page left the screen");
+    let _ = l;
+    Ok(())
+}
+
 /// The sidebar drops a pair's row as it drops one tab: `to` is the index of the row it lands on.
 /// Dragged down onto the next row, the pair takes that row's place (one row down, not two);
 /// dragged up, it lands where the row was.

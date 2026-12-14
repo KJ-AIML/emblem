@@ -973,9 +973,115 @@ fn close_pair(
     }
 }
 
-/// A pair drawn as one row (split view, #28): both tiles and "Left | Right", truncated. A click
-/// selects the page used last (`split_view::pair_click_target`), a middle click or the × closes
-/// both, dragging the row moves the pair (one `tab.move` of its left page, which the engine moves
+/// What every part of a sidebar pair row draws and runs with.
+#[derive(Clone, Copy)]
+struct PairHands<'a> {
+    theme: Theme,
+    hover: Hsla,
+    browser: &'a Entity<Browser>,
+    root: &'a WeakEntity<WindowView>,
+}
+
+/// A small square button of a sidebar pair row (a page's × or the row's "separate"): hidden at rest,
+/// shown while the pointer is on `group` (`close_opacity`), its own hover ground. The press never
+/// reaches the row (no select, no drag).
+fn pair_button(
+    key: (&'static str, u64),
+    glyph: Icon,
+    group: SharedString,
+    command: (&'static str, Value),
+    hands: PairHands<'_>,
+) -> AnyElement {
+    let (browser, root) = (hands.browser.clone(), hands.root.clone());
+    let (rest, raised) = close_opacity();
+    let hover = hands.hover;
+    div()
+        .id(key)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(CLOSE_BOX))
+        .rounded(px(ICON_R + 1.))
+        .opacity(rest)
+        .group_hover(group, move |s| s.opacity(raised))
+        .hover(move |s| s.bg(hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                run(&browser, &root, command.0, command.1.clone(), window, cx);
+            }),
+        )
+        .child(icon(
+            glyph,
+            px(CLOSE_GLYPH),
+            Hsla::from(hands.theme.ink_dim),
+        ))
+        .into_any_element()
+}
+
+/// One page of a sidebar pair row: its tile and title, selected by a press on it (the row's drag
+/// still starts from it), and its own × that closes that page only; the other page stays open as
+/// a plain tab (the engine takes the pair apart).
+fn pair_half(
+    t: &Tab,
+    look: Look,
+    favicon: Option<Arc<Image>>,
+    ink: gpui::Rgba,
+    hands: PairHands<'_>,
+) -> AnyElement {
+    let id = t.id;
+    let group = SharedString::from(format!("pair-half-{}", id.0));
+    let select = (hands.browser.clone(), hands.root.clone());
+    div()
+        .id(("pair-half", id.0))
+        .group(group.clone())
+        .flex()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .items_center()
+        .gap(px(6.))
+        .on_mouse_down(
+            MouseButton::Left,
+            guard_hook(move |_: &MouseDownEvent, window, cx| {
+                run(
+                    &select.0,
+                    &select.1,
+                    "tab.select",
+                    json!({ "id": id.0 }),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .child(tile(t, look, hands.theme, favicon, ink))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(13.))
+                .child(title_of(t)),
+        )
+        .child(pair_button(
+            ("close-page", id.0),
+            Icon::Close,
+            group,
+            ("tab.close", json!({ "id": id.0 })),
+            hands,
+        ))
+        .into_any_element()
+}
+
+/// A pair drawn as one row (split view, #28). In the sidebar: each page is its own half (a press
+/// selects that page, its × closes that page only) and a "separate" button at the row's end takes
+/// the pair apart, both pages kept (`split.separate {tab}`). In the top strip: both tiles and
+/// "Left | Right", truncated, a click selecting the page used last (`split_view::pair_click_target`)
+/// and the × closing both. Either way a middle click closes both, dragging the row moves the pair (one `tab.move` of its left page, which the engine moves
 /// with its partner), and a tab dropped on it lands beside the pair, never between its pages.
 pub(super) fn pair_tab(
     (l, r): (&Tab, &Tab),
@@ -1050,7 +1156,7 @@ pub(super) fn pair_tab(
     };
     div()
         .id(("pair", l.id.0))
-        .group(group)
+        .group(group.clone())
         .flex()
         .items_center()
         .gap(px(CONTENT_GAP))
@@ -1065,28 +1171,24 @@ pub(super) fn pair_tab(
             })
         })
         .when(selected, |d| d.bg(tint.selected))
-        .hover(move |s| {
-            let s = if selected { s } else { s.bg(hover) };
-            if side {
-                s.pr(px(row_pad_right(true)))
-            } else {
-                s
-            }
-        })
+        .hover(move |s| if selected { s } else { s.bg(hover) })
         .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(hover))
-        .on_mouse_down(
-            MouseButton::Left,
-            guard_hook(move |_: &MouseDownEvent, window, cx| {
-                run(
-                    &select.0,
-                    &select.1,
-                    "tab.select",
-                    json!({ "id": target.0 }),
-                    window,
-                    cx,
-                );
-            }),
-        )
+        // The top strip's row selects the page used last; in the sidebar each half selects its own.
+        .when(!side, |d| {
+            d.on_mouse_down(
+                MouseButton::Left,
+                guard_hook(move |_: &MouseDownEvent, window, cx| {
+                    run(
+                        &select.0,
+                        &select.1,
+                        "tab.select",
+                        json!({ "id": target.0 }),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+        })
         .on_mouse_down(
             MouseButton::Middle,
             guard_hook(move |_: &MouseDownEvent, window, cx| {
@@ -1107,24 +1209,51 @@ pub(super) fn pair_tab(
         .when(!side, |d| {
             grow_top_tab(d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
         })
-        .child(tile(l, look, theme, favicons.0, ink))
-        .child(tile(r, look, theme, favicons.1, ink))
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
+        .when(side, |d| {
+            let hands = PairHands {
+                theme,
+                hover,
+                browser,
+                root,
+            };
+            d.child(pair_half(l, look, favicons.0.clone(), ink, hands))
                 .child(
                     div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .bg(theme.ink_dim)
+                        .opacity(0.35),
+                )
+                .child(pair_half(r, look, favicons.1.clone(), ink, hands))
+                .child(pair_button(
+                    ("unsplit", l.id.0),
+                    Icon::Unsplit,
+                    group.clone(),
+                    ("split.separate", json!({ "tab": l.id.0 })),
+                    hands,
+                ))
+        })
+        .when(!side, |d| {
+            d.child(tile(l, look, theme, favicons.0.clone(), ink))
+                .child(tile(r, look, theme, favicons.1.clone(), ink))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.))
                         .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(if side { 13. } else { 12. }))
-                        .child(title),
-                ),
-        )
-        .child(close)
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .child(title),
+                        ),
+                )
+                .child(close)
+        })
         .into_any_element()
 }
 

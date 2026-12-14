@@ -282,7 +282,16 @@ impl Command for SplitSwap {
     }
 }
 
-/// `split.separate`: see the module docs.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeparateParams {
+    /// A page of the pair to take apart (the sidebar's pair row names its own pair, on screen or
+    /// not). Without it, the pair on screen.
+    #[serde(default)]
+    pub tab: Option<TabId>,
+}
+
+/// `split.separate {tab?}`: see the module docs.
 pub(crate) struct SplitSeparate;
 
 impl Command for SplitSeparate {
@@ -290,25 +299,45 @@ impl Command for SplitSeparate {
     const KIND: Kind = Kind::Action;
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = UI_SCRIPT;
-    type Params = NoParams;
+    type Params = SeparateParams;
     type Output = ();
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
         split_on(s)
     }
 
-    fn examples() -> Vec<Example<NoParams>> {
-        vec![Example::err(
-            NoParams {},
-            ErrorCode::Unavailable,
-            "split view is off. With it on and a pair on screen: two plain tabs again, the focused one stays selected",
-        )]
+    fn examples() -> Vec<Example<SeparateParams>> {
+        vec![
+            Example::err(
+                SeparateParams::default(),
+                ErrorCode::Unavailable,
+                "split view is off. With it on and a pair on screen: two plain tabs again, the focused one stays selected",
+            ),
+            Example::err(
+                SeparateParams {
+                    tab: Some(TabId(3)),
+                },
+                ErrorCode::Unavailable,
+                "split view is off. With it on: the pair tab 3 is in becomes two plain tabs, on screen or not",
+            ),
+        ]
     }
 
-    fn run(ctx: &mut Ctx<'_>, _p: NoParams) -> Result<Outcome<()>, CmdError> {
-        let (_, focused) = shown(ctx)?;
-        // The focused page stays selected; the state steps the other one back to `Background`.
-        ctx.emit(Event::SplitSeparated { tab: focused.id });
+    fn run(ctx: &mut Ctx<'_>, p: SeparateParams) -> Result<Outcome<()>, CmdError> {
+        let tab = match p.tab {
+            // A pair of this strip, on screen or not (the sidebar's row); R4 through `target`.
+            Some(id) => {
+                let page = target(ctx, Some(id)).map_err(|_| no_split())?;
+                if ctx.state().strip.pair_of(page.id).is_none() {
+                    return Err(no_split());
+                }
+                page.id
+            }
+            None => shown(ctx)?.1.id,
+        };
+        // The selection does not move; the state steps a page that left the screen back to
+        // `Background`.
+        ctx.emit(Event::SplitSeparated { tab });
         Ok(Outcome::Ready(()))
     }
 }
