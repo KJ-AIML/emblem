@@ -451,6 +451,7 @@ fn commands_without_a_pair_say_so() -> Res<()> {
     for (id, params) in [
         ("split.focus", json!({ "side": "left" })),
         ("split.swap", json!({})),
+        ("split.rotate", json!({})),
         ("split.separate", json!({})),
         ("split.closeBoth", json!({})),
         ("split.resize", json!({ "permille": 400 })),
@@ -482,6 +483,51 @@ fn closing_one_page_selects_the_other_and_ends_the_pair() -> Res<()> {
     assert_eq!(w.life(r2)?, Life::Active);
     assert_eq!(w.pair(), None);
     assert_eq!(w.life(c)?, Life::Background);
+    Ok(())
+}
+
+/// `split.rotate {}` flips the pair on screen between side-by-side (`columns`) and stacked
+/// (`rows`), keeping the pages, selection, share, and R1 (two Active tabs); swap and resize keep
+/// the axis, and the axis round-trips through the session.
+#[test]
+fn split_rotate_flips_axis_keeps_pages_and_round_trips_through_session() -> Res<()> {
+    let mut w = W::on()?;
+    let (l, r) = w.split_pages(A, B)?;
+    w.ui("split.resize", json!({ "permille": 350 }))?;
+    assert_eq!(
+        w.state().strip.splits[0].axis,
+        emblem_domain::tabs::SplitAxis::Columns
+    );
+    // Rotate to Rows: wire output carries `"axis": "rows"`, both pages stay Active.
+    let rotated = w.ui("split.rotate", json!({}))?;
+    assert_eq!(
+        rotated,
+        json!({ "left": l.0, "right": r.0, "permille": 350, "focused": r.0, "axis": "rows" })
+    );
+    assert_eq!(
+        w.state().strip.splits[0].axis,
+        emblem_domain::tabs::SplitAxis::Rows
+    );
+    assert_eq!((w.life(l)?, w.life(r)?), (Life::Active, Life::Active));
+    // Swap and resize preserve `Rows`.
+    let swapped = w.ui("split.swap", json!({}))?;
+    assert_eq!(swapped["axis"], json!("rows"));
+    assert_eq!(
+        w.state().strip.splits[0].axis,
+        emblem_domain::tabs::SplitAxis::Rows
+    );
+    let resized = w.ui("split.resize", json!({ "permille": 400 }))?;
+    assert_eq!(resized["axis"], json!("rows"));
+    // Rotate back to Columns: wire output omits `"axis"`.
+    let back = w.ui("split.rotate", json!({}))?;
+    assert_eq!(
+        back,
+        json!({ "left": r.0, "right": l.0, "permille": 400, "focused": r.0 })
+    );
+    assert_eq!(
+        w.state().strip.splits[0].axis,
+        emblem_domain::tabs::SplitAxis::Columns
+    );
     Ok(())
 }
 

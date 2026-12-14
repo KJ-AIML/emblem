@@ -446,7 +446,7 @@ pub fn rows_for_chrome(state: &BrowserState, chrome: Chrome) -> Vec<Row<MenuActi
 
 /// The split-view rows (#28), in the Mac Tabs menu's order. Always enabled: without a pair on
 /// screen they answer "No split view on screen."
-fn split_rows(km: &Hints) -> [Row<MenuAction>; 7] {
+fn split_rows(km: &Hints) -> [Row<MenuAction>; 8] {
     [
         item_row(km, "Split Current Page", MenuAction::cmd("split.open")),
         item_row(
@@ -465,6 +465,7 @@ fn split_rows(km: &Hints) -> [Row<MenuAction>; 7] {
             MenuAction::cmd_with("split.focus", json!({ "side": "other" })),
         ),
         item_row(km, "Swap Pages", MenuAction::cmd("split.swap")),
+        item_row(km, "Rotate Split", MenuAction::cmd("split.rotate")),
         item_row(km, "Separate Split Tabs", MenuAction::cmd("split.separate")),
         item_row(km, "Close Both Pages", MenuAction::cmd("split.closeBoth")),
     ]
@@ -1010,12 +1011,13 @@ mod tests {
             id: TabId(1),
             at: Millis(2),
         });
-        const SPLIT: [&str; 7] = [
+        const SPLIT: [&str; 8] = [
             "Split Current Page",
             "Focus Left Page",
             "Focus Right Page",
             "Focus Other Page",
             "Swap Pages",
+            "Rotate Split",
             "Separate Split Tabs",
             "Close Both Pages",
         ];
@@ -1031,18 +1033,18 @@ mod tests {
             let mut on_state = st.clone();
             on_state.settings.flags.split_view = true;
             let on = rows_for_chrome(&on_state, chrome);
-            // The same menu plus a rule and the seven rows, right after the current-tab rows.
-            assert_eq!(on.len(), off.len() + 8, "{chrome:?}");
+            // The same menu plus a rule and the eight rows, right after the current-tab rows.
+            assert_eq!(on.len(), off.len() + 9, "{chrome:?}");
             let at = on
                 .iter()
                 .position(|r| r.label == "Split Current Page")
                 .unwrap();
-            assert_eq!(labels(&on[at..at + 7]), SPLIT, "{chrome:?}");
+            assert_eq!(labels(&on[at..at + 8]), SPLIT, "{chrome:?}");
             assert_eq!(on[at - 1], Row::rule());
             assert_eq!(on[at - 2].label, "Copy as Markdown Link", "{chrome:?}");
-            assert_eq!(on[at + 7], Row::rule());
-            assert_eq!(on[at + 8].label, "History", "{chrome:?}");
-            for row in &on[at..at + 7] {
+            assert_eq!(on[at + 8], Row::rule());
+            assert_eq!(on[at + 9].label, "History", "{chrome:?}");
+            for row in &on[at..at + 8] {
                 let Some(MenuAction::Command { id, params }) = &row.action else {
                     panic!("{}: not a command", row.label);
                 };
@@ -1051,8 +1053,8 @@ mod tests {
                 assert!(spec.check_params(params).is_ok(), "{id} {params}");
             }
             let hints: Vec<Option<&str>> =
-                on[at..at + 7].iter().map(|r| r.hint.as_deref()).collect();
-            let expected: [Option<&str>; 7] = match chrome {
+                on[at..at + 8].iter().map(|r| r.hint.as_deref()).collect();
+            let expected: [Option<&str>; 8] = match chrome {
                 Chrome::Mac => [
                     Some("\u{2325}\u{2318}N"),
                     Some("\u{2303}\u{2190}"),
@@ -1061,9 +1063,10 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 ],
                 // Ctrl+Left/Right are word moves on a PC: no key for Focus Left/Right.
-                Chrome::Windows => [Some("Ctrl+Alt+N"), None, None, None, None, None, None],
+                Chrome::Windows => [Some("Ctrl+Alt+N"), None, None, None, None, None, None, None],
             };
             assert_eq!(hints, expected, "{chrome:?}");
         }

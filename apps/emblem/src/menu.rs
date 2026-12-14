@@ -392,7 +392,7 @@ pub(crate) const FOCUS_OTHER_PARAMS: &str = r#"{"side":"other"}"#;
 /// **Tabs**' split-view items (#28), with `split_view` on: Split Current Page ⌥⌘N, Focus Left
 /// Page ⌃←, Focus Right Page ⌃→, Focus Other Page, Swap Pages, Separate Split Tabs, Close Both
 /// Pages. Always enabled: without a pair on screen they answer "No split view on screen."
-fn split_items() -> [MenuItem; 7] {
+fn split_items() -> [MenuItem; 8] {
     [
         bound("Split Current Page", "split.open", "cmd-alt-n"),
         bound("Focus Left Page", "split.focus", "ctrl-left"),
@@ -405,6 +405,7 @@ fn split_items() -> [MenuItem; 7] {
             },
         ),
         command("Swap Pages", "split.swap"),
+        command("Rotate Split", "split.rotate"),
         command("Separate Split Tabs", "split.separate"),
         command("Close Both Pages", "split.closeBoth"),
     ]
@@ -818,6 +819,7 @@ mod tests {
                 params: Some(FOCUS_OTHER_PARAMS),
             }),
             Box::new(RunCommand::new("split.swap")),
+            Box::new(RunCommand::new("split.rotate")),
             Box::new(RunCommand::new("split.separate")),
             Box::new(RunCommand::new("split.closeBoth")),
         ]
@@ -1470,7 +1472,7 @@ mod tests {
             .position(|l| l.starts_with("Previous Tab"))
             .unwrap();
         assert_eq!(
-            tabs[at + 1..at + 10],
+            tabs[at + 1..at + 11],
             [
                 "-",
                 r#"Split Current Page = split.open"#,
@@ -1478,16 +1480,17 @@ mod tests {
                 r#"Focus Right Page = split.focus {"side":"right"}"#,
                 r#"Focus Other Page = split.focus {"side":"other"}"#,
                 "Swap Pages = split.swap",
+                "Rotate Split = split.rotate",
                 "Separate Split Tabs = split.separate",
                 "Close Both Pages = split.closeBoth",
                 "-",
             ]
             .map(str::to_owned)
         );
-        assert_eq!(tabs[at + 10], r#"Tab 1 = tab.selectIndex {"index":1}"#);
-        // Only Tabs grew, by eight lines (seven items and a separator).
+        assert_eq!(tabs[at + 11], r#"Tab 1 = tab.selectIndex {"index":1}"#);
+        // Only Tabs grew, by nine lines (eight items and a separator).
         let with = tree(&bar(&on));
-        assert_eq!(with.len(), was.len() + 8);
+        assert_eq!(with.len(), was.len() + 9);
         let without_split: Vec<String> = with
             .iter()
             .filter(|l| !l.contains("split."))

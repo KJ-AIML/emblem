@@ -668,6 +668,9 @@ fn list_row(
                 right,
                 selected: selected.is_some_and(|s| s == l.id || s == r.id),
                 look: Look::Side,
+                axis: strip
+                    .pair_of(l.id)
+                    .map_or(emblem_domain::tabs::SplitAxis::Columns, |p| p.axis),
             };
             let favicons = {
                 let mut icons = icons.borrow_mut();

@@ -427,6 +427,10 @@ pub enum Event {
     SplitSwapped {
         tab: TabId,
     },
+    /// The pair `tab` is in flipped axis (`Columns` ↔ `Rows`). Written with the session.
+    SplitRotated {
+        tab: TabId,
+    },
     /// The left page of the pair `tab` is in takes `permille` thousandths of the width now
     /// (clamped to `PAIR_MIN ..= PAIR_MAX`). Written with the session.
     SplitResized {
@@ -526,6 +530,7 @@ impl Event {
             | Event::DownloadStarted { tab: id, .. }
             | Event::SplitSeparated { tab: id }
             | Event::SplitSwapped { tab: id }
+            | Event::SplitRotated { tab: id }
             | Event::SplitResized { tab: id, .. } => of_tab(id),
             // A pair's two pages are both private or both not while it holds; asking both means a
             // private page can never make a pair written (R4).
@@ -639,6 +644,7 @@ mod tests {
             [
                 Event::SplitSeparated { tab },
                 Event::SplitSwapped { tab },
+                Event::SplitRotated { tab },
                 Event::SplitResized { tab, permille: 300 },
             ]
         };

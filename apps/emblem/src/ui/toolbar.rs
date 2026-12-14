@@ -129,10 +129,10 @@ pub fn geometry_with_right(width: f32, inset: f32, right_reserve: f32) -> Geomet
     }
 }
 
-/// The split buttons (Swap Pages, Separate Split Tabs) shown at the toolbar's right end while a
-/// split is on screen (#28): two buttons, kept `PILL_GAP` from the pill and `PAD_RIGHT` (plus the
-/// Windows caption buttons' `right_reserve`) from the edge.
-pub const SPLIT_BUTTONS_W: f32 = 2. * BUTTON + BUTTON_GAP;
+/// The split buttons (Swap Pages, Rotate Split, Separate Split Tabs) shown at the toolbar's right
+/// end while a split is on screen (#28): three buttons, kept `PILL_GAP` from the pill and
+/// `PAD_RIGHT` (plus the Windows caption buttons' `right_reserve`) from the edge.
+pub const SPLIT_BUTTONS_W: f32 = 3. * BUTTON + 2. * BUTTON_GAP;
 
 /// Do the split buttons fit after a pill at `pill` (left edge, width) in a toolbar `width` wide with
 /// `right_reserve` kept at its end? Without a pill they go where it would be, after the buttons.
@@ -338,6 +338,13 @@ pub fn toolbar(
                         "toolbar-split-swap",
                         Icon::Swap,
                         Some("split.swap"),
+                        theme,
+                    ))
+                    .child(button(
+                        who,
+                        "toolbar-split-rotate",
+                        Icon::RotateSplit,
+                        Some("split.rotate"),
                         theme,
                     ))
                     .child(button(
@@ -664,6 +671,7 @@ mod tests {
             "tab.reload",
             "tab.stop",
             "split.swap",
+            "split.rotate",
             "split.separate",
         ] {
             assert!(production.contains(command), "{command}");
@@ -681,11 +689,11 @@ mod tests {
         let source = include_str!("toolbar.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
         assert!(production.contains("root: &WeakEntity<WindowView>,"));
-        // The four buttons' three multi-line calls, and the two split buttons' (deeper).
-        assert_eq!(production.matches("            who,\n").count(), 5);
+        // The four buttons' three multi-line calls, and the three split buttons' (deeper).
+        assert_eq!(production.matches("            who,\n").count(), 6);
         assert_eq!(
             production.matches("                        who,\n").count(),
-            2
+            3
         );
         assert!(production.contains("button(who, reload.0, reload.1, reload.2, theme)"));
         let window = include_str!("window.rs");

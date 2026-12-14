@@ -573,6 +573,9 @@ impl BrowserState {
             Event::SplitSwapped { tab } => {
                 self.strip.swap_pair(*tab);
             }
+            Event::SplitRotated { tab } => {
+                self.strip.rotate_pair(*tab);
+            }
             Event::SplitResized { tab, permille } => {
                 self.strip.resize_pair(*tab, *permille);
             }

@@ -10,8 +10,31 @@
 //! partner on screen (`Strip::on_screen`).
 
 use emblem_primitives::{SiteUrl, TabId};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::{Life, Strip, Tab};
+
+/// How the two pages of a split pair are arranged on screen (#28).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitAxis {
+    /// Side by side (left / right): the default.
+    #[default]
+    Columns,
+    /// Stacked vertically (top / bottom).
+    Rows,
+}
+
+impl SplitAxis {
+    /// The other axis: `Columns` ↔ `Rows`.
+    pub fn rotated(self) -> SplitAxis {
+        match self {
+            SplitAxis::Columns => SplitAxis::Rows,
+            SplitAxis::Rows => SplitAxis::Columns,
+        }
+    }
+}
 
 /// The narrowest a page of a pair may be, in thousandths of the page area's width.
 pub const PAIR_MIN: u16 = 200;
@@ -20,23 +43,31 @@ pub const PAIR_MAX: u16 = 800;
 /// An even split.
 pub const PAIR_EVEN: u16 = 500;
 
-/// Two tabs side by side. `left` is right before `right` in the strip while the pair holds
-/// (`Strip::pairs_hold`). `permille` is the left page's share of the width, clamped to
-/// `PAIR_MIN ..= PAIR_MAX`.
+/// Two tabs in a split pair. `left` is right before `right` in the strip while the pair holds
+/// (`Strip::pairs_hold`). `permille` is the first page's share of the shared axis (width for
+/// `Columns`, height for `Rows`), clamped to `PAIR_MIN ..= PAIR_MAX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TabPair {
     pub left: TabId,
     pub right: TabId,
     pub permille: u16,
+    pub axis: SplitAxis,
 }
 
 impl TabPair {
-    /// A pair of `left` and `right` with the left page's share clamped to the limits.
+    /// A side-by-side (`Columns`) pair of `left` and `right` with the left page's share clamped to
+    /// the limits.
     pub fn new(left: TabId, right: TabId, permille: u16) -> TabPair {
+        TabPair::with_axis(left, right, permille, SplitAxis::Columns)
+    }
+
+    /// A pair of `left` and `right` on `axis` with the first page's share clamped to the limits.
+    pub fn with_axis(left: TabId, right: TabId, permille: u16, axis: SplitAxis) -> TabPair {
         TabPair {
             left,
             right,
             permille: clamp_permille(permille),
+            axis,
         }
     }
 
@@ -122,11 +153,22 @@ impl Strip {
         self.get(tab).is_some_and(splittable)
     }
 
-    /// Pairs `left` and `right` at `permille` (clamped). Refused (false, nothing changes) unless the
-    /// pair would hold (`pairs_hold`): two tabs of this strip that may be split, `right` right after
-    /// `left`, both private or both not, neither already in a pair.
+    /// Pairs `left` and `right` side by side (`Columns`) at `permille` (clamped). Refused (false,
+    /// nothing changes) unless the pair would hold (`pairs_hold`): two tabs of this strip that may
+    /// be split, `right` right after `left`, both private or both not, neither already in a pair.
     pub fn make_pair(&mut self, left: TabId, right: TabId, permille: u16) -> bool {
-        let pair = TabPair::new(left, right, permille);
+        self.make_pair_with_axis(left, right, permille, SplitAxis::Columns)
+    }
+
+    /// Pairs `left` and `right` on `axis` at `permille` (clamped); same rules as `make_pair`.
+    pub fn make_pair_with_axis(
+        &mut self,
+        left: TabId,
+        right: TabId,
+        permille: u16,
+        axis: SplitAxis,
+    ) -> bool {
+        let pair = TabPair::with_axis(left, right, permille, axis);
         if self.pair_of(left).is_some() || self.pair_of(right).is_some() || !self.holds(&pair) {
             return false;
         }
@@ -142,7 +184,8 @@ impl Strip {
     }
 
     /// Swaps the two pages of the pair `tab` is in: they change places in the strip as on screen,
-    /// and the left page's share becomes `1000 - permille`. False when there is none.
+    /// the first page's share becomes `1000 - permille`, and the axis stays as it was. False when
+    /// there is none.
     pub fn swap_pair(&mut self, tab: TabId) -> bool {
         let Some(at) = self.splits.iter().position(|p| p.contains(tab)) else {
             return false;
@@ -151,11 +194,22 @@ impl Strip {
             left,
             right,
             permille,
+            axis,
         } = self.splits[at];
         if let (Some(l), Some(r)) = (self.position(left), self.position(right)) {
             self.tabs.swap(l, r);
         }
-        self.splits[at] = TabPair::new(right, left, PAIR_EVEN * 2 - permille);
+        self.splits[at] = TabPair::with_axis(right, left, PAIR_EVEN * 2 - permille, axis);
+        true
+    }
+
+    /// Flips the axis (`Columns` ↔ `Rows`) of the pair `tab` is in, keeping the pages and share.
+    /// False when there is none.
+    pub fn rotate_pair(&mut self, tab: TabId) -> bool {
+        let Some(pair) = self.splits.iter_mut().find(|p| p.contains(tab)) else {
+            return false;
+        };
+        pair.axis = pair.axis.rotated();
         true
     }
 

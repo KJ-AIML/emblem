@@ -282,6 +282,9 @@ pub fn tab_row(
                         right,
                         selected: selected.is_some_and(|s| s == l.id || s == r.id),
                         look: Look::Top,
+                        axis: strip
+                            .pair_of(l.id)
+                            .map_or(emblem_domain::tabs::SplitAxis::Columns, |p| p.axis),
                     };
                     let favicons = (icons.of(state, l), icons.of(state, r));
                     Some(pair_tab((l, r), at, theme, favicons, browser, &root))
@@ -1094,6 +1097,7 @@ pub(super) struct PairPlace {
     pub right: usize,
     pub selected: bool,
     pub look: Look,
+    pub axis: emblem_domain::tabs::SplitAxis,
 }
 
 /// The text of `t` in a pair's row: its title, or what stands for one.
@@ -1286,6 +1290,7 @@ pub(super) fn pair_tab(
         right,
         selected,
         look,
+        axis,
     } = at;
     let row = crate::ui::split_view::Row::Pair { left, right };
     let ids = (l.id, r.id);
@@ -1425,8 +1430,16 @@ pub(super) fn pair_tab(
             .child(
                 div()
                     .flex_none()
-                    .w(px(1.))
-                    .h(px(14.))
+                    .w(px(if axis == emblem_domain::tabs::SplitAxis::Rows {
+                        10.
+                    } else {
+                        1.
+                    }))
+                    .h(px(if axis == emblem_domain::tabs::SplitAxis::Rows {
+                        1.5
+                    } else {
+                        14.
+                    }))
                     .bg(theme.ink_dim)
                     .opacity(0.35),
             )

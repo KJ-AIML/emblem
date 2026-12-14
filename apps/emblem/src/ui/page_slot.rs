@@ -82,6 +82,7 @@ pub struct Radii {
 pub struct DividerHold {
     pub drag: Rc<RefCell<Divider>>,
     width: Rc<Cell<f32>>,
+    height: Rc<Cell<f32>>,
 }
 
 impl DividerHold {
@@ -144,7 +145,8 @@ pub fn page_slot(
     split: SplitSlot,
 ) -> impl IntoElement {
     let newtab = newtab::NewTabSlot::new(browser, host, focus);
-    let measured = split.divider.width.clone();
+    let measured_w = split.divider.width.clone();
+    let measured_h = split.divider.height.clone();
     let place_hold = split.divider.clone();
     let browser = browser.clone();
     let host = host.clone();
@@ -186,7 +188,8 @@ pub fn page_slot(
             canvas(
                 move |bounds, _, cx| {
                     trampoline::guard(|| {
-                        measured.set(f32::from(bounds.size.width));
+                        measured_w.set(f32::from(bounds.size.width));
+                        measured_h.set(f32::from(bounds.size.height));
                         place_pages(&browser, &host, bounds, radii.native, place_hold.live(), cx);
                     });
                 },
@@ -205,7 +208,7 @@ pub fn page_slot(
             .into_any_element(),
         Some(shown) => slot
             .child(split_panes(&browser, shown, &split, radii, page, newtab))
-            .children(drag_layer(&browser, &split.divider))
+            .children(drag_layer(&browser, shown.pair.axis, &split.divider))
             .into_any_element(),
     }
 }
@@ -229,6 +232,8 @@ fn split_panes(
     let mut focused_body: Vec<AnyElement> = page.into_iter().collect();
     focused_body.push(newtab.into_any_element());
     let mut focused_body = Some(focused_body);
+    let axis = shown.pair.axis;
+    let rows = axis == emblem_domain::tabs::SplitAxis::Rows;
     let mut pane = |side: Side| {
         let index = usize::from(side == Side::Right);
         let content = split.contents.get(index).copied().unwrap_or(Content::Page);
@@ -262,8 +267,8 @@ fn split_panes(
             .flex()
             .flex_col()
             .flex_basis(px(0.))
-            .min_w(px(0.))
-            .h_full()
+            .when(!rows, |d| d.min_w(px(0.)).h_full())
+            .when(rows, |d| d.min_h(px(0.)).w_full())
             .child(
                 div()
                     .flex_none()
@@ -284,9 +289,10 @@ fn split_panes(
         .left_0()
         .size_full()
         .flex()
-        .flex_row()
+        .when(!rows, |d| d.flex_row())
+        .when(rows, |d| d.flex_col())
         .child(left)
-        .child(divider(browser, permille, &split.divider, split.look))
+        .child(divider(browser, permille, axis, &split.divider, split.look))
         .child(right)
         .into_any_element()
 }
@@ -304,9 +310,11 @@ fn run(browser: &Entity<Browser>, (id, params): (&'static str, serde_json::Value
 fn divider(
     browser: &Entity<Browser>,
     permille: u16,
+    axis: emblem_domain::tabs::SplitAxis,
     hold: &DividerHold,
     look: SplitLook,
 ) -> AnyElement {
+    let rows = axis == emblem_domain::tabs::SplitAxis::Rows;
     let (browser, hold) = (browser.clone(), hold.clone());
     div()
         .id("split-divider")
@@ -314,18 +322,31 @@ fn divider(
         .flex_none()
         .items_center()
         .justify_center()
-        .w(px(split_view::GAP))
-        .h_full()
-        .cursor(CursorStyle::ResizeLeftRight)
+        .when(!rows, |d| {
+            d.w(px(split_view::GAP))
+                .h_full()
+                .cursor(CursorStyle::ResizeLeftRight)
+        })
+        .when(rows, |d| {
+            d.h(px(split_view::GAP))
+                .w_full()
+                .cursor(CursorStyle::ResizeUpDown)
+        })
         .on_mouse_down(
             MouseButton::Left,
             move |e: &MouseDownEvent, window: &mut Window, cx: &mut App| {
                 trampoline::guard(|| {
                     cx.stop_propagation();
-                    let width = hold.width.get();
-                    let asked = hold.drag.try_borrow_mut().ok().and_then(|mut d| {
-                        d.press(e.click_count, f32::from(e.position.x), permille, width)
-                    });
+                    let (pos, room) = if rows {
+                        (f32::from(e.position.y), hold.height.get())
+                    } else {
+                        (f32::from(e.position.x), hold.width.get())
+                    };
+                    let asked = hold
+                        .drag
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut d| d.press(e.click_count, pos, permille, room));
                     if let Some(permille) = asked {
                         run(&browser, split_view::resize_command(permille), cx);
                     }
@@ -333,17 +354,26 @@ fn divider(
                 });
             },
         )
-        .child(div().w(px(2.)).h(px(32.)).rounded(px(1.)).bg(look.grip))
+        .child(if rows {
+            div().w(px(32.)).h(px(2.)).rounded(px(1.)).bg(look.grip)
+        } else {
+            div().w(px(2.)).h(px(32.)).rounded(px(1.)).bg(look.grip)
+        })
         .into_any_element()
 }
 
 /// While the divider is held: a transparent layer over the slot that takes the moves and the
 /// release. The press began on GPUI's own view, so AppKit sends it the drag even over a page.
-fn drag_layer(browser: &Entity<Browser>, hold: &DividerHold) -> Option<AnyElement> {
+fn drag_layer(
+    browser: &Entity<Browser>,
+    axis: emblem_domain::tabs::SplitAxis,
+    hold: &DividerHold,
+) -> Option<AnyElement> {
     let dragging = hold.drag.try_borrow().is_ok_and(|d| d.is_dragging());
     if !dragging {
         return None;
     }
+    let rows = axis == emblem_domain::tabs::SplitAxis::Rows;
     let (moved, up, up_out) = (hold.clone(), hold.clone(), hold.clone());
     let (b_moved, b_up, b_out) = (browser.clone(), browser.clone(), browser.clone());
     Some(
@@ -353,15 +383,24 @@ fn drag_layer(browser: &Entity<Browser>, hold: &DividerHold) -> Option<AnyElemen
             .top_0()
             .left_0()
             .size_full()
-            .cursor(CursorStyle::ResizeLeftRight)
+            .cursor(if rows {
+                CursorStyle::ResizeUpDown
+            } else {
+                CursorStyle::ResizeLeftRight
+            })
             .on_mouse_move(move |e: &MouseMoveEvent, window, cx| {
                 trampoline::guard(|| {
                     let down = e.pressed_button == Some(MouseButton::Left);
+                    let pos = if rows {
+                        f32::from(e.position.y)
+                    } else {
+                        f32::from(e.position.x)
+                    };
                     let out = moved
                         .drag
                         .try_borrow_mut()
                         .ok()
-                        .map(|mut d| d.moved(f32::from(e.position.x), down));
+                        .map(|mut d| d.moved(pos, down));
                     if let Some((redraw, set)) = out {
                         if let Some(permille) = set {
                             run(&b_moved, split_view::resize_command(permille), cx);
@@ -860,7 +899,12 @@ mod tests {
             pages.visible(),
             BTreeSet::from([SurfaceId(20), SurfaceId(30)])
         );
-        let cut = split_view::panes(area(), 400, Side::Right);
+        let cut = split_view::panes(
+            area(),
+            400,
+            emblem_domain::tabs::SplitAxis::Columns,
+            Side::Right,
+        );
         assert_eq!(pages.rects.borrow()[&SurfaceId(20)], cut.left);
         assert_eq!(pages.rects.borrow()[&SurfaceId(30)], cut.right);
         // Nothing is pruned that a tab still holds; the keyboard stays where it was.

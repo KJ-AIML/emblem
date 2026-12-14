@@ -4489,6 +4489,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("split.join", &[Surface::Ui, Surface::Script]),
     ("split.focus", &[Surface::Ui, Surface::Script]),
     ("split.swap", &[Surface::Ui, Surface::Script]),
+    ("split.rotate", &[Surface::Ui, Surface::Script]),
     ("split.separate", &[Surface::Ui, Surface::Script]),
     ("split.closeBoth", &[Surface::Ui, Surface::Script]),
     ("split.resize", &[Surface::Ui, Surface::Script]),
@@ -4507,7 +4508,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 136);
+    assert_eq!(registry.len(), 137);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -4530,6 +4531,7 @@ fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
         ("split.focus", json!({ "side": "right" })),
         ("split.focus", json!({ "side": "other" })),
         ("split.swap", json!({})),
+        ("split.rotate", json!({})),
         ("split.separate", json!({})),
         ("split.closeBoth", json!({})),
         ("split.resize", json!({ "permille": 300 })),

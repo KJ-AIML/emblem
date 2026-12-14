@@ -18,7 +18,7 @@ use crate::popups::BlockedPopup;
 pub use find_open::find_open;
 pub use lifecycle::{Pressure, Transition, on_select, tick};
 pub use recent::recent_ring;
-pub use split::{OnScreen, PAIR_EVEN, PAIR_MAX, PAIR_MIN, TabPair};
+pub use split::{OnScreen, PAIR_EVEN, PAIR_MAX, PAIR_MIN, SplitAxis, TabPair};
 pub use strip::{CLOSED_CAP, ClosedTab, Strip};
 
 /// Who opened a tab.

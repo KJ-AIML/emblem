@@ -1125,7 +1125,12 @@ impl WindowView {
                     .unwrap_or_else(|| f32_of(state.settings.sidebar_width)),
                 // The pair on screen's split, or the one its divider's drag shows (#28).
                 split: crate::ui::split_view::shown(&state.strip, state.settings.flags.split_view)
-                    .map(|shown| self.divider.live().unwrap_or(shown.pair.permille)),
+                    .map(|shown| {
+                        (
+                            self.divider.live().unwrap_or(shown.pair.permille),
+                            shown.pair.axis,
+                        )
+                    }),
             },
             layout::Chrome::current(),
         );

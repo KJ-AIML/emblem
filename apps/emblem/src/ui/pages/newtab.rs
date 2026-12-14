@@ -618,7 +618,7 @@ fn page_width(window: &Window, state: &BrowserState) -> f32 {
         folded: state.sidebar_folded,
         full_screen: crate::platform::sys::is_full_screen(window),
         sidebar_w: count(usize::try_from(state.settings.sidebar_width).unwrap_or(usize::MAX)),
-        split: shown.map(|s| s.pair.permille),
+        split: shown.map(|s| (s.pair.permille, s.pair.axis)),
     });
     focused_width(&plan, shown.map(|s| s.focused))
 }
@@ -4048,7 +4048,7 @@ mod tests {
         let one = layout::plan(input);
         assert_eq!(focused_width(&one, None), one.card.w);
         let split = layout::plan(layout::Input {
-            split: Some(300),
+            split: Some((300, emblem_domain::tabs::SplitAxis::Columns)),
             ..input
         });
         let room = split.card.w - split_view::GAP;

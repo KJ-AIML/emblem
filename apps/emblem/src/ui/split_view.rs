@@ -25,7 +25,7 @@
 //! not `Strip::on_screen`, so it is true of any strip a test builds; the domain keeps
 //! `Strip.splits` to the pairs that hold (`Strip::pairs_hold`, `BrowserState::settle_on_screen`).
 
-use emblem_domain::tabs::split::{PAIR_MAX, PAIR_MIN, TabPair, clamp_permille};
+use emblem_domain::tabs::split::{PAIR_MAX, PAIR_MIN, SplitAxis, TabPair, clamp_permille};
 use emblem_domain::{Strip, Tab};
 use emblem_primitives::{SurfaceId, TabId};
 use serde_json::{Value, json};
@@ -141,51 +141,108 @@ fn fraction(permille: u16) -> f32 {
 }
 
 /// Cuts `bounds` into the two panes, the divider's gap and the focused pane's marker band (see the
-/// module docs). `permille` is clamped to `PAIR_MIN ..= PAIR_MAX`. The left pane, the gap and the
-/// right pane are exactly the bounds' width (when it holds the gap), and the band and a pane exactly
-/// its height. Never negative, never NaN.
-pub fn panes(bounds: Rect, permille: u16, focused: Side) -> Panes {
+/// module docs). `permille` is clamped to `PAIR_MIN ..= PAIR_MAX`.
+///
+/// - For `SplitAxis::Columns` (side by side): `left`, the vertical `GAP`, and `right` fill `bounds`
+///   horizontally; each pane sits under a `MARKER_H` band.
+/// - For `SplitAxis::Rows` (stacked top / bottom): `left` (top), the horizontal `GAP`, and `right`
+///   (bottom) fill `bounds` vertically; each pane sits under its own `MARKER_H` band.
+///
+/// Never negative, never NaN.
+pub fn panes(bounds: Rect, permille: u16, axis: SplitAxis, focused: Side) -> Panes {
     let (x, y, w, h) = (
         if bounds.x.is_finite() { bounds.x } else { 0. },
         if bounds.y.is_finite() { bounds.y } else { 0. },
         sane(bounds.w),
         sane(bounds.h),
     );
-    let gap = GAP.min(w);
-    let room = w - gap;
-    let left_w = room * fraction(permille);
-    let right_w = room - left_w;
-    let band = MARKER_H.min(h);
-    let pane_h = h - band;
-    let left = Rect {
-        x,
-        y: y + band,
-        w: left_w,
-        h: pane_h,
-    };
-    let divider = Rect {
-        x: x + left_w,
-        y,
-        w: gap,
-        h,
-    };
-    let right = Rect {
-        x: x + left_w + gap,
-        y: y + band,
-        w: right_w,
-        h: pane_h,
-    };
-    let pane = if focused == Side::Left { left } else { right };
-    Panes {
-        left,
-        right,
-        divider,
-        marker: Rect {
-            x: pane.x,
-            y,
-            w: pane.w,
-            h: band,
-        },
+    match axis {
+        SplitAxis::Columns => {
+            let gap = GAP.min(w);
+            let room = w - gap;
+            let left_w = room * fraction(permille);
+            let right_w = room - left_w;
+            let band = MARKER_H.min(h);
+            let pane_h = h - band;
+            let left = Rect {
+                x,
+                y: y + band,
+                w: left_w,
+                h: pane_h,
+            };
+            let divider = Rect {
+                x: x + left_w,
+                y,
+                w: gap,
+                h,
+            };
+            let right = Rect {
+                x: x + left_w + gap,
+                y: y + band,
+                w: right_w,
+                h: pane_h,
+            };
+            let pane = if focused == Side::Left { left } else { right };
+            Panes {
+                left,
+                right,
+                divider,
+                marker: Rect {
+                    x: pane.x,
+                    y,
+                    w: pane.w,
+                    h: band,
+                },
+            }
+        }
+        SplitAxis::Rows => {
+            let gap = GAP.min(h);
+            let room = h - gap;
+            let top_slot = room * fraction(permille);
+            let bottom_slot = room - top_slot;
+            let top_band = MARKER_H.min(top_slot);
+            let bottom_band = MARKER_H.min(bottom_slot);
+            let left = Rect {
+                x,
+                y: y + top_band,
+                w,
+                h: top_slot - top_band,
+            };
+            let divider = Rect {
+                x,
+                y: y + top_slot,
+                w,
+                h: gap,
+            };
+            let right_top = y + top_slot + gap;
+            let right = Rect {
+                x,
+                y: right_top + bottom_band,
+                w,
+                h: bottom_slot - bottom_band,
+            };
+            let marker = if focused == Side::Left {
+                Rect {
+                    x,
+                    y,
+                    w,
+                    h: top_band,
+                }
+            } else {
+                Rect {
+                    x,
+                    y: right_top,
+                    w,
+                    h: bottom_band,
+                }
+            };
+            Panes {
+                left,
+                right,
+                divider,
+                marker,
+            }
+        }
     }
 }
 
@@ -232,6 +289,7 @@ pub fn placements(
     let cut = panes(
         bounds,
         permille.unwrap_or(shown.pair.permille),
+        shown.pair.axis,
         shown.focused,
     );
     let mut out = Vec::with_capacity(2);
@@ -295,6 +353,7 @@ pub fn anchor_rect(strip: &Strip, split_on: bool, bounds: Rect, permille: Option
         Some(shown) => panes(
             bounds,
             permille.unwrap_or(shown.pair.permille),
+            shown.pair.axis,
             shown.focused,
         )
         .pane(shown.focused),
@@ -663,13 +722,13 @@ mod tests {
                         folded: false,
                         full_screen: false,
                         sidebar_w: layout::SIDEBAR_W,
-                        split: Some(300),
+                        split: Some((300, SplitAxis::Columns)),
                     },
                     chrome,
                 );
                 let page = plan.page;
                 for focused in [Side::Left, Side::Right] {
-                    let p = panes(page, 300, focused);
+                    let p = panes(page, 300, SplitAxis::Columns, focused);
                     assert!(close(p.left.w + p.divider.w + p.right.w, page.w));
                     assert_eq!(p.divider.w, GAP);
                     assert!(close(p.left.x, page.x));
@@ -687,43 +746,103 @@ mod tests {
                     assert_eq!((p.marker.y, p.marker.h), (page.y, MARKER_H));
                 }
                 // The plan's own pages are those panes (left first).
-                let p = panes(page, 300, Side::Left);
+                let p = panes(page, 300, SplitAxis::Columns, Side::Left);
                 assert_eq!(plan.pages.first, p.left);
                 assert_eq!(plan.pages.second, Some(p.right));
+
+                // Stacked (Rows): top pane + horizontal gap + bottom pane fill the area vertically
+                // on both OSes, each under its own 2 pt marker band, full width.
+                let rows_plan = layout::plan_for(
+                    layout::Input {
+                        window: (1280., 800.),
+                        left,
+                        folded: false,
+                        full_screen: false,
+                        sidebar_w: layout::SIDEBAR_W,
+                        split: Some((300, SplitAxis::Rows)),
+                    },
+                    chrome,
+                );
+                for focused in [Side::Left, Side::Right] {
+                    let p = panes(page, 300, SplitAxis::Rows, focused);
+                    let top_slot = (page.h - GAP) * 0.3;
+                    let bottom_slot = (page.h - GAP) - top_slot;
+                    assert!(close(
+                        p.left.h + MARKER_H + p.divider.h + p.right.h + MARKER_H,
+                        page.h
+                    ));
+                    assert_eq!(p.divider.h, GAP);
+                    assert!(close(p.divider.w, page.w));
+                    assert!(close(p.left.x, page.x));
+                    assert!(close(p.right.x, page.x));
+                    assert!(close(p.left.w, page.w));
+                    assert!(close(p.right.w, page.w));
+                    assert!(close(p.left.y, page.y + MARKER_H));
+                    assert!(close(p.left.h, top_slot - MARKER_H));
+                    assert!(close(p.divider.y, page.y + top_slot));
+                    assert!(close(p.right.y, p.divider.y + GAP + MARKER_H));
+                    assert!(close(p.right.h, bottom_slot - MARKER_H));
+                    assert!(close(p.right.y + p.right.h, page.y + page.h));
+                    let expected_marker_y = if focused == Side::Left {
+                        page.y
+                    } else {
+                        p.divider.y + GAP
+                    };
+                    assert!(close(p.marker.y, expected_marker_y));
+                    assert_eq!(
+                        (p.marker.x, p.marker.w, p.marker.h),
+                        (page.x, page.w, MARKER_H)
+                    );
+                }
+                let p_rows = panes(page, 300, SplitAxis::Rows, Side::Left);
+                assert_eq!(rows_plan.pages.first, p_rows.left);
+                assert_eq!(rows_plan.pages.second, Some(p_rows.right));
             }
         }
     }
 
     #[test]
     fn the_split_is_clamped_and_nothing_is_negative() {
-        let low = panes(area(), 0, Side::Left);
+        let low = panes(area(), 0, SplitAxis::Columns, Side::Left);
         assert!(close(
             low.left.w,
             (area().w - GAP) * f32::from(PAIR_MIN) / 1000.
         ));
-        let high = panes(area(), 1000, Side::Left);
+        let high = panes(area(), 1000, SplitAxis::Columns, Side::Left);
         assert!(close(
             high.left.w,
             (area().w - GAP) * f32::from(PAIR_MAX) / 1000.
         ));
-        for bad in [
-            Rect {
-                x: f32::NAN,
-                y: 0.,
-                w: f32::INFINITY,
-                h: -5.,
-            },
-            Rect {
-                x: 0.,
-                y: 0.,
-                w: 3.,
-                h: 1.,
-            },
-        ] {
-            let p = panes(bad, 500, Side::Right);
-            for r in [p.left, p.right, p.divider, p.marker] {
-                assert!(r.x.is_finite() && r.y.is_finite());
-                assert!(r.w >= 0. && r.h >= 0., "{r:?}");
+        let low_r = panes(area(), 0, SplitAxis::Rows, Side::Left);
+        assert!(close(
+            low_r.left.h + MARKER_H,
+            (area().h - GAP) * f32::from(PAIR_MIN) / 1000.
+        ));
+        let high_r = panes(area(), 1000, SplitAxis::Rows, Side::Left);
+        assert!(close(
+            high_r.left.h + MARKER_H,
+            (area().h - GAP) * f32::from(PAIR_MAX) / 1000.
+        ));
+        for axis in [SplitAxis::Columns, SplitAxis::Rows] {
+            for bad in [
+                Rect {
+                    x: f32::NAN,
+                    y: 0.,
+                    w: f32::INFINITY,
+                    h: -5.,
+                },
+                Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: 3.,
+                    h: 1.,
+                },
+            ] {
+                let p = panes(bad, 500, axis, Side::Right);
+                for r in [p.left, p.right, p.divider, p.marker] {
+                    assert!(r.x.is_finite() && r.y.is_finite());
+                    assert!(r.w >= 0. && r.h >= 0., "{axis:?} {r:?}");
+                }
             }
         }
     }
@@ -772,16 +891,24 @@ mod tests {
     #[test]
     fn both_pages_are_placed_in_their_panes_and_the_flag_off_places_one() {
         let s = paired(3, 400);
-        let p = panes(area(), 400, Side::Right);
+        let p = panes(area(), 400, SplitAxis::Columns, Side::Right);
         assert_eq!(
             placements(&s, true, area(), None),
             [(SurfaceId(30), p.right), (SurfaceId(20), p.left)]
         );
         // A divider being dragged shows its own split.
-        let live = panes(area(), 700, Side::Right);
+        let live = panes(area(), 700, SplitAxis::Columns, Side::Right);
         assert_eq!(
             placements(&s, true, area(), Some(700)),
             [(SurfaceId(30), live.right), (SurfaceId(20), live.left)]
+        );
+        // Stacked (Rows): both pages placed vertically.
+        let mut s_rows = s.clone();
+        s_rows.splits[0].axis = SplitAxis::Rows;
+        let pr = panes(area(), 400, SplitAxis::Rows, Side::Right);
+        assert_eq!(
+            placements(&s_rows, true, area(), None),
+            [(SurfaceId(30), pr.right), (SurfaceId(20), pr.left)]
         );
         assert_eq!(
             placements(&s, false, area(), None),
@@ -797,7 +924,7 @@ mod tests {
     #[test]
     fn an_unfocused_page_that_asks_gives_its_top_to_the_strip() {
         let mut s = paired(3, 500);
-        let p = panes(area(), 500, Side::Right);
+        let p = panes(area(), 500, SplitAxis::Columns, Side::Right);
         s.get_mut(TabId(2))
             .unwrap()
             .dialogs
@@ -814,7 +941,7 @@ mod tests {
         assert!(close(placed[1].1.h, p.left.h - ASKING_H));
         // The focused page's own dialog is the banner's: its pane stays whole.
         s.selected = Some(TabId(2));
-        let p = panes(area(), 500, Side::Left);
+        let p = panes(area(), 500, SplitAxis::Columns, Side::Left);
         assert_eq!(
             placements(&s, true, area(), None)[0],
             (SurfaceId(20), p.left)
@@ -860,11 +987,17 @@ mod tests {
         let s = paired(3, 350);
         assert_eq!(
             anchor_rect(&s, true, area(), None),
-            panes(area(), 350, Side::Right).right
+            panes(area(), 350, SplitAxis::Columns, Side::Right).right
         );
         assert_eq!(
             anchor_rect(&paired(2, 350), true, area(), None),
-            panes(area(), 350, Side::Left).left
+            panes(area(), 350, SplitAxis::Columns, Side::Left).left
+        );
+        let mut s_rows = s.clone();
+        s_rows.splits[0].axis = SplitAxis::Rows;
+        assert_eq!(
+            anchor_rect(&s_rows, true, area(), None),
+            panes(area(), 350, SplitAxis::Rows, Side::Right).right
         );
         assert_eq!(anchor_rect(&s, false, area(), None), area());
         assert_eq!(anchor_rect(&paired(1, 350), true, area(), None), area());
