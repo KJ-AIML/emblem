@@ -87,4 +87,9 @@ pub enum Wait {
     UpdateStage { build: u32, silent: bool },
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
+    /// `agent.snapshot` (ADR-009): `Effect::Eval` running the isolated-world ARIA snapshot script
+    /// on `tab`. Resolved by `WebEvent::EvalResult` (parsed into `AgentSnapshotOutput` with
+    /// `max_chars` host-side enforcement) or failed on timeout, tab close, crash, view destruction,
+    /// or becoming an internal page.
+    AgentSnapshot { tab: TabId, max_chars: usize },
 }

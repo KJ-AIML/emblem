@@ -532,6 +532,7 @@ impl Engine {
                     w,
                     Wait::Loaded(_)
                         | Wait::Eval(_)
+                        | Wait::AgentSnapshot { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -1021,6 +1022,7 @@ impl Engine {
                     w,
                     Wait::Loaded(t)
                         | Wait::Eval(t)
+                        | Wait::AgentSnapshot { tab: t, .. }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1071,7 +1073,12 @@ impl Engine {
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
-            .filter(|(_, w)| **w == Wait::Eval(tab))
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Wait::Eval(t) | Wait::AgentSnapshot { tab: t, .. } if *t == tab
+                )
+            })
             .map(|(reply, _)| *reply)
             .collect();
         for reply in doomed {
@@ -1155,6 +1162,18 @@ impl Engine {
                             None
                         }
                     };
+                }
+                if let Some(Wait::AgentSnapshot { max_chars, .. }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentSnapshot { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => crate::cmds::agent_snapshot_answer(text, max_chars),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
                 }
                 if self
                     .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
@@ -1356,6 +1375,7 @@ impl Engine {
                         }
                         Wait::Loaded(_)
                         | Wait::Eval(_)
+                        | Wait::AgentSnapshot { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {

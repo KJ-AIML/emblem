@@ -1,0 +1,92 @@
+//! HTML fixture pages for `emblem-mcp` v2 Phase 1 tests (ADR-009, loopback `127.0.0.1` only).
+//!
+//! Shared across unit tests, WebKit live tests (`crates/emblem-web-wk/tests/wk.rs`), and
+//! WebView2 live tests (Slice 1g).
+
+/// Rich form fixture exercising role/name computation, `<label for>`, `<select>` selected option,
+/// checkbox state, password masking (`"•••"`), single-character buttons (`"+"`, `"-"`), ARIA
+/// combobox, open Shadow DOM radio group, and hidden/`aria-hidden` exclusion.
+pub const FORM_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Agent Snapshot Form</title></head>
+<body>
+  <main>
+    <h1>Checkout</h1>
+    <p>Enter your shipping details.</p>
+    <p aria-hidden="true">Hidden aria-hidden secret</p>
+    <p style="display:none">Hidden display-none secret</p>
+
+    <form aria-label="Shipping">
+      <label for="email">Email address</label>
+      <input id="email" type="email" value="ada@example.test" required>
+
+      <label for="pw">Password</label>
+      <input id="pw" type="password" value="super-secret-password">
+
+      <label for="country">Country</label>
+      <select id="country">
+        <option value="jp">Japan</option>
+        <option value="th" selected>Thailand</option>
+        <option value="us">United States</option>
+      </select>
+
+      <label><input id="agree" type="checkbox" checked> Agree to terms</label>
+
+      <div role="combobox" aria-label="Delivery speed" aria-expanded="false" aria-valuetext="Express" tabindex="0">Express</div>
+
+      <div id="qty">
+        <button type="button">-</button>
+        <span id="qty-val">1</span>
+        <button type="button">+</button>
+      </div>
+
+      <div id="shadow-host"></div>
+
+      <button type="submit">Place order</button>
+    </form>
+  </main>
+  <script>
+    const host = document.getElementById('shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = `
+      <div role="radiogroup" aria-label="Gift wrap">
+        <label><input type="radio" name="wrap" value="no" checked> No wrap</label>
+        <label><input type="radio" name="wrap" value="yes"> Ribbon wrap</label>
+      </div>
+    `;
+    window.__pageCheckAgent = function () {
+      return typeof window.__emblemAgent;
+    };
+  </script>
+</body>
+</html>
+"#;
+
+/// Dynamic fixture for ref stability (unchanged role+name keeps `e<N>`) and stale-ref detection
+/// when an element is removed from the DOM.
+pub const DYNAMIC_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Agent Dynamic</title></head>
+<body>
+  <button id="keep">Keep me</button>
+  <button id="drop">Drop me</button>
+  <div id="box">
+    <a href="https://example.test/one">First link</a>
+  </div>
+</body>
+</html>
+"#;
+
+/// Builds a large fixture with `count` interactive buttons to exercise `max_chars` truncation.
+pub fn large_fixture(count: usize) -> String {
+    let mut html = String::from(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Large List</title></head><body><h1>Items</h1><ul>",
+    );
+    for i in 1..=count {
+        html.push_str(&format!(
+            "<li><button type=\"button\">Action item number {i}</button></li>"
+        ));
+    }
+    html.push_str("</ul></body></html>");
+    html
+}

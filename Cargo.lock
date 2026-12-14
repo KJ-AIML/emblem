@@ -1280,6 +1280,7 @@ dependencies = [
  "emblem-domain",
  "emblem-engine",
  "emblem-primitives",
+ "emblem-testkit",
  "image",
  "libc",
  "objc2 0.6.5",
@@ -1287,6 +1288,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-security",
  "objc2-web-kit",
+ "serde_json",
  "sha1_smol",
  "tempfile",
 ]

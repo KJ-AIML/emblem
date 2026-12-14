@@ -202,7 +202,7 @@ impl WkEngine {
             sign_in_forms: true,
             passkeys: false,
             // ADR-009 (emblem-mcp v2): turned on slice by slice in Phase 1 (1a-1f).
-            agent_snapshot: false,
+            agent_snapshot: true,
             agent_frames: false,
             agent_trusted_input: false,
             agent_js_input: false,
