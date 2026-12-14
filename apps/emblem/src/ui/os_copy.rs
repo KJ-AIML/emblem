@@ -120,6 +120,26 @@ pub const fn current() -> &'static OsCopy {
     for_pc(IS_WINDOWS)
 }
 
+/// Settings status line when a newer Emblem needs a newer OS (`NeedsNewerMacOs`).
+/// On Windows, a 3-part build like `"10.0.19045"` is shown as `"A newer version needs Windows build 19045 or later."`.
+pub fn update_needs_os_line(min_os: &str, pc: bool) -> String {
+    if !pc {
+        return format!(
+            "A newer version needs {} {min_os}.",
+            OsCopy::MAC.update_os_name
+        );
+    }
+    if let Some(v) = emblem_domain::update::OsVersion::parse(min_os)
+        && v.patch > 0
+    {
+        return format!("A newer version needs Windows build {} or later.", v.patch);
+    }
+    format!(
+        "A newer version needs {} {min_os}.",
+        OsCopy::WINDOWS.update_os_name
+    )
+}
+
 /// The help line of Settings field `field` on macOS (`pc == false`) or Windows (`pc == true`).
 /// Keeps `emblem-blueprint`'s Mac schema strings untouched while giving Windows native PC wording
 /// (parity `D-20`, `B-01`).
@@ -240,5 +260,20 @@ mod tests {
         assert_eq!(current(), for_pc(IS_WINDOWS));
         assert_eq!(for_pc(false).reveal_download, "Show in Finder");
         assert_eq!(for_pc(true).reveal_download, "Show in Explorer");
+    }
+
+    #[test]
+    fn update_needs_os_wording_has_no_mac_words_on_windows() {
+        let win_build = update_needs_os_line("10.0.19045", true);
+        assert_eq!(
+            win_build,
+            "A newer version needs Windows build 19045 or later."
+        );
+        assert_no_mac_words("update_needs_os_line(win)", &win_build);
+        assert_no_mac_words("update_needs_os(win)", for_pc(true).update_needs_os);
+        assert_eq!(
+            update_needs_os_line("14.0", false),
+            "A newer version needs macOS 14.0."
+        );
     }
 }

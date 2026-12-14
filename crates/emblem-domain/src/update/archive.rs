@@ -104,15 +104,25 @@ fn is_windows_forbidden_component(part: &str) -> bool {
     {
         return true;
     }
-    let bytes = stem.as_bytes();
-    if bytes.len() == 4 {
-        let prefix_ok = bytes
-            .get(..3)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"com") || p.eq_ignore_ascii_case(b"lpt"));
-        let digit_ok = bytes.get(3).is_some_and(|&d| matches!(d, b'1'..=b'9'));
-        if prefix_ok && digit_ok {
-            return true;
-        }
+    let lower_prefix = stem.get(..3);
+    if lower_prefix.is_some_and(|p| p.eq_ignore_ascii_case("com") || p.eq_ignore_ascii_case("lpt"))
+        && let Some(suffix) = stem.get(3..)
+        && matches!(
+            suffix,
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00b9}"
+                | "\u{00b2}"
+                | "\u{00b3}"
+        )
+    {
+        return true;
     }
     false
 }
@@ -333,7 +343,17 @@ mod tests {
             entry_path("Emblem/com10.txt", APP_DIR_WINDOWS, NameRules::Windows),
             Ok((vec!["Emblem", "com10.txt"], false))
         );
-        for bad in ["CON", "nul.txt", "COM1", "lpt9.dll", "a:b", "x.", "x "] {
+        for bad in [
+            "CON",
+            "nul.txt",
+            "COM1",
+            "COM\u{00b9}",
+            "lpt9.dll",
+            "LPT\u{00b3}.txt",
+            "a:b",
+            "x.",
+            "x ",
+        ] {
             let win_name = format!("Emblem/{bad}");
             assert_eq!(
                 entry_path(&win_name, APP_DIR_WINDOWS, NameRules::Windows),

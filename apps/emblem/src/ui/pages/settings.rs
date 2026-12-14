@@ -370,10 +370,7 @@ pub fn updates_view_for(rt: &UpdateRuntime, pc: bool) -> UpdatesView {
         UpdateState::Checking => "Checking for updates\u{2026}".to_owned(),
         UpdateState::UpToDate => "Up to date".to_owned(),
         UpdateState::NeedsNewerMacOs { min_os } => {
-            format!(
-                "A newer version needs {} {min_os}.",
-                crate::ui::os_copy::for_pc(pc).update_os_name
-            )
+            crate::ui::os_copy::update_needs_os_line(min_os, pc)
         }
         UpdateState::Offer(offer) => {
             view.install = !rt.busy && rt.apply_here;
@@ -1877,6 +1874,17 @@ mod tests {
         assert_eq!(
             updates_view_for(&needs_os, false).state_line,
             "A newer version needs macOS 11."
+        );
+        let needs_win_build = runtime(
+            true,
+            UpdateState::NeedsNewerMacOs {
+                min_os: "10.0.19045".to_owned(),
+            },
+            false,
+        );
+        assert_eq!(
+            updates_view_for(&needs_win_build, true).state_line,
+            "A newer version needs Windows build 19045 or later."
         );
         // `Availability::of` derives directly from BrowserState capabilities.
         let st = emblem_domain::BrowserState {

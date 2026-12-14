@@ -51,7 +51,7 @@ pub enum UpdateError {
     Unreadable,
 }
 
-/// A macOS version: `14`, `14.2`, `27.2.1`. Compared field by field.
+/// An OS version: `14`, `14.2`, `27.2.1` (macOS) or `10.0.19045` (Windows). Compared field by field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OsVersion {
     pub major: u32,
@@ -60,14 +60,14 @@ pub struct OsVersion {
 }
 
 impl OsVersion {
-    /// One to three dotted numbers of at most four digits each (`14`, `14.0`, `27.2.1`); anything
-    /// else (empty parts, a sign, a letter, a fourth part) is `None`.
+    /// One to three dotted numbers of at most six digits each (`14`, `14.0`, `27.2.1`,
+    /// `10.0.19045`); anything else (empty parts, a sign, a letter, a fourth part) is `None`.
     pub fn parse(text: &str) -> Option<OsVersion> {
         let mut parts = [0_u32; 3];
         let mut count = 0_usize;
         for part in text.split('.') {
             let slot = parts.get_mut(count)?;
-            if part.is_empty() || part.len() > 4 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            if part.is_empty() || part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             *slot = part.parse().ok()?;
@@ -1350,6 +1350,8 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             ("14", Some((14, 0, 0))),
             ("14.0", Some((14, 0, 0))),
             ("27.2.1", Some((27, 2, 1))),
+            ("10.0.19045", Some((10, 0, 19_045))),
+            ("10.0.26100", Some((10, 0, 26_100))),
             ("", None),
             (".", None),
             ("14.", None),
@@ -1358,7 +1360,7 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
             ("-1", None),
             ("1e3", None),
             ("14a", None),
-            ("12345", None),
+            ("1234567", None),
         ] {
             assert_eq!(
                 OsVersion::parse(text).map(|v| (v.major, v.minor, v.patch)),
@@ -1397,5 +1399,61 @@ QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfN
         ] {
             assert_eq!(build_of(text), want, "{text:?}");
         }
+    }
+
+    #[test]
+    fn windows_feed_min_os_compares_five_digit_builds() {
+        let signer = TestSigner::generate().unwrap();
+        let feed_url = SiteUrl::parse(
+            "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast-win.json",
+        )
+        .unwrap();
+        let feed_json = format!(
+            r#"{{
+              "version": "0.1.5",
+              "build": 1005,
+              "url": "https://github.com/KJ-AIML/emblem/releases/download/v0.1.5/Emblem-0.1.5-win-x64.zip",
+              "sha256": "{}",
+              "min_os": "10.0.19045",
+              "notes": "Windows updater."
+            }}"#,
+            "a".repeat(64)
+        );
+        let sig = signer.sign(feed_json.as_bytes()).unwrap();
+        let trust = Trust {
+            key: signer.public_key(),
+            feed: &feed_url,
+            loopback_http: false,
+        };
+        let win11 = Running {
+            version: "0.1.4".to_owned(),
+            build: 1_004,
+            os: OsVersion {
+                major: 10,
+                minor: 0,
+                patch: 26_100,
+            },
+        };
+        let got_offer = check(feed_json.as_bytes(), sig.as_bytes(), &trust, &win11).unwrap();
+        assert!(
+            matches!(got_offer, Checked::Offer(o) if o.build == 1_005 && o.min_os == "10.0.19045")
+        );
+
+        let old_win10 = Running {
+            version: "0.1.4".to_owned(),
+            build: 1_004,
+            os: OsVersion {
+                major: 10,
+                minor: 0,
+                patch: 17_763,
+            },
+        };
+        let got_old = check(feed_json.as_bytes(), sig.as_bytes(), &trust, &old_win10).unwrap();
+        assert_eq!(
+            got_old,
+            Checked::NeedsNewerMacOs {
+                min_os: "10.0.19045".to_owned()
+            }
+        );
     }
 }

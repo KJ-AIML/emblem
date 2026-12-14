@@ -26,6 +26,11 @@ Plan: `docs/plans/2026-12-14-emblem-windows-updater-plan.md`.
 - `cargo xtask verify`: `layers`, `never-abort`, `parity` (262 OS branches in 33 files, 40 registry entries), `purity`, `unsafe`, `tests` (including `update_flow_tests`, unchanged), `commands-complete` (129 commands) — all OK
 - `bash -n scripts/publish-win.sh`: OK
 
+## Review fixes (2026-12-14)
+- **Blocker (`OsVersion::parse`):** raised per-part digit cap from 4 to 6 in `crates/emblem-domain/src/update/feed.rs` so 5-digit Windows build numbers (`10.0.19045`, `10.0.26100`) parse cleanly; updated length-guard test to `"1234567"` and added `windows_feed_min_os_compares_five_digit_builds` (`10.0.26100` → `Offer`, `10.0.17763` → `NeedsNewerMacOs`).
+- **Windows wording (`os_copy`, D-20):** added `os_copy::update_needs_os_line(min_os, pc)` (`"A newer version needs Windows build {patch} or later."` on Windows, `"A newer version needs macOS {min_os}."` on macOS), wired Settings to it, and verified via `os_copy` tests that no Mac words appear on Windows.
+- **NTFS reserved names:** added superscript digits `¹`, `²`, `³` (`COM¹`..`COM³`, `LPT¹`..`LPT³`) to `is_windows_forbidden_component`.
+
 ## Still open
-- **Stream W (on the Windows PC):** implement `crates/emblem-sys-win/src/{staged,unpack,relaunch}.rs`, `--finish-update` entry in `apps/emblem/src/main.rs` + `world_args.rs`, unit tests for the swap state machine / `can_replace` / `--finish-update`, and the Windows 11 loopback live update test (`1005 → 1006` + held-file rollback).
-- **Push & merge:** kept local on `feat/windows-updater` pending owner Heli grant.
+- **Merge order:** keep Task 0 on `feat/windows-updater`; land Task 0 and Stream W together in **one PR** to `main` (so Windows never ships with updates enabled against stubbed `Staging::create`).
+- **Stream W (on the Windows PC):** implement `crates/emblem-sys-win/src/{staged,unpack,relaunch}.rs` (note: refuse case-insensitive duplicate archive entries in `unpack.rs`, e.g. `Emblem/a.dll` vs `Emblem/A.DLL`), `--finish-update` entry in `apps/emblem/src/main.rs` + `world_args.rs`, unit tests for the swap state machine / `can_replace` / `--finish-update`, and the Windows 11 loopback live update test (`1005 → 1006` + held-file rollback).
