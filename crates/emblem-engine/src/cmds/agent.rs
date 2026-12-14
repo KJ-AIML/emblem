@@ -9,7 +9,8 @@
 //! (vault is UI-only) and R4 (private tabs hidden from scripts outside test worlds) apply as on
 //! every other `Surfaces::SCRIPT` command.
 
-use emblem_primitives::{ErrorCode, TabId};
+use emblem_domain::BrowserState;
+use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,21 @@ use crate::{
 
 /// Message returned by Phase 1 `agent.*` skeleton commands before their slice lands.
 pub const NOT_BUILT_YET: &str = "not built yet";
+
+/// Message returned when an `agent.*` command (other than `agent.capabilities`) is called outside
+/// a test world (ADR-009 decision 1).
+pub const AGENT_TEST_WORLD_ONLY: &str = "agent commands work only in a test world (ADR-009)";
+
+fn agent_test_world_only(s: &BrowserState) -> Result<(), DisabledReason> {
+    if s.world_is_test {
+        Ok(())
+    } else {
+        Err(DisabledReason {
+            code: ErrorCode::Unavailable,
+            message: AGENT_TEST_WORLD_ONLY,
+        })
+    }
+}
 
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
@@ -136,6 +152,10 @@ impl Command for AgentSnapshot {
     type Params = AgentSnapshotParams;
     type Output = serde_json::Value;
 
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
     fn examples() -> Vec<Example<AgentSnapshotParams>> {
         vec![Example::err(
             AgentSnapshotParams {
@@ -182,6 +202,10 @@ impl Command for AgentAct {
     type Params = AgentActParams;
     type Output = serde_json::Value;
 
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
     fn examples() -> Vec<Example<AgentActParams>> {
         vec![Example::err(
             AgentActParams {
@@ -227,6 +251,10 @@ impl Command for AgentFillForm {
     type Params = AgentFillFormParams;
     type Output = serde_json::Value;
 
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
     fn examples() -> Vec<Example<AgentFillFormParams>> {
         vec![Example::err(
             AgentFillFormParams {
@@ -271,6 +299,10 @@ impl Command for AgentWaitFor {
     type Params = AgentWaitForParams;
     type Output = serde_json::Value;
 
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
     fn examples() -> Vec<Example<AgentWaitForParams>> {
         vec![Example::err(
             AgentWaitForParams {
@@ -312,6 +344,10 @@ impl Command for AgentHandleDialog {
     type Params = AgentHandleDialogParams;
     type Output = serde_json::Value;
 
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
     fn examples() -> Vec<Example<AgentHandleDialogParams>> {
         vec![Example::err(
             AgentHandleDialogParams {
@@ -349,6 +385,10 @@ impl Command for AgentFindRefs {
     const SURFACES: Surfaces = Surfaces::SCRIPT;
     type Params = AgentFindRefsParams;
     type Output = serde_json::Value;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
 
     fn examples() -> Vec<Example<AgentFindRefsParams>> {
         vec![Example::err(

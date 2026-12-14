@@ -104,7 +104,9 @@ mod vault;
 mod window;
 mod zoom;
 
-pub use agent::{AgentCapabilitiesAnswer, AgentCapabilityFlags, NOT_BUILT_YET};
+pub use agent::{
+    AGENT_TEST_WORLD_ONLY, AgentCapabilitiesAnswer, AgentCapabilityFlags, NOT_BUILT_YET,
+};
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;

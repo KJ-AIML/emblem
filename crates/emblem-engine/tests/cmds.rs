@@ -4562,6 +4562,33 @@ fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
         ("agent.handleDialog", json!({ "id": 1, "accept": true })),
         ("agent.findRefs", json!({ "id": 1, "query": "ok" })),
     ];
+    // Real (non-test) world: every `agent.*` command except `agent.capabilities` is refused by
+    // the engine's availability gate before running, even when called on the SCRIPT surface.
+    let registry = Registry::build(cmds::all())?;
+    let real_state = BrowserState::default();
+    assert!(
+        registry
+            .get("agent.capabilities")
+            .ok_or("no agent.capabilities")?
+            .is_available(&real_state)
+            .is_ok()
+    );
+    for (id, params) in &skeletons {
+        let disabled = registry
+            .get(id)
+            .ok_or_else(|| format!("no `{id}`"))?
+            .is_available(&real_state)
+            .unwrap_err();
+        assert_eq!(disabled.code, ErrorCode::Unavailable, "{id}");
+        assert_eq!(disabled.message, cmds::AGENT_TEST_WORLD_ONLY, "{id}");
+
+        let real_err = w.script(id, params.clone()).unwrap_err();
+        assert_eq!(real_err.code, ErrorCode::Unavailable, "{id}");
+        assert_eq!(real_err.message, cmds::AGENT_TEST_WORLD_ONLY, "{id}");
+    }
+
+    // Test world: the same commands pass availability and reach the Phase 1 skeleton ("not built
+    // yet"), while UI surface is still denied.
     for (id, params) in skeletons {
         let ui_denied = tw.ui(id, params.clone());
         assert_eq!(
