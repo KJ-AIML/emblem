@@ -1252,6 +1252,13 @@ impl WebEngine for WvEngine {
                 });
                 Ok(None)
             }
+            Effect::AgentAct { reply, .. } => {
+                (self.events)(WebEvent::EvalResult {
+                    reply: *reply,
+                    value: Err("agent.act is not supported on WebView2 yet".to_owned()),
+                });
+                Ok(None)
+            }
             Effect::Screenshot { tab, name, reply } => {
                 self.run_on_view(
                     *tab,

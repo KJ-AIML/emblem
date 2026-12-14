@@ -134,3 +134,88 @@ pub fn iframes_host_fixture(port: u16) -> String {
 "#
     )
 }
+
+/// Interactive fixture for Slice 1c (`agent.act`): ARIA combobox with listbox options, Shadow DOM
+/// radio group, `<select>` state, one-character counter buttons (`"+"`/`"-"`), and payment fields
+/// (`cc-number`, `cc-csc`, `cc-exp`) that must always be masked as `"•••"`.
+pub const ACT_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Agent Act Fixture</title></head>
+<body>
+  <main>
+    <h1>Checkout Act</h1>
+    <form aria-label="Order">
+      <label for="email">Email</label>
+      <input id="email" type="email" value="ada@example.test">
+
+      <label for="ccnum">Card number</label>
+      <input id="ccnum" type="text" autocomplete="cc-number" value="4000111122223333">
+
+      <label for="cccsc">Security code</label>
+      <input id="cccsc" type="text" autocomplete="cc-csc" value="987">
+
+      <label for="ccexp">Expiration</label>
+      <input id="ccexp" type="text" autocomplete="cc-exp" value="12/29">
+
+      <label for="country">Country</label>
+      <select id="country">
+        <option value="jp">Japan</option>
+        <option value="th" selected>Thailand</option>
+        <option value="us">United States</option>
+      </select>
+
+      <label><input id="agree" type="checkbox"> Agree</label>
+
+      <div id="speed" role="combobox" aria-label="Delivery speed" aria-expanded="false" aria-controls="speed-list" aria-valuetext="Standard" tabindex="0">Standard</div>
+      <div id="speed-list" role="listbox" hidden>
+        <div role="option" data-value="Standard">Standard</div>
+        <div role="option" data-value="Express">Express</div>
+      </div>
+
+      <div id="qty">
+        <button id="dec" type="button">-</button>
+        <span id="qty-val">1</span>
+        <button id="inc" type="button">+</button>
+      </div>
+
+      <div id="shadow-host"></div>
+    </form>
+  </main>
+  <script>
+    const qtyVal = document.getElementById('qty-val');
+    document.getElementById('inc').addEventListener('click', () => {
+      qtyVal.textContent = String(parseInt(qtyVal.textContent, 10) + 1);
+    });
+    document.getElementById('dec').addEventListener('click', () => {
+      qtyVal.textContent = String(parseInt(qtyVal.textContent, 10) - 1);
+    });
+
+    const speed = document.getElementById('speed');
+    const speedList = document.getElementById('speed-list');
+    speed.addEventListener('click', () => {
+      const open = speed.getAttribute('aria-expanded') === 'true';
+      speed.setAttribute('aria-expanded', open ? 'false' : 'true');
+      speedList.hidden = open;
+    });
+    for (const opt of speedList.querySelectorAll('[role="option"]')) {
+      opt.addEventListener('click', () => {
+        const val = opt.getAttribute('data-value');
+        speed.textContent = val;
+        speed.setAttribute('aria-valuetext', val);
+        speed.setAttribute('aria-expanded', 'false');
+        speedList.hidden = true;
+      });
+    }
+
+    const host = document.getElementById('shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = `
+      <div role="radiogroup" aria-label="Gift wrap">
+        <label><input type="radio" name="wrap" value="no" checked> No wrap</label>
+        <label><input type="radio" name="wrap" value="yes"> Ribbon wrap</label>
+      </div>
+    `;
+  </script>
+</body>
+</html>
+"#;

@@ -97,4 +97,8 @@ pub enum Wait {
         max_chars: usize,
         since: Option<u32>,
     },
+    /// `agent.act` (ADR-009 Slice 1c): `Effect::AgentAct` running an isolated-world action +
+    /// post-action snapshot on `tab`. Resolved by `WebEvent::EvalResult` (parsed into
+    /// `AgentActOutput` with one-line summary + diff against latest cached snapshot).
+    AgentAct { tab: TabId, max_chars: usize },
 }
