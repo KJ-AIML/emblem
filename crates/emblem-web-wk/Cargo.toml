@@ -41,6 +41,8 @@ libc.workspace = true
 sha1_smol.workspace = true
 
 [dev-dependencies]
+emblem-testkit.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 # `find_highlights_are_painted` reads the colours of a snapshot.
 image.workspace = true

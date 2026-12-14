@@ -189,6 +189,7 @@ const TESTS: &[&str] = &[
     "forms_holds_go_on_their_own_timer",
     "forms_streaming_page_costs_under_a_second",
     "forms_handler_drops_floods_and_malformed_messages",
+    "agent_snapshot_form_refs_and_truncation",
 ];
 
 const WORLD: &str = "wk-test";
@@ -278,6 +279,18 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/agent/form") {
+        return reply(&mut stream, emblem_testkit::agent_fixtures::FORM_FIXTURE);
+    }
+    if path.starts_with("/agent/dynamic") {
+        return reply(&mut stream, emblem_testkit::agent_fixtures::DYNAMIC_FIXTURE);
+    }
+    if path.starts_with("/agent/large") {
+        return reply(
+            &mut stream,
+            &emblem_testkit::agent_fixtures::large_fixture(250),
+        );
+    }
     if path.starts_with("/vault/okslow") {
         return reply_vault_slowly(&mut stream, &vault_page(&path));
     }
@@ -5291,7 +5304,215 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "forms_handler_drops_floods_and_malformed_messages" => {
             forms_handler_drops_floods_and_malformed_messages(mtm, port, r)
         }
+        "agent_snapshot_form_refs_and_truncation" => {
+            agent_snapshot_form_refs_and_truncation(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
+    }
+}
+
+/// ADR-009 Slice 1a: live WebKit verification of `agent_snapshot_script` in `WKContentWorld`
+/// "Emblem" against `emblem_testkit::agent_fixtures` (`FORM_FIXTURE`, `DYNAMIC_FIXTURE`,
+/// `large_fixture`).
+fn agent_snapshot_form_refs_and_truncation(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    use emblem_engine::cmds::{
+        AgentSnapshotOutput, DEFAULT_SNAPSHOT_CHARS, SnapshotMode, agent_snapshot_script,
+    };
+
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    r.check(
+        "WkEngine reports agent_snapshot capability",
+        h.engine.capabilities().agent_snapshot,
+        format!("{:?}", h.engine.capabilities()),
+    );
+
+    // 1. Rich form fixture: role/name, select value, checkbox, password masking, 1-char buttons,
+    //    ARIA combobox, Shadow DOM radio group, hidden exclusion, isolated-world invisibility.
+    h.open(T1, "/agent/form", false);
+    let raw = h.eval(
+        T1,
+        &agent_snapshot_script(SnapshotMode::Interactive, None, DEFAULT_SNAPSHOT_CHARS),
+    );
+    let parsed: Result<AgentSnapshotOutput, String> =
+        raw.and_then(|s| serde_json::from_str(&s).map_err(|e| format!("parse error: {e} ({s})")));
+    match parsed {
+        Ok(snap) => {
+            r.check(
+                "interactive snapshot has snapshot_id s1",
+                snap.snapshot_id == "s1",
+                format!("{snap:?}"),
+            );
+            r.check(
+                "heading Checkout with level=1",
+                snap.tree.contains(r#"heading "Checkout" [level=1]"#),
+                snap.tree.clone(),
+            );
+            r.check(
+                "email textbox labelled via <label for> with value & required",
+                snap.tree.contains(r#"textbox "Email address""#)
+                    && snap.tree.contains("[required]")
+                    && snap.tree.contains(r#"[value="ada@example.test"]"#),
+                snap.tree.clone(),
+            );
+            r.check(
+                "password field is masked as ••• and never leaks plaintext",
+                snap.tree.contains(r#"textbox "Password""#)
+                    && snap.tree.contains(r#"[value="•••"]"#)
+                    && !snap.tree.contains("super-secret-password"),
+                snap.tree.clone(),
+            );
+            r.check(
+                "select combobox preserves selected option text",
+                snap.tree.contains(r#"combobox "Country""#)
+                    && snap.tree.contains(r#"[value="Thailand"]"#)
+                    && snap.tree.contains(r#"option "Thailand""#)
+                    && snap.tree.contains("[selected]"),
+                snap.tree.clone(),
+            );
+            r.check(
+                "checkbox preserves checked state",
+                snap.tree.contains(r#"checkbox "Agree to terms""#)
+                    && snap.tree.contains("[checked]"),
+                snap.tree.clone(),
+            );
+            r.check(
+                "ARIA combobox preserves expanded & valuetext",
+                snap.tree.contains(r#"combobox "Delivery speed""#)
+                    && snap.tree.contains("[expanded=false]")
+                    && snap.tree.contains(r#"[value="Express"]"#),
+                snap.tree.clone(),
+            );
+            r.check(
+                "single-character buttons + and - are preserved",
+                snap.tree.contains(r#"button "-""#) && snap.tree.contains(r#"button "+""#),
+                snap.tree.clone(),
+            );
+            r.check(
+                "open Shadow DOM radio group is traversed",
+                snap.tree.contains(r#"radiogroup "Gift wrap""#)
+                    && snap.tree.contains(r#"radio "No wrap""#)
+                    && snap.tree.contains(r#"radio "Ribbon wrap""#),
+                snap.tree.clone(),
+            );
+            r.check(
+                "hidden and aria-hidden text are excluded",
+                !snap.tree.contains("Hidden aria-hidden secret")
+                    && !snap.tree.contains("Hidden display-none secret"),
+                snap.tree.clone(),
+            );
+            r.check(
+                "interactive mode prunes plain paragraph text",
+                !snap.tree.contains("Enter your shipping details."),
+                snap.tree.clone(),
+            );
+        }
+        Err(e) => r.check("interactive snapshot succeeded", false, e),
+    }
+
+    // Full mode includes paragraph text and 1-char text ("1").
+    let full_raw = h.eval(
+        T1,
+        &agent_snapshot_script(SnapshotMode::Full, None, DEFAULT_SNAPSHOT_CHARS),
+    );
+    let full_parsed: Result<AgentSnapshotOutput, String> =
+        full_raw.and_then(|s| serde_json::from_str(&s).map_err(|e| format!("parse error: {e}")));
+    match full_parsed {
+        Ok(snap) => {
+            r.check(
+                "full mode includes paragraph text and single-character text",
+                snap.tree.contains("Enter your shipping details.")
+                    && snap.tree.contains(r#"- text: "1""#),
+                snap.tree,
+            );
+        }
+        Err(e) => r.check("full snapshot succeeded", false, e),
+    }
+
+    // 2. Dynamic fixture: ref stability, subtree snapshot, and stale-ref detection.
+    h.open(T1, "/agent/dynamic", false);
+    let d1_raw = h.eval(
+        T1,
+        &agent_snapshot_script(SnapshotMode::Interactive, None, DEFAULT_SNAPSHOT_CHARS),
+    );
+    let d2_raw = h.eval(
+        T1,
+        &agent_snapshot_script(SnapshotMode::Interactive, None, DEFAULT_SNAPSHOT_CHARS),
+    );
+    let d1: Result<AgentSnapshotOutput, String> =
+        d1_raw.and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()));
+    let d2: Result<AgentSnapshotOutput, String> =
+        d2_raw.and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()));
+    if let (Ok(s1), Ok(s2)) = (d1, d2) {
+        r.check(
+            "refs stay identical across repeated snapshots when role+name are unchanged",
+            s1.tree == s2.tree
+                && s1.tree.contains(r#"button "Keep me" [ref=e1]"#)
+                && s1.tree.contains(r#"button "Drop me" [ref=e2]"#),
+            format!("s1:\n{}\ns2:\n{}", s1.tree, s2.tree),
+        );
+    } else {
+        r.check("dynamic snapshots parsed", false, "parse failed");
+    }
+
+    // Subtree snapshot for e1 returns only that button.
+    let sub_raw = h.eval(
+        T1,
+        &agent_snapshot_script(
+            SnapshotMode::Interactive,
+            Some("e1"),
+            DEFAULT_SNAPSHOT_CHARS,
+        ),
+    );
+    let sub: Result<AgentSnapshotOutput, String> =
+        sub_raw.and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()));
+    match sub {
+        Ok(s) => r.check(
+            "subtree snapshot for e1 includes Keep me and excludes Drop me",
+            s.tree.contains(r#"button "Keep me" [ref=e1]"#) && !s.tree.contains("Drop me"),
+            s.tree,
+        ),
+        Err(e) => r.check("subtree snapshot succeeded", false, e),
+    }
+
+    // Removing #drop makes e2 a stale ref.
+    let _ = h.eval(T1, "document.getElementById('drop').remove(); 'ok'");
+    let stale_raw = h.eval(
+        T1,
+        &agent_snapshot_script(
+            SnapshotMode::Interactive,
+            Some("e2"),
+            DEFAULT_SNAPSHOT_CHARS,
+        ),
+    );
+    r.check(
+        "removed element ref answers stale-ref",
+        stale_raw
+            .as_deref()
+            .is_ok_and(|s| s.contains("stale-ref: take a new snapshot")),
+        format!("{stale_raw:?}"),
+    );
+
+    // 3. Large fixture: max_chars truncation + explicit truncation marker.
+    h.open(T1, "/agent/large", false);
+    let trunc_raw = h.eval(
+        T1,
+        &agent_snapshot_script(SnapshotMode::Interactive, None, 400),
+    );
+    let trunc: Result<AgentSnapshotOutput, String> =
+        trunc_raw.and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()));
+    match trunc {
+        Ok(s) => {
+            r.check(
+                "large fixture truncates at max_chars with explicit marker",
+                s.truncated
+                    && s.tree.contains("truncated at 400 chars")
+                    && s.tree.contains("Action item number 1"),
+                s.tree,
+            );
+        }
+        Err(e) => r.check("large truncated snapshot succeeded", false, e),
     }
 }
 

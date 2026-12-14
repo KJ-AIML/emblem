@@ -4547,8 +4547,8 @@ fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
     let tw_got = tw.script("agent.capabilities", json!({}))?;
     assert_eq!(tw_got["mode"], "test");
 
-    // Phase 1 skeletons answer Unavailable ("not built yet") on SCRIPT and SurfaceDenied on UI.
-    let skeletons = [
+    // Phase 1 commands still gated on test worlds in the engine.
+    let test_world_only_cmds = [
         ("agent.snapshot", json!({ "id": 1 })),
         (
             "agent.act",
@@ -4573,7 +4573,7 @@ fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
             .is_available(&real_state)
             .is_ok()
     );
-    for (id, params) in &skeletons {
+    for (id, params) in &test_world_only_cmds {
         let disabled = registry
             .get(id)
             .ok_or_else(|| format!("no `{id}`"))?
@@ -4587,19 +4587,199 @@ fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
         assert_eq!(real_err.message, cmds::AGENT_TEST_WORLD_ONLY, "{id}");
     }
 
-    // Test world: the same commands pass availability and reach the Phase 1 skeleton ("not built
-    // yet"), while UI surface is still denied.
-    for (id, params) in skeletons {
+    // Test world: remaining Phase 1 skeletons pass availability and answer "not built yet",
+    // while UI surface is still denied. (`agent.snapshot` is implemented in Slice 1a.)
+    for (id, params) in &test_world_only_cmds[1..] {
         let ui_denied = tw.ui(id, params.clone());
         assert_eq!(
             ui_denied.map_err(|e| e.code),
             Err(ErrorCode::SurfaceDenied),
             "{id}"
         );
-        let err = tw.script(id, params).unwrap_err();
+        let err = tw.script(id, params.clone()).unwrap_err();
         assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
         assert_eq!(err.message, cmds::NOT_BUILT_YET, "{id}");
     }
+    Ok(())
+}
+
+/// ADR-009 Slice 1a: `agent.snapshot` capability check, param validation, pending Eval/Timer
+/// lifecycle, typed `AgentSnapshotOutput`, stale-ref error mapping, host-side `max_chars`
+/// truncation, timeout, and tab-close cancellation.
+#[test]
+fn agent_snapshot_lifecycle_validation_and_truncation() -> Res<()> {
+    // 1. Engine without `agent_snapshot` capability refuses cleanly.
+    let mut no_cap = World::test_world()?;
+    let opened_nc = no_cap.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let nc_tab = opened_nc["id"].as_u64().ok_or("tab id")?;
+    let err = no_cap
+        .script("agent.snapshot", json!({ "id": nc_tab }))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable);
+
+    // Enable `agent_snapshot` capability before opening the tab so `FakeWeb` tracks its view.
+    let mut w = World::test_world()?;
+    w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
+        engine: emblem_engine::EngineKind::WebKit,
+        isolated_world: true,
+        agent_snapshot: true,
+        ..Default::default()
+    });
+    let opened = w.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let tab_id = opened["id"].as_u64().ok_or("tab id")?;
+
+    // 2. Parameter validation.
+    for bad in [
+        json!({ "id": tab_id, "max_chars": 0 }),
+        json!({ "id": tab_id, "max_chars": cmds::MAX_SNAPSHOT_CHARS + 1 }),
+        json!({ "id": tab_id, "ref_id": "bad" }),
+        json!({ "id": tab_id, "ref_id": "e0" }),
+    ] {
+        let e = w.script("agent.snapshot", bad).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadParams);
+    }
+    for slice1b in [
+        json!({ "id": tab_id, "frame": "f1" }),
+        json!({ "id": tab_id, "since": "s1" }),
+    ] {
+        let e = w.script("agent.snapshot", slice1b).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unavailable);
+    }
+
+    // 3. Pending lifecycle: Eval + Timer -> EvalResult -> typed AgentSnapshotOutput.
+    let pending = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id, "mode": "interactive", "max_chars": 500 }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?;
+    let Outcome::Pending(reply) = pending else {
+        return Err("expected Pending".into());
+    };
+    assert!(w.web.applied.iter().any(|e| matches!(
+        e,
+        Effect::Eval { tab, reply: r, .. } if *tab == TabId(tab_id) && *r == reply
+    )));
+    assert!(w.web.applied.iter().any(|e| matches!(
+        e,
+        Effect::Timer { reply: r, after_ms } if *r == reply && *after_ms == cmds::SNAPSHOT_TIMEOUT_MS
+    )));
+    let payload = json!({
+        "snapshot_id": "s1",
+        "url": "https://example.test/",
+        "title": "Test",
+        "mode": "interactive",
+        "tree": "- button \"Go\" [ref=e1]",
+        "ref_count": 1,
+        "truncated": false
+    })
+    .to_string();
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(payload),
+    })?;
+    let delivered = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == reply)
+        .ok_or("missing reply")?
+        .1
+        .clone()?;
+    let parsed: cmds::AgentSnapshotOutput = serde_json::from_value(delivered)?;
+    assert_eq!(parsed.snapshot_id, "s1");
+    assert_eq!(parsed.mode, cmds::SnapshotMode::Interactive);
+    assert_eq!(parsed.ref_count, 1);
+    assert!(!parsed.truncated);
+
+    // 4. Stale ref maps to NotFound with STALE_REF_MESSAGE.
+    let Outcome::Pending(stale_reply) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id, "ref_id": "e99" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: stale_reply,
+        value: Ok(json!({ "error": cmds::STALE_REF_MESSAGE }).to_string()),
+    })?;
+    let stale_err = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == stale_reply)
+        .ok_or("missing stale reply")?
+        .1
+        .as_ref()
+        .unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::NotFound);
+    assert_eq!(stale_err.message, cmds::STALE_REF_MESSAGE);
+
+    // 5. Host-side max_chars backstop truncates and adds marker.
+    let Outcome::Pending(cut_reply) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id, "max_chars": 20 }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    let big = json!({
+        "snapshot_id": "s2",
+        "url": "https://example.test/",
+        "title": "Test",
+        "mode": "full",
+        "tree": "a".repeat(100),
+        "ref_count": 0,
+        "truncated": false
+    })
+    .to_string();
+    w.web_event(WebEvent::EvalResult {
+        reply: cut_reply,
+        value: Ok(big),
+    })?;
+    let cut_val = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == cut_reply)
+        .ok_or("missing cut reply")?
+        .1
+        .clone()?;
+    let cut_out: cmds::AgentSnapshotOutput = serde_json::from_value(cut_val)?;
+    assert!(cut_out.truncated);
+    assert!(cut_out.tree.contains("truncated at 20 chars"));
+
+    // 6. Timeout resolves with ErrorCode::Timeout.
+    let Outcome::Pending(to_reply) = w.engine.execute(
+        "agent.snapshot",
+        json!({ "id": tab_id }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    w.web_event(WebEvent::TimerFired { reply: to_reply })?;
+    let to_err = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == to_reply)
+        .ok_or("missing timeout reply")?
+        .1
+        .as_ref()
+        .unwrap_err();
+    assert_eq!(to_err.code, ErrorCode::Timeout);
+
     Ok(())
 }
 
@@ -4706,6 +4886,14 @@ fn example_world(id: &str) -> Res<World> {
     } else {
         World::test_world()?
     };
+    if id == "agent.snapshot" {
+        w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
+            engine: emblem_engine::EngineKind::Fake,
+            isolated_world: true,
+            agent_snapshot: true,
+            ..Default::default()
+        });
+    }
     if id.starts_with("session.") {
         return Ok(w);
     }

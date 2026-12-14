@@ -104,8 +104,11 @@ mod vault;
 mod window;
 mod zoom;
 
+pub(crate) use agent::agent_snapshot_answer;
 pub use agent::{
-    AGENT_TEST_WORLD_ONLY, AgentCapabilitiesAnswer, AgentCapabilityFlags, NOT_BUILT_YET,
+    AGENT_TEST_WORLD_ONLY, AgentCapabilitiesAnswer, AgentCapabilityFlags, AgentSnapshotOutput,
+    DEFAULT_SNAPSHOT_CHARS, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS, NOT_BUILT_YET,
+    SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, SnapshotMode, agent_snapshot_script, is_valid_ref,
 };
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};

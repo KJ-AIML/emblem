@@ -28,6 +28,10 @@ Emblem studies the behaviour of the Search browser (Office Commun) and some of i
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
+## Playwright
+
+Emblem's isolated-world ARIA role/name and snapshot script (`crates/emblem-engine/src/cmds/agent_snapshot.js`) adapts logic from [Playwright](https://github.com/microsoft/playwright) (`packages/injected/src/ariaSnapshot.ts` and `roleUtils.ts`), Copyright (c) Microsoft Corporation, licensed under the Apache License, Version 2.0 (see the Apache-2.0 text under "Standard licence texts" below).
+
 ## Dependencies
 
 The table below lists every third-party crate in `Cargo.lock` with the licences `cargo deny` found for it. Emblem's own crates are left out. It is generated from `cargo deny list -f tsv` by `scripts/notices.sh`. Do not edit between the markers.
