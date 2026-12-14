@@ -66,6 +66,7 @@
 #![allow(unsafe_code)]
 
 mod agent_frames;
+mod agent_input;
 mod collect;
 pub mod config;
 mod context_menu;
@@ -206,7 +207,7 @@ impl WkEngine {
             // ADR-009 (emblem-mcp v2): turned on slice by slice in Phase 1 (1a-1f).
             agent_snapshot: true,
             agent_frames: world.is_test(),
-            agent_trusted_input: false,
+            agent_trusted_input: world.is_test(),
             agent_js_input: world.is_test(),
             agent_screenshot_marks: false,
             // Public WKWebView API cannot inspect subresource bodies or native console.

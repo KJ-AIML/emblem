@@ -14,6 +14,7 @@
   const value = opts && typeof opts.value === "string" ? opts.value : null;
   const keys = opts && typeof opts.keys === "string" ? opts.keys : null;
   const wantChecked = opts && typeof opts.checked === "boolean" ? opts.checked : null;
+  const locateOnly = Boolean(opts && opts.locateOnly);
 
   const state = globalThis.__emblemAgent;
   if (!state || state.doc !== document || !state.refToEl) {
@@ -59,6 +60,43 @@
   } catch (_) {}
 
   const urlBefore = String(location.href || "");
+
+  if (locateOnly) {
+    if (action === "press" && (!keys || keys.length === 0)) {
+      return JSON.stringify({ error: "invalid-action: press requires keys" });
+    }
+    try {
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      }
+    } catch (_) {}
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return JSON.stringify({ fallback: true });
+    }
+    let locateSummary = "";
+    if (action === "click") {
+      locateSummary = "clicked " + describeEl(el);
+    } else if (action === "dblclick") {
+      locateSummary = "double-clicked " + describeEl(el);
+    } else if (action === "hover") {
+      locateSummary = "hovered " + describeEl(el);
+    } else if (action === "press") {
+      try {
+        if (typeof el.focus === "function") el.focus({ preventScroll: true });
+      } catch (_) {}
+      locateSummary = "pressed " + keys + " on " + describeEl(el);
+    } else {
+      return JSON.stringify({ fallback: true });
+    }
+    return JSON.stringify({
+      ok: true,
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      summary: locateSummary,
+      url_before: urlBefore,
+    });
+  }
 
   function mouseOpts() {
     const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
