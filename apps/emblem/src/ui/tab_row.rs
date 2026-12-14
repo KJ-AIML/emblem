@@ -193,6 +193,9 @@ pub struct DraggedTab {
     pub id: TabId,
     pub title: SharedString,
     theme: Theme,
+    /// True when dragging a whole pair row (`pair_tab`), false for a plain row or a single half
+    /// (`pair_half`): a whole pair row reorders and never breaks its pair to join another tab.
+    whole_pair: bool,
 }
 
 impl Render for DraggedTab {
@@ -239,6 +242,11 @@ pub(super) fn guard_hook<E: ?Sized>(
     move |event, window, cx| trampoline::guard(|| f(event, window, cx))
 }
 
+/// Whether any drag is in flight (`split_drop_zones` gates its own highlights on `d.id != target`).
+pub(super) fn has_active_drag(cx: &App) -> bool {
+    cx.has_active_drag()
+}
+
 /// The row across the top, for the state as it is now; `icons` keeps the site icons' images between
 /// redraws.
 pub fn tab_row(
@@ -263,6 +271,7 @@ pub fn tab_row(
                         index,
                         selected: selected == Some(t.id),
                         look: Look::Top,
+                        split_drop: false,
                     };
                     Some(tab(t, at, theme, icons.of(state, t), browser, &root))
                 }
@@ -533,6 +542,9 @@ pub(super) struct Place {
     pub index: usize,
     pub selected: bool,
     pub look: Look,
+    /// Whether this sidebar row should expose the 3-band split/reorder drop zones while another
+    /// tab is being dragged over it (`split_view` flag on).
+    pub split_drop: bool,
 }
 
 /// The tile of a tab that has no icon of its own (`stand_in`), `size` points on a side with corners
@@ -706,6 +718,7 @@ pub(super) fn tab(
         index,
         selected,
         look,
+        split_drop,
     } = at;
     let id = t.id;
     let ink = if is_asleep(t) && !selected {
@@ -727,6 +740,7 @@ pub(super) fn tab(
         id,
         title: title.clone(),
         theme,
+        whole_pair: false,
     };
     // A pinned tile of the sidebar rests on a ground of its own, so it reads as a tile.
     let pin = look == Look::Pin;
@@ -768,7 +782,19 @@ pub(super) fn tab(
                 }
             })
         })
-        .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(hover))
+        .drag_over::<DraggedTab>({
+            let browser = browser.clone();
+            move |s, d, _, cx| {
+                let joinable = split_drop
+                    && !d.whole_pair
+                    && crate::ui::split_view::can_join(&browser.read(cx).state().strip, d.id, id);
+                if d.id == id || joinable {
+                    s
+                } else {
+                    s.bg(hover)
+                }
+            }
+        })
         .on_mouse_down(
             MouseButton::Left,
             guard_hook(move |_: &MouseDownEvent, window, cx| {
@@ -917,6 +943,134 @@ pub(super) fn tab(
         })
         .children(blocked_popups::badge(t, theme))
         .child(close)
+        .when(split_drop, |d| {
+            d.child(split_drop_zones(
+                id, index, look, theme, hover, browser, root,
+            ))
+        })
+        .into_any_element()
+}
+
+/// The three vertical drop bands laid over a sidebar plain tab row while another tab is being
+/// dragged and `split_view` is on (#28): top/bottom 25% reorder with a horizontal accent line,
+/// middle 50% splits left or right with a tinted half.
+fn split_drop_zones(
+    target: TabId,
+    index: usize,
+    look: Look,
+    theme: Theme,
+    hover: Hsla,
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+) -> AnyElement {
+    use crate::ui::split_view::{RowDropZone, edge_band_height};
+
+    let edge_h = edge_band_height(look.height());
+    let radius = look.radius();
+    let accent = Hsla::from(theme.accent);
+    let zone = |key: &'static str, zone: RowDropZone| {
+        let (browser, root) = (browser.clone(), root.clone());
+        div()
+            .id((key, target.0))
+            .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
+                cx.stop_propagation();
+                let asked = {
+                    let state = browser.read(cx).state();
+                    crate::ui::split_view::tab_row_drop_command(
+                        &state.strip,
+                        state.settings.flags.split_view,
+                        d.id,
+                        d.whole_pair,
+                        target,
+                        index,
+                        zone,
+                    )
+                };
+                if let Some((cmd, params)) = asked {
+                    run(&browser, &root, cmd, params, window, cx);
+                }
+            }))
+    };
+    let top = zone("tab-drop-top", RowDropZone::ReorderAbove)
+        .w_full()
+        .h(px(edge_h))
+        .drag_over::<DraggedTab>(move |s, d, _, _| {
+            if d.id == target {
+                s
+            } else {
+                s.border_t_2().border_color(accent)
+            }
+        });
+    let left = {
+        let browser = browser.clone();
+        zone("tab-drop-left", RowDropZone::JoinLeft)
+            .flex_1()
+            .h_full()
+            .drag_over::<DraggedTab>(move |s, d, _, cx| {
+                if d.whole_pair
+                    || !crate::ui::split_view::can_join(
+                        &browser.read(cx).state().strip,
+                        d.id,
+                        target,
+                    )
+                {
+                    s
+                } else {
+                    s.bg(hover)
+                        .border_1()
+                        .border_color(accent)
+                        .rounded_l(px(radius))
+                }
+            })
+    };
+    let right = {
+        let browser = browser.clone();
+        zone("tab-drop-right", RowDropZone::JoinRight)
+            .flex_1()
+            .h_full()
+            .drag_over::<DraggedTab>(move |s, d, _, cx| {
+                if d.whole_pair
+                    || !crate::ui::split_view::can_join(
+                        &browser.read(cx).state().strip,
+                        d.id,
+                        target,
+                    )
+                {
+                    s
+                } else {
+                    s.bg(hover)
+                        .border_1()
+                        .border_color(accent)
+                        .rounded_r(px(radius))
+                }
+            })
+    };
+    let bottom = zone("tab-drop-bottom", RowDropZone::ReorderBelow)
+        .w_full()
+        .h(px(edge_h))
+        .drag_over::<DraggedTab>(move |s, d, _, _| {
+            if d.id == target {
+                s
+            } else {
+                s.border_b_2().border_color(accent)
+            }
+        });
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .child(top)
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_row()
+                .child(left)
+                .child(right),
+        )
+        .child(bottom)
         .into_any_element()
 }
 
@@ -1047,6 +1201,7 @@ fn pair_half(
         id,
         title: title_of(t).into(),
         theme: hands.theme,
+        whole_pair: false,
     };
     div()
         .id(("pair-half", id.0))
@@ -1155,6 +1310,7 @@ pub(super) fn pair_tab(
         id: l.id,
         title: title.clone(),
         theme,
+        whole_pair: true,
     };
     let close = {
         let (browser, root) = (browser.clone(), root.clone());

@@ -108,6 +108,7 @@ space.next
 space.prev
 tab.moveToSpace
 split.open
+split.join
 split.focus
 split.swap
 split.separate

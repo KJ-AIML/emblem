@@ -485,6 +485,113 @@ fn closing_one_page_selects_the_other_and_ends_the_pair() -> Res<()> {
     Ok(())
 }
 
+/// `split.join {tab, with, side}` pairs any two splittable tabs on the requested side (moving `tab`
+/// beside `with`, leaving any existing pair first), selects `tab`, and wakes both pages.
+#[test]
+fn split_join_pairs_on_either_side_from_either_direction_and_leaves_old_pairs() -> Res<()> {
+    let mut w = W::on()?;
+    let a = w.open(A)?;
+    let b = w.open(B)?;
+    let c = w.open(C)?;
+    let d = w.open(D)?;
+    assert_eq!(w.ids(), [a, b, c, d]);
+    // Put `d` (after `b`) on the RIGHT of `b`: [a, b, d, c], paired (b, d), `d` selected.
+    let shown = w.ui(
+        "split.join",
+        json!({ "tab": d.0, "with": b.0, "side": "right" }),
+    )?;
+    assert_eq!(
+        shown,
+        json!({ "left": b.0, "right": d.0, "permille": 500, "focused": d.0 })
+    );
+    assert_eq!(w.ids(), [a, b, d, c]);
+    assert_eq!(w.selected(), Some(d));
+    assert_eq!(w.pair(), Some((b, d, 500)));
+    assert_eq!((w.life(b)?, w.life(d)?), (Life::Active, Life::Active));
+    // Put `a` (before `c`) on the LEFT of `c`: [b, d, a, c], paired (a, c), `a` selected, while
+    // (b, d) stays paired in the strip.
+    let shown2 = w.ui(
+        "split.join",
+        json!({ "tab": a.0, "with": c.0, "side": "left" }),
+    )?;
+    assert_eq!(
+        shown2,
+        json!({ "left": a.0, "right": c.0, "permille": 500, "focused": a.0 })
+    );
+    assert_eq!(w.ids(), [b, d, a, c]);
+    assert_eq!(w.selected(), Some(a));
+    assert_eq!(w.pair(), Some((a, c, 500)));
+    assert_eq!(w.state().strip.splits.len(), 2);
+    // `d` is already in pair (b, d): joining `d` onto `c` (also in pair (a, c)) leaves BOTH old
+    // pairs first; `d` (before `c`) goes to the RIGHT of `c` → [b, a, c, d], paired (c, d).
+    let shown3 = w.ui(
+        "split.join",
+        json!({ "tab": d.0, "with": c.0, "side": "right" }),
+    )?;
+    assert_eq!(
+        shown3,
+        json!({ "left": c.0, "right": d.0, "permille": 500, "focused": d.0 })
+    );
+    assert_eq!(w.ids(), [b, a, c, d]);
+    assert_eq!(w.selected(), Some(d));
+    assert_eq!(w.state().strip.splits.len(), 1);
+    assert_eq!(w.pair(), Some((c, d, 500)));
+    // `c` (after `b`) on the LEFT of `b`: leaves (c, d) first → [c, b, a, d], paired (c, b).
+    let shown4 = w.ui(
+        "split.join",
+        json!({ "tab": c.0, "with": b.0, "side": "left" }),
+    )?;
+    assert_eq!(
+        shown4,
+        json!({ "left": c.0, "right": b.0, "permille": 500, "focused": c.0 })
+    );
+    assert_eq!(w.ids(), [c, b, a, d]);
+    assert_eq!(w.pair(), Some((c, b, 500)));
+    assert_eq!(w.selected(), Some(c));
+    Ok(())
+}
+
+/// `split.join` enforces the same rules as `split.open {tab}`: refuses self, pinned, internal,
+/// reader, and mixed private/normal pairs with `CANT_SPLIT_MESSAGE`.
+#[test]
+fn split_join_refuses_self_pinned_internal_reader_and_mixed_privacy() -> Res<()> {
+    let mut w = W::on()?;
+    let a = w.open(A)?;
+    let pinned = w.open(C)?;
+    w.ui("tab.pin", json!({ "id": pinned.0, "pinned": true }))?;
+    let settings = TabId(
+        w.ui("tab.new", json!({ "url": "emblem://settings" }))?["id"]
+            .as_u64()
+            .ok_or("id")?,
+    );
+    let priv_tab = TabId(
+        w.ui("tab.new", json!({ "url": D, "private": true }))?["id"]
+            .as_u64()
+            .ok_or("id")?,
+    );
+    let before = w.ids();
+    for (tab, with) in [
+        (a, a),
+        (pinned, a),
+        (a, pinned),
+        (settings, a),
+        (a, settings),
+        (priv_tab, a),
+        (a, priv_tab),
+    ] {
+        unavailable(
+            w.ui(
+                "split.join",
+                json!({ "tab": tab.0, "with": with.0, "side": "right" }),
+            ),
+            CANT_SPLIT_MESSAGE,
+        )?;
+    }
+    assert_eq!(w.ids(), before, "nothing moved on refusal");
+    assert!(w.state().strip.splits.is_empty());
+    Ok(())
+}
+
 /// The sidebar's pair row swaps its own pair, on screen or not (`split.swap {tab}`): the two pages
 /// change places in the strip and mirror their share, without moving the selection. A tab in no
 /// pair, or no tab, is refused.

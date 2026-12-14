@@ -2080,6 +2080,10 @@ mod tests {
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
         ("window.setNewTab", "the new-tab page's Customize drawer"),
         // #28: the divider between the two pages of a split (a drag; a double-click evens it).
+        (
+            "split.join",
+            "dragging a tab onto another tab's row in the sidebar",
+        ),
         ("split.resize", "dragging the divider between the two pages"),
     ];
 
