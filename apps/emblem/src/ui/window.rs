@@ -727,6 +727,7 @@ pub struct WindowView {
     slot_focus: FocusHandle,
     /// The split view's divider (#28): a drag going on, and the slot's width it shares out.
     divider: DividerHold,
+    newtab_drafts: crate::ui::pages::newtab::DraftHold,
     host: SharedHost,
     overlay: SharedOverlay,
     overlay_place: SharedPlace,
@@ -967,6 +968,7 @@ impl WindowView {
             bar,
             slot_focus,
             divider: DividerHold::default(),
+            newtab_drafts: crate::ui::pages::newtab::DraftHold::default(),
             host,
             overlay,
             overlay_place: SharedPlace::default(),
@@ -2358,6 +2360,7 @@ impl Render for WindowView {
             SplitSlot::of(
                 state,
                 &self.divider,
+                &self.newtab_drafts,
                 SplitLook {
                     marker: theme.accent.into(),
                     ink_dim: theme.ink_dim.into(),

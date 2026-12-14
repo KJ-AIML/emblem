@@ -112,11 +112,17 @@ pub struct SplitSlot {
     /// The unfocused page waits on a dialog.
     asking: bool,
     divider: DividerHold,
+    drafts: newtab::DraftHold,
     look: SplitLook,
 }
 
 impl SplitSlot {
-    pub fn of(state: &emblem_domain::BrowserState, divider: &DividerHold, look: SplitLook) -> Self {
+    pub fn of(
+        state: &emblem_domain::BrowserState,
+        divider: &DividerHold,
+        drafts: &newtab::DraftHold,
+        look: SplitLook,
+    ) -> Self {
         let strip = &state.strip;
         let shown = split_view::shown(strip, state.settings.flags.split_view);
         let contents = shown.map_or([Content::Page; 2], |s| split_view::contents(strip, s));
@@ -128,6 +134,7 @@ impl SplitSlot {
             contents,
             asking,
             divider: divider.clone(),
+            drafts: drafts.clone(),
             look,
         }
     }
@@ -144,7 +151,7 @@ pub fn page_slot(
     page: Option<gpui::AnyElement>,
     split: SplitSlot,
 ) -> impl IntoElement {
-    let newtab = newtab::NewTabSlot::new(browser, host, focus);
+    let newtab = newtab::NewTabSlot::new(browser, host, focus, &split.drafts);
     let measured_w = split.divider.width.clone();
     let measured_h = split.divider.height.clone();
     let place_hold = split.divider.clone();

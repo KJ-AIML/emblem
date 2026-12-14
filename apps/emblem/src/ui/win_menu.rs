@@ -334,7 +334,7 @@ pub fn rows_for_chrome(state: &BrowserState, chrome: Chrome) -> Vec<Row<MenuActi
     // ("⌥⌘N" / "Ctrl+Alt+N"; Focus Left/Right have "⌃←"/"⌃→" on the Mac, no key on a PC: D-06).
     if model.split_on {
         rows.push(Row::rule());
-        rows.extend(split_rows(&km));
+        rows.extend(split_rows(&km, model.split_rows));
     }
 
     rows.extend([
@@ -446,17 +446,18 @@ pub fn rows_for_chrome(state: &BrowserState, chrome: Chrome) -> Vec<Row<MenuActi
 
 /// The split-view rows (#28), in the Mac Tabs menu's order. Always enabled: without a pair on
 /// screen they answer "No split view on screen."
-fn split_rows(km: &Hints) -> [Row<MenuAction>; 8] {
+fn split_rows(km: &Hints, rows: bool) -> [Row<MenuAction>; 8] {
+    let (first, second) = crate::menu::split_focus_labels(rows);
     [
         item_row(km, "Split Current Page", MenuAction::cmd("split.open")),
         item_row(
             km,
-            "Focus Left Page",
+            first,
             MenuAction::cmd_with("split.focus", json!({ "side": "left" })),
         ),
         item_row(
             km,
-            "Focus Right Page",
+            second,
             MenuAction::cmd_with("split.focus", json!({ "side": "right" })),
         ),
         item_row(
@@ -1069,6 +1070,30 @@ mod tests {
                 Chrome::Windows => [Some("Ctrl+Alt+N"), None, None, None, None, None, None, None],
             };
             assert_eq!(hints, expected, "{chrome:?}");
+
+            // With a Rows split on screen, the two focus rows read "Focus Top Page" / "Focus
+            // Bottom Page" while keeping the same `split.focus` commands and hints.
+            let mut stacked = on_state.clone();
+            stacked.apply(&Event::TabOpened(Tab::new(TabId(2), Millis(2))));
+            stacked.apply(&Event::SplitMade {
+                left: TabId(1),
+                right: TabId(2),
+            });
+            stacked.apply(&Event::TabSelected {
+                id: TabId(1),
+                at: Millis(3),
+            });
+            stacked.apply(&Event::SplitRotated { tab: TabId(1) });
+            let stacked_rows = rows_for_chrome(&stacked, chrome);
+            let s_at = stacked_rows
+                .iter()
+                .position(|r| r.label == "Split Current Page")
+                .unwrap();
+            assert_eq!(
+                labels(&stacked_rows[s_at + 1..s_at + 3]),
+                ["Focus Top Page", "Focus Bottom Page"],
+                "{chrome:?}"
+            );
         }
     }
 

@@ -307,6 +307,17 @@ impl FieldText {
         }
     }
 
+    /// `text`, with the caret at the end and nothing selected.
+    pub fn at_end(text: String) -> FieldText {
+        let end = text.len();
+        FieldText {
+            selected: end..end,
+            text,
+            reversed: false,
+            marked: None,
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
