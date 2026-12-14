@@ -544,6 +544,77 @@ pub fn agent_act_script(
     format!("({AGENT_ACT_JS})({opts})")
 }
 
+/// Builds the isolated-world JavaScript invocation that resolves a ref, scrolls it into view,
+/// and returns its viewport CSS center coordinates + summary for native trusted input dispatch
+/// (ADR-009 Slice 1d), without synthesizing DOM events.
+pub fn agent_act_locate_script(ref_id: &str, action: AgentAction, keys: Option<&str>) -> String {
+    let opts = serde_json::json!({
+        "refId": ref_id,
+        "action": action,
+        "keys": keys,
+        "locateOnly": true,
+    });
+    format!("({AGENT_ACT_JS})({opts})")
+}
+
+/// Outcome of `agent_act_locate_script` for native trusted-input dispatch (ADR-009 Slice 1d).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocateOutcome {
+    /// Element located at viewport CSS center `(x, y)` and ready for native input.
+    Ready {
+        x: f64,
+        y: f64,
+        summary: String,
+        url_before: String,
+    },
+    /// Element is zero-area or action is not native-eligible: fall back to JS path.
+    Fallback,
+    /// Stale ref or invalid action JSON error payload (`{"error":"..."}`).
+    Error(String),
+}
+
+/// Parses the JSON returned by `agent_act_locate_script`.
+pub fn parse_agent_act_locate(raw: &str) -> LocateOutcome {
+    #[derive(Deserialize)]
+    struct LocatePayload {
+        ok: Option<bool>,
+        fallback: Option<bool>,
+        error: Option<String>,
+        x: Option<f64>,
+        y: Option<f64>,
+        summary: Option<String>,
+        url_before: Option<String>,
+    }
+    let Ok(p) = serde_json::from_str::<LocatePayload>(raw) else {
+        return LocateOutcome::Fallback;
+    };
+    if let Some(err) = p.error {
+        return LocateOutcome::Error(serde_json::json!({ "error": err }).to_string());
+    }
+    if p.fallback == Some(true) || p.ok != Some(true) {
+        return LocateOutcome::Fallback;
+    }
+    let (Some(x), Some(y), Some(summary)) = (p.x, p.y, p.summary) else {
+        return LocateOutcome::Fallback;
+    };
+    LocateOutcome::Ready {
+        x,
+        y,
+        summary,
+        url_before: p.url_before.unwrap_or_default(),
+    }
+}
+
+/// Serializes the `act` object of the `{ act, snapshot }` envelope returned by `Effect::AgentAct`.
+pub fn format_agent_act_result(summary: &str, is_trusted: bool, navigated: bool) -> String {
+    serde_json::json!({
+        "summary": summary,
+        "is_trusted": is_trusted,
+        "navigated": navigated,
+    })
+    .to_string()
+}
+
 /// Parses the `{ act, snapshot }` JSON envelope returned by `Effect::AgentAct`.
 pub(crate) fn parse_agent_act_payload(
     raw: &str,

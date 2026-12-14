@@ -192,6 +192,7 @@ const TESTS: &[&str] = &[
     "agent_snapshot_form_refs_and_truncation",
     "agent_snapshot_same_and_cross_origin_iframes",
     "agent_act_js_path_form_combobox_shadow_and_payment_mask",
+    "agent_trusted_input_offscreen_spike",
 ];
 
 const WORLD: &str = "wk-test";
@@ -281,6 +282,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/agent/trusted-spike") {
+        return reply(&mut stream, TRUSTED_SPIKE_HTML);
+    }
     if path.starts_with("/agent/act") {
         return reply(&mut stream, emblem_testkit::agent_fixtures::ACT_FIXTURE);
     }
@@ -5337,6 +5341,7 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_act_js_path_form_combobox_shadow_and_payment_mask" => {
             agent_act_js_path_form_combobox_shadow_and_payment_mask(mtm, port, r)
         }
+        "agent_trusted_input_offscreen_spike" => agent_trusted_input_offscreen_spike(mtm, port, r),
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -5681,8 +5686,8 @@ fn agent_act_js_path_form_combobox_shadow_and_payment_mask(
         return;
     };
     r.check(
-        "WkEngine reports agent_js_input=true and agent_trusted_input=false",
-        h.engine.capabilities().agent_js_input && !h.engine.capabilities().agent_trusted_input,
+        "WkEngine reports agent_js_input=true and agent_trusted_input=true",
+        h.engine.capabilities().agent_js_input && h.engine.capabilities().agent_trusted_input,
         format!("{:?}", h.engine.capabilities()),
     );
 
@@ -5863,6 +5868,390 @@ fn agent_act_js_path_form_combobox_shadow_and_payment_mask(
             .as_ref()
             .is_ok_and(|v| v["error"].as_str() == Some(STALE_REF_MESSAGE)),
         format!("{stale:?}"),
+    );
+}
+
+const TRUSTED_SPIKE_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Trusted Input Spike</title></head>
+<body style="margin:0;padding:0;">
+  <button id="btn" style="position:fixed;left:20px;top:20px;width:200px;height:80px;">Tap</button>
+  <input id="box" type="text" style="position:fixed;left:20px;top:140px;width:240px;height:40px;" />
+  <script>
+    const log = {
+      clicks: 0,
+      clickTrusted: [],
+      keydowns: 0,
+      keyTrusted: [],
+      keys: [],
+      inputs: 0,
+      inputTrusted: [],
+    };
+    function sync() {
+      document.body.dataset.spike = JSON.stringify(log);
+    }
+    document.body.addEventListener('spike-reset', () => {
+      log.clicks = 0;
+      log.clickTrusted = [];
+      log.keydowns = 0;
+      log.keyTrusted = [];
+      log.keys = [];
+      log.inputs = 0;
+      log.inputTrusted = [];
+      document.getElementById('box').value = '';
+      document.getElementById('box').blur();
+      sync();
+    });
+    const btn = document.getElementById('btn');
+    btn.addEventListener('click', (e) => {
+      log.clicks += 1;
+      log.clickTrusted.push(Boolean(e.isTrusted));
+      sync();
+    });
+    const box = document.getElementById('box');
+    box.addEventListener('keydown', (e) => {
+      log.keydowns += 1;
+      log.keyTrusted.push(Boolean(e.isTrusted));
+      log.keys.push(e.key);
+      sync();
+    });
+    box.addEventListener('input', (e) => {
+      log.inputs += 1;
+      log.inputTrusted.push(Boolean(e.isTrusted));
+      sync();
+    });
+    sync();
+  </script>
+</body>
+</html>
+"#;
+
+fn spike_probe(
+    h: &mut H,
+    tab: TabId,
+    label: &str,
+    window_num: isize,
+) -> Result<serde_json::Value, String> {
+    let _ = h.eval(
+        tab,
+        r#"(() => {
+            document.body.dispatchEvent(new CustomEvent('spike-reset'));
+            return 'reset';
+        })()"#,
+    );
+    let Some(web) = h.web(tab) else {
+        return Err(format!("{label}: no webview"));
+    };
+    let bounds = web.bounds();
+    let height = bounds.size.height;
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let send_click = |css_x: f64, css_y: f64| {
+        let pt = NSPoint::new(css_x, height - css_y);
+        let mk = |kind| {
+            NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind,
+                pt,
+                NSEventModifierFlags::empty(),
+                uptime,
+                window_num,
+                None,
+                0,
+                1,
+                1.0,
+            )
+        };
+        if let (Some(down), Some(up)) =
+            (mk(NSEventType::LeftMouseDown), mk(NSEventType::LeftMouseUp))
+        {
+            web.mouseDown(&down);
+            web.mouseUp(&up);
+        }
+    };
+    let send_key_a = || {
+        let chars = NSString::from_str("a");
+        let mk = |kind| {
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                kind,
+                NSPoint::new(0.0, 0.0),
+                NSEventModifierFlags::empty(),
+                uptime,
+                window_num,
+                None,
+                &chars,
+                &chars,
+                false,
+                0, // kVK_ANSI_A
+            )
+        };
+        if let (Some(down), Some(up)) = (mk(NSEventType::KeyDown), mk(NSEventType::KeyUp)) {
+            web.keyDown(&down);
+            web.keyUp(&up);
+        }
+    };
+
+    // Click button at CSS (120, 60)
+    send_click(120.0, 60.0);
+    // Test immediate eval (0 ms spin) to see if WebKit IPC orders mouse events before eval:
+    let immediate = h.eval(
+        tab,
+        r#"JSON.parse(document.body.dataset.spike || '{}').clicks"#,
+    );
+    h.spin(80);
+    // Click input at CSS (140, 160), then send key 'a'
+    send_click(140.0, 160.0);
+    h.spin(80);
+    send_key_a();
+    h.spin(80);
+
+    let raw = h.eval(
+        tab,
+        r#"JSON.stringify({
+            log: JSON.parse(document.body.dataset.spike || '{}'),
+            value: document.getElementById('box').value,
+            active: document.activeElement ? document.activeElement.id : null,
+            w: window.innerWidth,
+            h: window.innerHeight
+        })"#,
+    )?;
+    let mut val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{label}: json err {e}: {raw}"))?;
+    val["immediateClicks"] = serde_json::json!(immediate.ok());
+    val["isFlipped"] = serde_json::json!(web.isFlipped());
+    Ok(val)
+}
+
+/// ADR-009 Slice 1d spike: empirically measure whether AppKit `NSEvent`s (`mouseDown:`/`mouseUp:`,
+/// `keyDown:`/`keyUp:`) reach a `WKWebView` with `event.isTrusted === true` across all view
+/// hosting states without selecting the person's tab or activating the app.
+fn agent_trusted_input_offscreen_spike(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    if h.open(T1, "/agent/trusted-spike", false).is_none() {
+        r.check("open /agent/trusted-spike", false, "load timed out");
+        return;
+    }
+    h.spin(150);
+
+    // State A: visible in H.window (ordered front)
+    let win_num = h.window.windowNumber();
+    let state_a = spike_probe(&mut h, T1, "A_visible_in_window", win_num);
+    println!("  [spike] A (visible in window):        {state_a:?}");
+
+    // State B: hidden in H.window (setHidden(true)) — Emblem's previously-selected background tab
+    if let Some(web) = h.web(T1) {
+        web.setHidden(true);
+    }
+    h.spin(80);
+    let state_b = spike_probe(&mut h, T1, "B_hidden_in_window", win_num);
+    println!("  [spike] B (hidden in window):         {state_b:?}");
+
+    // State C: detached from superview (no NSWindow), non-zero frame — Emblem's never-selected tab
+    if let Some(web) = h.web(T1) {
+        web.setHidden(false);
+        web.removeFromSuperview();
+        web.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(800.0, 600.0),
+        ));
+    }
+    h.spin(80);
+    let state_c = spike_probe(&mut h, T1, "C_detached_no_window", 0);
+    println!("  [spike] C (detached, no NSWindow):    {state_c:?}");
+
+    // State D: attached to an offscreen, never-ordered-front helper NSWindow
+    let off_rect = NSRect::new(NSPoint::new(-20000.0, -20000.0), NSSize::new(800.0, 600.0));
+    // SAFETY: NSWindow's designated initializer on the main thread; retained here and not
+    // released when closed.
+    let off_win = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            off_rect,
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: Retained here, so AppKit must not release on close.
+    unsafe { off_win.setReleasedWhenClosed(false) };
+    if let (Some(web), Some(content)) = (h.web(T1), off_win.contentView()) {
+        web.setFrame(content.bounds());
+        content.addSubview(&web);
+    }
+    h.spin(100);
+    let off_num = off_win.windowNumber();
+    let state_d = spike_probe(&mut h, T1, "D_offscreen_never_ordered", off_num);
+    println!("  [spike] D (offscreen never ordered):  {state_d:?}");
+
+    // State E: offscreen helper NSWindow ordered back (alpha 0, never key/front)
+    off_win.setAlphaValue(0.0);
+    off_win.orderBack(None);
+    h.spin(100);
+    let off_num_e = off_win.windowNumber();
+    let state_e = spike_probe(&mut h, T1, "E_offscreen_order_back", off_num_e);
+    println!("  [spike] E (offscreen orderBack a=0):  {state_e:?}");
+
+    off_win.orderOut(None);
+    off_win.close();
+
+    // State F: brand-new tab NEVER attached to any NSWindow (CreateView only, no self.show)
+    let url = h.url("/agent/trusted-spike");
+    let created = h.apply(Effect::CreateView {
+        tab: T2,
+        url: Some(url),
+        private: false,
+        share_store_with: None,
+        store: StoreKey::World,
+    });
+    let _ = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab: T2 });
+    if let Some(web2) = h.web(T2) {
+        web2.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(800.0, 600.0),
+        ));
+    }
+    h.spin(150);
+    let state_f = spike_probe(&mut h, T2, "F_never_attached_nonzero_frame", 0);
+    println!(
+        "  [spike] F (never attached, 800x600):  {state_f:?} (created={})",
+        created.is_ok()
+    );
+
+    r.check(
+        "all 6 view hosting states deliver trusted click, keydown, and input",
+        [&state_a, &state_b, &state_c, &state_d, &state_e, &state_f]
+            .iter()
+            .all(|s| {
+                s.as_ref().is_ok_and(|v| {
+                    v["log"]["clicks"].as_u64() == Some(1)
+                        && v["log"]["clickTrusted"] == serde_json::json!([true])
+                        && v["log"]["keydowns"].as_u64() == Some(1)
+                        && v["log"]["keyTrusted"] == serde_json::json!([true])
+                        && v["log"]["inputs"].as_u64() == Some(1)
+                        && v["log"]["inputTrusted"] == serde_json::json!([true])
+                        && v["value"].as_str() == Some("a")
+                })
+            }),
+        format!(
+            "A={state_a:?} B={state_b:?} C={state_c:?} D={state_d:?} E={state_e:?} F={state_f:?}"
+        ),
+    );
+
+    // End-to-end `Effect::AgentAct` on a hidden background tab (never selecting or unhiding it):
+    // re-attach T1 to H.window hidden, reset counters, snapshot, then run native trusted click
+    // and press via Effect::AgentAct.
+    if let (Some(web), Some(content)) = (h.web(T1), h.window.contentView()) {
+        web.setFrame(content.bounds());
+        content.addSubview(&web);
+        web.setHidden(true);
+    }
+    h.spin(80);
+    let _ = h.eval(
+        T1,
+        r#"(() => { document.body.dispatchEvent(new CustomEvent('spike-reset')); return 'ok'; })()"#,
+    );
+    // Snapshot T1 to assign refs (e1 = Tap button, e2 = textbox)
+    h.next_reply += 1;
+    let snap_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentSnapshot {
+        tab: T1,
+        mode: emblem_engine::cmds::SnapshotMode::Interactive,
+        ref_id: None,
+        frame: None,
+        max_chars: emblem_engine::cmds::DEFAULT_SNAPSHOT_CHARS,
+        reply: snap_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let _ = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == snap_reply),
+    );
+
+    // 1. Native trusted click on e1 ("Tap" button) while T1 is hidden.
+    h.next_reply += 1;
+    let click_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentAct {
+        tab: T1,
+        ref_id: "e1".to_owned(),
+        action: emblem_engine::cmds::AgentAction::Click,
+        value: None,
+        keys: None,
+        checked: None,
+        max_chars: emblem_engine::cmds::DEFAULT_SNAPSHOT_CHARS,
+        reply: click_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let click_ev = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == click_reply),
+    );
+    let click_json: Option<serde_json::Value> = click_ev.and_then(|e| match e {
+        WebEvent::EvalResult { value: Ok(raw), .. } => serde_json::from_str(&raw).ok(),
+        _ => None,
+    });
+    r.check(
+        "Effect::AgentAct click on hidden tab reports is_trusted=true",
+        click_json
+            .as_ref()
+            .is_some_and(|v| v["act"]["is_trusted"].as_bool() == Some(true)),
+        format!("{click_json:?}"),
+    );
+
+    // 2. Native trusted press ("Enter") on e2 (textbox) while T1 is hidden.
+    h.next_reply += 1;
+    let key_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentAct {
+        tab: T1,
+        ref_id: "e2".to_owned(),
+        action: emblem_engine::cmds::AgentAction::Press,
+        value: None,
+        keys: Some("Enter".to_owned()),
+        checked: None,
+        max_chars: emblem_engine::cmds::DEFAULT_SNAPSHOT_CHARS,
+        reply: key_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let key_ev = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == key_reply),
+    );
+    let key_json: Option<serde_json::Value> = key_ev.and_then(|e| match e {
+        WebEvent::EvalResult { value: Ok(raw), .. } => serde_json::from_str(&raw).ok(),
+        _ => None,
+    });
+    r.check(
+        "Effect::AgentAct press Enter on hidden tab reports is_trusted=true",
+        key_json
+            .as_ref()
+            .is_some_and(|v| v["act"]["is_trusted"].as_bool() == Some(true)),
+        format!("{key_json:?}"),
+    );
+
+    let after_raw = h.eval(T1, r#"document.body.dataset.spike || '{}'"#);
+    let after_val: Option<serde_json::Value> = after_raw
+        .as_deref()
+        .ok()
+        .and_then(|s| serde_json::from_str(s).ok());
+    r.check(
+        "hidden tab page listeners observed trusted click and trusted Enter keydown",
+        after_val.as_ref().is_some_and(|v| {
+            v["clicks"].as_u64() == Some(1)
+                && v["clickTrusted"] == serde_json::json!([true])
+                && v["keydowns"].as_u64() == Some(1)
+                && v["keyTrusted"] == serde_json::json!([true])
+                && v["keys"] == serde_json::json!(["Enter"])
+        }),
+        format!("{after_val:?}"),
+    );
+    r.check(
+        "hidden background tab remained hidden throughout",
+        h.web(T1).is_some_and(|w| w.isHidden()),
+        "web.isHidden()",
+    );
+    r.check(
+        "WkEngine reports agent_trusted_input=true in test world",
+        h.engine.capabilities().agent_trusted_input,
+        format!("{:?}", h.engine.capabilities()),
     );
 }
 

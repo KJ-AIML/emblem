@@ -19,8 +19,9 @@ use std::rc::Rc;
 use block2::RcBlock;
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, FRAME_NOT_FOUND_MESSAGE, SnapshotMode, agent_act_script,
-    agent_snapshot_script_for_frame,
+    AgentAction, FRAME_NOT_FOUND_MESSAGE, LocateOutcome, SnapshotMode, agent_act_locate_script,
+    agent_act_script, agent_snapshot_script_for_frame, format_agent_act_result,
+    parse_agent_act_locate,
 };
 use emblem_primitives::ReplyId;
 use objc2::rc::Retained;
@@ -409,10 +410,144 @@ pub(crate) struct ActRequest<'a> {
     pub(crate) max_units: usize,
 }
 
-/// Executes `Effect::AgentAct` in `WKContentWorld` `"Emblem"` (JS path, `is_trusted: false`),
-/// routing `f<M>:e<N>` refs to their tracked `WKFrameInfo`, and then captures a fresh post-action
-/// snapshot so the engine can return a one-line result + short diff in a single round-trip.
+/// Executes `Effect::AgentAct` in `WKContentWorld` `"Emblem"`, using native trusted AppKit
+/// `NSEvent`s (`is_trusted: true`, ADR-009 Slice 1d) for main-frame `click`/`dblclick`/`hover`/
+/// `press` actions and falling back cleanly to the isolated-world JS path (`is_trusted: false`)
+/// for `fill`/`select`/`check`/`scroll`/`focus`, subframe refs (`f<M>:e<N>`), zero-area
+/// elements, or unrecognized keys. Then captures a fresh post-action snapshot in one round-trip.
 pub(crate) fn act_on_tab(
+    web: &Retained<WKWebView>,
+    delegate: &Retained<Delegate>,
+    world: &Retained<WKContentWorld>,
+    req: ActRequest<'_>,
+    events: crate::Events,
+) {
+    if crate::agent_input::can_use_native(req.action, req.ref_id) {
+        act_native_with_fallback(web, delegate, world, req, events);
+        return;
+    }
+    act_js_path(web, delegate, world, req, events);
+}
+
+#[derive(Clone)]
+struct ActContext {
+    web: Retained<WKWebView>,
+    delegate: Retained<Delegate>,
+    world: Retained<WKContentWorld>,
+    max_chars: usize,
+    reply: ReplyId,
+    max_units: usize,
+    events: crate::Events,
+}
+
+fn finish_with_snapshot(ctx: ActContext, act_json: String) {
+    let outer_events = Rc::clone(&ctx.events);
+    let reply = ctx.reply;
+    let combined: crate::Events = Rc::new(move |ev| {
+        if let WebEvent::EvalResult { value, .. } = ev {
+            let wrapped =
+                value.map(|snap_json| format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#));
+            outer_events(WebEvent::EvalResult {
+                reply,
+                value: wrapped,
+            });
+        }
+    });
+    snapshot_tab(
+        &ctx.web,
+        &ctx.delegate,
+        &ctx.world,
+        SnapshotRequest {
+            mode: SnapshotMode::Interactive,
+            ref_id: None,
+            frame: None,
+            max_chars: ctx.max_chars,
+            reply: ctx.reply,
+            max_units: ctx.max_units,
+        },
+        combined,
+    );
+}
+
+fn act_native_with_fallback(
+    web: &Retained<WKWebView>,
+    delegate: &Retained<Delegate>,
+    world: &Retained<WKContentWorld>,
+    req: ActRequest<'_>,
+    events: crate::Events,
+) {
+    let locate_script = agent_act_locate_script(req.ref_id, req.action, req.keys);
+    let fallback_script =
+        agent_act_script(req.ref_id, req.action, req.value, req.keys, req.checked);
+    let action = req.action;
+    let keys_owned = req.keys.map(str::to_owned);
+    let ctx = ActContext {
+        web: web.clone(),
+        delegate: delegate.clone(),
+        world: world.clone(),
+        max_chars: req.max_chars,
+        reply: req.reply,
+        max_units: req.max_units,
+        events,
+    };
+
+    eval_in_frame(
+        web,
+        world,
+        None,
+        &locate_script,
+        req.max_units,
+        move |res| match res {
+            Err(e) => (ctx.events)(WebEvent::EvalResult {
+                reply: ctx.reply,
+                value: Err(e),
+            }),
+            Ok(raw) => match parse_agent_act_locate(&raw) {
+                LocateOutcome::Error(err_json) => (ctx.events)(WebEvent::EvalResult {
+                    reply: ctx.reply,
+                    value: Ok(err_json),
+                }),
+                LocateOutcome::Ready {
+                    x,
+                    y,
+                    summary,
+                    url_before,
+                } => {
+                    let dispatched = match action {
+                        AgentAction::Press => keys_owned
+                            .as_deref()
+                            .is_some_and(|k| crate::agent_input::dispatch_key(&ctx.web, k)),
+                        _ => crate::agent_input::dispatch_mouse(&ctx.web, action, x, y),
+                    };
+                    if dispatched {
+                        let ctx_settle = ctx.clone();
+                        crate::agent_input::after_ms(
+                            crate::agent_input::POST_INPUT_SETTLE_MS,
+                            move || {
+                                // SAFETY: `ctx_settle.web` is a live retained `WKWebView` on the
+                                // main thread; reading its current `URL` is memory-safe.
+                                let url_after = unsafe { ctx_settle.web.URL() }
+                                    .and_then(|u| u.absoluteString())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_default();
+                                let navigated = !url_after.is_empty() && url_after != url_before;
+                                let act_json = format_agent_act_result(&summary, true, navigated);
+                                finish_with_snapshot(ctx_settle, act_json);
+                            },
+                        );
+                        return;
+                    }
+                    run_js_script_then_snapshot(ctx.clone(), None, &fallback_script);
+                }
+                LocateOutcome::Fallback => {
+                    run_js_script_then_snapshot(ctx.clone(), None, &fallback_script);
+                }
+            },
+        },
+    );
+}
+
+fn act_js_path(
     web: &Retained<WKWebView>,
     delegate: &Retained<Delegate>,
     world: &Retained<WKContentWorld>,
@@ -436,58 +571,46 @@ pub(crate) fn act_on_tab(
     };
 
     let act_script = agent_act_script(req.ref_id, req.action, req.value, req.keys, req.checked);
-    let reply = req.reply;
-    let max_chars = req.max_chars;
-    let max_units = req.max_units;
-    let web_after = web.clone();
-    let del_after = delegate.clone();
-    let world_after = world.clone();
+    let ctx = ActContext {
+        web: web.clone(),
+        delegate: delegate.clone(),
+        world: world.clone(),
+        max_chars: req.max_chars,
+        reply: req.reply,
+        max_units: req.max_units,
+        events,
+    };
+    run_js_script_then_snapshot(ctx, target_frame, &act_script);
+}
 
+fn run_js_script_then_snapshot(
+    ctx: ActContext,
+    target_frame: Option<Retained<WKFrameInfo>>,
+    act_script: &str,
+) {
+    let web_for_eval = ctx.web.clone();
+    let world_for_eval = ctx.world.clone();
+    let max_units = ctx.max_units;
     eval_in_frame(
-        web,
-        world,
+        &web_for_eval,
+        &world_for_eval,
         target_frame.as_deref(),
-        &act_script,
+        act_script,
         max_units,
         move |res| match res {
-            Err(e) => events(WebEvent::EvalResult {
-                reply,
+            Err(e) => (ctx.events)(WebEvent::EvalResult {
+                reply: ctx.reply,
                 value: Err(e),
             }),
             Ok(act_json) => {
                 if act_json.contains(r#""error":"#) {
-                    events(WebEvent::EvalResult {
-                        reply,
+                    (ctx.events)(WebEvent::EvalResult {
+                        reply: ctx.reply,
                         value: Ok(act_json),
                     });
                     return;
                 }
-                let outer_events = Rc::clone(&events);
-                let combined: crate::Events = Rc::new(move |ev| {
-                    if let WebEvent::EvalResult { value, .. } = ev {
-                        let wrapped = value.map(|snap_json| {
-                            format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#)
-                        });
-                        outer_events(WebEvent::EvalResult {
-                            reply,
-                            value: wrapped,
-                        });
-                    }
-                });
-                snapshot_tab(
-                    &web_after,
-                    &del_after,
-                    &world_after,
-                    SnapshotRequest {
-                        mode: SnapshotMode::Interactive,
-                        ref_id: None,
-                        frame: None,
-                        max_chars,
-                        reply,
-                        max_units,
-                    },
-                    combined,
-                );
+                finish_with_snapshot(ctx.clone(), act_json);
             }
         },
     );
