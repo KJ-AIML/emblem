@@ -190,6 +190,7 @@ const TESTS: &[&str] = &[
     "forms_streaming_page_costs_under_a_second",
     "forms_handler_drops_floods_and_malformed_messages",
     "agent_snapshot_form_refs_and_truncation",
+    "agent_snapshot_same_and_cross_origin_iframes",
 ];
 
 const WORLD: &str = "wk-test";
@@ -279,6 +280,25 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/agent/iframes") {
+        let port = SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed);
+        return reply(
+            &mut stream,
+            &emblem_testkit::agent_fixtures::iframes_host_fixture(port),
+        );
+    }
+    if path.starts_with("/agent/frame-same") {
+        return reply(
+            &mut stream,
+            emblem_testkit::agent_fixtures::IFRAME_CHILD_SAME_ORIGIN,
+        );
+    }
+    if path.starts_with("/agent/frame-cross") {
+        return reply(
+            &mut stream,
+            emblem_testkit::agent_fixtures::IFRAME_CHILD_CROSS_ORIGIN,
+        );
+    }
     if path.starts_with("/agent/form") {
         return reply(&mut stream, emblem_testkit::agent_fixtures::FORM_FIXTURE);
     }
@@ -5307,6 +5327,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_snapshot_form_refs_and_truncation" => {
             agent_snapshot_form_refs_and_truncation(mtm, port, r)
         }
+        "agent_snapshot_same_and_cross_origin_iframes" => {
+            agent_snapshot_same_and_cross_origin_iframes(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -5514,6 +5537,124 @@ fn agent_snapshot_form_refs_and_truncation(mtm: MainThreadMarker, port: u16, r: 
         }
         Err(e) => r.check("large truncated snapshot succeeded", false, e),
     }
+}
+
+/// ADR-009 Slice 1b: live WebKit verification of `WKFrameInfo` tracking and `Effect::AgentSnapshot`
+/// across both a same-origin (`127.0.0.1`) and a cross-origin (`localhost`) iframe.
+fn agent_snapshot_same_and_cross_origin_iframes(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    use emblem_engine::cmds::{
+        AgentSnapshotOutput, DEFAULT_SNAPSHOT_CHARS, FRAME_NOT_FOUND_MESSAGE,
+        MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode,
+    };
+
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    r.check(
+        "WkEngine reports agent_frames capability in test world",
+        h.engine.capabilities().agent_frames,
+        format!("{:?}", h.engine.capabilities()),
+    );
+
+    h.open(T1, "/agent/iframes", false);
+    // Give the two child iframes a brief run-loop slice to finish their document-end registration.
+    let _ = h.wait(400, |_| false);
+
+    // Control: main-frame JS cannot read cross-origin iframe's DOM (SecurityError).
+    let cross_blocked = h.eval(
+        T1,
+        "(() => { try { return document.getElementById('cross').contentDocument.title; } catch (e) { return 'blocked'; } })()",
+    );
+    r.check(
+        "main-frame JS is blocked from reading cross-origin iframe (control)",
+        cross_blocked.as_deref() == Ok("blocked"),
+        format!("{cross_blocked:?}"),
+    );
+
+    let run_snap = |h: &mut H, frame: Option<&str>| -> Result<String, String> {
+        h.next_reply += 1;
+        let reply = ReplyId(h.next_reply);
+        h.apply(Effect::AgentSnapshot {
+            tab: T1,
+            mode: SnapshotMode::Interactive,
+            ref_id: None,
+            frame: frame.map(str::to_owned),
+            max_chars: DEFAULT_SNAPSHOT_CHARS,
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        })?;
+        match h.wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply: r, .. } if *r == reply),
+        ) {
+            Some(WebEvent::EvalResult { value, .. }) => value,
+            _ => Err("no EvalResult in 5 s".to_owned()),
+        }
+    };
+
+    // 1. Multi-frame snapshot (frame: None) captures main + same-origin + cross-origin iframes.
+    let raw = run_snap(&mut h, None);
+    match raw.and_then(|s| {
+        serde_json::from_str::<serde_json::Value>(&s).map_err(|e| format!("parse: {e} ({s})"))
+    }) {
+        Ok(val) => {
+            let main_tree = val["main"]["tree"].as_str().unwrap_or_default();
+            r.check(
+                "main frame includes Main continue button",
+                main_tree.contains(r#"button "Main continue" [ref=e1]"#),
+                main_tree.to_owned(),
+            );
+            let frames = val["frames"].as_array();
+            let count = frames.map_or(0, Vec::len);
+            r.check(
+                "both same-origin and cross-origin iframes are captured",
+                count == 2,
+                format!("frames={count}: {val}"),
+            );
+            let all_frames_text = val["frames"].to_string();
+            r.check(
+                "same-origin iframe Street textbox & Save address button captured with frame prefix",
+                all_frames_text.contains("Street")
+                    && all_frames_text.contains("Save address")
+                    && all_frames_text.contains(":e1"),
+                all_frames_text.clone(),
+            );
+            r.check(
+                "cross-origin iframe Card PIN masked as ••• and Authorize button captured",
+                all_frames_text.contains("Card PIN")
+                    && all_frames_text.contains("•••")
+                    && !all_frames_text.contains("4242")
+                    && all_frames_text.contains("Authorize"),
+                all_frames_text,
+            );
+        }
+        Err(e) => r.check("multi-frame snapshot succeeded", false, e),
+    }
+
+    // 2. Single-frame filter (`frame: Some("f1")`) returns only that frame's snapshot.
+    let f1_raw = run_snap(&mut h, Some("f1"));
+    let f1_parsed: Result<AgentSnapshotOutput, String> =
+        f1_raw.and_then(|s| serde_json::from_str(&s).map_err(|e| format!("parse: {e} ({s})")));
+    match f1_parsed {
+        Ok(snap) => {
+            r.check(
+                "frame f1 snapshot returns child frame content with f1: ref prefix",
+                snap.tree.contains("[ref=f1:e1]") && !snap.tree.contains("Main continue"),
+                snap.tree,
+            );
+        }
+        Err(e) => r.check("single-frame f1 snapshot succeeded", false, e),
+    }
+
+    // 3. Unknown frame (`frame: Some("f99")`) answers frame-not-found.
+    let bad_raw = run_snap(&mut h, Some("f99"));
+    r.check(
+        "unknown frame answers frame-not-found",
+        bad_raw
+            .as_deref()
+            .is_ok_and(|s| s.contains(FRAME_NOT_FOUND_MESSAGE)),
+        format!("{bad_raw:?}"),
+    );
 }
 
 // ---- the page's context menu (0.1.0 F-B, F-C) and allowed sites (F-G) ------------------------

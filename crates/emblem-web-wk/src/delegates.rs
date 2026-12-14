@@ -541,6 +541,8 @@ pub(crate) struct Ivars {
     held: RefCell<Vec<WebEvent>>,
     /// When the person last clicked or pressed a key on the page (`gesture`).
     ledger: Ledger,
+    /// Tracked child `WKFrameInfo`s for `agent.snapshot` in test worlds (ADR-009 Slice 1b).
+    agent_frames: RefCell<crate::agent_frames::AgentFrames>,
     /// The person's pick in the page's context menu, waiting for the window it opens
     /// (`context_menu`, `gesture::MenuChoice`).
     menu: MenuChoice,
@@ -752,6 +754,7 @@ define_class!(
                 // A new page: what the page before waited on is answered with a cancel, and no
                 // main-frame load is in flight any more.
                 self.answer_dialogs();
+                self.clear_agent_frames();
                 if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
                     loads.main_done();
                 }
@@ -895,6 +898,7 @@ define_class!(
             wk::guard(|| {
                 // The page that waited on them is gone.
                 self.answer_dialogs();
+                self.clear_agent_frames();
                 self.ivars().crashed.set(true);
                 if let Ok(mut loads) = self.ivars().loads.try_borrow_mut() {
                     loads.crashed();
@@ -1141,6 +1145,7 @@ impl Delegate {
             gone: Cell::new(false),
             held: RefCell::new(Vec::new()),
             ledger: Ledger::default(),
+            agent_frames: RefCell::new(crate::agent_frames::AgentFrames::default()),
             menu: MenuChoice::default(),
             menu_items: RefCell::new(Vec::new()),
             popups,
@@ -1625,6 +1630,38 @@ impl Delegate {
     /// The person clicked or pressed a key on the page now (`gesture`, or `GestureForTest`).
     pub(crate) fn mark_gesture(&self) {
         self.ivars().ledger.mark(Instant::now());
+    }
+
+    /// Registers a child `WKFrameInfo` for `agent.snapshot` (test worlds only, ADR-009 1b).
+    pub(crate) fn register_agent_frame(&self, frame: Retained<WKFrameInfo>) {
+        if let Ok(mut frames) = self.ivars().agent_frames.try_borrow_mut() {
+            frames.register(frame);
+        }
+    }
+
+    /// Clears tracked child `WKFrameInfo`s on main-frame navigation.
+    pub(crate) fn clear_agent_frames(&self) {
+        if let Ok(mut frames) = self.ivars().agent_frames.try_borrow_mut() {
+            frames.clear();
+        }
+    }
+
+    /// Returns all tracked `(frame_id, WKFrameInfo)` pairs for this view.
+    pub(crate) fn agent_frames_list(&self) -> Vec<(String, Retained<WKFrameInfo>)> {
+        self.ivars()
+            .agent_frames
+            .try_borrow()
+            .map(|f| f.list())
+            .unwrap_or_default()
+    }
+
+    /// Looks up one tracked child `WKFrameInfo` by id (`"f1"`, …).
+    pub(crate) fn agent_frame(&self, frame_id: &str) -> Option<Retained<WKFrameInfo>> {
+        self.ivars()
+            .agent_frames
+            .try_borrow()
+            .ok()
+            .and_then(|f| f.get(frame_id))
     }
 
     /// Was there a gesture on the page within `popups::GESTURE_WINDOW_MS`? If so it is spent
