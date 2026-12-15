@@ -66,11 +66,24 @@ pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_LISTED_URL_CHARS: usize = 500;
 /// The largest screenshot returned, in bytes.
 pub const MAX_PNG_BYTES: u64 = 5 << 20;
+/// Maximum byte length for `act` `value`, `fill_form` field `value`, and `handle_dialog` `text`.
+pub const MAX_ACT_VALUE_BYTES: usize = 16 * 1024;
+/// Maximum character length for `act` `keys`.
+pub const MAX_ACT_KEYS_CHARS: usize = 64;
+/// Maximum fields accepted by `fill_form`.
+pub const MAX_FILL_FORM_FIELDS: usize = 100;
+/// Default and maximum matches returned by `find { refs: true }`.
+pub const DEFAULT_FIND_REFS_RESULTS: usize = 20;
+pub const MAX_FIND_REFS_RESULTS: usize = 100;
+/// Bounds for `wait_for` when `condition` is specified (`agent.waitFor`).
+pub const MIN_AGENT_WAIT_MS: u64 = 50;
+pub const DEFAULT_AGENT_WAIT_MS: u64 = 5_000;
+pub const MAX_AGENT_WAIT_MS: u64 = 30_000;
 
 /// Every command of the script socket that the tools send, and no other (a test pins it, and
-/// checks each is on the `Script` surface of the engine and none is for test worlds only).
+/// checks each is on the `Script` surface of the engine).
 #[cfg(test)]
-pub const COMMANDS: [&str; 11] = [
+pub const COMMANDS: [&str; 17] = [
     "tab.new",
     "tab.navigate",
     "tab.wait",
@@ -82,6 +95,12 @@ pub const COMMANDS: [&str; 11] = [
     "page.screenshot",
     "tab.close",
     "agent.capabilities",
+    "agent.snapshot",
+    "agent.act",
+    "agent.fillForm",
+    "agent.waitFor",
+    "agent.handleDialog",
+    "agent.findRefs",
 ];
 
 /// How many times `screenshot` asks for the picture when the page was not drawn yet.
@@ -307,12 +326,21 @@ pub fn definitions() -> Value {
         {
             "name": "wait_for",
             "description": format!(
-                "Waits until a tab has finished loading (it answers at once when it has). Gives up after timeout_ms milliseconds (default {DEFAULT_WAIT_MS}, at most {MAX_WAIT_MS}) with an error. It is the only wait there is: there is no other condition."
+                "Waits for a tab to finish loading (when `condition` is omitted: default {DEFAULT_WAIT_MS} ms, at most {MAX_WAIT_MS} ms), or waits for a specific page condition (`load`, `text`, `ref_visible`, `ref_gone`, `network_idle`, default {DEFAULT_AGENT_WAIT_MS} ms, {MIN_AGENT_WAIT_MS}..={MAX_AGENT_WAIT_MS} ms). Returns a sentence for plain load waits, or JSON {{condition, met, timed_out, elapsed_ms}} when `condition` is given."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab": tab,
+                    "condition": {
+                        "type": "string",
+                        "enum": ["load", "text", "ref_visible", "ref_gone", "network_idle"],
+                        "description": "Optional wait condition (ADR-009). Omit for plain tab load wait."
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "Text to wait for (when condition is `text`) or ref id (`e<N>` / `f<M>:e<N>`, when condition is `ref_visible` or `ref_gone`)."
+                    },
                     "timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_MS, "description": "How long to wait, in milliseconds." }
                 },
                 "required": ["tab"],
@@ -321,10 +349,14 @@ pub fn definitions() -> Value {
         },
         {
             "name": "screenshot",
-            "description": "Takes a picture of a tab's page with Emblem's own screenshot command and returns it as a PNG image (at most 5 MiB). With no tab, the selected tab. Only a page that is on screen can be pictured, so a given tab is selected first (this changes which tab the test world shows). A text block that says the picture is untrusted page content comes before the image.",
+            "description": "Takes a picture of a tab's page with Emblem's own screenshot command and returns it as a PNG image (at most 5 MiB). With no tab, the selected tab. Set `marks: true` to draw host-side set-of-marks boxes and ref labels directly onto the PNG bytes (never into the DOM); set `ref_id` to crop to a main-frame ref `e<N>` from `snapshot`. Only a page that is on screen can be pictured, so a given tab is selected first (this changes which tab the test world shows). A text block that says the picture is untrusted page content comes before the image.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "tab": tab },
+                "properties": {
+                    "tab": tab,
+                    "marks": { "type": "boolean", "description": "Draw host-side set-of-marks ref boxes and labels on the PNG (requires prior snapshot)." },
+                    "ref_id": { "type": "string", "description": "Crop the PNG to the bounding box of main-frame snapshot ref `e<N>`." }
+                },
                 "additionalProperties": false
             }
         },
@@ -342,13 +374,15 @@ pub fn definitions() -> Value {
         {
             "name": "find",
             "description": format!(
-                "Counts the places a text appears on a page (find on page, not case sensitive, plain text of at most {MAX_FIND_CHARS} characters). Returns how many matches there are, which one is current, and whether the count was capped. The highlights are taken off the page again before this answers."
+                "Counts the places a text appears on a page (plain text of at most {MAX_FIND_CHARS} characters; highlights are removed before answering). Or set `refs: true` to search interactive snapshot refs across frames by role, accessible name, or non-secret text/value (returning matches inside an untrusted block; never matches or echoes password/OTP/payment plaintext)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab": tab,
-                    "text": { "type": "string", "minLength": 1, "maxLength": MAX_FIND_CHARS, "description": "What to look for." }
+                    "text": { "type": "string", "minLength": 1, "maxLength": MAX_FIND_CHARS, "description": "What to look for." },
+                    "refs": { "type": "boolean", "description": "When true, search snapshot refs instead of page text." },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": MAX_FIND_REFS_RESULTS, "description": "Maximum ref matches to return when refs is true (default 20, max 100)." }
                 },
                 "required": ["tab", "text"],
                 "additionalProperties": false
@@ -370,6 +404,91 @@ pub fn definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "snapshot",
+            "description": format!(
+                "Captures a compact ARIA-like page tree with stable element refs (`e1`, `e2`, ..., and `f1:e1` in child frames) computed in an isolated world that the page cannot see or forge. Password, one-time-code, and payment (`cc-*`) values are masked as `•••`. Pass `since` (a prior `snapshot_id`) for a compact line diff. Note: requires an awake tab with a web view; a sleeping tab returns an `unavailable` error (wake/select the tab first). All page-derived output is returned inside a nonce-delimited untrusted block. Default `max_chars` {DEFAULT_READ_CHARS}, max {MAX_READ_CHARS}."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "mode": { "type": "string", "enum": ["interactive", "full"], "description": "Detail level: `interactive` (default) or `full`." },
+                    "ref_id": { "type": "string", "description": "Optional ref (`e<N>` or `f<M>:e<N>`) to snapshot a subtree." },
+                    "frame": { "type": "string", "description": "Optional frame id (`main` or `f<M>`)." },
+                    "since": { "type": "string", "description": "Optional prior `snapshot_id` (`s<N>`) to return a compact diff." },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": MAX_READ_CHARS, "description": "Maximum characters in the returned tree or diff." }
+                },
+                "required": ["tab"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "act",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses obscured click targets with an error instead of clicking an overlay. Never echoes password/OTP/payment values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "ref_id": { "type": "string", "description": "Target ref (`e<N>` or `f<M>:e<N>`) from `snapshot`." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["click", "dblclick", "hover", "fill", "select", "check", "press", "scroll", "focus"],
+                        "description": "Action to perform."
+                    },
+                    "value": { "type": "string", "maxLength": MAX_ACT_VALUE_BYTES, "description": "Text to fill or option to select (at most 16 KiB)." },
+                    "keys": { "type": "string", "maxLength": MAX_ACT_KEYS_CHARS, "description": "Key chord for `press` (e.g. `Enter`, `Shift+Tab`, at most 64 chars)." },
+                    "checked": { "type": "boolean", "description": "Desired state for `check` (true to check, false to uncheck)." },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": MAX_READ_CHARS, "description": "Maximum characters in the returned diff." }
+                },
+                "required": ["tab", "ref_id", "action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "fill_form",
+            "description": format!(
+                "Fills up to {MAX_FILL_FORM_FIELDS} form controls by snapshot ref in one call (inputs, textareas, selects, checkboxes, radios, ARIA comboboxes) and returns per-field results plus a post-action diff inside a nonce-delimited untrusted block. Password, OTP, and payment (`cc-*`) values are masked as `•••`."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "fields": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_FILL_FORM_FIELDS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref_id": { "type": "string" },
+                                "value": { "type": "string", "maxLength": MAX_ACT_VALUE_BYTES }
+                            },
+                            "required": ["ref_id", "value"],
+                            "additionalProperties": false
+                        },
+                        "description": "List of `{ref_id, value}` form fields to fill."
+                    },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": MAX_READ_CHARS, "description": "Maximum characters in the returned diff." }
+                },
+                "required": ["tab", "fields"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "handle_dialog",
+            "description": "Answers a waiting JavaScript `alert`, `confirm`, or `prompt` dialog on a tab (`accept: true/false`, optional `text` for prompts). Security and permission dialogs (certificates, sign-ins, downloads, camera/microphone) are refused. The dialog message is returned inside a nonce-delimited untrusted block.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "accept": { "type": "boolean", "description": "True to accept/OK, false to cancel/dismiss." },
+                    "text": { "type": "string", "maxLength": MAX_ACT_VALUE_BYTES, "description": "Optional response text when accepting a `prompt` dialog." }
+                },
+                "required": ["tab", "accept"],
                 "additionalProperties": false
             }
         }
@@ -420,6 +539,10 @@ impl Tools {
             "find" => self.find(args),
             "close_tab" => self.close_tab(args),
             "capabilities" => self.capabilities(args),
+            "snapshot" => self.snapshot(args),
+            "act" => self.act(args),
+            "fill_form" => self.fill_form(args),
+            "handle_dialog" => self.handle_dialog(args),
             _ => Err("unknown tool".to_owned()),
         }
     }
@@ -546,8 +669,47 @@ impl Tools {
     }
 
     fn wait_for(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
-        only(args, &["tab", "timeout_ms"])?;
+        only(args, &["tab", "condition", "value", "timeout_ms"])?;
         let tab = required_number(args, "tab")?;
+        if let Some(condition) = text(args, "condition")? {
+            if !matches!(
+                condition,
+                "load" | "text" | "ref_visible" | "ref_gone" | "network_idle"
+            ) {
+                return Err(
+                    "condition must be one of load, text, ref_visible, ref_gone, network_idle"
+                        .to_owned(),
+                );
+            }
+            let value = text(args, "value")?;
+            let ms = match whole_number(args, "timeout_ms")? {
+                None => DEFAULT_AGENT_WAIT_MS,
+                Some(n) if (MIN_AGENT_WAIT_MS..=MAX_AGENT_WAIT_MS).contains(&n) => n,
+                Some(_) => {
+                    return Err(format!(
+                        "timeout_ms must be from {MIN_AGENT_WAIT_MS} to {MAX_AGENT_WAIT_MS}"
+                    ));
+                }
+            };
+            let mut params = Map::new();
+            params.insert("id".to_owned(), json!(tab));
+            params.insert("condition".to_owned(), json!(condition));
+            if let Some(v) = value {
+                params.insert("value".to_owned(), json!(v));
+            }
+            params.insert("timeout_ms".to_owned(), json!(ms));
+            let within = Duration::from_millis(ms).saturating_add(self.limits.slack);
+            let end = Instant::now() + within;
+            return Ok(
+                match self.rpc("agent.waitFor", Value::Object(params), within, end) {
+                    Ok(reply) => success(clean_json_strings(&reply).to_string()),
+                    Err(e) => self.fail(&e),
+                },
+            );
+        }
+        if args.contains_key("value") {
+            return Err("`value` requires `condition`".to_owned());
+        }
         let ms = match whole_number(args, "timeout_ms")? {
             None => DEFAULT_WAIT_MS,
             Some(n) if (1..=MAX_WAIT_MS).contains(&n) => n,
@@ -571,8 +733,10 @@ impl Tools {
     }
 
     fn screenshot(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
-        only(args, &["tab"])?;
+        only(args, &["tab", "marks", "ref_id"])?;
         let asked = whole_number(args, "tab")?;
+        let marks = flag(args, "marks")?.unwrap_or(false);
+        let ref_id = text(args, "ref_id")?.map(str::to_owned);
         let end = Instant::now()
             + self
                 .limits
@@ -600,11 +764,20 @@ impl Tools {
         self.shots = self.shots.wrapping_add(1);
         let name = format!("mcp-{}-{}.png", std::process::id(), self.shots);
         let path = self.profile.join("screenshots").join(&name);
+        let mut shot_params = Map::new();
+        shot_params.insert("id".to_owned(), json!(tab));
+        shot_params.insert("name".to_owned(), json!(name));
+        if marks {
+            shot_params.insert("marks".to_owned(), json!(true));
+        }
+        if let Some(ref rid) = ref_id {
+            shot_params.insert("ref_id".to_owned(), json!(rid));
+        }
         let mut attempt = 1;
         let answer = loop {
             let answer = self.rpc(
                 "page.screenshot",
-                json!({ "id": tab, "name": name }),
+                Value::Object(shot_params.clone()),
                 self.limits.page,
                 end,
             );
@@ -678,7 +851,7 @@ impl Tools {
     }
 
     fn find(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
-        only(args, &["tab", "text"])?;
+        only(args, &["tab", "text", "refs", "max_results"])?;
         let tab = required_number(args, "tab")?;
         let query = required_text(args, "text")?;
         let chars = query.chars().count();
@@ -686,6 +859,36 @@ impl Tools {
             return Err(format!(
                 "text must be from 1 to {MAX_FIND_CHARS} characters"
             ));
+        }
+        let refs = flag(args, "refs")?.unwrap_or(false);
+        if refs {
+            let max_results = match whole_number(args, "max_results")? {
+                None => DEFAULT_FIND_REFS_RESULTS,
+                Some(n) => usize::try_from(n)
+                    .ok()
+                    .filter(|n| (1..=MAX_FIND_REFS_RESULTS).contains(n))
+                    .ok_or_else(|| {
+                        format!("max_results must be from 1 to {MAX_FIND_REFS_RESULTS}")
+                    })?,
+            };
+            let end = Instant::now() + self.limits.page;
+            return Ok(
+                match self.rpc(
+                    "agent.findRefs",
+                    json!({ "id": tab, "query": query, "max_results": max_results }),
+                    self.limits.page,
+                    end,
+                ) {
+                    Ok(reply) => {
+                        let body = clean_json_strings(&reply).to_string();
+                        success(self.block(&body))
+                    }
+                    Err(e) => self.fail(&e),
+                },
+            );
+        }
+        if args.contains_key("max_results") {
+            return Err("`max_results` requires `refs: true`".to_owned());
         }
         let end = Instant::now() + self.limits.page;
         let found = self.rpc(
@@ -760,6 +963,219 @@ impl Tools {
         })
         .to_string();
         Ok(success(body))
+    }
+
+    fn snapshot(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(
+            args,
+            &["tab", "mode", "ref_id", "frame", "since", "max_chars"],
+        )?;
+        let tab = required_number(args, "tab")?;
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        if let Some(mode) = text(args, "mode")? {
+            if !matches!(mode, "interactive" | "full") {
+                return Err("mode must be `interactive` or `full`".to_owned());
+            }
+            params.insert("mode".to_owned(), json!(mode));
+        }
+        if let Some(ref_id) = text(args, "ref_id")? {
+            params.insert("ref_id".to_owned(), json!(ref_id));
+        }
+        if let Some(frame) = text(args, "frame")? {
+            params.insert("frame".to_owned(), json!(frame));
+        }
+        if let Some(since) = text(args, "since")? {
+            params.insert("since".to_owned(), json!(since));
+        }
+        if let Some(n) = whole_number(args, "max_chars")? {
+            let max = usize::try_from(n)
+                .ok()
+                .filter(|n| (1..=MAX_READ_CHARS).contains(n))
+                .ok_or_else(|| format!("max_chars must be from 1 to {MAX_READ_CHARS}"))?;
+            params.insert("max_chars".to_owned(), json!(max));
+        }
+        let end = Instant::now() + self.limits.page;
+        Ok(
+            match self.rpc(
+                "agent.snapshot",
+                Value::Object(params),
+                self.limits.page,
+                end,
+            ) {
+                Ok(reply) => {
+                    let body = clean_json_strings(&reply).to_string();
+                    success(self.block(&body))
+                }
+                Err(e) => self.fail(&e),
+            },
+        )
+    }
+
+    fn act(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(
+            args,
+            &[
+                "tab",
+                "ref_id",
+                "action",
+                "value",
+                "keys",
+                "checked",
+                "max_chars",
+            ],
+        )?;
+        let tab = required_number(args, "tab")?;
+        let ref_id = required_text(args, "ref_id")?;
+        let action = required_text(args, "action")?;
+        if !matches!(
+            action,
+            "click"
+                | "dblclick"
+                | "hover"
+                | "fill"
+                | "select"
+                | "check"
+                | "press"
+                | "scroll"
+                | "focus"
+        ) {
+            return Err("invalid action".to_owned());
+        }
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        params.insert("ref_id".to_owned(), json!(ref_id));
+        params.insert("action".to_owned(), json!(action));
+        if let Some(val) = text(args, "value")? {
+            if val.len() > MAX_ACT_VALUE_BYTES {
+                return Err(format!("value exceeds {MAX_ACT_VALUE_BYTES} bytes"));
+            }
+            params.insert("value".to_owned(), json!(val));
+        }
+        if let Some(k) = text(args, "keys")? {
+            if k.chars().count() > MAX_ACT_KEYS_CHARS {
+                return Err(format!("keys exceeds {MAX_ACT_KEYS_CHARS} characters"));
+            }
+            params.insert("keys".to_owned(), json!(k));
+        }
+        if let Some(ch) = flag(args, "checked")? {
+            params.insert("checked".to_owned(), json!(ch));
+        }
+        if let Some(n) = whole_number(args, "max_chars")? {
+            let max = usize::try_from(n)
+                .ok()
+                .filter(|n| (1..=MAX_READ_CHARS).contains(n))
+                .ok_or_else(|| format!("max_chars must be from 1 to {MAX_READ_CHARS}"))?;
+            params.insert("max_chars".to_owned(), json!(max));
+        }
+        let end = Instant::now() + self.limits.page;
+        Ok(
+            match self.rpc("agent.act", Value::Object(params), self.limits.page, end) {
+                Ok(reply) => {
+                    // `summary` and `diff` carry page-derived names: wrap the entire response
+                    // inside a nonce-delimited UNTRUSTED PAGE CONTENT block.
+                    let body = clean_json_strings(&reply).to_string();
+                    success(self.block(&body))
+                }
+                Err(e) => self.fail(&e),
+            },
+        )
+    }
+
+    fn fill_form(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab", "fields", "max_chars"])?;
+        let tab = required_number(args, "tab")?;
+        let Some(fields_arr) = args.get("fields").and_then(Value::as_array) else {
+            return Err("fields must be a non-empty array of {ref_id, value}".to_owned());
+        };
+        if fields_arr.is_empty() || fields_arr.len() > MAX_FILL_FORM_FIELDS {
+            return Err(format!(
+                "fields must contain from 1 to {MAX_FILL_FORM_FIELDS} entries"
+            ));
+        }
+        let mut checked_fields = Vec::with_capacity(fields_arr.len());
+        for entry in fields_arr {
+            let Some(obj) = entry.as_object() else {
+                return Err("each field must be an object with ref_id and value".to_owned());
+            };
+            only(obj, &["ref_id", "value"])?;
+            let rid = required_text(obj, "ref_id")?;
+            let val = required_text(obj, "value")?;
+            if val.len() > MAX_ACT_VALUE_BYTES {
+                return Err(format!("field value exceeds {MAX_ACT_VALUE_BYTES} bytes"));
+            }
+            checked_fields.push(json!({ "ref_id": rid, "value": val }));
+        }
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        params.insert("fields".to_owned(), Value::Array(checked_fields));
+        if let Some(n) = whole_number(args, "max_chars")? {
+            let max = usize::try_from(n)
+                .ok()
+                .filter(|n| (1..=MAX_READ_CHARS).contains(n))
+                .ok_or_else(|| format!("max_chars must be from 1 to {MAX_READ_CHARS}"))?;
+            params.insert("max_chars".to_owned(), json!(max));
+        }
+        let end = Instant::now() + self.limits.page;
+        Ok(
+            match self.rpc(
+                "agent.fillForm",
+                Value::Object(params),
+                self.limits.page,
+                end,
+            ) {
+                Ok(reply) => {
+                    let body = clean_json_strings(&reply).to_string();
+                    success(self.block(&body))
+                }
+                Err(e) => self.fail(&e),
+            },
+        )
+    }
+
+    fn handle_dialog(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab", "accept", "text"])?;
+        let tab = required_number(args, "tab")?;
+        let accept = flag(args, "accept")?.ok_or_else(|| "missing argument accept".to_owned())?;
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        params.insert("accept".to_owned(), json!(accept));
+        if let Some(t) = text(args, "text")? {
+            if t.len() > MAX_ACT_VALUE_BYTES {
+                return Err(format!("text exceeds {MAX_ACT_VALUE_BYTES} bytes"));
+            }
+            params.insert("text".to_owned(), json!(t));
+        }
+        let end = Instant::now() + self.limits.quick;
+        Ok(
+            match self.rpc(
+                "agent.handleDialog",
+                Value::Object(params),
+                self.limits.quick,
+                end,
+            ) {
+                Ok(reply) => {
+                    let body = clean_json_strings(&reply).to_string();
+                    success(self.block(&body))
+                }
+                Err(e) => self.fail(&e),
+            },
+        )
+    }
+}
+
+/// Recursively strips NUL and control characters (other than `\n`, `\r`, `\t`) from every string
+/// inside a JSON value returned by the browser.
+fn clean_json_strings(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(untrusted::clean(s)),
+        Value::Array(items) => Value::Array(items.iter().map(clean_json_strings).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), clean_json_strings(v)))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
