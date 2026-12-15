@@ -1,0 +1,1420 @@
+//! WebView2 CDP implementation of `emblem-mcp` v2 Phase 1 `agent.*` commands (ADR-009 Slice 1g).
+//!
+//! Uses Chromium DevTools Protocol over `ICoreWebView2::CallDevToolsProtocolMethod` and
+//! `ICoreWebView2_11::CallDevToolsProtocolMethodForSession`:
+//! - Isolated world `"Emblem"` via `Page.createIsolatedWorld` + `Runtime.evaluate` (never touches
+//!   the page's main JS world);
+//! - Multi-frame discovery (`Page.getFrameTree` + OOPIF `Target.getTargets`/`Target.attachToTarget`
+//!   with `flatten: true`, capped at 32 frames per tab);
+//! - Native trusted input (`is_trusted: true`) via CDP `Input.dispatchMouseEvent` and
+//!   `Input.dispatchKeyEvent` for main-frame `click`/`dblclick`/`hover`/`press`, with isolated-world
+//!   JS fallback (`is_trusted: false`) for `fill`/`select`/`check`/`scroll`/`focus`, subframe refs,
+//!   zero-area elements, or unrecognized key names;
+//! - Async `agent.waitFor` via `Runtime.evaluate { awaitPromise: true }`;
+//! - Host-drawn set-of-marks and element crops via `CapturePreview` + `emblem_engine::cmds::render_marks_on_png`
+//!   / `crop_png_to_rect` (never mutating the DOM).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use emblem_engine::WebEvent;
+use emblem_engine::cmds::{
+    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome,
+    MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script, agent_act_script,
+    agent_fill_form_script, agent_find_refs_script, agent_marks_script,
+    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
+    format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
+    render_marks_on_png,
+};
+use emblem_primitives::ReplyId;
+use serde_json::{Value, json};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+
+use crate::cdp::{self, EvalInFrameRequest, MAX_FRAMES_PER_TAB};
+use crate::{Events, snapshot, view};
+
+/// Isolated world name shared with macOS (`WKContentWorld` `"Emblem"`).
+const AGENT_WORLD: &str = "Emblem";
+
+/// One tracked child frame (same-process or flattened OOPIF CDP session).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FrameTarget {
+    pub(crate) frame_id: String,
+    pub(crate) session_id: Option<String>,
+}
+
+/// Per-view map of tracked child frame labels (`f1`, `f2`, ...) cleared on main-frame navigation.
+#[derive(Default, Clone)]
+pub(crate) struct AgentFrames {
+    entries: Rc<RefCell<Vec<(String, FrameTarget)>>>,
+}
+
+impl AgentFrames {
+    pub(crate) fn clear(&self) {
+        self.entries.borrow_mut().clear();
+    }
+
+    pub(crate) fn replace(&self, list: Vec<(String, FrameTarget)>) {
+        let mut guard = self.entries.borrow_mut();
+        guard.clear();
+        guard.extend(list.into_iter().take(MAX_FRAMES_PER_TAB));
+    }
+
+    pub(crate) fn get(&self, label: &str) -> Option<FrameTarget> {
+        self.entries
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == label)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub(crate) fn list(&self) -> Vec<(String, FrameTarget)> {
+        self.entries.borrow().clone()
+    }
+}
+
+/// Arguments for `snapshot_tab`.
+pub(crate) struct SnapshotRequest {
+    pub(crate) mode: SnapshotMode,
+    pub(crate) ref_id: Option<String>,
+    pub(crate) frame: Option<String>,
+    pub(crate) max_chars: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Arguments for `act_on_tab`.
+pub(crate) struct ActRequest {
+    pub(crate) ref_id: String,
+    pub(crate) action: AgentAction,
+    pub(crate) value: Option<String>,
+    pub(crate) keys: Option<String>,
+    pub(crate) checked: Option<bool>,
+    pub(crate) max_chars: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Arguments for `fill_form_on_tab`.
+pub(crate) struct FillFormRequest {
+    pub(crate) fields: Vec<(String, String)>,
+    pub(crate) max_chars: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Arguments for `wait_for_on_tab`.
+pub(crate) struct WaitForRequest {
+    pub(crate) condition: AgentWaitCondition,
+    pub(crate) value: Option<String>,
+    pub(crate) timeout_ms: u64,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Arguments for `find_refs_on_tab`.
+pub(crate) struct FindRefsRequest {
+    pub(crate) query: String,
+    pub(crate) max_results: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Arguments for `screenshot_with_marks`.
+pub(crate) struct AgentScreenshotRequest {
+    pub(crate) name: String,
+    pub(crate) marks: bool,
+    pub(crate) ref_id: Option<String>,
+    pub(crate) reply: ReplyId,
+}
+
+/// Parses `Target.getTargets` JSON for OOPIF `iframe` target IDs not already in `seen_ids`.
+fn parse_oopif_targets(targets_json: &str, seen_ids: &[String], budget: usize) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<Value>(targets_json) else {
+        return Vec::new();
+    };
+    let Some(infos) = val.get("targetInfos").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for info in infos {
+        if out.len() >= budget {
+            break;
+        }
+        let is_iframe = info.get("type").and_then(Value::as_str) == Some("iframe");
+        let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
+            continue;
+        };
+        if is_iframe && !seen_ids.iter().any(|s| s == tid) {
+            out.push(tid.to_owned());
+        }
+    }
+    out
+}
+
+/// Discovers the main frame and child frames (same-process via `Page.getFrameTree` plus OOPIF
+/// iframes via `Target.getTargets` + `Target.attachToTarget { flatten: true }`), calling `done`
+/// with `(main_frame_id, tracked_children)`.
+fn discover_frames(
+    webview: &ICoreWebView2,
+    frames: &AgentFrames,
+    done: impl FnOnce(Option<(String, Vec<(String, FrameTarget)>)>) + 'static,
+) {
+    type DoneSlot =
+        Rc<RefCell<Option<Box<dyn FnOnce(Option<(String, Vec<(String, FrameTarget)>)>)>>>>;
+    let slot: DoneSlot = Rc::new(RefCell::new(Some(Box::new(done))));
+    let wv1 = webview.clone();
+    let frames1 = frames.clone();
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+        let Some((main_id, same_proc)) = tree_json.as_deref().and_then(cdp::collect_frame_tree)
+        else {
+            if let Some(f) = slot.borrow_mut().take() {
+                f(None);
+            }
+            return;
+        };
+
+        let mut base_list: Vec<(String, FrameTarget)> = same_proc
+            .iter()
+            .enumerate()
+            .map(|(i, fid)| {
+                (
+                    format!("f{}", i + 1),
+                    FrameTarget {
+                        frame_id: fid.clone(),
+                        session_id: None,
+                    },
+                )
+            })
+            .collect();
+
+        let remaining_budget = MAX_FRAMES_PER_TAB.saturating_sub(base_list.len());
+        if remaining_budget == 0 {
+            frames1.replace(base_list.clone());
+            if let Some(f) = slot.borrow_mut().take() {
+                f(Some((main_id, base_list)));
+            }
+            return;
+        }
+
+        let wv2 = wv1.clone();
+        let seen_ids = same_proc;
+        cdp::call(&wv1, "Target.getTargets", &json!({}), move |targets_json| {
+            let oopifs = targets_json
+                .as_deref()
+                .map(|j| parse_oopif_targets(j, &seen_ids, remaining_budget))
+                .unwrap_or_default();
+
+            if oopifs.is_empty() {
+                frames1.replace(base_list.clone());
+                if let Some(f) = slot.borrow_mut().take() {
+                    f(Some((main_id, base_list)));
+                }
+                return;
+            }
+
+            struct AttachCollector {
+                remaining: usize,
+                main_id: String,
+                base_list: Vec<(String, FrameTarget)>,
+                attached: Vec<Option<FrameTarget>>,
+                frames: AgentFrames,
+                slot: DoneSlot,
+            }
+
+            impl AttachCollector {
+                fn maybe_finish(&mut self) {
+                    if self.remaining > 0 {
+                        return;
+                    }
+                    let mut list = std::mem::take(&mut self.base_list);
+                    for target in self.attached.iter().flatten() {
+                        if list.len() >= MAX_FRAMES_PER_TAB {
+                            break;
+                        }
+                        let label = format!("f{}", list.len() + 1);
+                        list.push((label, target.clone()));
+                    }
+                    self.frames.replace(list.clone());
+                    if let Some(f) = self.slot.borrow_mut().take() {
+                        f(Some((self.main_id.clone(), list)));
+                    }
+                }
+            }
+
+            let collector = Rc::new(RefCell::new(AttachCollector {
+                remaining: oopifs.len(),
+                main_id,
+                base_list: std::mem::take(&mut base_list),
+                attached: vec![None; oopifs.len()],
+                frames: frames1,
+                slot,
+            }));
+
+            for (idx, tid) in oopifs.into_iter().enumerate() {
+                let c_ref = Rc::clone(&collector);
+                let tid_for_cb = tid.clone();
+                cdp::call(
+                    &wv2,
+                    "Target.attachToTarget",
+                    &json!({ "targetId": tid, "flatten": true }),
+                    move |att_json| {
+                        let sid = att_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .and_then(|v| {
+                                v.get("sessionId")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                            });
+                        if let Ok(mut c) = c_ref.try_borrow_mut() {
+                            if let Some(session_id) = sid
+                                && let Some(entry) = c.attached.get_mut(idx)
+                            {
+                                *entry = Some(FrameTarget {
+                                    frame_id: tid_for_cb,
+                                    session_id: Some(session_id),
+                                });
+                            }
+                            c.remaining = c.remaining.saturating_sub(1);
+                            c.maybe_finish();
+                        }
+                    },
+                );
+            }
+        });
+    });
+}
+
+/// Evaluates `expression` in isolated world `"Emblem"` on `(frame_id, session_id)` and delivers
+/// `Result<String, String>` (enforcing `max_units`).
+fn eval_agent_str(
+    webview: &ICoreWebView2,
+    frame_id: &str,
+    session_id: Option<&str>,
+    expression: String,
+    await_promise: bool,
+    max_units: usize,
+    done: impl FnOnce(Result<String, String>) + 'static,
+) {
+    cdp::eval_in_frame(
+        webview,
+        EvalInFrameRequest {
+            frame_id,
+            session_id,
+            world_name: AGENT_WORLD,
+            expression,
+            user_gesture: false,
+            await_promise,
+        },
+        move |raw| match raw
+            .as_deref()
+            .and_then(|s| cdp::extract_string_result(s, max_units))
+        {
+            Some(text) => done(Ok(text)),
+            None => done(Err("CDP isolated-world evaluation failed".to_owned())),
+        },
+    );
+}
+
+/// Executes `Effect::AgentSnapshot` on WebView2 across main + child/OOPIF frames in `"Emblem"`.
+pub(crate) fn snapshot_tab(
+    webview: &ICoreWebView2,
+    frames: &AgentFrames,
+    req: SnapshotRequest,
+    events: Events,
+) {
+    let SnapshotRequest {
+        mode,
+        ref_id,
+        frame,
+        max_chars,
+        reply,
+        max_units,
+    } = req;
+
+    // 1. Explicit child frame (`frame: Some("f<N>")`) or frame-prefixed ref (`ref_id: Some("f1:e2")`).
+    let requested_child = frame.as_deref().filter(|f| *f != "main").or_else(|| {
+        ref_id
+            .as_deref()
+            .and_then(|r| r.split_once(':').map(|(f, _)| f))
+    });
+
+    if let Some(fid) = requested_child {
+        let Some(target) = frames.get(fid) else {
+            let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+            events(WebEvent::EvalResult {
+                reply,
+                value: Ok(err_json),
+            });
+            return;
+        };
+        let prefix = format!("{fid}:");
+        let script = agent_snapshot_script_for_frame(mode, ref_id.as_deref(), max_chars, &prefix);
+        eval_agent_str(
+            webview,
+            &target.frame_id,
+            target.session_id.as_deref(),
+            script,
+            false,
+            max_units,
+            move |value| {
+                events(WebEvent::EvalResult { reply, value });
+            },
+        );
+        return;
+    }
+
+    // 2. Discover main + child frames, then evaluate main (and children when full-tab snapshot).
+    let wv = webview.clone();
+    let main_only = frame.as_deref() == Some("main") || ref_id.is_some();
+    discover_frames(webview, frames, move |found| {
+        let Some((main_id, children)) = found else {
+            events(WebEvent::EvalResult {
+                reply,
+                value: Err("Page.getFrameTree failed".to_owned()),
+            });
+            return;
+        };
+
+        let main_script = agent_snapshot_script_for_frame(mode, ref_id.as_deref(), max_chars, "");
+        if main_only || children.is_empty() {
+            eval_agent_str(
+                &wv,
+                &main_id,
+                None,
+                main_script,
+                false,
+                max_units,
+                move |value| {
+                    events(WebEvent::EvalResult { reply, value });
+                },
+            );
+            return;
+        }
+
+        struct SnapCollector {
+            remaining: usize,
+            main: Option<Result<String, String>>,
+            children: Vec<(String, Option<String>)>,
+            events: Events,
+            reply: ReplyId,
+        }
+
+        impl SnapCollector {
+            fn maybe_finish(&mut self) {
+                if self.remaining > 0 {
+                    return;
+                }
+                let value = match self.main.take() {
+                    Some(Ok(main_json)) => {
+                        let mut frames_buf = String::from("[");
+                        let mut first = true;
+                        for (fid, child_opt) in &self.children {
+                            if let Some(child_json) = child_opt
+                                && child_json.starts_with('{')
+                                && !child_json.contains(r#""error":"#)
+                            {
+                                if !first {
+                                    frames_buf.push(',');
+                                }
+                                first = false;
+                                frames_buf.push_str(r#"{"frame_id":""#);
+                                frames_buf.push_str(fid);
+                                frames_buf.push_str(r#"","snapshot":"#);
+                                frames_buf.push_str(child_json);
+                                frames_buf.push('}');
+                            }
+                        }
+                        frames_buf.push(']');
+                        Ok(format!(r#"{{"main":{main_json},"frames":{frames_buf}}}"#))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err("missing main frame snapshot".to_owned()),
+                };
+                (self.events)(WebEvent::EvalResult {
+                    reply: self.reply,
+                    value,
+                });
+            }
+        }
+
+        let collector = Rc::new(RefCell::new(SnapCollector {
+            remaining: 1 + children.len(),
+            main: None,
+            children: children
+                .iter()
+                .map(|(fid, _)| (fid.clone(), None))
+                .collect(),
+            events,
+            reply,
+        }));
+
+        let c_main = Rc::clone(&collector);
+        eval_agent_str(
+            &wv,
+            &main_id,
+            None,
+            main_script,
+            false,
+            max_units,
+            move |res| {
+                if let Ok(mut c) = c_main.try_borrow_mut() {
+                    c.main = Some(res);
+                    c.remaining = c.remaining.saturating_sub(1);
+                    c.maybe_finish();
+                }
+            },
+        );
+
+        for (idx, (fid, target)) in children.into_iter().enumerate() {
+            let prefix = format!("{fid}:");
+            let child_script = agent_snapshot_script_for_frame(mode, None, max_chars, &prefix);
+            let c_child = Rc::clone(&collector);
+            eval_agent_str(
+                &wv,
+                &target.frame_id,
+                target.session_id.as_deref(),
+                child_script,
+                false,
+                max_units,
+                move |res| {
+                    if let Ok(mut c) = c_child.try_borrow_mut() {
+                        if let Ok(json) = res
+                            && let Some(slot) = c.children.get_mut(idx)
+                        {
+                            slot.1 = Some(json);
+                        }
+                        c.remaining = c.remaining.saturating_sub(1);
+                        c.maybe_finish();
+                    }
+                },
+            );
+        }
+    });
+}
+
+/// Returns whether `action` on `ref_id` is eligible for trusted CDP `Input.*` dispatch.
+pub(crate) fn can_use_cdp_input(action: AgentAction, ref_id: &str) -> bool {
+    if ref_id.contains(':') {
+        return false;
+    }
+    matches!(
+        action,
+        AgentAction::Click | AgentAction::Dblclick | AgentAction::Hover | AgentAction::Press
+    )
+}
+
+/// Parsed CDP `Input.dispatchKeyEvent` chord.
+#[derive(Debug, PartialEq, Eq)]
+struct CdpKeyChord {
+    key: String,
+    code: String,
+    windows_vk: i64,
+    text: Option<String>,
+    /// CDP modifier bitmask: Alt=1, Control=2, Meta=4, Shift=8.
+    modifiers: i64,
+}
+
+/// Parses a Playwright-style key chord into CDP `Input.dispatchKeyEvent` parameters.
+fn parse_cdp_key_chord(spec: &str) -> Option<CdpKeyChord> {
+    let parts: Vec<&str> = spec.split('+').filter(|p| !p.is_empty()).collect();
+    let (&key_part, mod_parts) = parts.split_last()?;
+    let mut modifiers = 0_i64;
+    for m in mod_parts {
+        match m.to_ascii_lowercase().as_str() {
+            "alt" | "option" => modifiers |= 1,
+            "control" | "ctrl" => modifiers |= 2,
+            "meta" | "cmd" | "command" => modifiers |= 4,
+            "shift" => modifiers |= 8,
+            _ => return None,
+        }
+    }
+
+    let (key, code, vk, text): (&str, String, i64, Option<String>) = match key_part {
+        "Enter" | "Return" => ("Enter", "Enter".to_owned(), 13, Some("\r".to_owned())),
+        "Tab" => ("Tab", "Tab".to_owned(), 9, None),
+        "Space" | " " => (" ", "Space".to_owned(), 32, Some(" ".to_owned())),
+        "Backspace" => ("Backspace", "Backspace".to_owned(), 8, None),
+        "Escape" | "Esc" => ("Escape", "Escape".to_owned(), 27, None),
+        "Delete" => ("Delete", "Delete".to_owned(), 46, None),
+        "ArrowLeft" => ("ArrowLeft", "ArrowLeft".to_owned(), 37, None),
+        "ArrowUp" => ("ArrowUp", "ArrowUp".to_owned(), 38, None),
+        "ArrowRight" => ("ArrowRight", "ArrowRight".to_owned(), 39, None),
+        "ArrowDown" => ("ArrowDown", "ArrowDown".to_owned(), 40, None),
+        "Home" => ("Home", "Home".to_owned(), 36, None),
+        "End" => ("End", "End".to_owned(), 35, None),
+        "PageUp" => ("PageUp", "PageUp".to_owned(), 33, None),
+        "PageDown" => ("PageDown", "PageDown".to_owned(), 34, None),
+        single if single.chars().count() == 1 => {
+            let ch = single.chars().next()?;
+            if !ch.is_ascii_graphic() {
+                return None;
+            }
+            if ch.is_ascii_uppercase() {
+                modifiers |= 8;
+            }
+            let vk = i64::from(u8::try_from(ch.to_ascii_uppercase()).ok()?);
+            let code = if ch.is_ascii_alphabetic() {
+                format!("Key{}", ch.to_ascii_uppercase())
+            } else if ch.is_ascii_digit() {
+                format!("Digit{ch}")
+            } else {
+                String::new()
+            };
+            let text_opt = if (modifiers & (1 | 2 | 4)) == 0 {
+                Some(ch.to_string())
+            } else {
+                None
+            };
+            return Some(CdpKeyChord {
+                key: ch.to_string(),
+                code,
+                windows_vk: vk,
+                text: text_opt,
+                modifiers,
+            });
+        }
+        _ => return None,
+    };
+
+    Some(CdpKeyChord {
+        key: key.to_owned(),
+        code,
+        windows_vk: vk,
+        text,
+        modifiers,
+    })
+}
+
+fn finish_act_with_snapshot(
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    act_json: String,
+    max_chars: usize,
+    reply: ReplyId,
+    max_units: usize,
+    events: Events,
+) {
+    let outer = Rc::clone(&events);
+    let combined: Events = Rc::new(move |ev| {
+        if let WebEvent::EvalResult { value, .. } = ev {
+            let wrapped =
+                value.map(|snap_json| format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#));
+            outer(WebEvent::EvalResult {
+                reply,
+                value: wrapped,
+            });
+        }
+    });
+    snapshot_tab(
+        &webview,
+        &frames,
+        SnapshotRequest {
+            mode: SnapshotMode::Interactive,
+            ref_id: None,
+            frame: None,
+            max_chars,
+            reply,
+            max_units,
+        },
+        combined,
+    );
+}
+
+fn dispatch_cdp_sequence(
+    webview: ICoreWebView2,
+    mut steps: Vec<(&'static str, Value)>,
+    on_done: impl FnOnce() + 'static,
+) {
+    if steps.is_empty() {
+        on_done();
+        return;
+    }
+    let (method, params) = steps.remove(0);
+    let wv_next = webview.clone();
+    cdp::call(&webview, method, &params, move |_| {
+        dispatch_cdp_sequence(wv_next, steps, on_done);
+    });
+}
+
+fn build_cdp_mouse_steps(action: AgentAction, x: f64, y: f64) -> Vec<(&'static str, Value)> {
+    match action {
+        AgentAction::Click => vec![
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            ),
+        ],
+        AgentAction::Dblclick => vec![
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 2 }),
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 2 }),
+            ),
+        ],
+        AgentAction::Hover => vec![(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": x, "y": y }),
+        )],
+        _ => Vec::new(),
+    }
+}
+
+fn build_cdp_key_steps(chord: &CdpKeyChord) -> Vec<(&'static str, Value)> {
+    let mut steps = vec![(
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "rawKeyDown",
+            "key": chord.key,
+            "code": chord.code,
+            "windowsVirtualKeyCode": chord.windows_vk,
+            "modifiers": chord.modifiers,
+        }),
+    )];
+    if let Some(ref text) = chord.text {
+        steps.push((
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "char",
+                "text": text,
+                "unmodifiedText": text,
+                "key": chord.key,
+                "modifiers": chord.modifiers,
+            }),
+        ));
+    }
+    steps.push((
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "keyUp",
+            "key": chord.key,
+            "code": chord.code,
+            "windowsVirtualKeyCode": chord.windows_vk,
+            "modifiers": chord.modifiers,
+        }),
+    ));
+    steps
+}
+
+/// Executes `Effect::AgentAct` on WebView2: uses CDP `Input.*` (`is_trusted: true`) for main-frame
+/// `click`/`dblclick`/`hover`/`press`, falling back to isolated-world JS (`is_trusted: false`) for
+/// `fill`/`select`/`check`/`scroll`/`focus`, subframe refs, zero-area elements, or unknown keys.
+pub(crate) fn act_on_tab(
+    webview: &ICoreWebView2,
+    frames: &AgentFrames,
+    req: ActRequest,
+    events: Events,
+) {
+    let reply = req.reply;
+    let max_chars = req.max_chars;
+    let max_units = req.max_units;
+
+    // Subframe ref (`f<M>:e<N>`) -> JS path in the tracked child frame.
+    if let Some((fid, _)) = req.ref_id.split_once(':') {
+        let Some(target) = frames.get(fid) else {
+            let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+            events(WebEvent::EvalResult {
+                reply,
+                value: Ok(err_json),
+            });
+            return;
+        };
+        let script = agent_act_script(
+            &req.ref_id,
+            req.action,
+            req.value.as_deref(),
+            req.keys.as_deref(),
+            req.checked,
+        );
+        let wv_after = webview.clone();
+        let frames_after = frames.clone();
+        eval_agent_str(
+            webview,
+            &target.frame_id,
+            target.session_id.as_deref(),
+            script,
+            false,
+            max_units,
+            move |res| match res {
+                Err(e) => events(WebEvent::EvalResult {
+                    reply,
+                    value: Err(e),
+                }),
+                Ok(act_json) => {
+                    if act_json.contains(r#""error":"#) {
+                        events(WebEvent::EvalResult {
+                            reply,
+                            value: Ok(act_json),
+                        });
+                        return;
+                    }
+                    finish_act_with_snapshot(
+                        wv_after,
+                        frames_after,
+                        act_json,
+                        max_chars,
+                        reply,
+                        max_units,
+                        events,
+                    );
+                }
+            },
+        );
+        return;
+    }
+
+    let wv = webview.clone();
+    let frames_owned = frames.clone();
+    let use_cdp = can_use_cdp_input(req.action, &req.ref_id);
+    let locate_script = agent_act_locate_script(&req.ref_id, req.action, req.keys.as_deref());
+    let js_script = agent_act_script(
+        &req.ref_id,
+        req.action,
+        req.value.as_deref(),
+        req.keys.as_deref(),
+        req.checked,
+    );
+    let action = req.action;
+    let keys_owned = req.keys;
+
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+            events(WebEvent::EvalResult {
+                reply,
+                value: Err("Page.getFrameTree failed".to_owned()),
+            });
+            return;
+        };
+
+        if !use_cdp {
+            let wv_after = wv.clone();
+            let frames_after = frames_owned.clone();
+            eval_agent_str(
+                &wv,
+                &main_id,
+                None,
+                js_script,
+                false,
+                max_units,
+                move |res| match res {
+                    Err(e) => events(WebEvent::EvalResult {
+                        reply,
+                        value: Err(e),
+                    }),
+                    Ok(act_json) => {
+                        if act_json.contains(r#""error":"#) {
+                            events(WebEvent::EvalResult {
+                                reply,
+                                value: Ok(act_json),
+                            });
+                            return;
+                        }
+                        finish_act_with_snapshot(
+                            wv_after,
+                            frames_after,
+                            act_json,
+                            max_chars,
+                            reply,
+                            max_units,
+                            events,
+                        );
+                    }
+                },
+            );
+            return;
+        }
+
+        let wv_loc = wv.clone();
+        let main_for_fb = main_id.clone();
+        eval_agent_str(
+            &wv,
+            &main_id,
+            None,
+            locate_script,
+            false,
+            max_units,
+            move |res| match res {
+                Err(e) => events(WebEvent::EvalResult {
+                    reply,
+                    value: Err(e),
+                }),
+                Ok(raw) => match parse_agent_act_locate(&raw) {
+                    LocateOutcome::Error(err_json) => events(WebEvent::EvalResult {
+                        reply,
+                        value: Ok(err_json),
+                    }),
+                    LocateOutcome::Ready {
+                        x,
+                        y,
+                        summary,
+                        url_before,
+                    } => {
+                        let steps = match action {
+                            AgentAction::Press => keys_owned
+                                .as_deref()
+                                .and_then(parse_cdp_key_chord)
+                                .map(|c| build_cdp_key_steps(&c))
+                                .unwrap_or_default(),
+                            _ => build_cdp_mouse_steps(action, x, y),
+                        };
+                        if !steps.is_empty() {
+                            let wv_done = wv_loc.clone();
+                            dispatch_cdp_sequence(wv_loc, steps, move || {
+                                let url_after = view::read_source_url(&wv_done)
+                                    .map(|u| u.as_str().to_owned())
+                                    .unwrap_or_default();
+                                let navigated = !url_after.is_empty() && url_after != url_before;
+                                let act_json = format_agent_act_result(&summary, true, navigated);
+                                finish_act_with_snapshot(
+                                    wv_done,
+                                    frames_owned,
+                                    act_json,
+                                    max_chars,
+                                    reply,
+                                    max_units,
+                                    events,
+                                );
+                            });
+                            return;
+                        }
+                        let wv_fb = wv_loc.clone();
+                        eval_agent_str(
+                            &wv_loc,
+                            &main_for_fb,
+                            None,
+                            js_script,
+                            false,
+                            max_units,
+                            move |fb_res| match fb_res {
+                                Err(e) => events(WebEvent::EvalResult {
+                                    reply,
+                                    value: Err(e),
+                                }),
+                                Ok(act_json) => {
+                                    if act_json.contains(r#""error":"#) {
+                                        events(WebEvent::EvalResult {
+                                            reply,
+                                            value: Ok(act_json),
+                                        });
+                                        return;
+                                    }
+                                    finish_act_with_snapshot(
+                                        wv_fb,
+                                        frames_owned,
+                                        act_json,
+                                        max_chars,
+                                        reply,
+                                        max_units,
+                                        events,
+                                    );
+                                }
+                            },
+                        );
+                    }
+                    LocateOutcome::Fallback => {
+                        let wv_fb = wv_loc.clone();
+                        eval_agent_str(
+                            &wv_loc,
+                            &main_for_fb,
+                            None,
+                            js_script,
+                            false,
+                            max_units,
+                            move |fb_res| match fb_res {
+                                Err(e) => events(WebEvent::EvalResult {
+                                    reply,
+                                    value: Err(e),
+                                }),
+                                Ok(act_json) => {
+                                    if act_json.contains(r#""error":"#) {
+                                        events(WebEvent::EvalResult {
+                                            reply,
+                                            value: Ok(act_json),
+                                        });
+                                        return;
+                                    }
+                                    finish_act_with_snapshot(
+                                        wv_fb,
+                                        frames_owned,
+                                        act_json,
+                                        max_chars,
+                                        reply,
+                                        max_units,
+                                        events,
+                                    );
+                                }
+                            },
+                        );
+                    }
+                },
+            },
+        );
+    });
+}
+
+/// Executes `Effect::AgentFillForm` on WebView2 and chains a post-action snapshot.
+pub(crate) fn fill_form_on_tab(
+    webview: &ICoreWebView2,
+    frames: &AgentFrames,
+    req: FillFormRequest,
+    events: Events,
+) {
+    let reply = req.reply;
+    let max_chars = req.max_chars;
+    let max_units = req.max_units;
+    let script = agent_fill_form_script(&req.fields);
+
+    let frame_prefix = req
+        .fields
+        .first()
+        .and_then(|(r, _)| r.split_once(':').map(|(f, _)| f));
+    let target_child = if let Some(fid) = frame_prefix
+        && req
+            .fields
+            .iter()
+            .all(|(r, _)| r.split_once(':').map(|(f, _)| f) == Some(fid))
+    {
+        match frames.get(fid) {
+            Some(t) => Some(t),
+            None => {
+                let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+                events(WebEvent::EvalResult {
+                    reply,
+                    value: Ok(err_json),
+                });
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let finish_fill = move |wv_after: ICoreWebView2,
+                            frames_after: AgentFrames,
+                            res: Result<String, String>,
+                            events: Events| match res {
+        Err(e) => events(WebEvent::EvalResult {
+            reply,
+            value: Err(e),
+        }),
+        Ok(fill_json) => {
+            if fill_json.contains(r#""error":"#) && !fill_json.contains(r#""results":"#) {
+                events(WebEvent::EvalResult {
+                    reply,
+                    value: Ok(fill_json),
+                });
+                return;
+            }
+            let outer = Rc::clone(&events);
+            let combined: Events = Rc::new(move |ev| {
+                if let WebEvent::EvalResult { value, .. } = ev {
+                    let wrapped = value.map(|snap_json| {
+                        format!(r#"{{"fill":{fill_json},"snapshot":{snap_json}}}"#)
+                    });
+                    outer(WebEvent::EvalResult {
+                        reply,
+                        value: wrapped,
+                    });
+                }
+            });
+            snapshot_tab(
+                &wv_after,
+                &frames_after,
+                SnapshotRequest {
+                    mode: SnapshotMode::Interactive,
+                    ref_id: None,
+                    frame: None,
+                    max_chars,
+                    reply,
+                    max_units,
+                },
+                combined,
+            );
+        }
+    };
+
+    if let Some(target) = target_child {
+        let wv_after = webview.clone();
+        let frames_after = frames.clone();
+        eval_agent_str(
+            webview,
+            &target.frame_id,
+            target.session_id.as_deref(),
+            script,
+            false,
+            max_units,
+            move |res| finish_fill(wv_after, frames_after, res, events),
+        );
+        return;
+    }
+
+    let wv = webview.clone();
+    let frames_owned = frames.clone();
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+            events(WebEvent::EvalResult {
+                reply,
+                value: Err("Page.getFrameTree failed".to_owned()),
+            });
+            return;
+        };
+        let wv_after = wv.clone();
+        eval_agent_str(&wv, &main_id, None, script, false, max_units, move |res| {
+            finish_fill(wv_after, frames_owned, res, events);
+        });
+    });
+}
+
+/// Builds an async IIFE wrapping `agent_wait_for_body()` with JSON-serialized arguments for CDP
+/// `Runtime.evaluate { awaitPromise: true }`.
+pub(crate) fn build_wait_for_expression(
+    condition: AgentWaitCondition,
+    value: Option<&str>,
+    timeout_ms: u64,
+) -> String {
+    let cond_json = serde_json::json!(condition.as_str());
+    let val_json = serde_json::json!(value.unwrap_or(""));
+    let body = agent_wait_for_body();
+    format!(
+        "(async (condition, value, timeoutMs) => {{\n{body}\n}})({cond_json}, {val_json}, {timeout_ms})"
+    )
+}
+
+/// Executes `Effect::AgentWaitFor` on WebView2 via CDP `Runtime.evaluate { awaitPromise: true }`.
+pub(crate) fn wait_for_on_tab(
+    webview: &ICoreWebView2,
+    frames: &AgentFrames,
+    req: WaitForRequest,
+    events: Events,
+) {
+    let reply = req.reply;
+    let max_units = req.max_units;
+    let expr = build_wait_for_expression(req.condition, req.value.as_deref(), req.timeout_ms);
+
+    if matches!(
+        req.condition,
+        AgentWaitCondition::RefVisible | AgentWaitCondition::RefGone
+    ) && let Some(rid) = req.value.as_deref()
+        && let Some((fid, _)) = rid.split_once(':')
+    {
+        let Some(target) = frames.get(fid) else {
+            let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+            events(WebEvent::EvalResult {
+                reply,
+                value: Ok(err_json),
+            });
+            return;
+        };
+        eval_agent_str(
+            webview,
+            &target.frame_id,
+            target.session_id.as_deref(),
+            expr,
+            true,
+            max_units,
+            move |value| events(WebEvent::EvalResult { reply, value }),
+        );
+        return;
+    }
+
+    let wv = webview.clone();
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+            events(WebEvent::EvalResult {
+                reply,
+                value: Err("Page.getFrameTree failed".to_owned()),
+            });
+            return;
+        };
+        eval_agent_str(&wv, &main_id, None, expr, true, max_units, move |value| {
+            events(WebEvent::EvalResult { reply, value });
+        });
+    });
+}
+
+/// Executes `Effect::AgentFindRefs` on WebView2 across main + tracked child frames.
+pub(crate) fn find_refs_on_tab(
+    webview: &ICoreWebView2,
+    frames: &AgentFrames,
+    req: FindRefsRequest,
+    events: Events,
+) {
+    let FindRefsRequest {
+        query,
+        max_results,
+        reply,
+        max_units,
+    } = req;
+    let script = agent_find_refs_script(&query, max_results);
+    let children = frames.list();
+    let wv = webview.clone();
+
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+            events(WebEvent::EvalResult {
+                reply,
+                value: Err("Page.getFrameTree failed".to_owned()),
+            });
+            return;
+        };
+
+        if children.is_empty() {
+            eval_agent_str(
+                &wv,
+                &main_id,
+                None,
+                script,
+                false,
+                max_units,
+                move |value| {
+                    events(WebEvent::EvalResult { reply, value });
+                },
+            );
+            return;
+        }
+
+        struct FindCollector {
+            remaining: usize,
+            main: Option<Result<String, String>>,
+            children: Vec<Option<String>>,
+            events: Events,
+            reply: ReplyId,
+        }
+
+        impl FindCollector {
+            fn maybe_finish(&mut self) {
+                if self.remaining > 0 {
+                    return;
+                }
+                let value = match self.main.take() {
+                    Some(Ok(main_json)) => {
+                        let mut buf = String::from("[");
+                        let mut first = true;
+                        for child_json in self.children.iter().flatten() {
+                            if child_json.starts_with('{') {
+                                if !first {
+                                    buf.push(',');
+                                }
+                                first = false;
+                                buf.push_str(child_json);
+                            }
+                        }
+                        buf.push(']');
+                        Ok(format!(r#"{{"main":{main_json},"frames":{buf}}}"#))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err("missing main frame findRefs result".to_owned()),
+                };
+                (self.events)(WebEvent::EvalResult {
+                    reply: self.reply,
+                    value,
+                });
+            }
+        }
+
+        let collector = Rc::new(RefCell::new(FindCollector {
+            remaining: 1 + children.len(),
+            main: None,
+            children: vec![None; children.len()],
+            events,
+            reply,
+        }));
+
+        let c_main = Rc::clone(&collector);
+        eval_agent_str(
+            &wv,
+            &main_id,
+            None,
+            script.clone(),
+            false,
+            max_units,
+            move |res| {
+                if let Ok(mut c) = c_main.try_borrow_mut() {
+                    c.main = Some(res);
+                    c.remaining = c.remaining.saturating_sub(1);
+                    c.maybe_finish();
+                }
+            },
+        );
+
+        for (idx, (_fid, target)) in children.into_iter().enumerate() {
+            let c_child = Rc::clone(&collector);
+            eval_agent_str(
+                &wv,
+                &target.frame_id,
+                target.session_id.as_deref(),
+                script.clone(),
+                false,
+                max_units,
+                move |res| {
+                    if let Ok(mut c) = c_child.try_borrow_mut() {
+                        if let Ok(json) = res
+                            && let Some(slot) = c.children.get_mut(idx)
+                        {
+                            *slot = Some(json);
+                        }
+                        c.remaining = c.remaining.saturating_sub(1);
+                        c.maybe_finish();
+                    }
+                },
+            );
+        }
+    });
+}
+
+/// Executes `Effect::AgentScreenshot` on WebView2: reads bounding rects in `"Emblem"` (read-only),
+/// captures PNG bytes via `CapturePreview`, composites host-drawn marks / crops in Rust, and
+/// writes the PNG atomically.
+pub(crate) fn screenshot_with_marks(
+    webview: &ICoreWebView2,
+    profile_dir: PathBuf,
+    req: AgentScreenshotRequest,
+    events: Events,
+) {
+    let reply = req.reply;
+    if !snapshot::is_screenshot_name(&req.name) {
+        events(WebEvent::ScreenshotDone { reply, ok: false });
+        return;
+    }
+    let script = agent_marks_script(req.marks, req.ref_id.as_deref());
+    let want_marks = req.marks;
+    let name = req.name;
+    let wv = webview.clone();
+
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+            events(WebEvent::ScreenshotDone { reply, ok: false });
+            return;
+        };
+        let wv_snap = wv.clone();
+        eval_agent_str(
+            &wv,
+            &main_id,
+            None,
+            script,
+            false,
+            MAX_SNAPSHOT_EVAL_UNITS,
+            move |res| {
+                let Ok(raw) = res else {
+                    events(WebEvent::ScreenshotDone { reply, ok: false });
+                    return;
+                };
+                let Ok(payload) = parse_agent_marks_payload(&raw) else {
+                    events(WebEvent::ScreenshotDone { reply, ok: false });
+                    return;
+                };
+                view::capture_png_bytes(&wv_snap, move |png_opt| {
+                    let final_png = png_opt.and_then(|mut png| {
+                        if want_marks && !payload.marks.is_empty() {
+                            png = render_marks_on_png(
+                                &png,
+                                &payload.marks,
+                                payload.viewport_width,
+                                payload.viewport_height,
+                            )
+                            .ok()?;
+                        }
+                        if let Some(ref target) = payload.target {
+                            png = crop_png_to_rect(
+                                &png,
+                                target,
+                                payload.viewport_width,
+                                payload.viewport_height,
+                            )
+                            .ok()?;
+                        }
+                        Some(png)
+                    });
+                    let ok = final_png.is_some_and(|png| {
+                        snapshot::write_screenshot(&profile_dir, &name, &png).is_ok()
+                    });
+                    events(WebEvent::ScreenshotDone { reply, ok });
+                });
+            },
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdp_input_eligibility_matches_main_frame_pointer_and_key_actions() {
+        assert!(can_use_cdp_input(AgentAction::Click, "e1"));
+        assert!(can_use_cdp_input(AgentAction::Dblclick, "e2"));
+        assert!(can_use_cdp_input(AgentAction::Hover, "e3"));
+        assert!(can_use_cdp_input(AgentAction::Press, "e4"));
+        assert!(!can_use_cdp_input(AgentAction::Click, "f1:e1"));
+        assert!(!can_use_cdp_input(AgentAction::Fill, "e1"));
+        assert!(!can_use_cdp_input(AgentAction::Select, "e1"));
+    }
+
+    #[test]
+    fn parses_cdp_key_chords_and_modifiers() {
+        let enter = parse_cdp_key_chord("Enter").expect("Enter");
+        assert_eq!(enter.windows_vk, 13);
+        assert_eq!(enter.modifiers, 0);
+        assert_eq!(enter.text.as_deref(), Some("\r"));
+
+        let ctrl_a = parse_cdp_key_chord("Control+a").expect("Control+a");
+        assert_eq!(ctrl_a.modifiers, 2);
+        assert_eq!(ctrl_a.code, "KeyA");
+        assert_eq!(ctrl_a.text, None);
+
+        let shift_tab = parse_cdp_key_chord("Shift+Tab").expect("Shift+Tab");
+        assert_eq!(shift_tab.modifiers, 8);
+        assert_eq!(shift_tab.windows_vk, 9);
+
+        assert!(parse_cdp_key_chord("").is_none());
+        assert!(parse_cdp_key_chord("NotAKey").is_none());
+    }
+
+    #[test]
+    fn parse_oopif_targets_filters_iframes_and_deduplicates() {
+        let raw = json!({
+            "targetInfos": [
+                { "targetId": "page-1", "type": "page" },
+                { "targetId": "same-1", "type": "iframe" },
+                { "targetId": "oopif-1", "type": "iframe" },
+                { "targetId": "oopif-2", "type": "iframe" }
+            ]
+        })
+        .to_string();
+        let found = parse_oopif_targets(&raw, &["same-1".to_owned()], 10);
+        assert_eq!(found, vec!["oopif-1", "oopif-2"]);
+    }
+
+    #[test]
+    fn build_wait_for_expression_serializes_arguments_as_json() {
+        let expr =
+            build_wait_for_expression(AgentWaitCondition::Text, Some(r#"quote "here""#), 2_500);
+        assert!(expr.starts_with("(async (condition, value, timeoutMs) => {"));
+        assert!(expr.ends_with(r#"("text", "quote \"here\"", 2500)"#));
+    }
+}

@@ -148,6 +148,12 @@ pub(crate) enum PendingOp {
         reply: ReplyId,
         max_units: usize,
     },
+    AgentSnapshot(crate::agent::SnapshotRequest),
+    AgentAct(crate::agent::ActRequest),
+    AgentFillForm(crate::agent::FillFormRequest),
+    AgentWaitFor(crate::agent::WaitForRequest),
+    AgentFindRefs(crate::agent::FindRefsRequest),
+    AgentScreenshot(crate::agent::AgentScreenshotRequest),
     Screenshot {
         name: String,
         reply: ReplyId,
@@ -199,6 +205,7 @@ pub(crate) struct ViewInner {
     pub(crate) controller: Option<ICoreWebView2Controller>,
     pub(crate) webview: Option<ICoreWebView2>,
     pub(crate) find_state: FindState,
+    pub(crate) agent_frames: crate::agent::AgentFrames,
     pub(crate) pending: Vec<PendingOp>,
     /// Initial URL requested at view creation (used as sleep fallback before first commit, kept
     /// distinct from `last_url` so the first commit and post-failure retries always emit
@@ -714,6 +721,7 @@ impl View {
             controller: None,
             webview: None,
             find_state: FindState::default(),
+            agent_frames: crate::agent::AgentFrames::default(),
             pending,
             seeded_url,
             last_url: None,
@@ -837,6 +845,7 @@ impl View {
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
             inner.find_state.clear();
+            inner.agent_frames.clear();
             inner.nav = NavTracker::default();
             inner.pending.clear();
             if let Some(url) = target_url {
@@ -913,6 +922,7 @@ impl View {
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
             inner.find_state.clear();
+            inner.agent_frames.clear();
             (
                 inner.controller.clone(),
                 inner.webview.clone(),
@@ -987,6 +997,7 @@ impl View {
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
             inner.find_state.clear();
+            inner.agent_frames.clear();
             (
                 inner.nav.on_crashed(),
                 inner.desk.upgrade(),
@@ -1069,6 +1080,7 @@ impl View {
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
             inner.find_state.clear();
+            inner.agent_frames.clear();
             (
                 inner.controller.take(),
                 inner.hwnd,
@@ -1658,6 +1670,7 @@ fn register_event_handlers(
                                 inner.restore_scroll = None;
                                 inner.scroll_nav_seq = inner.scroll_nav_seq.saturating_add(1);
                                 inner.find_state.clear();
+                                inner.agent_frames.clear();
                                 (
                                     true,
                                     inner.desk.upgrade(),
@@ -2505,7 +2518,7 @@ fn register_event_handlers(
     }
 }
 
-fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
+pub(crate) fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
     let mut raw = PWSTR::null();
     // SAFETY: `Source` writes a `CoTaskMemAlloc` string freed immediately by `take_pwstr`.
     if unsafe { webview.Source(&mut raw) }.is_err() || raw.is_null() {
@@ -2749,6 +2762,29 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
         PendingOp::Screenshot { name, reply } => {
             capture_screenshot(&webview, profile_dir, name, reply, events);
         }
+        PendingOp::AgentSnapshot(req) => {
+            let frames = rc.borrow().agent_frames.clone();
+            crate::agent::snapshot_tab(&webview, &frames, req, events);
+        }
+        PendingOp::AgentAct(req) => {
+            let frames = rc.borrow().agent_frames.clone();
+            crate::agent::act_on_tab(&webview, &frames, req, events);
+        }
+        PendingOp::AgentFillForm(req) => {
+            let frames = rc.borrow().agent_frames.clone();
+            crate::agent::fill_form_on_tab(&webview, &frames, req, events);
+        }
+        PendingOp::AgentWaitFor(req) => {
+            let frames = rc.borrow().agent_frames.clone();
+            crate::agent::wait_for_on_tab(&webview, &frames, req, events);
+        }
+        PendingOp::AgentFindRefs(req) => {
+            let frames = rc.borrow().agent_frames.clone();
+            crate::agent::find_refs_on_tab(&webview, &frames, req, events);
+        }
+        PendingOp::AgentScreenshot(req) => {
+            crate::agent::screenshot_with_marks(&webview, profile_dir, req, events);
+        }
         PendingOp::SetZoom(permille) => {
             if let Some(ctrl) = controller {
                 let factor = (f64::from(permille) / 1000.0).clamp(0.25, 5.0);
@@ -2873,31 +2909,38 @@ pub(crate) fn decode_eval_json(raw: &str, max_units: usize) -> Result<String, St
     Ok(text)
 }
 
-fn capture_screenshot(
+/// Captures a PNG preview of `webview` into memory and delivers the raw PNG bytes (or `None` on
+/// COM/stream failure) once to `done` on the UI thread inside `wv::guard`.
+pub(crate) fn capture_png_bytes(
     webview: &ICoreWebView2,
-    profile_dir: PathBuf,
-    name: String,
-    reply: ReplyId,
-    events: Events,
+    done: impl FnOnce(Option<Vec<u8>>) + 'static,
 ) {
+    type DoneSlot = Rc<RefCell<Option<Box<dyn FnOnce(Option<Vec<u8>>)>>>>;
+    let slot: DoneSlot = Rc::new(RefCell::new(Some(Box::new(done))));
     // SAFETY: allocates an in-memory COM `IStream` freed automatically when released.
     let stream: IStream = match unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) } {
         Ok(s) => s,
         Err(e) => {
             wv::report(&format!("CreateStreamOnHGlobal failed: {e}"));
-            events(WebEvent::ScreenshotDone { reply, ok: false });
+            if let Some(f) = slot.borrow_mut().take() {
+                f(None);
+            }
             return;
         }
     };
     let stream_read = stream.clone();
-    let ev = Rc::clone(&events);
+    let slot_cb = Rc::clone(&slot);
     let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
         wv::guard(|| {
-            let ok = res.is_ok()
-                && read_stream_bytes(&stream_read)
-                    .and_then(|bytes| snapshot::write_screenshot(&profile_dir, &name, &bytes).ok())
-                    .is_some();
-            ev(WebEvent::ScreenshotDone { reply, ok });
+            let Some(f) = slot_cb.borrow_mut().take() else {
+                return;
+            };
+            let bytes = if res.is_ok() {
+                read_stream_bytes(&stream_read)
+            } else {
+                None
+            };
+            f(bytes);
         });
         Ok(())
     }));
@@ -2911,8 +2954,25 @@ fn capture_screenshot(
     };
     if let Err(e) = call_res {
         wv::report(&format!("CapturePreview call failed: {e}"));
-        events(WebEvent::ScreenshotDone { reply, ok: false });
+        if let Some(f) = slot.borrow_mut().take() {
+            f(None);
+        }
     }
+}
+
+fn capture_screenshot(
+    webview: &ICoreWebView2,
+    profile_dir: PathBuf,
+    name: String,
+    reply: ReplyId,
+    events: Events,
+) {
+    capture_png_bytes(webview, move |bytes| {
+        let ok = bytes
+            .and_then(|b| snapshot::write_screenshot(&profile_dir, &name, &b).ok())
+            .is_some();
+        events(WebEvent::ScreenshotDone { reply, ok });
+    });
 }
 
 fn read_stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
