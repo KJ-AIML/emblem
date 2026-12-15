@@ -1,0 +1,221 @@
+//! HTML fixture pages for `emblem-mcp` v2 Phase 1 tests (ADR-009, loopback `127.0.0.1` only).
+//!
+//! Shared across unit tests, WebKit live tests (`crates/emblem-web-wk/tests/wk.rs`), and
+//! WebView2 live tests (Slice 1g).
+
+/// Rich form fixture exercising role/name computation, `<label for>`, `<select>` selected option,
+/// checkbox state, password masking (`"•••"`), single-character buttons (`"+"`, `"-"`), ARIA
+/// combobox, open Shadow DOM radio group, and hidden/`aria-hidden` exclusion.
+pub const FORM_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Agent Snapshot Form</title></head>
+<body>
+  <main>
+    <h1>Checkout</h1>
+    <p>Enter your shipping details.</p>
+    <p aria-hidden="true">Hidden aria-hidden secret</p>
+    <p style="display:none">Hidden display-none secret</p>
+
+    <form aria-label="Shipping">
+      <label for="email">Email address</label>
+      <input id="email" type="email" value="ada@example.test" required>
+
+      <label for="pw">Password</label>
+      <input id="pw" type="password" value="super-secret-password">
+
+      <label for="country">Country</label>
+      <select id="country">
+        <option value="jp">Japan</option>
+        <option value="th" selected>Thailand</option>
+        <option value="us">United States</option>
+      </select>
+
+      <label><input id="agree" type="checkbox" checked> Agree to terms</label>
+
+      <div role="combobox" aria-label="Delivery speed" aria-expanded="false" aria-valuetext="Express" tabindex="0">Express</div>
+
+      <div id="qty">
+        <button type="button">-</button>
+        <span id="qty-val">1</span>
+        <button type="button">+</button>
+      </div>
+
+      <div id="shadow-host"></div>
+
+      <button type="submit">Place order</button>
+    </form>
+  </main>
+  <script>
+    const host = document.getElementById('shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = `
+      <div role="radiogroup" aria-label="Gift wrap">
+        <label><input type="radio" name="wrap" value="no" checked> No wrap</label>
+        <label><input type="radio" name="wrap" value="yes"> Ribbon wrap</label>
+      </div>
+    `;
+    window.__pageCheckAgent = function () {
+      return typeof window.__emblemAgent;
+    };
+  </script>
+</body>
+</html>
+"#;
+
+/// Dynamic fixture for ref stability (unchanged role+name keeps `e<N>`) and stale-ref detection
+/// when an element is removed from the DOM.
+pub const DYNAMIC_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Agent Dynamic</title></head>
+<body>
+  <button id="keep">Keep me</button>
+  <button id="drop">Drop me</button>
+  <div id="box">
+    <a href="https://example.test/one">First link</a>
+  </div>
+</body>
+</html>
+"#;
+
+/// Builds a large fixture with `count` interactive buttons to exercise `max_chars` truncation.
+pub fn large_fixture(count: usize) -> String {
+    let mut html = String::from(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Large List</title></head><body><h1>Items</h1><ul>",
+    );
+    for i in 1..=count {
+        html.push_str(&format!(
+            "<li><button type=\"button\">Action item number {i}</button></li>"
+        ));
+    }
+    html.push_str("</ul></body></html>");
+    html
+}
+
+/// Same-origin iframe child fixture for Slice 1b (`WKFrameInfo` + multi-frame snapshot).
+pub const IFRAME_CHILD_SAME_ORIGIN: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Address Frame</title></head>
+<body>
+  <h2>Address</h2>
+  <label for="street">Street</label>
+  <input id="street" type="text" value="123 Main St">
+  <button type="button">Save address</button>
+</body>
+</html>
+"#;
+
+/// Cross-origin iframe child fixture (served on `localhost` while host is on `127.0.0.1`).
+pub const IFRAME_CHILD_CROSS_ORIGIN: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Payment Frame</title></head>
+<body>
+  <h2>Payment</h2>
+  <label for="pin">Card PIN</label>
+  <input id="pin" type="password" value="4242">
+  <button type="button">Authorize</button>
+</body>
+</html>
+"#;
+
+/// Host page containing one same-origin iframe (`127.0.0.1`) and one cross-origin iframe
+/// (`localhost`) on `port`.
+pub fn iframes_host_fixture(port: u16) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Iframes Host</title></head>
+<body>
+  <h1>Checkout Frames</h1>
+  <button type="button">Main continue</button>
+  <iframe id="same" title="Address" src="http://127.0.0.1:{port}/agent/frame-same"></iframe>
+  <iframe id="cross" title="Payment" src="http://localhost:{port}/agent/frame-cross"></iframe>
+</body>
+</html>
+"#
+    )
+}
+
+/// Interactive fixture for Slice 1c (`agent.act`): ARIA combobox with listbox options, Shadow DOM
+/// radio group, `<select>` state, one-character counter buttons (`"+"`/`"-"`), and payment fields
+/// (`cc-number`, `cc-csc`, `cc-exp`) that must always be masked as `"•••"`.
+pub const ACT_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Agent Act Fixture</title></head>
+<body>
+  <main>
+    <h1>Checkout Act</h1>
+    <form aria-label="Order">
+      <label for="email">Email</label>
+      <input id="email" type="email" value="ada@example.test">
+
+      <label for="ccnum">Card number</label>
+      <input id="ccnum" type="text" autocomplete="cc-number" value="4000111122223333">
+
+      <label for="cccsc">Security code</label>
+      <input id="cccsc" type="text" autocomplete="cc-csc" value="987">
+
+      <label for="ccexp">Expiration</label>
+      <input id="ccexp" type="text" autocomplete="cc-exp" value="12/29">
+
+      <label for="country">Country</label>
+      <select id="country">
+        <option value="jp">Japan</option>
+        <option value="th" selected>Thailand</option>
+        <option value="us">United States</option>
+      </select>
+
+      <label><input id="agree" type="checkbox"> Agree</label>
+
+      <div id="speed" role="combobox" aria-label="Delivery speed" aria-expanded="false" aria-controls="speed-list" aria-valuetext="Standard" tabindex="0">Standard</div>
+      <div id="speed-list" role="listbox" hidden>
+        <div role="option" data-value="Standard">Standard</div>
+        <div role="option" data-value="Express">Express</div>
+      </div>
+
+      <div id="qty">
+        <button id="dec" type="button">-</button>
+        <span id="qty-val">1</span>
+        <button id="inc" type="button">+</button>
+      </div>
+
+      <div id="shadow-host"></div>
+    </form>
+  </main>
+  <script>
+    const qtyVal = document.getElementById('qty-val');
+    document.getElementById('inc').addEventListener('click', () => {
+      qtyVal.textContent = String(parseInt(qtyVal.textContent, 10) + 1);
+    });
+    document.getElementById('dec').addEventListener('click', () => {
+      qtyVal.textContent = String(parseInt(qtyVal.textContent, 10) - 1);
+    });
+
+    const speed = document.getElementById('speed');
+    const speedList = document.getElementById('speed-list');
+    speed.addEventListener('click', () => {
+      const open = speed.getAttribute('aria-expanded') === 'true';
+      speed.setAttribute('aria-expanded', open ? 'false' : 'true');
+      speedList.hidden = open;
+    });
+    for (const opt of speedList.querySelectorAll('[role="option"]')) {
+      opt.addEventListener('click', () => {
+        const val = opt.getAttribute('data-value');
+        speed.textContent = val;
+        speed.setAttribute('aria-valuetext', val);
+        speed.setAttribute('aria-expanded', 'false');
+        speedList.hidden = true;
+      });
+    }
+
+    const host = document.getElementById('shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = `
+      <div role="radiogroup" aria-label="Gift wrap">
+        <label><input type="radio" name="wrap" value="no" checked> No wrap</label>
+        <label><input type="radio" name="wrap" value="yes"> Ribbon wrap</label>
+      </div>
+    `;
+  </script>
+</body>
+</html>
+"#;

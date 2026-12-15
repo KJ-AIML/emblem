@@ -115,6 +115,13 @@ split.rotate
 split.separate
 split.closeBoth
 split.resize
+agent.capabilities
+agent.snapshot
+agent.act
+agent.fillForm
+agent.waitFor
+agent.handleDialog
+agent.findRefs
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.

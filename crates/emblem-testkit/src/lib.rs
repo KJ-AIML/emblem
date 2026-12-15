@@ -13,6 +13,7 @@
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers).
 
+pub mod agent_fixtures;
 mod fake_clock;
 mod fake_host;
 mod fake_stopwatch;

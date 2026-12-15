@@ -240,6 +240,33 @@ pub enum Effect {
         reply: ReplyId,
         max_units: usize,
     },
+    /// Run the isolated-world ARIA snapshot (`agent.snapshot`, ADR-009 Slice 1b) on `tab`'s main
+    /// frame and tracked child frames (or a single named `frame`); the answer is
+    /// `WebEvent::EvalResult` with `reply` carrying either a single-frame `AgentSnapshotOutput`
+    /// JSON string or a multi-frame `{ main, frames }` JSON string.
+    AgentSnapshot {
+        tab: TabId,
+        mode: crate::cmds::SnapshotMode,
+        ref_id: Option<String>,
+        frame: Option<String>,
+        max_chars: usize,
+        reply: ReplyId,
+        max_units: usize,
+    },
+    /// Dispatch a ref-targeted action (`agent.act`, ADR-009 Slice 1c) in the isolated world on
+    /// `tab`, followed by a post-action snapshot so the engine can return a one-line result +
+    /// short diff via `WebEvent::EvalResult`.
+    AgentAct {
+        tab: TabId,
+        ref_id: String,
+        action: crate::cmds::AgentAction,
+        value: Option<String>,
+        keys: Option<String>,
+        checked: Option<bool>,
+        max_chars: usize,
+        reply: ReplyId,
+        max_units: usize,
+    },
     /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
     /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there
     /// are, and whether the script stopped at a limit. The query is matched as plain text, never

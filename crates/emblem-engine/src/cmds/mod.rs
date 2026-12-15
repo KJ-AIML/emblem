@@ -80,6 +80,8 @@
 //! page (`Life::Internal`) never holds one: no opener, wake, tick or restore makes it a view. A
 //! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 
+mod agent;
+mod agent_diff;
 mod bookmark;
 mod curtain;
 mod dialog;
@@ -107,6 +109,20 @@ mod vault;
 mod window;
 mod zoom;
 
+pub use agent::{
+    ACT_TIMEOUT_MS, AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction, AgentCapabilitiesAnswer,
+    AgentCapabilityFlags, AgentSnapshotOutput, DEFAULT_SNAPSHOT_CHARS, FRAME_NOT_FOUND_MESSAGE,
+    FrameSummary, LocateOutcome, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS, NOT_BUILT_YET,
+    SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, STALE_SNAPSHOT_MESSAGE, SnapshotMode,
+    agent_act_locate_script, agent_act_script, agent_snapshot_script,
+    agent_snapshot_script_for_frame, format_agent_act_result, is_valid_frame_id, is_valid_ref,
+    parse_agent_act_locate, parse_snapshot_id,
+};
+pub(crate) use agent::{parse_agent_act_payload, parse_agent_snapshot_payload};
+pub use agent_diff::{
+    MAX_SNAPSHOT_BYTES_PER_TAB, MAX_SNAPSHOT_BYTES_TOTAL, MAX_SNAPSHOTS_PER_TAB, SnapshotCache,
+    diff_trees,
+};
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;
@@ -164,6 +180,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         profiles::all(),
         vault::all(),
         split::all(),
+        agent::all(),
     ]
 }
 
@@ -452,9 +469,10 @@ mod tests {
 
     #[test]
     fn every_module_of_commands_has_its_group() {
-        // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`): a
-        // module whose `all()` is left out of `all()` has no command.
-        assert_eq!(all().len(), 26);
+        // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`,
+        // #28 `split`, ADR-009 `agent`): a module whose `all()` is left out of `all()` has no
+        // command.
+        assert_eq!(all().len(), 27);
     }
 
     #[test]

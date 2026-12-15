@@ -479,6 +479,8 @@ impl WebEngine for FakeWeb {
             | Effect::Forward { .. }
             | Effect::FocusField
             | Effect::Eval { .. }
+            | Effect::AgentSnapshot { .. }
+            | Effect::AgentAct { .. }
             | Effect::Screenshot { .. }
             | Effect::Find { .. }
             | Effect::FindEnd { .. }

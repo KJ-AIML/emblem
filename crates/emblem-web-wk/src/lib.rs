@@ -65,6 +65,8 @@
 
 #![allow(unsafe_code)]
 
+mod agent_frames;
+mod agent_input;
 mod collect;
 pub mod config;
 mod context_menu;
@@ -149,6 +151,7 @@ pub struct WkEngine {
     popups: Rc<Popups>,
     /// The gesture ledger's message handler, in every view's controller (`gesture`).
     gestures: Retained<GestureHandler>,
+    agent_frames: Retained<agent_frames::AgentFrameHandler>,
     /// The picker's message handler, in every view's controller (`curtain`).
     curtain_handler: Retained<CurtainHandler>,
     /// The picture-in-picture message handler, in every normal view's controller (`pip`).
@@ -189,6 +192,7 @@ impl WkEngine {
         let stores = Stores::new(world, mtm)?;
         let rule_store = open_rule_store(&profile_dir, mtm)?;
         let caps = Capabilities {
+            engine: emblem_engine::EngineKind::WebKit,
             content_rules: true,
             user_scripts_at_start: true,
             isolated_world: true,
@@ -200,6 +204,15 @@ impl WkEngine {
             // P4: the forms script (`forms`): sign-in fields, holds and fills.
             sign_in_forms: true,
             passkeys: false,
+            // ADR-009 (emblem-mcp v2): turned on slice by slice in Phase 1 (1a-1f).
+            agent_snapshot: true,
+            agent_frames: world.is_test(),
+            agent_trusted_input: world.is_test(),
+            agent_js_input: world.is_test(),
+            agent_screenshot_marks: false,
+            // Public WKWebView API cannot inspect subresource bodies or native console.
+            agent_network_bodies: false,
+            agent_console_native: false,
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
@@ -220,6 +233,7 @@ impl WkEngine {
             popups,
             desk,
             gestures: GestureHandler::new(mtm),
+            agent_frames: agent_frames::AgentFrameHandler::new(mtm),
             curtain_handler: CurtainHandler::new(mtm),
             pip_handler: PipHandler::new(mtm),
             curtain,
@@ -555,6 +569,14 @@ impl WkEngine {
         // SAFETY: a property read of a live configuration on the main thread.
         let controller = unsafe { config.userContentController() };
         gesture::install(self.mtm, &controller, &self.gestures, &self.content_world);
+        if self.world.is_test() {
+            agent_frames::install(
+                self.mtm,
+                &controller,
+                &self.agent_frames,
+                &self.content_world,
+            );
+        }
         // The picker's answers come through this handler (no script: the picker is run only when
         // a pick starts).
         curtain::install(&controller, &self.curtain_handler, &self.content_world);
@@ -908,6 +930,62 @@ impl WebEngine for WkEngine {
                     script,
                     *reply,
                     *max_units,
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::AgentSnapshot {
+                tab,
+                mode,
+                ref_id,
+                frame,
+                max_chars,
+                reply,
+                max_units,
+            } => {
+                let view = self.view(*tab)?;
+                agent_frames::snapshot_tab(
+                    &view.web,
+                    &view.delegate,
+                    &self.content_world,
+                    agent_frames::SnapshotRequest {
+                        mode: *mode,
+                        ref_id: ref_id.as_deref(),
+                        frame: frame.as_deref(),
+                        max_chars: *max_chars,
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::AgentAct {
+                tab,
+                ref_id,
+                action,
+                value,
+                keys,
+                checked,
+                max_chars,
+                reply,
+                max_units,
+            } => {
+                let view = self.view(*tab)?;
+                agent_frames::act_on_tab(
+                    &view.web,
+                    &view.delegate,
+                    &self.content_world,
+                    agent_frames::ActRequest {
+                        ref_id,
+                        action: *action,
+                        value: value.as_deref(),
+                        keys: keys.as_deref(),
+                        checked: *checked,
+                        max_chars: *max_chars,
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
                     Rc::clone(&self.events),
                 );
                 Ok(None)

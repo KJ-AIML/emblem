@@ -87,4 +87,18 @@ pub enum Wait {
     UpdateStage { build: u32, silent: bool },
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
+    /// `agent.snapshot` (ADR-009): `Effect::AgentSnapshot` running the isolated-world ARIA
+    /// snapshot script on `tab` (main frame + tracked child frames, or a single `frame`).
+    /// Resolved by `WebEvent::EvalResult` (parsed, stitched, cached, and optionally diffed
+    /// against `since`) or failed on timeout, tab close, crash, view destruction, or becoming an
+    /// internal page.
+    AgentSnapshot {
+        tab: TabId,
+        max_chars: usize,
+        since: Option<u32>,
+    },
+    /// `agent.act` (ADR-009 Slice 1c): `Effect::AgentAct` running an isolated-world action +
+    /// post-action snapshot on `tab`. Resolved by `WebEvent::EvalResult` (parsed into
+    /// `AgentActOutput` with one-line summary + diff against latest cached snapshot).
+    AgentAct { tab: TabId, max_chars: usize },
 }

@@ -12,7 +12,7 @@ use emblem_primitives::{DialogId, IdGen, Millis, PopupId, ReplyId, TabId};
 
 use crate::command::Surface;
 use crate::effects::Effect;
-use crate::ports::Stopwatch;
+use crate::ports::{Capabilities, Stopwatch};
 use crate::reply::Wait;
 
 /// What a command's `run` sees. Built by `Engine::execute` for one call.
@@ -26,6 +26,7 @@ pub struct Ctx<'a> {
     effects: Vec<Effect>,
     pendings: Vec<(ReplyId, Wait)>,
     stopwatch: Option<Arc<dyn Stopwatch>>,
+    caps: Capabilities,
 }
 
 /// Everything a command collected, in order, for the engine to apply: events first (to the state,
@@ -59,7 +60,19 @@ impl<'a> Ctx<'a> {
             effects: Vec::new(),
             pendings: Vec::new(),
             stopwatch: None,
+            caps: Capabilities::default(),
         }
+    }
+
+    /// The engine's capabilities for this call (`agent.capabilities` and future capability checks).
+    pub(crate) fn with_caps(mut self, caps: Capabilities) -> Self {
+        self.caps = caps;
+        self
+    }
+
+    /// What the web engine on this machine can do.
+    pub fn caps(&self) -> Capabilities {
+        self.caps
     }
 
     /// The call can ask for a time budget (`budget`) from `stopwatch` (the engine's, if it has one).

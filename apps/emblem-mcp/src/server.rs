@@ -237,6 +237,24 @@ mod tests {
                 std::fs::write(profile.join("screenshots").join(name), PNG).unwrap();
                 ok(r, Value::Null)
             }
+            "agent.capabilities" => ok(
+                r,
+                json!({
+                    "engine": "webkit",
+                    "os": "macos",
+                    "mode": "test",
+                    "capabilities": {
+                        "isolated_world": true,
+                        "agent_snapshot": false,
+                        "agent_frames": false,
+                        "agent_trusted_input": false,
+                        "agent_js_input": false,
+                        "agent_screenshot_marks": false,
+                        "agent_network_bodies": false,
+                        "agent_console_native": false
+                    }
+                }),
+            ),
             other => err(r, "not-found", other),
         });
         let out = talk(
@@ -262,10 +280,11 @@ mod tests {
                 call(9, "find", json!({ "tab": 7, "text": "Hello" })),
                 call(10, "screenshot", json!({ "tab": 7 })),
                 call(11, "close_tab", json!({ "tab": 7 })),
+                call(12, "capabilities", json!({})),
             ],
         );
-        // The notification got no answer: eleven answers for eleven requests.
-        assert_eq!(out.len(), 11);
+        // The notification got no answer: twelve answers for twelve requests.
+        assert_eq!(out.len(), 12);
         for (i, a) in out.iter().enumerate() {
             assert_eq!(a["jsonrpc"], "2.0");
             assert_eq!(a["id"], json!(i + 1), "{a}");
@@ -289,7 +308,8 @@ mod tests {
                 "screenshot",
                 "list_tabs",
                 "find",
-                "close_tab"
+                "close_tab",
+                "capabilities"
             ]
         );
         for t in tools {
@@ -362,9 +382,17 @@ mod tests {
                 "page.findEnd",
                 "tab.select",
                 "page.screenshot",
-                "tab.close"
+                "tab.close",
+                "agent.capabilities"
             ]
         );
+        // capabilities: structured JSON from the engine.
+        let caps: Value = serde_json::from_str(first_text(&out[11])).unwrap();
+        assert_eq!(caps["engine"], "webkit");
+        assert_eq!(caps["os"], "macos");
+        assert_eq!(caps["mode"], "test");
+        assert_eq!(caps["capabilities"]["isolated_world"], true);
+        assert_eq!(caps["capabilities"]["agent_snapshot"], false);
         assert_eq!(seen[0]["params"], json!({ "url": "https://example.com/" }));
         assert_eq!(
             seen[1]["params"],
@@ -389,6 +417,18 @@ mod tests {
         assert_eq!(used, table);
         // The screenshot file was taken away again.
         assert!(!rig.profile.path().join("screenshots").join(name).exists());
+    }
+
+    #[test]
+    fn capabilities_malformed_answer_is_error() {
+        for bad in [
+            json!({ "engine": "webkit" }),
+            json!({ "engine": "webkit", "os": "macos", "mode": "test", "capabilities": { "isolated_world": "yes" } }),
+        ] {
+            let mut rig = rig(move |r, _| ok(r, bad.clone()));
+            let a = one(&mut rig.tools, call(1, "capabilities", json!({})));
+            assert!(is_error(&a), "{a}");
+        }
     }
 
     /// Every command the tools send is on the engine's SCRIPT surface, and none is for test
@@ -503,6 +543,7 @@ mod tests {
             ("screenshot", json!({ "tab": 1, "name": "../x.png" })),
             ("close_tab", json!({ "tab": 1, "id": 2 })),
             ("find", json!({ "tab": 1, "text": "x", "case": true })),
+            ("capabilities", json!({ "extra": true })),
             // Ill-typed.
             ("open_tab", json!({ "url": 5 })),
             (

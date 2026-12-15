@@ -384,6 +384,7 @@ fn clear_prewarmed_environment() {
 /// Mac line fails to compile here until explicitly decided.
 pub(crate) fn capabilities_for(world: &World) -> Capabilities {
     Capabilities {
+        engine: emblem_engine::EngineKind::WebView2,
         content_rules: false,
         user_scripts_at_start: false,
         isolated_world: false,
@@ -394,6 +395,14 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         inspector: false,
         sign_in_forms: false,
         passkeys: false,
+        // ADR-009 (emblem-mcp v2): turned on in Slice 1g (Phase 1) and Phase 2.
+        agent_snapshot: false,
+        agent_frames: false,
+        agent_trusted_input: false,
+        agent_js_input: false,
+        agent_screenshot_marks: false,
+        agent_network_bodies: false,
+        agent_console_native: false,
     }
 }
 
@@ -1234,6 +1243,20 @@ impl WebEngine for WvEngine {
                         max_units: *max_units,
                     },
                 )?;
+                Ok(None)
+            }
+            Effect::AgentSnapshot { reply, .. } => {
+                (self.events)(WebEvent::EvalResult {
+                    reply: *reply,
+                    value: Err("agent.snapshot is not supported on WebView2 yet".to_owned()),
+                });
+                Ok(None)
+            }
+            Effect::AgentAct { reply, .. } => {
+                (self.events)(WebEvent::EvalResult {
+                    reply: *reply,
+                    value: Err("agent.act is not supported on WebView2 yet".to_owned()),
+                });
                 Ok(None)
             }
             Effect::Screenshot { tab, name, reply } => {

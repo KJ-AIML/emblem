@@ -192,6 +192,10 @@ pub struct Engine {
     /// The replies that have not been answered, with what each waits for. A reply leaves this
     /// map when it is resolved, so an answer that comes twice resolves once.
     waits: BTreeMap<ReplyId, Wait>,
+    /// Bounded per-tab snapshot cache (512 KiB/tab, 8 MiB engine-wide, R1) for `since` diffs.
+    agent_snapshots: crate::cmds::SnapshotCache,
+    /// Monotonic host-side sequence number for `agent.snapshot` ids (`s1`, `s2`, …).
+    next_agent_snapshot_seq: u32,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
@@ -213,6 +217,8 @@ impl Engine {
             state,
             clock,
             waits: BTreeMap::new(),
+            agent_snapshots: crate::cmds::SnapshotCache::default(),
+            next_agent_snapshot_seq: 0,
             effect_errors: Vec::new(),
             watching_downloads: false,
             inspector_flag,
@@ -308,7 +314,8 @@ impl Engine {
         let ran = catch_unwind(AssertUnwindSafe(
             || -> Result<(Outcome<Value>, CtxOutput), EngineError> {
                 let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone())
-                    .with_stopwatch(self.stopwatch.clone());
+                    .with_stopwatch(self.stopwatch.clone())
+                    .with_caps(web.capabilities());
                 let outcome = (spec.run)(&mut ctx, params)?;
                 Ok((outcome, ctx.finish()))
             },
@@ -529,6 +536,7 @@ impl Engine {
         host: &mut dyn Host,
     ) {
         self.effect_errors.clear();
+        self.agent_snapshots.clear();
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -537,6 +545,8 @@ impl Engine {
                     w,
                     Wait::Loaded(_)
                         | Wait::Eval(_)
+                        | Wait::AgentSnapshot { .. }
+                        | Wait::AgentAct { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -862,6 +872,8 @@ impl Engine {
             | Effect::Back { tab }
             | Effect::Forward { tab }
             | Effect::Eval { tab, .. }
+            | Effect::AgentSnapshot { tab, .. }
+            | Effect::AgentAct { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -999,6 +1011,8 @@ impl Engine {
     /// hang.
     fn unanswerable_reply(&self, effect: &Effect) -> Option<ReplyId> {
         let (Effect::Eval { reply, .. }
+        | Effect::AgentSnapshot { reply, .. }
+        | Effect::AgentAct { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
@@ -1019,9 +1033,92 @@ impl Engine {
         }
     }
 
+    /// Parses, caches, and optionally diffs (`since`) an `agent.snapshot` result (ADR-009 1b).
+    fn finish_agent_snapshot(
+        &mut self,
+        tab: TabId,
+        raw: &str,
+        max_chars: usize,
+        since: Option<u32>,
+    ) -> Result<Value, EngineError> {
+        let mut out = crate::cmds::parse_agent_snapshot_payload(raw, max_chars)?;
+        self.next_agent_snapshot_seq = self.next_agent_snapshot_seq.saturating_add(1);
+        let snap_id = format!("s{}", self.next_agent_snapshot_seq);
+        out.snapshot_id = snap_id.clone();
+
+        // Save full tree before applying `since` diff so subsequent diffs can target this snapshot.
+        let prev_tree = since.and_then(|seq| {
+            let want = format!("s{seq}");
+            self.agent_snapshots.get(tab, &want).map(str::to_owned)
+        });
+
+        self.agent_snapshots.insert(tab, snap_id, out.tree.clone());
+
+        if let Some(seq) = since {
+            let Some(prev) = prev_tree else {
+                return Err(EngineError::new(
+                    ErrorCode::NotFound,
+                    crate::cmds::STALE_SNAPSHOT_MESSAGE,
+                ));
+            };
+            let (diff, changed, truncated) = crate::cmds::diff_trees(&prev, &out.tree, max_chars);
+            out.tree = diff;
+            out.since = Some(format!("s{seq}"));
+            out.changed = Some(changed);
+            out.truncated = truncated;
+        }
+
+        serde_json::to_value(out)
+            .map_err(|e| EngineError::new(ErrorCode::Internal, format!("snapshot answer: {e}")))
+    }
+
+    /// Parses `{ act, snapshot }` from `Effect::AgentAct`, caches the post-action snapshot,
+    /// computes a compact diff against the tab's prior cached snapshot, and returns
+    /// `AgentActOutput` (ADR-009 Slice 1c).
+    fn finish_agent_act(
+        &mut self,
+        tab: TabId,
+        raw: &str,
+        max_chars: usize,
+    ) -> Result<Value, EngineError> {
+        let (act, snap) = crate::cmds::parse_agent_act_payload(raw, max_chars)?;
+        let prev = self.agent_snapshots.latest(tab).map(str::to_owned);
+
+        self.next_agent_snapshot_seq = self.next_agent_snapshot_seq.saturating_add(1);
+        let snap_id = format!("s{}", self.next_agent_snapshot_seq);
+        self.agent_snapshots
+            .insert(tab, snap_id.clone(), snap.tree.clone());
+
+        let (diff, changed) = match prev {
+            Some(prev_tree) => {
+                let (d, ch, _) = crate::cmds::diff_trees(&prev_tree, &snap.tree, max_chars);
+                (d, ch)
+            }
+            None => ("(no prior snapshot)".to_owned(), true),
+        };
+
+        let dialog_opened = self
+            .state
+            .strip
+            .get(tab)
+            .is_some_and(|t| !t.dialogs.is_empty());
+        let out = crate::cmds::AgentActOutput {
+            summary: act.summary,
+            is_trusted: act.is_trusted,
+            snapshot_id: snap_id,
+            diff,
+            changed,
+            navigated: act.navigated,
+            dialog_opened,
+        };
+        serde_json::to_value(out)
+            .map_err(|e| EngineError::new(ErrorCode::Internal, format!("act answer: {e}")))
+    }
+
     /// Resolves every wait on `tab` (`Loaded`, `Eval`, `Find` or `Reader`) with an error: the tab is gone,
     /// or its page is, and nothing will answer them.
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
+        self.agent_snapshots.remove_tab(tab);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -1030,6 +1127,8 @@ impl Engine {
                     w,
                     Wait::Loaded(t)
                         | Wait::Eval(t)
+                        | Wait::AgentSnapshot { tab: t, .. }
+                        | Wait::AgentAct { tab: t, .. }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1080,7 +1179,15 @@ impl Engine {
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
-            .filter(|(_, w)| **w == Wait::Eval(tab))
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Wait::Eval(t)
+                        | Wait::AgentSnapshot { tab: t, .. }
+                        | Wait::AgentAct { tab: t, .. }
+                        if *t == tab
+                )
+            })
             .map(|(reply, _)| *reply)
             .collect();
         for reply in doomed {
@@ -1164,6 +1271,33 @@ impl Engine {
                             None
                         }
                     };
+                }
+                if let Some(Wait::AgentAct { tab, max_chars }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentAct { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => self.finish_agent_act(tab, text, max_chars),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
+                }
+                if let Some(Wait::AgentSnapshot {
+                    tab,
+                    max_chars,
+                    since,
+                }) = self.take_wait(*reply, |w| matches!(w, Wait::AgentSnapshot { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => self.finish_agent_snapshot(tab, text, max_chars, since),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
                 }
                 if self
                     .take_wait(*reply, |w| matches!(w, Wait::Eval(_)))
@@ -1365,6 +1499,8 @@ impl Engine {
                         }
                         Wait::Loaded(_)
                         | Wait::Eval(_)
+                        | Wait::AgentSnapshot { .. }
+                        | Wait::AgentAct { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {
@@ -1391,6 +1527,7 @@ impl Engine {
             }
             // The page went to another document: a search of the one that went has no answer.
             WebEvent::Committed { tab, .. } => {
+                self.agent_snapshots.remove_tab(*tab);
                 self.fail_find_waits_of(*tab, "the page navigated", host);
                 self.fail_pick_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
                 self.fail_pip_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);

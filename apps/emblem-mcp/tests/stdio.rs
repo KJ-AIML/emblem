@@ -210,7 +210,7 @@ fn a_session_over_stdio_against_a_fake_socket() -> Res<()> {
     assert_eq!(lines[1]["result"], json!({}));
     assert_eq!(
         lines[2]["result"]["tools"].as_array().map(Vec::len),
-        Some(8)
+        Some(9)
     );
     let tabs = lines[3]["result"]["content"][0]["text"]
         .as_str()
