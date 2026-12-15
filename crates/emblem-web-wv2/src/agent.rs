@@ -1297,7 +1297,7 @@ pub(crate) fn screenshot_with_marks(
     events: Events,
 ) {
     let reply = req.reply;
-    if !snapshot::is_screenshot_name(&req.name) {
+    if !snapshot::is_safe_screenshot_name(&req.name) {
         events(WebEvent::ScreenshotDone { reply, ok: false });
         return;
     }
