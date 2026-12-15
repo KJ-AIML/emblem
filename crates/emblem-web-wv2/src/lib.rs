@@ -6,6 +6,7 @@
 //! L5 crates never depend on each other; `emblem-web-wv2` shares only `windows::Win32::Foundation::HWND`
 //! with `emblem-sys-win` through `apps/emblem`.
 
+mod agent;
 mod cdp;
 pub mod collect;
 pub mod context_menu;
@@ -395,12 +396,12 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         inspector: false,
         sign_in_forms: false,
         passkeys: false,
-        // ADR-009 (emblem-mcp v2): turned on in Slice 1g (Phase 1) and Phase 2.
-        agent_snapshot: false,
-        agent_frames: false,
-        agent_trusted_input: false,
-        agent_js_input: false,
-        agent_screenshot_marks: false,
+        // ADR-009 (emblem-mcp v2): Phase 1 enabled in test worlds (Slice 1g); Phase 2 stays false.
+        agent_snapshot: world.is_test(),
+        agent_frames: world.is_test(),
+        agent_trusted_input: world.is_test(),
+        agent_js_input: world.is_test(),
+        agent_screenshot_marks: world.is_test(),
         agent_network_bodies: false,
         agent_console_native: false,
     }
@@ -1245,30 +1246,126 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
-            Effect::AgentSnapshot { reply, .. } => {
-                (self.events)(WebEvent::EvalResult {
-                    reply: *reply,
-                    value: Err("agent.snapshot is not supported on WebView2 yet".to_owned()),
-                });
+            Effect::AgentSnapshot {
+                tab,
+                mode,
+                ref_id,
+                frame,
+                max_chars,
+                reply,
+                max_units,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentSnapshot(agent::SnapshotRequest {
+                        mode: *mode,
+                        ref_id: ref_id.clone(),
+                        frame: frame.clone(),
+                        max_chars: *max_chars,
+                        reply: *reply,
+                        max_units: *max_units,
+                    }),
+                )?;
                 Ok(None)
             }
-            Effect::AgentAct { reply, .. }
-            | Effect::AgentFillForm { reply, .. }
-            | Effect::AgentWaitFor { reply, .. }
-            | Effect::AgentFindRefs { reply, .. } => {
-                (self.events)(WebEvent::EvalResult {
-                    reply: *reply,
-                    value: Err(
-                        "agent.* action commands are not supported on WebView2 yet".to_owned()
-                    ),
-                });
+            Effect::AgentAct {
+                tab,
+                ref_id,
+                action,
+                value,
+                keys,
+                checked,
+                max_chars,
+                reply,
+                max_units,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentAct(agent::ActRequest {
+                        ref_id: ref_id.clone(),
+                        action: *action,
+                        value: value.clone(),
+                        keys: keys.clone(),
+                        checked: *checked,
+                        max_chars: *max_chars,
+                        reply: *reply,
+                        max_units: *max_units,
+                    }),
+                )?;
                 Ok(None)
             }
-            Effect::AgentScreenshot { reply, .. } => {
-                (self.events)(WebEvent::ScreenshotDone {
-                    reply: *reply,
-                    ok: false,
-                });
+            Effect::AgentFillForm {
+                tab,
+                fields,
+                max_chars,
+                reply,
+                max_units,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentFillForm(agent::FillFormRequest {
+                        fields: fields.clone(),
+                        max_chars: *max_chars,
+                        reply: *reply,
+                        max_units: *max_units,
+                    }),
+                )?;
+                Ok(None)
+            }
+            Effect::AgentWaitFor {
+                tab,
+                condition,
+                value,
+                timeout_ms,
+                reply,
+                max_units,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentWaitFor(agent::WaitForRequest {
+                        condition: *condition,
+                        value: value.clone(),
+                        timeout_ms: *timeout_ms,
+                        reply: *reply,
+                        max_units: *max_units,
+                    }),
+                )?;
+                Ok(None)
+            }
+            Effect::AgentFindRefs {
+                tab,
+                query,
+                max_results,
+                reply,
+                max_units,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentFindRefs(agent::FindRefsRequest {
+                        query: query.clone(),
+                        max_results: *max_results,
+                        reply: *reply,
+                        max_units: *max_units,
+                    }),
+                )?;
+                Ok(None)
+            }
+            Effect::AgentScreenshot {
+                tab,
+                name,
+                marks,
+                ref_id,
+                reply,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentScreenshot(agent::AgentScreenshotRequest {
+                        name: name.clone(),
+                        marks: *marks,
+                        ref_id: ref_id.clone(),
+                        reply: *reply,
+                    }),
+                )?;
                 Ok(None)
             }
             Effect::Screenshot { tab, name, reply } => {
@@ -1447,10 +1544,22 @@ mod tests {
         assert!(!real.content_rules);
         assert!(!real.inspector);
         assert!(!real.sign_in_forms);
+        assert!(!real.agent_snapshot);
+        assert!(!real.agent_frames);
+        assert!(!real.agent_trusted_input);
+        assert!(!real.agent_js_input);
+        assert!(!real.agent_screenshot_marks);
 
         let test_world = World::parse("b6test").unwrap();
         let test_caps = capabilities_for(&test_world);
         assert!(test_caps.kill_for_test);
         assert!(!test_caps.user_scripts_at_start);
+        assert!(test_caps.agent_snapshot);
+        assert!(test_caps.agent_frames);
+        assert!(test_caps.agent_trusted_input);
+        assert!(test_caps.agent_js_input);
+        assert!(test_caps.agent_screenshot_marks);
+        assert!(!test_caps.agent_network_bodies);
+        assert!(!test_caps.agent_console_native);
     }
 }
