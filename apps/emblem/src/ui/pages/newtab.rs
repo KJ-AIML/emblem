@@ -50,7 +50,7 @@
 //!
 //! Every listener is under `guarded` (R5); the observers run under `trampoline::guard`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -84,6 +84,7 @@ use crate::ui::layout;
 use crate::ui::mark;
 use crate::ui::notice::Notice;
 use crate::ui::page_slot::SharedHost;
+use crate::ui::split_view;
 use crate::ui::suggestions::{self, Line};
 use crate::ui::tab_row::{Stand, is_machine_host};
 use crate::ui::text_input::{InputEvent, TextInput};
@@ -606,18 +607,31 @@ pub fn metrics_for(page_w: f32, tiles: usize, compact: bool, drawer_open: bool) 
 }
 
 /// The page area's width now: the card of the window's plan (the same inputs as the window's own
-/// frame, but for a sidebar being dragged).
+/// frame, but for a sidebar being dragged), or in a split (#28) the focused pane's, where the page
+/// is drawn (`focused_width`).
 fn page_width(window: &Window, state: &BrowserState) -> f32 {
     let viewport = window.viewport_size();
-    layout::plan(layout::Input {
+    let shown = split_view::shown(&state.strip, state.settings.flags.split_view);
+    let plan = layout::plan(layout::Input {
         window: (f32::from(viewport.width), f32::from(viewport.height)),
         left: state.settings.tabs_position == TabsPosition::Left,
         folded: state.sidebar_folded,
         full_screen: crate::platform::sys::is_full_screen(window),
         sidebar_w: count(usize::try_from(state.settings.sidebar_width).unwrap_or(usize::MAX)),
-    })
-    .card
-    .w
+        split: shown.map(|s| (s.pair.permille, s.pair.axis)),
+    });
+    focused_width(&plan, shown.map(|s| s.focused))
+}
+
+/// The width the page is drawn in: the card's, or with a pair on screen the focused pane's (the
+/// page is only ever drawn in the focused pane: one `NewTabSlot` per window, and it draws for the
+/// selected tab, which is the focused page; an unfocused blank pane is the page slot's).
+pub fn focused_width(plan: &layout::Plan, focused: Option<split_view::Side>) -> f32 {
+    match (focused, plan.pages.second) {
+        (Some(split_view::Side::Left), Some(_)) => plan.pages.first.w,
+        (Some(split_view::Side::Right), Some(right)) => right.w,
+        _ => plan.card.w,
+    }
 }
 
 // ---- Atelier Drawer pure mutations ------------------------------------------------------------
@@ -846,6 +860,45 @@ pub fn veil(dark: bool) -> Hsla {
 
 // ---- the view ---------------------------------------------------------------------------------
 
+/// Per-tab draft text typed in a blank tab's New Tab input (#28): survives focus moving to the
+/// other pane (whether the other pane is a web page — which drops `NewTabPage` — or another blank
+/// tab). Pure and memory-only (never written to disk, R4-safe for private tabs); pruned to blank
+/// tabs still in the state so closed or navigated tabs never leak.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Drafts {
+    by_tab: HashMap<TabId, String>,
+}
+
+impl Drafts {
+    /// Records `text` as `tab`'s draft (empty text removes the entry).
+    pub fn set(&mut self, tab: TabId, text: &str) {
+        if text.is_empty() {
+            self.by_tab.remove(&tab);
+        } else {
+            self.by_tab.insert(tab, text.to_owned());
+        }
+    }
+
+    /// The draft saved for `tab`, if any.
+    pub fn get(&self, tab: TabId) -> Option<&str> {
+        self.by_tab.get(&tab).map(String::as_str)
+    }
+
+    /// Drops `tab`'s draft (on submit).
+    pub fn clear(&mut self, tab: TabId) {
+        self.by_tab.remove(&tab);
+    }
+
+    /// Keeps only drafts for tabs that are still blank in `state` (current or parked spaces).
+    pub fn prune(&mut self, state: &BrowserState) {
+        self.by_tab
+            .retain(|id, _| state.find_tab(*id).is_some_and(shows));
+    }
+}
+
+/// Shared handle to one window's per-tab New Tab drafts, kept on `WindowView` across frames.
+pub type DraftHold = Rc<RefCell<Drafts>>;
+
 /// What the page slot adds for the selected tab: the page when it is blank, else nothing. It is a
 /// component so the page's entity (`NewTabPage`) is made, in the window, only when a blank tab is
 /// selected, and lives as long as the page is drawn in consecutive frames (`use_keyed_state`).
@@ -854,14 +907,21 @@ pub struct NewTabSlot {
     browser: Entity<Browser>,
     host: SharedHost,
     slot: FocusHandle,
+    drafts: DraftHold,
 }
 
 impl NewTabSlot {
-    pub fn new(browser: &Entity<Browser>, host: &SharedHost, slot: &FocusHandle) -> NewTabSlot {
+    pub fn new(
+        browser: &Entity<Browser>,
+        host: &SharedHost,
+        slot: &FocusHandle,
+        drafts: &DraftHold,
+    ) -> NewTabSlot {
         NewTabSlot {
             browser: browser.clone(),
             host: host.clone(),
             slot: slot.clone(),
+            drafts: drafts.clone(),
         }
     }
 }
@@ -875,10 +935,11 @@ impl RenderOnce for NewTabSlot {
             browser,
             host,
             slot,
+            drafts,
         } = self;
         window
             .use_keyed_state("newtab-page", cx, move |window, cx| {
-                NewTabPage::new(browser, host, slot, window, cx)
+                NewTabPage::new(browser, host, slot, drafts, window, cx)
             })
             .into_any_element()
     }
@@ -944,6 +1005,8 @@ pub struct NewTabPage {
     images: HashMap<IconKey, Arc<Image>>,
     /// Where the chip was drawn last frame, for the menu it opens.
     chip: Rc<Cell<Bounds<Pixels>>>,
+    /// Per-tab draft text kept on the window across focus moves (#28).
+    drafts: DraftHold,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -952,6 +1015,7 @@ impl NewTabPage {
         browser: Entity<Browser>,
         host: SharedHost,
         slot: FocusHandle,
+        drafts: DraftHold,
         window: &mut Window,
         cx: &mut Context<NewTabPage>,
     ) -> NewTabPage {
@@ -1014,23 +1078,37 @@ impl NewTabPage {
             handed: None,
             images: HashMap::new(),
             chip: Rc::default(),
+            drafts,
             _subscriptions: subscriptions,
         }
     }
 
     /// Reads the state into the model (`PageModel::sync`) and redraws what changed.
     fn sync(&mut self, cx: &mut Context<NewTabPage>) {
-        let (synced, look, private) = {
+        let (synced, look, private, draft) = {
             let state = self.browser.read(cx).state();
             let synced = self.model.sync(state);
             let look = LookStamp::of(state);
-            (synced, look, self.model.private)
+            let draft = if synced.tab_changed {
+                if let Ok(mut d) = self.drafts.try_borrow_mut() {
+                    d.prune(state);
+                    self.model.tab.and_then(|id| d.get(id).map(str::to_owned))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (synced, look, self.model.private, draft)
         };
         let look_changed = self.last_look.as_ref() != Some(&look);
         self.last_look = Some(look);
         if synced.tab_changed {
             self.handed = None;
-            self.input.update(cx, |input, cx| input.clear(cx));
+            match draft {
+                Some(text) => self.input.update(cx, |input, cx| input.set_text(text, cx)),
+                None => self.input.update(cx, |input, cx| input.clear(cx)),
+            }
             self.last_removed = None;
         }
         if private {
@@ -1304,6 +1382,11 @@ impl NewTabPage {
     /// in a private tab (R4: the page reads no history there).
     fn typed(&mut self, cx: &mut Context<NewTabPage>) {
         let text = self.input.read(cx).text().to_owned();
+        if let Some(tab) = self.model.tab
+            && let Ok(mut d) = self.drafts.try_borrow_mut()
+        {
+            d.set(tab, &text);
+        }
         let browser = self.browser.clone();
         let changed = self.model.typed(&text, |text| {
             let answer = with_browser(&browser, cx, |b, cx| {
@@ -1324,6 +1407,11 @@ impl NewTabPage {
             None => submit_command(&text),
         };
         if let Some((id, params)) = command {
+            if let Some(tab) = self.model.tab
+                && let Ok(mut d) = self.drafts.try_borrow_mut()
+            {
+                d.clear(tab);
+            }
             self.run(id, params, cx);
         }
     }
@@ -1343,6 +1431,11 @@ impl NewTabPage {
             .zip(self.model.tiles().get(index))
             .map(|(tab, tile)| tile_command(tab, tile));
         if let Some((id, params)) = command {
+            if let Some(tab) = self.model.tab
+                && let Ok(mut d) = self.drafts.try_borrow_mut()
+            {
+                d.clear(tab);
+            }
             self.run(id, params, cx);
         }
     }
@@ -4020,6 +4113,31 @@ mod tests {
         assert!(add_shortcut(&added, "Bad", "not a url").is_err());
     }
 
+    /// #28: in a split the page is laid out for the focused pane's width, not the card's.
+    #[test]
+    fn in_a_split_the_page_is_as_wide_as_the_focused_pane() {
+        let input = layout::Input {
+            window: (1200., 800.),
+            left: true,
+            folded: false,
+            full_screen: false,
+            sidebar_w: layout::SIDEBAR_W,
+            split: None,
+        };
+        let one = layout::plan(input);
+        assert_eq!(focused_width(&one, None), one.card.w);
+        let split = layout::plan(layout::Input {
+            split: Some((300, emblem_domain::tabs::SplitAxis::Columns)),
+            ..input
+        });
+        let room = split.card.w - split_view::GAP;
+        let left = focused_width(&split, Some(split_view::Side::Left));
+        let right = focused_width(&split, Some(split_view::Side::Right));
+        assert!((left - room * 0.3).abs() < 0.01);
+        assert!((right - room * 0.7).abs() < 0.01);
+        assert!(metrics(right, 8).card_w > metrics(left, 8).card_w);
+    }
+
     #[test]
     fn metrics_for_accounts_for_compact_columns_and_open_drawer() {
         let classic = metrics_for(1_200., 10, false, false);
@@ -4066,5 +4184,35 @@ mod tests {
         assert!(shows_add_tile(false, TileSource::Pinned, true));
         assert!(!shows_add_tile(false, TileSource::Off, true));
         assert!(!shows_add_tile(true, default_source, true));
+    }
+
+    /// #28: per-tab New Tab drafts survive focus moving to the other pane (whether a web page or
+    /// another blank tab), clear on empty/submit, and prune tabs that closed or navigated away.
+    #[test]
+    fn drafts_keep_text_per_blank_tab_and_prune_navigated_or_closed_tabs() {
+        let mut drafts = Drafts::default();
+        let (a, b) = (TabId(1), TabId(2));
+        drafts.set(a, "rust lang");
+        drafts.set(b, "gpui");
+        assert_eq!(drafts.get(a), Some("rust lang"));
+        assert_eq!(drafts.get(b), Some("gpui"));
+        // Setting empty text drops the entry.
+        drafts.set(b, "");
+        assert_eq!(drafts.get(b), None);
+        // State has blank tab `a` and loaded web tab `c` (tab 3); `b` is gone.
+        let mut state = state_with(vec![blank(1, false), loaded(3, "https://a.example/")]);
+        drafts.set(TabId(3), "stale");
+        drafts.prune(&state);
+        assert_eq!(drafts.get(a), Some("rust lang"));
+        assert_eq!(drafts.get(TabId(3)), None, "navigated tab pruned");
+        assert_eq!(drafts.get(b), None, "closed tab pruned");
+        // Clear on submit drops the draft.
+        drafts.clear(a);
+        assert_eq!(drafts.get(a), None);
+        // Once `a` navigates, a draft recorded for it is pruned too.
+        drafts.set(a, "typed");
+        state.strip.tabs[0].url = Some(SiteUrl::parse("https://example.com/").unwrap());
+        drafts.prune(&state);
+        assert_eq!(drafts.get(a), None);
     }
 }

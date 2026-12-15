@@ -4484,6 +4484,15 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("vault.compared", &[Surface::Internal]),
     ("vault.imported", &[Surface::Internal]),
     ("vault.expire", &[Surface::Internal]),
+    // #28: split view, behind the `split_view` flag: the window and the script socket both.
+    ("split.open", &[Surface::Ui, Surface::Script]),
+    ("split.join", &[Surface::Ui, Surface::Script]),
+    ("split.focus", &[Surface::Ui, Surface::Script]),
+    ("split.swap", &[Surface::Ui, Surface::Script]),
+    ("split.rotate", &[Surface::Ui, Surface::Script]),
+    ("split.separate", &[Surface::Ui, Surface::Script]),
+    ("split.closeBoth", &[Surface::Ui, Surface::Script]),
+    ("split.resize", &[Surface::Ui, Surface::Script]),
     // ADR-009 (emblem-mcp v2): `agent.*` commands are SCRIPT-only.
     ("agent.capabilities", &[Surface::Script]),
     ("agent.snapshot", &[Surface::Script]),
@@ -4507,9 +4516,68 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 136);
+    assert_eq!(registry.len(), 144);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
+    Ok(())
+}
+
+/// #28 (R6): with the `split_view` flag off every split command answers `Unavailable` and says
+/// where the switch is, and changes nothing; with it on each is past the flag: without a pair on
+/// screen every one but `split.open` says so, and `split.open` makes one. (The behaviour itself:
+/// `tests/split.rs`.)
+#[test]
+fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
+    let calls = [
+        ("split.open", json!({})),
+        ("split.open", json!({ "tab": 1 })),
+        (
+            "split.join",
+            json!({ "tab": 1, "with": 2, "side": "right" }),
+        ),
+        ("split.focus", json!({ "side": "left" })),
+        ("split.focus", json!({ "side": "right" })),
+        ("split.focus", json!({ "side": "other" })),
+        ("split.swap", json!({})),
+        ("split.rotate", json!({})),
+        ("split.separate", json!({})),
+        ("split.closeBoth", json!({})),
+        ("split.resize", json!({ "permille": 300 })),
+    ];
+    let mut w = World::test_world()?;
+    w.restore(&unpinned(&pages(2)), Some(0))?;
+    let before = w.state().strip.clone();
+    for (id, params) in &calls {
+        for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
+            let err = got
+                .err()
+                .ok_or_else(|| format!("{id} ran with the flag off"))?;
+            assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
+            assert_eq!(
+                err.message, "Turn on Split view in Settings > Tabs.",
+                "{id}"
+            );
+        }
+    }
+    assert_eq!(w.state().strip, before, "nothing changed");
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.split_view", "value": true }),
+    )?;
+    for (id, params) in calls
+        .iter()
+        .filter(|(id, _)| !matches!(*id, "split.open" | "split.join"))
+    {
+        for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
+            let err = got.err().ok_or_else(|| format!("{id} ran with no pair"))?;
+            assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
+            assert_eq!(err.message, cmds::NO_SPLIT_MESSAGE, "{id}");
+        }
+    }
+    assert!(w.state().strip.splits.is_empty());
+    let shown = w.ui("split.open", json!({}))?;
+    assert_eq!(w.state().strip.splits.len(), 1);
+    assert_eq!(shown["focused"], json!(w.selected().map(|t| t.0)));
     Ok(())
 }
 

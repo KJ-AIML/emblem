@@ -64,9 +64,12 @@
 //!   With no feed or key in the build nothing runs at all (R6);
 //! - `vault` (P4, behind the `passwords` flag): the sixteen `vault.*` commands, UI or internal only
 //!   (R3: `Registry::build` refuses one on the script surface), and what the forms script reports
-//!   (`vault::on_web_event`, from `tab.webEvent`).
+//!   (`vault::on_web_event`, from `tab.webEvent`);
+//! - `split` (#28, behind the `split_view` flag): the six `split.*` commands (`split.open`,
+//!   `focus`, `swap`, `separate`, `closeBoth`, `resize`), UI and SCRIPT; two pages side by side.
 //!
-//! **Who holds a web view (R1).** Only the selected tab and `Background` tabs. A command that
+//! **Who holds a web view (R1).** Only the tabs on screen (the selected tab, and in split view its
+//! partner: `BrowserState::on_screen`) and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
 //! opened in the background with an address gets its view at once and `last_used = now` (its
 //! `TabOpened`), so it does not sleep at the next tick; nothing else wakes a tab that is off
@@ -97,6 +100,7 @@ mod session;
 mod settings;
 mod shield;
 mod spaces;
+mod split;
 mod tab;
 mod tab_menu;
 mod tabs;
@@ -128,6 +132,7 @@ pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
 pub use reader::{NO_READER_MESSAGE, page_script as reader_page_script};
+pub use split::{CANT_SPLIT_MESSAGE, NO_SPLIT_MESSAGE, SplitShown};
 pub use tab_menu::markdown_link;
 pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,
@@ -174,6 +179,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         spaces::all(),
         profiles::all(),
         vault::all(),
+        split::all(),
         agent::all(),
     ]
 }
@@ -259,6 +265,7 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
         tabs: strip.tabs.iter().filter(|t| !t.private).cloned().collect(),
         selected: strip.selected_tab().filter(|t| !t.private).map(|t| t.id),
         closed: Vec::new(),
+        splits: Vec::new(),
     })
 }
 
@@ -351,6 +358,8 @@ pub(crate) fn store_key_in(state: &BrowserState, tab: &Tab, space: &Space) -> St
 /// Selects `id` (stamping it and the tab it leaves with `now`, `Event::TabSelected`) and wakes it
 /// as `lifecycle::on_select` says. `next` is the tab as the state has it before the event; its
 /// life is what `on_select` reads, and selecting does not change a life without a view.
+///
+/// In split view (#28) its partner is on screen with it, and is woken too (`wake_partner`).
 pub(crate) fn select_and_wake(ctx: &mut Ctx<'_>, next: &Tab) {
     let prev = ctx.state().strip.selected_tab();
     ctx.emit(Event::TabSelected {
@@ -358,10 +367,13 @@ pub(crate) fn select_and_wake(ctx: &mut Ctx<'_>, next: &Tab) {
         at: ctx.now(),
     });
     wake(ctx, prev, next);
+    let strip = &ctx.state().strip;
+    wake_partner(ctx, strip, next.id, None);
 }
 
 /// `select_and_wake` for a tab that is, or is about to be, in `space` (a command that fills a space
 /// it then shows: the state it reads is still the one before, so the tab's space is named).
+/// Its partner is the caller's to wake (`wake_partner`), from the strip the command shows.
 pub(crate) fn select_and_wake_in(ctx: &mut Ctx<'_>, next: &Tab, space: &Space) {
     ctx.emit(Event::TabSelected {
         id: next.id,
@@ -373,6 +385,49 @@ pub(crate) fn select_and_wake_in(ctx: &mut Ctx<'_>, next: &Tab, space: &Space) {
             && let Some(effect) = wake_effect_in(ctx.state(), next, space)
         {
             ctx.effect(effect);
+        }
+    }
+}
+
+/// Split view (#28, plan decision 4): `focused` is about to be the selected tab of `strip` (the
+/// strip as it will be: the state's own, or one a command is about to show), so with the
+/// `split_view` flag on its partner is on screen too, and is woken as a selected tab would be
+/// (`lifecycle::on_select`): a sleeping one restored, a record or a crashed one made again. On the
+/// data store of `space` when it is named (a strip that is not the state's yet), else of its own
+/// space. Nothing without the flag or a pair.
+pub(crate) fn wake_partner(
+    ctx: &mut Ctx<'_>,
+    strip: &Strip,
+    focused: TabId,
+    space: Option<&Space>,
+) {
+    if ctx.state().settings.flags.split_view {
+        wake_partner_anyway(ctx, strip, focused, space);
+    }
+}
+
+/// `wake_partner` whatever the flag says now (a command that turns it on: the state it reads has
+/// it off still).
+pub(crate) fn wake_partner_anyway(
+    ctx: &mut Ctx<'_>,
+    strip: &Strip,
+    focused: TabId,
+    space: Option<&Space>,
+) {
+    let Some(partner) = strip.partner_of(focused).and_then(|id| strip.get(id)) else {
+        return;
+    };
+    for t in lifecycle::on_select(None, partner) {
+        if let lifecycle::Transition::Wake(id) = t
+            && id == partner.id
+        {
+            let effect = match space {
+                Some(space) => wake_effect_in(ctx.state(), partner, space),
+                None => wake_effect(ctx.state(), partner),
+            };
+            if let Some(effect) = effect {
+                ctx.effect(effect);
+            }
         }
     }
 }
@@ -415,8 +470,9 @@ mod tests {
     #[test]
     fn every_module_of_commands_has_its_group() {
         // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`,
-        // ADR-009 `agent`): a module whose `all()` is left out of `all()` has no command.
-        assert_eq!(all().len(), 26);
+        // #28 `split`, ADR-009 `agent`): a module whose `all()` is left out of `all()` has no
+        // command.
+        assert_eq!(all().len(), 27);
     }
 
     #[test]

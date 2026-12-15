@@ -30,11 +30,17 @@ pub enum Icon {
     Folder,
     Globe,
     Settings,
+    /// A split pair taken apart: two panes with a gap (the sidebar's pair row, split view #28).
+    Unsplit,
+    /// Left and right trade places (the toolbar's Swap Pages while a split is on screen, #28).
+    Swap,
+    /// Flip split view between side-by-side and stacked (the toolbar's Rotate Split, #28).
+    RotateSplit,
 }
 
 impl Icon {
     /// Every icon, in the order of the enum.
-    pub const ALL: [Icon; 14] = [
+    pub const ALL: [Icon; 17] = [
         Icon::Sidebar,
         Icon::Back,
         Icon::Forward,
@@ -49,6 +55,9 @@ impl Icon {
         Icon::Folder,
         Icon::Globe,
         Icon::Settings,
+        Icon::Unsplit,
+        Icon::Swap,
+        Icon::RotateSplit,
     ];
 
     /// The asset path GPUI loads the icon by (`Assets::load`).
@@ -68,6 +77,9 @@ impl Icon {
             Icon::Folder => "icons/folder.svg",
             Icon::Globe => "icons/globe.svg",
             Icon::Settings => "icons/settings.svg",
+            Icon::Unsplit => "icons/unsplit.svg",
+            Icon::Swap => "icons/swap.svg",
+            Icon::RotateSplit => "icons/rotate_split.svg",
         }
     }
 
@@ -88,6 +100,9 @@ impl Icon {
             Icon::Folder => include_bytes!("../../assets/icons/folder.svg"),
             Icon::Globe => include_bytes!("../../assets/icons/globe.svg"),
             Icon::Settings => include_bytes!("../../assets/icons/settings.svg"),
+            Icon::Unsplit => include_bytes!("../../assets/icons/unsplit.svg"),
+            Icon::Swap => include_bytes!("../../assets/icons/swap.svg"),
+            Icon::RotateSplit => include_bytes!("../../assets/icons/rotate_split.svg"),
         }
     }
 
@@ -137,7 +152,7 @@ mod tests {
 
     #[test]
     fn every_icon_has_an_svg_with_a_view_box_and_no_script() {
-        assert_eq!(Icon::ALL.len(), 14);
+        assert_eq!(Icon::ALL.len(), 17);
         for icon in Icon::ALL {
             let svg = text(icon);
             assert!(!svg.is_empty(), "{icon:?}: not UTF-8 or empty");
@@ -159,9 +174,9 @@ mod tests {
     #[test]
     fn each_icon_has_its_own_path_and_its_own_file() {
         let paths: BTreeSet<&str> = Icon::ALL.iter().map(|i| i.path()).collect();
-        assert_eq!(paths.len(), 14, "no path twice");
+        assert_eq!(paths.len(), 17, "no path twice");
         let sources: BTreeSet<&[u8]> = Icon::ALL.iter().map(|i| i.svg()).collect();
-        assert_eq!(sources.len(), 14, "no two icons draw the same");
+        assert_eq!(sources.len(), 17, "no two icons draw the same");
         for icon in Icon::ALL {
             assert!(icon.path().starts_with("icons/"), "{icon:?}");
             assert!(icon.path().ends_with(".svg"), "{icon:?}");
@@ -200,9 +215,9 @@ mod tests {
             }
         }
         let listed = |dir: &str| Assets.list(dir).map(|l| l.len()).unwrap_or(usize::MAX);
-        assert_eq!(listed("icons"), 14);
-        assert_eq!(listed("icons/"), 14);
-        assert_eq!(listed(""), 14);
+        assert_eq!(listed("icons"), 17);
+        assert_eq!(listed("icons/"), 17);
+        assert_eq!(listed(""), 17);
         assert_eq!(listed("icons/c"), 2, "chevron-down, close");
         assert_eq!(listed("fonts"), 0);
     }

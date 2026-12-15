@@ -3022,6 +3022,7 @@ mod tests {
             selected: Some(0),
             current_space: s2,
             spaces: Vec::new(),
+            splits: Vec::new(),
         });
         let mut spaces_on = Settings::default();
         spaces_on.flags.spaces = true;

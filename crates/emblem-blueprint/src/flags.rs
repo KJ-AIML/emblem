@@ -71,6 +71,11 @@ pub struct Flags {
     /// (`Settings::camera_sites`, `microphone_sites`). Off by default (R6): with it off every such
     /// request is refused at once, as before.
     pub site_permissions: bool,
+    /// Split view (#28): two pages side by side in one window, Tabs > Split Current Page (⌥⌘N).
+    /// Off by default (R6): with it off there is no menu item and no key (the chords reach the
+    /// page), and saved pairs are drawn as two plain tabs and kept; the split commands answer
+    /// `Unavailable`.
+    pub split_view: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -125,6 +130,8 @@ struct Stored {
     passwords: bool,
     #[serde(deserialize_with = "flag")]
     site_permissions: bool,
+    #[serde(deserialize_with = "flag")]
+    split_view: bool,
 }
 
 impl From<Stored> for Flags {
@@ -142,6 +149,7 @@ impl From<Stored> for Flags {
             tab_switching: stored.tab_switching,
             passwords: stored.passwords,
             site_permissions: stored.site_permissions,
+            split_view: stored.split_view,
         }
     }
 }
@@ -160,6 +168,10 @@ fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     ))
 }
 
+/// The Mac's Settings text for `flags.split_view` (plan decision 1). The PC words are in the
+/// app's `os_copy::field_help` (D-20).
+pub const SPLIT_VIEW_HELP: &str = "Show two pages side by side: Tabs > Split Current Page (⌥⌘N). Both pages stay live while they are on screen, so a split costs one more page in memory.";
+
 impl Flags {
     /// Every flag as `(name, getter)`, in field order. The name is the field name. A test below
     /// keeps this list in step with the struct.
@@ -177,6 +189,7 @@ impl Flags {
             ("tab_switching", |f| f.tab_switching),
             ("passwords", |f| f.passwords),
             ("site_permissions", |f| f.site_permissions),
+            ("split_view", |f| f.split_view),
         ];
         ALL
     }
@@ -272,6 +285,13 @@ impl Flags {
                 Section::Privacy,
                 "Let sites ask for the camera and microphone",
                 "A site that wants your camera or microphone (a video call) asks first; what you allow is kept for that site, under \"Sites that may use the camera\" and \"Sites that may use the microphone\". Off: every site is refused.",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.split_view",
+                Section::Tabs,
+                "Split view",
+                SPLIT_VIEW_HELP,
                 FieldKind::Bool,
             ),
         ];
@@ -560,6 +580,33 @@ mod tests {
         assert_eq!(field.status, crate::fields::Status::Available);
         assert_eq!(field.section, Section::Privacy);
         assert!(!field.needs_restart);
+    }
+
+    #[test]
+    fn split_view_defaults_false_with_its_settings_switch() {
+        // R6: split view is off until the person turns it on.
+        assert!(!Flags::default().split_view);
+        assert!(!crate::Settings::default().flags.split_view);
+        assert_eq!(Flags::all().last().map(|(n, _)| *n), Some("split_view"));
+        assert_eq!(Flags::all().len(), 13);
+        for bad in [r#"{}"#, r#"{"split_view":"yes"}"#, r#"{"split_view":1}"#] {
+            let flags: Flags = serde_json::from_str(bad).unwrap();
+            assert!(!flags.split_view, "{bad}");
+        }
+        let on: Flags = serde_json::from_str(r#"{"split_view":true}"#).unwrap();
+        assert!(on.split_view);
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.split_view")
+            .expect("a Settings field for split view");
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.status, crate::fields::Status::Available);
+        assert_eq!(field.section, Section::Tabs);
+        assert_eq!(field.label, "Split view");
+        assert_eq!(field.help, SPLIT_VIEW_HELP);
+        assert!(field.help.contains("(⌥⌘N)"));
+        assert!(!field.needs_restart);
+        assert_eq!(field.warning, None);
     }
 
     #[test]

@@ -155,6 +155,14 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Replaces what is typed with `text`, placing the caret at the end (restoring a per-tab
+    /// draft).
+    pub fn set_text(&mut self, text: String, cx: &mut Context<TextInput>) {
+        self.buf = FieldText::at_end(text);
+        self.scroll_x = 0.0;
+        cx.notify();
+    }
+
     /// A byte offset of the text as a byte offset of what is drawn (`shown_line`'s window, or the
     /// dots).
     fn shown_index(&self, at: usize) -> usize {

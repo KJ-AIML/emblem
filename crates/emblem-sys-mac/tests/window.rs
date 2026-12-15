@@ -1333,6 +1333,90 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         h.remove(fs_surface);
     }
 
+    // ---- split view (#28): two pages side by side, each in its own container ----
+    // The page slot places both pages of a pair (one reconcile) with an 8 pt gap between them. No
+    // change to `HostView`: one container per surface, the click report hit-tests the visible
+    // containers, and hiding one leaves the other placed.
+    let (split_left, split_right) = (SurfaceId(7), SurfaceId(8));
+    let (left_page, right_page) = (KeyProbe::new_view(mtm), KeyProbe::new_view(mtm));
+    let pane_h = 300.0_f32;
+    let left_bounds = Bounds::new(point(px(0.0), px(BAR)), size(px(396.0), px(pane_h)));
+    let right_bounds = Bounds::new(point(px(404.0), px(BAR)), size(px(396.0), px(pane_h)));
+    let (left_box, right_box) = {
+        let mut host = host.borrow_mut();
+        match host.as_mut() {
+            Some(h) => {
+                h.place(split_left, left_page.clone(), left_bounds);
+                h.place(split_right, right_page.clone(), right_bounds);
+                (h.container(split_left), h.container(split_right))
+            }
+            None => (None, None),
+        }
+    };
+    let shown = |c: &Option<Retained<NSView>>| c.as_ref().is_some_and(|c| !c.isHidden());
+    let both_in = left_page.isDescendantOf(&gpui_view) && right_page.isDescendantOf(&gpui_view);
+    r.check(
+        "split: two pages placed side by side are two visible containers",
+        shown(&left_box) && shown(&right_box) && both_in,
+        format!(
+            "left shown {}, right shown {}, both in the window {both_in}",
+            shown(&left_box),
+            shown(&right_box)
+        ),
+    );
+    // Points in GPUIView coordinates (not flipped: y from the bottom), at the middle of each pane
+    // and of the gap.
+    let b = gpui_view.bounds();
+    let mid_y = b.size.height - f64::from(BAR) - f64::from(pane_h) / 2.0;
+    let in_left = NSPoint::new(198.0, mid_y);
+    let in_right = NSPoint::new(602.0, mid_y);
+    let in_gap = NSPoint::new(400.0, mid_y);
+    clicked.borrow_mut().clear();
+    click(mtm, &gpui_view, &ns_window, in_left);
+    click(mtm, &gpui_view, &ns_window, in_right);
+    click(mtm, &gpui_view, &ns_window, in_gap);
+    wait(cx, 100).await;
+    r.check(
+        "split: a click in each page reports its own surface; the gap between them reports none",
+        *clicked.borrow() == vec![split_left, split_right],
+        format!("{:?}", clicked.borrow()),
+    );
+    // Leaving the pair hides one page (here the right): the other stays placed and visible, and a
+    // click on the hidden one's area is not reported.
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.hide(split_right);
+        h.place(split_left, left_page.clone(), left_bounds);
+    }
+    clicked.borrow_mut().clear();
+    click(mtm, &gpui_view, &ns_window, in_right);
+    click(mtm, &gpui_view, &ns_window, in_left);
+    wait(cx, 100).await;
+    // The left pane flipped into GPUIView: x 0, its bottom `h - BAR - pane_h` from the view's.
+    let left_expected = NSRect::new(
+        NSPoint::new(0.0, b.size.height - f64::from(BAR) - f64::from(pane_h)),
+        NSSize::new(396.0, f64::from(pane_h)),
+    );
+    let left_frame_ok = left_box
+        .as_ref()
+        .is_some_and(|c| close(c.frame(), left_expected));
+    r.check(
+        "split: hiding one page leaves the other placed, visible and clickable",
+        shown(&left_box)
+            && !shown(&right_box)
+            && left_frame_ok
+            && *clicked.borrow() == vec![split_left],
+        format!(
+            "left shown {}, right shown {}, left frame ok {left_frame_ok}, clicks {:?}",
+            shown(&left_box),
+            shown(&right_box),
+            clicked.borrow()
+        ),
+    );
+    if let Some(h) = host.borrow_mut().as_mut() {
+        h.remove(split_left);
+        h.remove(split_right);
+    }
+
     // ---- overlay ----
     let renders: Rc<Cell<usize>> = Rc::default();
     let clicks: Rc<Cell<usize>> = Rc::default();

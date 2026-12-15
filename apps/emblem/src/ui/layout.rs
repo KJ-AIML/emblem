@@ -38,7 +38,7 @@
 
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
-use crate::ui::{toolbar, win_caption, win_menu};
+use crate::ui::{split_view, toolbar, win_caption, win_menu};
 
 /// `n` points as an `f32`, for a constant: `as` is not allowed in this code base and `f32::from`
 /// is not `const`, so it counts. The sidebar's limits are the blueprint's (one source) and are a
@@ -131,6 +131,9 @@ pub struct Input {
     pub full_screen: bool,
     /// The width the sidebar asks for; `plan` clamps it.
     pub sidebar_w: f32,
+    /// Split view (#28): the first page's share of the shared axis (in thousandths) and the axis,
+    /// while a pair is on screen; `None` for one page. It fills `Plan::pages` (`split_view::panes`).
+    pub split: Option<(u16, emblem_domain::tabs::SplitAxis)>,
 }
 
 /// A rectangle in window points.
@@ -140,6 +143,24 @@ pub struct Rect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+/// The rects the pages are placed in: one, or two side by side in a split (left first). A fixed
+/// pair rather than a `Vec`, so `Plan` stays `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pages {
+    pub first: Rect,
+    pub second: Option<Rect>,
+}
+
+impl Pages {
+    /// One page in `rect`.
+    pub fn one(rect: Rect) -> Pages {
+        Pages {
+            first: rect,
+            second: None,
+        }
+    }
 }
 
 /// Where everything goes.
@@ -153,6 +174,11 @@ pub struct Plan {
     pub toolbar: Option<Rect>,
     /// What the page itself covers: the card under the toolbar (the whole card in Top mode).
     pub page: Rect,
+    /// Split view (#28): where each page on screen goes inside `page`: `page` itself with no
+    /// split, else the two panes `split_view::panes` cuts it into (left first; the gap and the
+    /// marker bands are between and above them). The page slot cuts its own measured bounds the
+    /// same way; this is the plan's view of it (the new-tab page's width reads it).
+    pub pages: Pages,
     /// The room the traffic lights take at the window's top-left, or `None` where there are none
     /// to make room for (full screen, or Windows which uses right-side caption buttons).
     pub traffic_room: Option<Rect>,
@@ -224,6 +250,20 @@ fn asked_sidebar(v: f32) -> f32 {
     }
 }
 
+/// The rects of the pages in `page`: one, or the two panes of a split at `split`.
+fn pages_in(page: Rect, split: Option<(u16, emblem_domain::tabs::SplitAxis)>) -> Pages {
+    match split {
+        None => Pages::one(page),
+        Some((permille, axis)) => {
+            let panes = split_view::panes(page, permille, axis, split_view::Side::Left);
+            Pages {
+                first: panes.left,
+                second: Some(panes.right),
+            }
+        }
+    }
+}
+
 /// Where everything goes for macOS chrome (see the module docs). Pure, total and never negative.
 pub fn plan(i: Input) -> Plan {
     plan_for(i, Chrome::Mac)
@@ -266,6 +306,7 @@ pub fn plan_for(i: Input, chrome: Chrome) -> Plan {
             card: Rect { x: 0., y: 0., w, h },
             toolbar: None,
             page: Rect { x: 0., y: 0., w, h },
+            pages: pages_in(Rect { x: 0., y: 0., w, h }, i.split),
             traffic_room,
             sidebar_header_h: 0.,
             toolbar_leading_w: 0.,
@@ -318,6 +359,7 @@ pub fn plan_for(i: Input, chrome: Chrome) -> Plan {
         card,
         toolbar,
         page,
+        pages: pages_in(page, i.split),
         traffic_room,
         sidebar_header_h: if sidebar_w.is_some() {
             sidebar_header_h
@@ -352,11 +394,61 @@ mod tests {
             folded: false,
             full_screen: false,
             sidebar_w: SIDEBAR_W,
+            split: None,
         }
     }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    /// #28: one page rect, the page itself, in every mode and on both OSes; a split asked for cuts
+    /// it into its two panes and changes nothing else.
+    #[test]
+    fn the_plan_has_one_page_rect_without_a_split() {
+        for chrome in [Chrome::Mac, Chrome::Windows] {
+            for (left, folded, full_screen) in [
+                (true, false, false),
+                (true, true, false),
+                (false, false, false),
+                (true, false, true),
+            ] {
+                let i = Input {
+                    left,
+                    folded,
+                    full_screen,
+                    ..input(1200., 800.)
+                };
+                let p = plan_for(i, chrome);
+                assert_eq!(p.pages.first, p.page, "{i:?}");
+                assert_eq!(p.pages.second, None, "{i:?}");
+                assert_eq!(p.pages, Pages::one(p.page));
+                // A split cuts the page into two panes and changes nothing else.
+                let asked = plan_for(
+                    Input {
+                        split: Some((500, emblem_domain::tabs::SplitAxis::Columns)),
+                        ..i
+                    },
+                    chrome,
+                );
+                let panes = split_view::panes(
+                    p.page,
+                    500,
+                    emblem_domain::tabs::SplitAxis::Columns,
+                    split_view::Side::Left,
+                );
+                assert_eq!(asked.pages.first, panes.left, "{i:?}");
+                assert_eq!(asked.pages.second, Some(panes.right), "{i:?}");
+                assert_eq!(
+                    Plan {
+                        pages: p.pages,
+                        ..asked
+                    },
+                    p,
+                    "{i:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -742,6 +834,7 @@ mod tests {
                             folded,
                             full_screen,
                             sidebar_w,
+                            split: None,
                         });
                         finite_and_sane(&p, &format!("{w}x{h} {left} {folded} {full_screen}"));
                         let g = p.gaps((w, h));

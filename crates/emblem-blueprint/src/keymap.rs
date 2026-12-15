@@ -324,6 +324,23 @@ impl Default for Keymap {
                 key("tab.duplicate", "cmd-d"),
                 key("tab.copyAddress", "cmd-shift-c"),
                 key("tab.copyCleanLink", "cmd-alt-shift-c"),
+                // Split view (#28), only with `split_view` on: off, the chords reach the page.
+                // Split Current Page ⌥⌘N; Focus Left/Right Page ⌃←/⌃→ (Search's keys; macOS's
+                // Mission Control takes ⌃←/⌃→ by default, so the menu items are the usual way
+                // in). `for_pc` maps ⌥⌘N to Ctrl+Alt+N and drops the arrows (word moves, D-06).
+                key_if("split.open", "cmd-alt-n", "split_view"),
+                with_if(
+                    "split.focus",
+                    "ctrl-left",
+                    r#"{"side":"left"}"#,
+                    "split_view",
+                ),
+                with_if(
+                    "split.focus",
+                    "ctrl-right",
+                    r#"{"side":"right"}"#,
+                    "split_view",
+                ),
                 key("tab.back", "cmd-["),
                 key("tab.forward", "cmd-]"),
                 key("window.toggleTabsPosition", "cmd-shift-s"),
@@ -435,6 +452,9 @@ impl Keymap {
     /// - drops macOS-only system actions (`Hide`, `HideOthers`, `Minimize`);
     /// - maps `SystemAction::Quit` (`cmd-q`) to `ctrl-shift-q` (Chrome/Edge convention);
     /// - keeps `cmd-,` Settings as `ctrl-,`;
+    /// - drops every `ctrl-left` / `ctrl-right` chord (split view's Focus Left/Right Page): on a PC
+    ///   they move by word in Emblem's field (D-07) and in every web text field, so they stay
+    ///   with the text (D-06);
     /// - resolves collisions after translation in keymap order (commands, window keys, system
     ///   keys): the first owner keeps the accelerator and any later colliding entry is dropped,
     ///   while mutually exclusive `flag` / `unless` pairs (such as `ctrl-tab` across
@@ -553,6 +573,10 @@ fn pc_space_index_accel(accel: &'static str) -> Option<&'static str> {
 /// Translates a Mac accelerator's leading `cmd-` modifier to `ctrl-`, returning `&'static str`
 /// without allocating. Accelerators without `cmd` pass through unchanged.
 fn pc_accel(accel: &'static str) -> Option<&'static str> {
+    // Word moves in text on a PC (D-06, D-07): never an app-wide binding.
+    if matches!(accel, "ctrl-left" | "ctrl-right") {
+        return None;
+    }
     let Some(rest) = accel.strip_prefix("cmd-") else {
         return Some(accel);
     };
@@ -599,6 +623,7 @@ fn pc_accel(accel: &'static str) -> Option<&'static str> {
         "cmd-alt-i" => "ctrl-alt-i",
         "cmd-alt-j" => "ctrl-alt-j",
         "cmd-alt-l" => "ctrl-alt-l",
+        "cmd-alt-n" => "ctrl-alt-n",
         "cmd-alt-r" => "ctrl-alt-r",
         "cmd-alt-shift-c" => "ctrl-alt-shift-c",
         "cmd-shift-[" => "ctrl-shift-[",
@@ -719,7 +744,12 @@ mod tests {
         for b in Keymap::default().bindings() {
             let takes = matches!(
                 b.id,
-                "tab.selectIndex" | "space.enterIndex" | "page.open" | "page.zoom" | "page.inspect"
+                "tab.selectIndex"
+                    | "space.enterIndex"
+                    | "page.open"
+                    | "page.zoom"
+                    | "page.inspect"
+                    | "split.focus"
             ) || (b.id, b.accel) == ("tab.reload", "cmd-alt-r");
             assert_eq!(b.params.is_some(), takes, "{}", b.accel);
         }
@@ -835,19 +865,24 @@ mod tests {
     fn exactly_the_designed_bindings_exist() {
         // Twenty-six single bindings (P3e: Reload From Origin, Stop, Stop Sound, Print), the nine
         // `tab.selectIndex` ones, the nine `space.enterIndex` ones, the five pages (P4: Passwords),
-        // the four zoom keys and the three inspector keys (P3e, flag `web_inspector`).
-        assert_eq!(Keymap::default().bindings().len(), 26 + 9 + 9 + 5 + 4 + 3);
+        // the four zoom keys, the three inspector keys (P3e, flag `web_inspector`) and the three
+        // split-view keys (#28, flag `split_view`).
+        assert_eq!(
+            Keymap::default().bindings().len(),
+            26 + 9 + 9 + 5 + 4 + 3 + 3
+        );
     }
 
     /// Every combination of the flags that gate a key (and `spaces`, whose keys the app gates on
-    /// its own): eight sets of flags.
+    /// its own): sixteen sets of flags.
     fn flag_combinations() -> Vec<Flags> {
         let mut all = Vec::new();
-        for bits in 0..8_u8 {
+        for bits in 0..16_u8 {
             all.push(Flags {
                 web_inspector: bits & 1 != 0,
                 tab_switching: bits & 2 != 0,
                 spaces: bits & 4 != 0,
+                split_view: bits & 8 != 0,
                 ..Flags::default()
             });
         }
@@ -880,8 +915,8 @@ mod tests {
             assert!(names.contains(gate), "{gate} is not a flag");
             seen += 1;
         }
-        // Three inspector keys, two ⌃Tab commands, three window keys.
-        assert_eq!(seen, 8);
+        // Three inspector keys, two ⌃Tab commands, three split keys, three window keys.
+        assert_eq!(seen, 11);
     }
 
     #[test]
@@ -997,6 +1032,77 @@ mod tests {
             assert!(windows(&off).is_empty());
             assert!(commands(&on).is_empty());
             assert_eq!(windows(&on), [action]);
+        }
+    }
+
+    /// The split rows as `(id, accel, params)`, bound for `flags`.
+    fn split_rows(
+        keymap: &Keymap,
+        flags: &Flags,
+    ) -> Vec<(&'static str, &'static str, Option<&'static str>)> {
+        keymap
+            .active_bindings(flags)
+            .iter()
+            .filter(|b| b.id.starts_with("split."))
+            .map(|b| (b.id, b.accel, b.params))
+            .collect()
+    }
+
+    #[test]
+    fn the_split_keys_are_bound_only_with_split_view() {
+        let keymap = Keymap::default();
+        let on = Flags {
+            split_view: true,
+            ..Flags::default()
+        };
+        assert!(split_rows(&keymap, &Flags::default()).is_empty());
+        for chord in ["cmd-alt-n", "ctrl-left", "ctrl-right"] {
+            assert!(
+                !keymap.accelerators_for(&Flags::default()).contains(&chord),
+                "{chord} must reach the page with the flag off"
+            );
+            assert!(keymap.accelerators_for(&on).contains(&chord), "{chord}");
+        }
+        assert_eq!(
+            split_rows(&keymap, &on),
+            [
+                ("split.open", "cmd-alt-n", None),
+                ("split.focus", "ctrl-left", Some(r#"{"side":"left"}"#)),
+                ("split.focus", "ctrl-right", Some(r#"{"side":"right"}"#)),
+            ]
+        );
+        // Every split key is gated by the flag, nothing else.
+        for b in keymap
+            .bindings()
+            .iter()
+            .filter(|b| b.id.starts_with("split."))
+        {
+            assert_eq!(
+                (b.flag, b.unless),
+                (Some("split_view"), None),
+                "{}",
+                b.accel
+            );
+        }
+    }
+
+    #[test]
+    fn the_pc_split_key_is_ctrl_alt_n_and_the_arrows_stay_with_the_text() {
+        // D-06: Split Current Page is Ctrl+Alt+N; Focus Left/Right Page have no key on a PC,
+        // because Ctrl+Left/Right move by word in the field and in web text fields.
+        let pc = Keymap::default().for_pc();
+        let on = Flags {
+            split_view: true,
+            ..Flags::default()
+        };
+        assert_eq!(split_rows(&pc, &on), [("split.open", "ctrl-alt-n", None)]);
+        assert!(split_rows(&pc, &Flags::default()).is_empty());
+        assert_eq!(pc.command_for("ctrl-alt-n"), Some("split.open"));
+        for flags in flag_combinations() {
+            let bound = pc.accelerators_for(&flags);
+            assert!(!bound.contains(&"ctrl-left"), "{flags:?}");
+            assert!(!bound.contains(&"ctrl-right"), "{flags:?}");
+            assert_eq!(bound.contains(&"ctrl-alt-n"), flags.split_view, "{flags:?}");
         }
     }
 
@@ -1319,7 +1425,8 @@ mod tests {
         // `ctrl-alt-right` for `space.prev` / `space.next`.
         let mac = Keymap::default();
         let pc = Keymap::for_pc(&mac);
-        assert_eq!(pc.bindings().len(), mac.bindings().len() + 2);
+        // Plus `space.prev` / `space.next`, minus split view's two arrow chords (D-06).
+        assert_eq!(pc.bindings().len(), mac.bindings().len() + 2 - 2);
         for n in 1..=9 {
             assert_eq!(
                 pc.command_for(&format!("ctrl-{n}")),

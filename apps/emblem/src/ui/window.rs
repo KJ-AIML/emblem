@@ -77,7 +77,9 @@ use crate::ui::guarded;
 use crate::ui::layout;
 use crate::ui::notice;
 use crate::ui::offer_list::OfferList;
-use crate::ui::page_slot::{Radii, SharedHost, page_slot, prune_pages};
+use crate::ui::page_slot::{
+    DividerHold, Radii, SharedHost, SplitLook, SplitSlot, page_slot, prune_pages,
+};
 use crate::ui::pages::bookmarks::BookmarksPage;
 use crate::ui::pages::history::HistoryPage;
 use crate::ui::pages::settings::SettingsPage;
@@ -723,6 +725,9 @@ pub struct WindowView {
     /// The bookmarks bar under the toolbar, drawn only while its flag is on.
     bar: Entity<BookmarksBar>,
     slot_focus: FocusHandle,
+    /// The split view's divider (#28): a drag going on, and the slot's width it shares out.
+    divider: DividerHold,
+    newtab_drafts: crate::ui::pages::newtab::DraftHold,
     host: SharedHost,
     overlay: SharedOverlay,
     overlay_place: SharedPlace,
@@ -962,6 +967,8 @@ impl WindowView {
             welcome,
             bar,
             slot_focus,
+            divider: DividerHold::default(),
+            newtab_drafts: crate::ui::pages::newtab::DraftHold::default(),
             host,
             overlay,
             overlay_place: SharedPlace::default(),
@@ -1118,6 +1125,14 @@ impl WindowView {
                     .resize
                     .live
                     .unwrap_or_else(|| f32_of(state.settings.sidebar_width)),
+                // The pair on screen's split, or the one its divider's drag shows (#28).
+                split: crate::ui::split_view::shown(&state.strip, state.settings.flags.split_view)
+                    .map(|shown| {
+                        (
+                            self.divider.live().unwrap_or(shown.pair.permille),
+                            shown.pair.axis,
+                        )
+                    }),
             },
             layout::Chrome::current(),
         );
@@ -1414,11 +1429,25 @@ impl WindowView {
         }
     }
 
-    /// A page took the keyboard by a click.
-    fn page_clicked(&mut self, _: SurfaceId, window: &mut Window, cx: &mut Context<WindowView>) {
+    /// A page took the keyboard by a click. In a split, a click in the partner's page focuses it
+    /// (`split.focus {side}`, `split_view::click_command`); one in the focused page asks nothing.
+    fn page_clicked(
+        &mut self,
+        surface: SurfaceId,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) {
         self.close_win_menu(false, None, cx);
         self.leave_field(cx);
         window.focus(&self.slot_focus, cx);
+        let state = self.browser.read(cx).state();
+        if let Some((id, params)) = crate::ui::split_view::click_command(
+            &state.strip,
+            state.settings.flags.split_view,
+            surface,
+        ) {
+            with_browser(&self.browser, cx, |b, cx| b.ui(id, params, cx));
+        }
     }
 
     // ---- Windows App Menu (Option A) -----------------------------------------------------
@@ -2269,7 +2298,11 @@ impl Render for WindowView {
         // The list scrolls to the selected tab when the selection or the tab count changes, and
         // on no other frame (`sidebar::scroll_step`).
         let pin_row = sidebar::pin_row_to_scroll(self.scroll_key, &state.strip);
-        let (key, row) = sidebar::scroll_step(self.scroll_key, &state.strip);
+        let (key, row) = sidebar::scroll_step(
+            self.scroll_key,
+            &state.strip,
+            state.settings.flags.split_view,
+        );
         self.scroll_key = Some(key);
         if let Some(pin_row) = pin_row {
             // GPUI takes the request in the block's prepaint, where the block's own size and
@@ -2323,6 +2356,16 @@ impl Render for WindowView {
                 &self.bookmarks,
                 &self.settings,
                 &self.welcome,
+            ),
+            SplitSlot::of(
+                state,
+                &self.divider,
+                &self.newtab_drafts,
+                SplitLook {
+                    marker: theme.accent.into(),
+                    ink_dim: theme.ink_dim.into(),
+                    grip: colours.hairline,
+                },
             ),
         );
 
@@ -2772,6 +2815,7 @@ mod tests {
             folded: false,
             full_screen: false,
             sidebar_w: layout::SIDEBAR_W,
+            split: None,
         });
         assert!(!plan.squeezed && plan.sidebar.is_some(), "{plan:?}");
         assert!(plan.card.w >= layout::MIN_CARD_W, "{plan:?}");
@@ -2844,6 +2888,7 @@ mod tests {
                 folded,
                 full_screen,
                 sidebar_w: layout::SIDEBAR_W,
+                split: None,
             },
             chrome,
         )
@@ -3159,6 +3204,7 @@ mod tests {
             folded: true,
             full_screen: false,
             sidebar_w: 208.,
+            split: None,
         });
         assert_eq!(toolbar_bottom(&none), 0.);
         // The window: `render` keeps the toolbar's bottom, `peek_show` places the panel by it.
@@ -3444,6 +3490,7 @@ mod tests {
                     folded,
                     full_screen: false,
                     sidebar_w,
+                    split: None,
                 });
                 let strip = top_drag_height(&plan, (width, 800.), true);
                 assert!(strip >= 3., "folded {folded}, width {width}: {strip}");
@@ -3458,6 +3505,7 @@ mod tests {
             folded: true,
             full_screen: true,
             sidebar_w: 240.,
+            split: None,
         });
         assert_eq!(top_drag_height(&full, (1200., 800.), true), 0.);
         let top = layout::plan(layout::Input {
@@ -3466,6 +3514,7 @@ mod tests {
             folded: false,
             full_screen: false,
             sidebar_w: 240.,
+            split: None,
         });
         assert_eq!(top_drag_height(&top, (1200., 800.), false), 0.);
     }
