@@ -119,6 +119,9 @@ pub struct MenuModel {
     pub switching_on: bool,
     /// `split_view` is on (#28): Tabs has the split-view items.
     pub split_on: bool,
+    /// The split pair currently on screen is stacked (`SplitAxis::Rows`): Tabs words the focus
+    /// items "Focus Top Page" / "Focus Bottom Page" instead of Left / Right.
+    pub split_rows: bool,
 }
 
 impl MenuModel {
@@ -137,6 +140,7 @@ impl MenuModel {
             inspector_on: false,
             switching_on: false,
             split_on: false,
+            split_rows: false,
         }
     }
 
@@ -151,6 +155,9 @@ impl MenuModel {
             inspector_on: flags.web_inspector,
             switching_on: flags.tab_switching,
             split_on: flags.split_view,
+            split_rows: state
+                .shown_pair()
+                .is_some_and(|p| p.axis == emblem_domain::tabs::SplitAxis::Rows),
             ..MenuModel::off()
         };
         if !flags.spaces {
@@ -389,14 +396,27 @@ pub fn open_card_item(item: &OpenSpaceCard, open: impl FnOnce(CardKind)) {
 /// Focus Other Page's params (`split.focus`): no key on either OS.
 pub(crate) const FOCUS_OTHER_PARAMS: &str = r#"{"side":"other"}"#;
 
-/// **Tabs**' split-view items (#28), with `split_view` on: Split Current Page ⌥⌘N, Focus Left
-/// Page ⌃←, Focus Right Page ⌃→, Focus Other Page, Swap Pages, Separate Split Tabs, Close Both
-/// Pages. Always enabled: without a pair on screen they answer "No split view on screen."
-fn split_items() -> [MenuItem; 8] {
+/// The labels for the two `split.focus` sides: Top/Bottom when the pair on screen is stacked
+/// (`Rows`), Left/Right otherwise (`Columns` or no pair on screen). Shared by the Mac menu bar and
+/// the Windows App Menu.
+pub(crate) fn split_focus_labels(rows: bool) -> (&'static str, &'static str) {
+    if rows {
+        ("Focus Top Page", "Focus Bottom Page")
+    } else {
+        ("Focus Left Page", "Focus Right Page")
+    }
+}
+
+/// **Tabs**' split-view items (#28), with `split_view` on: Split Current Page ⌥⌘N, Focus
+/// Left/Right (or Top/Bottom for `Rows`) Page ⌃←/⌃→, Focus Other Page, Swap Pages, Rotate Split,
+/// Separate Split Tabs, Close Both Pages. Always enabled: without a pair on screen they answer
+/// "No split view on screen."
+fn split_items(rows: bool) -> [MenuItem; 8] {
+    let (first, second) = split_focus_labels(rows);
     [
         bound("Split Current Page", "split.open", "cmd-alt-n"),
-        bound("Focus Left Page", "split.focus", "ctrl-left"),
-        bound("Focus Right Page", "split.focus", "ctrl-right"),
+        bound(first, "split.focus", "ctrl-left"),
+        bound(second, "split.focus", "ctrl-right"),
         MenuItem::action(
             "Focus Other Page",
             RunCommand {
@@ -570,7 +590,7 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
     }
     if model.split_on {
         tabs.push(MenuItem::separator());
-        tabs.extend(split_items());
+        tabs.extend(split_items(model.split_rows));
     }
     tabs.extend([
         MenuItem::separator(),
@@ -1508,6 +1528,42 @@ mod tests {
         assert_ne!(MenuModel::of(&on), MenuModel::of(&off));
         assert!(MenuModel::of(&on).key_flags().split_view);
         assert!(!MenuModel::of(&off).key_flags().split_view);
+        // With a Rows split on screen, Focus Left/Right become Focus Top/Bottom (same commands).
+        let mut stacked = on.clone();
+        stacked.apply(&emblem_domain::Event::TabOpened(emblem_domain::Tab::new(
+            emblem_primitives::TabId(1),
+            emblem_primitives::Millis(1),
+        )));
+        stacked.apply(&emblem_domain::Event::TabOpened(emblem_domain::Tab::new(
+            emblem_primitives::TabId(2),
+            emblem_primitives::Millis(2),
+        )));
+        stacked.apply(&emblem_domain::Event::SplitMade {
+            left: emblem_primitives::TabId(1),
+            right: emblem_primitives::TabId(2),
+        });
+        stacked.apply(&emblem_domain::Event::TabSelected {
+            id: emblem_primitives::TabId(1),
+            at: emblem_primitives::Millis(3),
+        });
+        stacked.apply(&emblem_domain::Event::SplitRotated {
+            tab: emblem_primitives::TabId(1),
+        });
+        assert!(MenuModel::of(&stacked).split_rows);
+        assert_ne!(MenuModel::of(&stacked), MenuModel::of(&on));
+        let stacked_tree = tree(&bar(&stacked));
+        let stacked_at = stacked_tree
+            .iter()
+            .position(|l| l.starts_with("Split Current Page"))
+            .unwrap();
+        assert_eq!(
+            stacked_tree[stacked_at + 1..stacked_at + 3],
+            [
+                r#"Focus Top Page = split.focus {"side":"left"}"#,
+                r#"Focus Bottom Page = split.focus {"side":"right"}"#,
+            ]
+            .map(str::to_owned)
+        );
         let chords = |st: &BrowserState| -> Vec<&'static str> {
             crate::app::global_bindings_for(&Keymap::default(), &MenuModel::of(st).key_flags())
                 .into_iter()
