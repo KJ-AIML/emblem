@@ -267,6 +267,35 @@ pub enum Effect {
         reply: ReplyId,
         max_units: usize,
     },
+    /// Fill multiple form fields by ref (`agent.fillForm`, ADR-009 Slice 1e) in the isolated world
+    /// on `tab`, followed by a post-action snapshot so the engine can return per-field results +
+    /// short diff via `WebEvent::EvalResult`.
+    AgentFillForm {
+        tab: TabId,
+        fields: Vec<(String, String)>,
+        max_chars: usize,
+        reply: ReplyId,
+        max_units: usize,
+    },
+    /// Wait for a page condition (`agent.waitFor`, ADR-009 Slice 1e) in the isolated world on
+    /// `tab` (`load|text|ref_visible|ref_gone|network_idle`), answering via `WebEvent::EvalResult`.
+    AgentWaitFor {
+        tab: TabId,
+        condition: crate::cmds::AgentWaitCondition,
+        value: Option<String>,
+        timeout_ms: u64,
+        reply: ReplyId,
+        max_units: usize,
+    },
+    /// Search snapshot refs (`agent.findRefs`, ADR-009 Slice 1e) in the isolated world across main
+    /// and child frames on `tab`, answering via `WebEvent::EvalResult`.
+    AgentFindRefs {
+        tab: TabId,
+        query: String,
+        max_results: usize,
+        reply: ReplyId,
+        max_units: usize,
+    },
     /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
     /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there
     /// are, and whether the script stopped at a limit. The query is matched as plain text, never

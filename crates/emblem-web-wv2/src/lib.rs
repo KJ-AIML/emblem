@@ -1252,10 +1252,15 @@ impl WebEngine for WvEngine {
                 });
                 Ok(None)
             }
-            Effect::AgentAct { reply, .. } => {
+            Effect::AgentAct { reply, .. }
+            | Effect::AgentFillForm { reply, .. }
+            | Effect::AgentWaitFor { reply, .. }
+            | Effect::AgentFindRefs { reply, .. } => {
                 (self.events)(WebEvent::EvalResult {
                     reply: *reply,
-                    value: Err("agent.act is not supported on WebView2 yet".to_owned()),
+                    value: Err(
+                        "agent.* action commands are not supported on WebView2 yet".to_owned()
+                    ),
                 });
                 Ok(None)
             }

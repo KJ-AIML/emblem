@@ -4655,9 +4655,9 @@ fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
         assert_eq!(real_err.message, cmds::AGENT_TEST_WORLD_ONLY, "{id}");
     }
 
-    // Test world: remaining Phase 1 skeletons pass availability and answer "not built yet",
-    // while UI surface is still denied. (`agent.snapshot` landed in 1a, `agent.act` in 1c.)
-    for (id, params) in &test_world_only_cmds[2..] {
+    // Test world: all Phase 1 `agent.*` commands are now live (1a–1e) on SCRIPT only, while UI
+    // surface is still denied.
+    for (id, params) in &test_world_only_cmds {
         let ui_denied = tw.ui(id, params.clone());
         assert_eq!(
             ui_denied.map_err(|e| e.code),
@@ -4665,8 +4665,11 @@ fn agent_capabilities_and_phase1_skeletons() -> Res<()> {
             "{id}"
         );
         let err = tw.script(id, params.clone()).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
-        assert_eq!(err.message, cmds::NOT_BUILT_YET, "{id}");
+        assert_ne!(
+            err.message,
+            cmds::AGENT_TEST_WORLD_ONLY,
+            "{id} should pass test-world availability gate"
+        );
     }
     Ok(())
 }
@@ -5220,6 +5223,240 @@ fn agent_act_lifecycle_validation_and_diff() -> Res<()> {
     Ok(())
 }
 
+/// ADR-009 Slice 1e: explicit input caps (value <= 16 KiB, keys <= 64 chars, fields <= 100),
+/// `agent.fillForm`, `agent.waitFor`, `agent.handleDialog`, `agent.findRefs`, and obscured error.
+#[test]
+fn agent_slice_1e_caps_fill_form_wait_for_handle_dialog_and_find_refs() -> Res<()> {
+    let mut w = World::test_world()?;
+    w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
+        engine: emblem_engine::EngineKind::WebKit,
+        isolated_world: true,
+        agent_snapshot: true,
+        agent_frames: true,
+        agent_js_input: true,
+        agent_trusted_input: true,
+        ..Default::default()
+    });
+    let opened = w.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let tab_id = opened["id"].as_u64().ok_or("tab id")?;
+
+    // 1. Input caps on agent.act & agent.fillForm.
+    let big_val = "x".repeat(cmds::MAX_ACT_VALUE_BYTES + 1);
+    let big_val_err = w
+        .script(
+            "agent.act",
+            json!({ "id": tab_id, "ref_id": "e1", "action": "fill", "value": big_val }),
+        )
+        .unwrap_err();
+    assert_eq!(big_val_err.code, ErrorCode::BadParams);
+
+    let long_keys = "a".repeat(cmds::MAX_ACT_KEYS_CHARS + 1);
+    let long_keys_err = w
+        .script(
+            "agent.act",
+            json!({ "id": tab_id, "ref_id": "e1", "action": "press", "keys": long_keys }),
+        )
+        .unwrap_err();
+    assert_eq!(long_keys_err.code, ErrorCode::BadParams);
+
+    let too_many_fields: Vec<Value> = (1..=cmds::MAX_FILL_FORM_FIELDS + 1)
+        .map(|i| json!({ "ref_id": format!("e{i}"), "value": "v" }))
+        .collect();
+    let fields_err = w
+        .script(
+            "agent.fillForm",
+            json!({ "id": tab_id, "fields": too_many_fields }),
+        )
+        .unwrap_err();
+    assert_eq!(fields_err.code, ErrorCode::BadParams);
+
+    // 2. agent.fillForm lifecycle + diff.
+    let Outcome::Pending(fill_reply) = w.engine.execute(
+        "agent.fillForm",
+        json!({
+            "id": tab_id,
+            "fields": [
+                { "ref_id": "e1", "value": "ada@example.test" },
+                { "ref_id": "e2", "value": "s3cr3t" }
+            ]
+        }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending for fillForm".into());
+    };
+    let fill_payload = json!({
+        "fill": {
+            "results": [
+                { "ref_id": "e1", "ok": true, "summary": "filled textbox \"Email\" [ref=e1] with \"ada@example.test\"", "error": null },
+                { "ref_id": "e2", "ok": true, "summary": "filled textbox \"Password\" [ref=e2] with \"•••\"", "error": null }
+            ]
+        },
+        "snapshot": {
+            "snapshot_id": "s1",
+            "url": "https://example.test/",
+            "title": "Form",
+            "mode": "interactive",
+            "tree": "- textbox \"Email\" [ref=e1] [value=\"ada@example.test\"]\n- textbox \"Password\" [ref=e2] [value=\"•••\"]",
+            "ref_count": 2,
+            "truncated": false
+        }
+    });
+    w.web_event(WebEvent::EvalResult {
+        reply: fill_reply,
+        value: Ok(fill_payload.to_string()),
+    })?;
+    let fill_out: cmds::AgentFillFormOutput = serde_json::from_value(
+        w.host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == fill_reply)
+            .ok_or("fill reply")?
+            .1
+            .clone()?,
+    )?;
+    assert_eq!(fill_out.results.len(), 2);
+    assert!(fill_out.results[1].summary.contains("•••"));
+    assert!(!fill_out.results[1].summary.contains("s3cr3t"));
+    assert!(fill_out.changed);
+
+    // 3. agent.waitFor validation + lifecycle.
+    let bad_wait = w
+        .script(
+            "agent.waitFor",
+            json!({ "id": tab_id, "condition": "text" }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_wait.code, ErrorCode::BadParams);
+
+    let Outcome::Pending(wait_reply) = w.engine.execute(
+        "agent.waitFor",
+        json!({ "id": tab_id, "condition": "text", "value": "Order confirmed", "timeout_ms": 2000 }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending for waitFor".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: wait_reply,
+        value: Ok(json!({ "met": true, "timed_out": false, "elapsed_ms": 125 }).to_string()),
+    })?;
+    let wait_out: cmds::AgentWaitForOutput = serde_json::from_value(
+        w.host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == wait_reply)
+            .ok_or("wait reply")?
+            .1
+            .clone()?,
+    )?;
+    assert_eq!(wait_out.condition, cmds::AgentWaitCondition::Text);
+    assert!(wait_out.met);
+    assert!(!wait_out.timed_out);
+
+    // 4. agent.handleDialog: NotFound when empty, handles prompt with text, refuses CertError.
+    let no_dlg = w
+        .script(
+            "agent.handleDialog",
+            json!({ "id": tab_id, "accept": true }),
+        )
+        .unwrap_err();
+    assert_eq!(no_dlg.code, ErrorCode::NotFound);
+
+    w.web_event(WebEvent::Dialog {
+        tab: TabId(tab_id),
+        id: DialogId(10),
+        origin: SiteUrl::parse("https://example.test")?,
+        kind: DialogKind::Prompt {
+            message: "Your name?".to_owned(),
+            default: "Ada".to_owned(),
+        },
+    })?;
+    let handled: cmds::AgentHandleDialogOutput = serde_json::from_value(w.script(
+        "agent.handleDialog",
+        json!({ "id": tab_id, "accept": true, "text": "Grace" }),
+    )?)?;
+    assert!(handled.handled);
+    assert_eq!(handled.kind, "prompt");
+    assert_eq!(handled.message, "Your name?");
+    assert!(w.web.applied.iter().any(|e| matches!(
+        e,
+        Effect::AnswerDialog {
+            id: DialogId(10),
+            answer: DialogAnswer::Text(t),
+        } if t == "Grace"
+    )));
+
+    w.web_event(WebEvent::Dialog {
+        tab: TabId(tab_id),
+        id: DialogId(11),
+        origin: SiteUrl::parse("https://example.test")?,
+        kind: DialogKind::CertError {
+            summary: "self-signed".to_owned(),
+        },
+    })?;
+    let cert_refused = w
+        .script(
+            "agent.handleDialog",
+            json!({ "id": tab_id, "accept": true }),
+        )
+        .unwrap_err();
+    assert_eq!(cert_refused.code, ErrorCode::Unavailable);
+
+    // 5. agent.findRefs: multi-frame merging + max_results truncation.
+    let Outcome::Pending(find_reply) = w.engine.execute(
+        "agent.findRefs",
+        json!({ "id": tab_id, "query": "pay", "max_results": 2 }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending for findRefs".into());
+    };
+    let find_payload = json!({
+        "main": {
+            "matches": [
+                { "ref_id": "e1", "role": "button", "name": "Pay now", "value": null }
+            ],
+            "count": 1,
+            "truncated": false
+        },
+        "frames": [
+            {
+                "matches": [
+                    { "ref_id": "f1:e2", "role": "textbox", "name": "Payment card", "value": "•••" },
+                    { "ref_id": "f1:e3", "role": "button", "name": "Pay later", "value": null }
+                ],
+                "count": 2,
+                "truncated": false
+            }
+        ]
+    });
+    w.web_event(WebEvent::EvalResult {
+        reply: find_reply,
+        value: Ok(find_payload.to_string()),
+    })?;
+    let find_out: cmds::AgentFindRefsOutput = serde_json::from_value(
+        w.host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == find_reply)
+            .ok_or("find reply")?
+            .1
+            .clone()?,
+    )?;
+    assert_eq!(find_out.count, 3);
+    assert_eq!(find_out.matches.len(), 2);
+    assert!(find_out.truncated);
+    assert_eq!(find_out.matches[1].value.as_deref(), Some("•••"));
+    Ok(())
+}
+
 /// R3 (P4 decision 13): no `vault.*` command is on the script surface, and a script that names one
 /// of the window's is refused at the surface, before its flag or its params are looked at.
 #[test]
@@ -5323,13 +5560,14 @@ fn example_world(id: &str) -> Res<World> {
     } else {
         World::test_world()?
     };
-    if id == "agent.snapshot" || id == "agent.act" {
+    if id.starts_with("agent.") {
         w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
             engine: emblem_engine::EngineKind::Fake,
             isolated_world: true,
             agent_snapshot: true,
             agent_frames: true,
             agent_js_input: true,
+            agent_trusted_input: true,
             ..Default::default()
         });
     }

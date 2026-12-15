@@ -74,6 +74,38 @@
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       return JSON.stringify({ fallback: true });
     }
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    if (action === "click" || action === "dblclick" || action === "hover") {
+      let hit = typeof document.elementFromPoint === "function" ? document.elementFromPoint(cx, cy) : null;
+      let depth = 0;
+      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 16) {
+        const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+        if (!inner || inner === hit) break;
+        hit = inner;
+        depth += 1;
+      }
+      if (!hit) {
+        return JSON.stringify({ fallback: true });
+      }
+      const isLabelForTarget = hit.tagName === "LABEL" && hit.control === el;
+      if (hit !== el && !el.contains(hit) && !isLabelForTarget) {
+        const cached = state.elToRef && state.elToRef.get(hit);
+        let desc = "";
+        if (cached) {
+          desc = cached.role + (cached.name ? ' "' + cached.name + '"' : "");
+        } else {
+          const tag = String(hit.tagName || "element").toLowerCase();
+          const id = hit.id ? "#" + hit.id : "";
+          const role = hit.getAttribute ? (hit.getAttribute("role") || "") : "";
+          const ariaLabel = hit.getAttribute ? (hit.getAttribute("aria-label") || "") : "";
+          if (role && ariaLabel) desc = role + ' "' + ariaLabel + '"';
+          else if (role) desc = role + " (" + tag + id + ")";
+          else desc = tag + id;
+        }
+        return JSON.stringify({ error: "obscured: " + desc });
+      }
+    }
     let locateSummary = "";
     if (action === "click") {
       locateSummary = "clicked " + describeEl(el);
@@ -91,8 +123,8 @@
     }
     return JSON.stringify({
       ok: true,
-      x: rect.left + rect.width / 2,
-      y: rect.top + rect.height / 2,
+      x: cx,
+      y: cy,
       summary: locateSummary,
       url_before: urlBefore,
     });

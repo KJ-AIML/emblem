@@ -219,3 +219,70 @@ pub const ACT_FIXTURE: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
+
+/// Fixture for Slice 1e obscured-click hit-testing (`elementFromPoint`): `#pay-btn` is covered by
+/// `#cookie-banner` until `#dismiss-banner` is clicked.
+pub const OBSCURED_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Obscured Target Fixture</title></head>
+<body style="margin:0;padding:0;">
+  <button id="pay-btn" style="position:fixed;left:40px;top:40px;width:200px;height:60px;">Pay now</button>
+  <div id="cookie-banner" role="dialog" aria-label="Cookie consent"
+       style="position:fixed;left:0;top:0;width:320px;height:140px;background:#eee;z-index:10;">
+    <p>Accept cookies to continue</p>
+    <button id="dismiss-banner" style="position:fixed;left:360px;top:40px;width:160px;height:50px;">Dismiss banner</button>
+  </div>
+  <p id="pay-status">pending</p>
+  <script>
+    document.getElementById('pay-btn').addEventListener('click', () => {
+      document.getElementById('pay-status').textContent = 'paid';
+    });
+    document.getElementById('dismiss-banner').addEventListener('click', () => {
+      document.getElementById('cookie-banner').remove();
+    });
+  </script>
+</body>
+</html>
+"#;
+
+/// Fixture for Slice 1e `agent.waitFor` (`load`, `text`, `ref_visible`, `ref_gone`,
+/// `network_idle`) and `agent.handleDialog` (`alert`, `confirm`, `prompt`).
+pub const WAIT_AND_DIALOG_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Wait and Dialog Fixture</title></head>
+<body>
+  <main>
+    <button id="trigger-async">Start async</button>
+    <button id="spinner">Loading…</button>
+    <button id="reveal-btn" style="display:none;">Ready action</button>
+    <p id="async-text"></p>
+
+    <button id="btn-alert">Open alert</button>
+    <button id="btn-confirm">Open confirm</button>
+    <button id="btn-prompt">Open prompt</button>
+    <p id="dialog-result">none</p>
+  </main>
+  <script>
+    document.getElementById('trigger-async').addEventListener('click', () => {
+      setTimeout(() => {
+        document.getElementById('spinner').style.display = 'none';
+        document.getElementById('reveal-btn').style.display = 'inline-block';
+        document.getElementById('async-text').textContent = 'Order confirmed #42';
+      }, 120);
+    });
+    document.getElementById('btn-alert').addEventListener('click', () => {
+      alert('Saved successfully');
+      document.getElementById('dialog-result').textContent = 'alert-ok';
+    });
+    document.getElementById('btn-confirm').addEventListener('click', () => {
+      const ok = confirm('Delete item?');
+      document.getElementById('dialog-result').textContent = ok ? 'confirm-yes' : 'confirm-no';
+    });
+    document.getElementById('btn-prompt').addEventListener('click', () => {
+      const ans = prompt('Your name?', 'Ada');
+      document.getElementById('dialog-result').textContent = ans === null ? 'prompt-cancel' : 'prompt:' + ans;
+    });
+  </script>
+</body>
+</html>
+"#;
