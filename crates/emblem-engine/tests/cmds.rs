@@ -5457,6 +5457,89 @@ fn agent_slice_1e_caps_fill_form_wait_for_handle_dialog_and_find_refs() -> Res<(
     Ok(())
 }
 
+/// ADR-009 Slice 1f: `page.screenshot { marks, ref_id }` requires a test world and the
+/// `agent_screenshot_marks` capability, validates `ref_id`, and emits `Effect::AgentScreenshot`
+/// while plain `page.screenshot` keeps emitting `Effect::Screenshot`.
+#[test]
+fn page_screenshot_marks_requires_test_world_and_capability() -> Res<()> {
+    // 1. Real world refuses `marks: true` with AGENT_TEST_WORLD_ONLY.
+    let mut real = World::new()?;
+    let opened_r = real.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let real_tab = opened_r["id"].as_u64().ok_or("tab id")?;
+    let real_err = real
+        .script(
+            "page.screenshot",
+            json!({ "id": real_tab, "name": "marks.png", "marks": true }),
+        )
+        .unwrap_err();
+    assert_eq!(real_err.code, ErrorCode::Unavailable);
+    assert_eq!(real_err.message, cmds::AGENT_TEST_WORLD_ONLY);
+
+    // 2. Test world without capability refuses `marks: true`.
+    let mut no_cap = World::test_world()?;
+    let opened_nc = no_cap.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let nc_tab = opened_nc["id"].as_u64().ok_or("tab id")?;
+    let cap_err = no_cap
+        .script(
+            "page.screenshot",
+            json!({ "id": nc_tab, "name": "marks.png", "marks": true }),
+        )
+        .unwrap_err();
+    assert_eq!(cap_err.code, ErrorCode::Unavailable);
+
+    // 3. Test world with capability emits Effect::AgentScreenshot and validates ref_id.
+    let mut w = World::test_world()?;
+    w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
+        engine: emblem_engine::EngineKind::WebKit,
+        isolated_world: true,
+        agent_snapshot: true,
+        agent_screenshot_marks: true,
+        ..Default::default()
+    });
+    let opened = w.script("tab.new", json!({ "url": "https://example.test/" }))?;
+    let tab_id = opened["id"].as_u64().ok_or("tab id")?;
+
+    let bad_ref = w
+        .script(
+            "page.screenshot",
+            json!({ "id": tab_id, "name": "bad.png", "ref_id": "f1:e1" }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_ref.code, ErrorCode::BadParams);
+
+    let Outcome::Pending(reply) = w.engine.execute(
+        "page.screenshot",
+        json!({ "id": tab_id, "name": "marked.png", "marks": true, "ref_id": "e1" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected Pending".into());
+    };
+    assert!(w.web.applied.iter().any(|e| matches!(
+        e,
+        Effect::AgentScreenshot {
+            tab,
+            name,
+            marks: true,
+            ref_id: Some(rid),
+            reply: r,
+        } if *tab == TabId(tab_id) && name == "marked.png" && rid == "e1" && *r == reply
+    )));
+    w.web_event(WebEvent::ScreenshotDone { reply, ok: true })?;
+    let done = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == reply)
+        .ok_or("reply")?
+        .1
+        .clone()?;
+    assert_eq!(done, Value::Null);
+    Ok(())
+}
+
 /// R3 (P4 decision 13): no `vault.*` command is on the script surface, and a script that names one
 /// of the window's is refused at the surface, before its flag or its params are looked at.
 #[test]

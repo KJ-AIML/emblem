@@ -265,6 +265,14 @@ pub(crate) struct ScreenshotParams {
     /// The file name only: 1 to 64 of `A-Z a-z 0-9 . _ -`, ending in `.png`, not starting with a
     /// dot.
     pub name: String,
+    /// Draw host-side set-of-marks boxes and ref labels directly onto the PNG bytes (test worlds
+    /// only, ADR-009 Slice 1f). Never mutates the page DOM.
+    #[serde(default)]
+    pub marks: bool,
+    /// Crop the screenshot to the bounding box of snapshot ref `e<N>` (test worlds only, ADR-009
+    /// Slice 1f).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
 }
 
 /// The most characters a screenshot's file name may have.
@@ -317,6 +325,8 @@ impl Command for PageScreenshot {
                 ScreenshotParams {
                     id: TabId(1),
                     name: "emblem-shot.png".to_owned(),
+                    marks: false,
+                    ref_id: None,
                 },
                 "a picture of tab 1, in the world's screenshots folder",
             ),
@@ -324,6 +334,8 @@ impl Command for PageScreenshot {
                 ScreenshotParams {
                     id: TabId(1),
                     name: "../shot.png".to_owned(),
+                    marks: false,
+                    ref_id: None,
                 },
                 ErrorCode::BadParams,
                 "a file name, not a path",
@@ -333,6 +345,41 @@ impl Command for PageScreenshot {
 
     fn run(ctx: &mut Ctx<'_>, p: ScreenshotParams) -> Result<Outcome<()>, CmdError> {
         let name = screenshot_name(&p.name)?.to_owned();
+        if p.marks || p.ref_id.is_some() {
+            if !ctx.state().world_is_test {
+                return Err(CmdError::new(
+                    ErrorCode::Unavailable,
+                    super::AGENT_TEST_WORLD_ONLY,
+                ));
+            }
+            if !ctx.caps().agent_screenshot_marks {
+                return Err(CmdError::new(
+                    ErrorCode::Unavailable,
+                    "screenshot marks are not supported by this engine",
+                ));
+            }
+            if let Some(ref rid) = p.ref_id
+                && (!super::is_valid_ref(rid) || rid.contains(':'))
+            {
+                return Err(CmdError::bad_params(
+                    "ref_id must be a main-frame ref e<N> from snapshot",
+                ));
+            }
+            let tab = require_view(script_tab(ctx, p.id)?)?;
+            let reply = ctx.pending(Wait::Eval(tab.id));
+            ctx.effect(Effect::AgentScreenshot {
+                tab: tab.id,
+                name,
+                marks: p.marks,
+                ref_id: p.ref_id,
+                reply,
+            });
+            ctx.effect(Effect::Timer {
+                after_ms: PAGE_TIMEOUT_MS,
+                reply,
+            });
+            return Ok(Outcome::Pending(reply));
+        }
         let tab = require_view(script_tab(ctx, p.id)?)?;
         let reply = ctx.pending(Wait::Eval(tab.id));
         ctx.effect(Effect::Screenshot {

@@ -194,6 +194,7 @@ const TESTS: &[&str] = &[
     "agent_act_js_path_form_combobox_shadow_and_payment_mask",
     "agent_trusted_input_offscreen_spike",
     "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs",
+    "agent_screenshot_host_marks_pixel_test",
 ];
 
 const WORLD: &str = "wk-test";
@@ -5358,6 +5359,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs" => {
             agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs(mtm, port, r)
         }
+        "agent_screenshot_host_marks_pixel_test" => {
+            agent_screenshot_host_marks_pixel_test(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -6630,6 +6634,147 @@ fn agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs(
     } else {
         r.check("prompt dialog received", false, format!("{dlg:?}"));
     }
+}
+
+/// ADR-009 Slice 1f live WebKit pixel test: host-drawn set-of-marks boxes + ref labels on
+/// `Effect::AgentScreenshot` are rendered in Rust directly onto the PNG bytes (never injected into
+/// the DOM), and `ref_id` crops the PNG to the element's bounding box.
+fn agent_screenshot_host_marks_pixel_test(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    use emblem_engine::cmds::{DEFAULT_SNAPSHOT_CHARS, SnapshotMode};
+
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    r.check(
+        "WkEngine reports agent_screenshot_marks=true in test world",
+        h.engine.capabilities().agent_screenshot_marks,
+        format!("{:?}", h.engine.capabilities()),
+    );
+    if h.open(T1, "/agent/act", false).is_none() {
+        r.check("open /agent/act", false, "load timed out");
+        return;
+    }
+    h.spin(100);
+
+    // 1. Take snapshot so refs exist, and record DOM node count before any screenshot.
+    h.next_reply += 1;
+    let snap_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentSnapshot {
+        tab: T1,
+        mode: SnapshotMode::Interactive,
+        ref_id: None,
+        frame: None,
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: snap_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let _ = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == snap_reply),
+    );
+    let dom_before = h.eval(T1, "String(document.querySelectorAll('*').length)");
+
+    // 2. Plain screenshot (no marks).
+    h.next_reply += 1;
+    let plain_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::Screenshot {
+        tab: T1,
+        name: "plain.png".to_owned(),
+        reply: plain_reply,
+    });
+    let plain_done = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::ScreenshotDone { reply, .. } if *reply == plain_reply),
+    );
+    r.check(
+        "plain screenshot succeeded",
+        matches!(plain_done, Some(WebEvent::ScreenshotDone { ok: true, .. })),
+        format!("{plain_done:?}"),
+    );
+
+    // 3. Marked screenshot (marks: true, ref_id: None).
+    h.next_reply += 1;
+    let marked_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentScreenshot {
+        tab: T1,
+        name: "marked.png".to_owned(),
+        marks: true,
+        ref_id: None,
+        reply: marked_reply,
+    });
+    let marked_done = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::ScreenshotDone { reply, .. } if *reply == marked_reply),
+    );
+    r.check(
+        "marked screenshot succeeded",
+        matches!(marked_done, Some(WebEvent::ScreenshotDone { ok: true, .. })),
+        format!("{marked_done:?}"),
+    );
+
+    // 4. DOM node count must be unchanged (marks are drawn in Rust on PNG, never in DOM).
+    let dom_after = h.eval(T1, "String(document.querySelectorAll('*').length)");
+    r.check(
+        "DOM node count unchanged after marked screenshot (zero DOM injection)",
+        dom_before.is_ok() && dom_before == dom_after,
+        format!("before={dom_before:?} after={dom_after:?}"),
+    );
+
+    // 5. Pixel comparison: marked.png contains red MARK_COLOR pixels where plain.png has none.
+    let shots_dir = h.dir.join(emblem_web_wk::snapshot::SCREENSHOTS);
+    let plain_img = image::open(shots_dir.join("plain.png"))
+        .ok()
+        .map(|i| i.to_rgba8());
+    let marked_img = image::open(shots_dir.join("marked.png"))
+        .ok()
+        .map(|i| i.to_rgba8());
+    let count_red = |img: &image::RgbaImage| -> usize {
+        img.pixels()
+            .filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] == 255)
+            .count()
+    };
+    let (plain_red, marked_red, same_dims) = match (&plain_img, &marked_img) {
+        (Some(p), Some(m)) => (count_red(p), count_red(m), p.dimensions() == m.dimensions()),
+        _ => (0, 0, false),
+    };
+    r.check(
+        "marked PNG has same dimensions and host-drawn red mark pixels (plain has 0)",
+        same_dims && plain_red == 0 && marked_red > 500,
+        format!("same_dims={same_dims} plain_red={plain_red} marked_red={marked_red}"),
+    );
+
+    // 6. Element crop screenshot (ref_id: Some("e1")).
+    h.next_reply += 1;
+    let crop_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentScreenshot {
+        tab: T1,
+        name: "crop-e1.png".to_owned(),
+        marks: false,
+        ref_id: Some("e1".to_owned()),
+        reply: crop_reply,
+    });
+    let crop_done = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::ScreenshotDone { reply, .. } if *reply == crop_reply),
+    );
+    let crop_img = image::open(shots_dir.join("crop-e1.png"))
+        .ok()
+        .map(|i| i.to_rgba8());
+    let crop_smaller = match (&plain_img, &crop_img) {
+        (Some(p), Some(c)) => {
+            c.width() > 0 && c.height() > 0 && c.width() < p.width() && c.height() < p.height()
+        }
+        _ => false,
+    };
+    r.check(
+        "ref_id crop screenshot produces smaller element-bounded PNG",
+        matches!(crop_done, Some(WebEvent::ScreenshotDone { ok: true, .. })) && crop_smaller,
+        format!(
+            "done={crop_done:?} plain={:?} crop={:?}",
+            plain_img.as_ref().map(image::RgbaImage::dimensions),
+            crop_img.as_ref().map(image::RgbaImage::dimensions)
+        ),
+    );
 }
 
 // ---- the page's context menu (0.1.0 F-B, F-C) and allowed sites (F-G) ------------------------

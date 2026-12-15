@@ -296,6 +296,16 @@ pub enum Effect {
         reply: ReplyId,
         max_units: usize,
     },
+    /// Take a PNG screenshot of `tab` with host-drawn set-of-marks (`marks: true`) and/or cropped
+    /// to a snapshot element ref (`ref_id`, ADR-009 Slice 1f), rendered in Rust on the PNG bytes
+    /// (never injected into the DOM). Answers via `WebEvent::ScreenshotDone`.
+    AgentScreenshot {
+        tab: TabId,
+        name: String,
+        marks: bool,
+        ref_id: Option<String>,
+        reply: ReplyId,
+    },
     /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
     /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there
     /// are, and whether the script stopped at a limit. The query is matched as plain text, never

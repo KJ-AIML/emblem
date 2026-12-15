@@ -82,6 +82,7 @@
 
 mod agent;
 mod agent_diff;
+mod agent_marks;
 mod bookmark;
 mod curtain;
 mod dialog;
@@ -130,6 +131,10 @@ pub(crate) use agent::{
 pub use agent_diff::{
     MAX_SNAPSHOT_BYTES_PER_TAB, MAX_SNAPSHOT_BYTES_TOTAL, MAX_SNAPSHOTS_PER_TAB, SnapshotCache,
     diff_trees,
+};
+pub use agent_marks::{
+    MARK_COLOR, MARK_TEXT_COLOR, MAX_SCREENSHOT_MARKS, MarkRect, MarksPayload, agent_marks_script,
+    crop_png_to_rect, parse_agent_marks_payload, render_marks_on_png,
 };
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};

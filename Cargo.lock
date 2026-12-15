@@ -1161,6 +1161,7 @@ dependencies = [
  "emblem-primitives",
  "emblem-store",
  "emblem-testkit",
+ "image",
  "schemars",
  "serde",
  "serde_json",

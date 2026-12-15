@@ -877,6 +877,10 @@ impl Engine {
             | Effect::Eval { tab, .. }
             | Effect::AgentSnapshot { tab, .. }
             | Effect::AgentAct { tab, .. }
+            | Effect::AgentFillForm { tab, .. }
+            | Effect::AgentWaitFor { tab, .. }
+            | Effect::AgentFindRefs { tab, .. }
+            | Effect::AgentScreenshot { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -1016,6 +1020,10 @@ impl Engine {
         let (Effect::Eval { reply, .. }
         | Effect::AgentSnapshot { reply, .. }
         | Effect::AgentAct { reply, .. }
+        | Effect::AgentFillForm { reply, .. }
+        | Effect::AgentWaitFor { reply, .. }
+        | Effect::AgentFindRefs { reply, .. }
+        | Effect::AgentScreenshot { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
