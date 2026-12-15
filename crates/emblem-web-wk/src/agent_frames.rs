@@ -19,15 +19,18 @@ use std::rc::Rc;
 use block2::RcBlock;
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome, SnapshotMode,
-    agent_act_locate_script, agent_act_script, agent_fill_form_script, agent_find_refs_script,
-    agent_snapshot_script_for_frame, agent_wait_for_body, format_agent_act_result,
-    parse_agent_act_locate,
+    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome,
+    MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script, agent_act_script,
+    agent_fill_form_script, agent_find_refs_script, agent_marks_script,
+    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
+    format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
+    render_marks_on_png,
 };
 use emblem_primitives::ReplyId;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::NSImage;
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKScriptMessage, WKScriptMessageHandler, WKUserContentController,
@@ -913,4 +916,89 @@ pub(crate) fn find_refs_on_tab(
             },
         );
     }
+}
+
+/// Arguments for `screenshot_with_marks`.
+pub(crate) struct AgentScreenshotRequest<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) marks: bool,
+    pub(crate) ref_id: Option<&'a str>,
+    pub(crate) reply: ReplyId,
+}
+
+/// Executes `Effect::AgentScreenshot`: reads ref bounding boxes in `WKContentWorld` `"Emblem"`
+/// (read-only, never mutating the DOM), captures `WKWebView` PNG bytes, composites host-drawn
+/// set-of-marks boxes/labels and/or crops to `ref_id` in Rust, and writes the PNG atomically.
+pub(crate) fn screenshot_with_marks(
+    web: &Retained<WKWebView>,
+    world: &Retained<WKContentWorld>,
+    profile_dir: std::path::PathBuf,
+    req: AgentScreenshotRequest<'_>,
+    events: crate::Events,
+) {
+    let reply = req.reply;
+    if !crate::snapshot::is_screenshot_name(req.name) {
+        events(WebEvent::ScreenshotDone { reply, ok: false });
+        return;
+    }
+    let script = agent_marks_script(req.marks, req.ref_id);
+    let name = req.name.to_owned();
+    let want_marks = req.marks;
+    let web_after = web.clone();
+    eval_in_frame(
+        web,
+        world,
+        None,
+        &script,
+        MAX_SNAPSHOT_EVAL_UNITS,
+        move |res| {
+            let Ok(raw) = res else {
+                events(WebEvent::ScreenshotDone { reply, ok: false });
+                return;
+            };
+            let Ok(payload) = parse_agent_marks_payload(&raw) else {
+                events(WebEvent::ScreenshotDone { reply, ok: false });
+                return;
+            };
+            let events_snap = Rc::clone(&events);
+            let dir_snap = profile_dir.clone();
+            let name_snap = name.clone();
+            let done = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
+                wk::guard(|| {
+                    // SAFETY: WebKit passes a valid NSImage or nil for the duration of the block.
+                    let raw_png = unsafe { image.as_ref() }.and_then(crate::snapshot::png_bytes);
+                    let final_png = raw_png.and_then(|mut png| {
+                        if want_marks && !payload.marks.is_empty() {
+                            png = render_marks_on_png(
+                                &png,
+                                &payload.marks,
+                                payload.viewport_width,
+                                payload.viewport_height,
+                            )
+                            .ok()?;
+                        }
+                        if let Some(ref target) = payload.target {
+                            png = crop_png_to_rect(
+                                &png,
+                                target,
+                                payload.viewport_width,
+                                payload.viewport_height,
+                            )
+                            .ok()?;
+                        }
+                        Some(png)
+                    });
+                    let ok = final_png.is_some_and(|png| {
+                        crate::snapshot::write_screenshot(&dir_snap, &name_snap, &png).is_ok()
+                    });
+                    events_snap(WebEvent::ScreenshotDone { reply, ok });
+                });
+            });
+            // SAFETY: `web_after` and `done` are live on the main thread; nil configuration
+            // snapshots the visible bounds; WebKit copies the completion block and calls it once.
+            unsafe {
+                web_after.takeSnapshotWithConfiguration_completionHandler(None, &done);
+            }
+        },
+    );
 }

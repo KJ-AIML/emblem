@@ -1264,6 +1264,13 @@ impl WebEngine for WvEngine {
                 });
                 Ok(None)
             }
+            Effect::AgentScreenshot { reply, .. } => {
+                (self.events)(WebEvent::ScreenshotDone {
+                    reply: *reply,
+                    ok: false,
+                });
+                Ok(None)
+            }
             Effect::Screenshot { tab, name, reply } => {
                 self.run_on_view(
                     *tab,
