@@ -541,6 +541,9 @@ impl Engine {
                         | Wait::Eval(_)
                         | Wait::AgentSnapshot { .. }
                         | Wait::AgentAct { .. }
+                        | Wait::AgentFillForm { .. }
+                        | Wait::AgentWaitFor { .. }
+                        | Wait::AgentFindRefs { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -1105,6 +1108,37 @@ impl Engine {
             .map_err(|e| EngineError::new(ErrorCode::Internal, format!("act answer: {e}")))
     }
 
+    fn finish_agent_fill_form(
+        &mut self,
+        tab: TabId,
+        raw: &str,
+        max_chars: usize,
+    ) -> Result<Value, EngineError> {
+        let (results, snap) = crate::cmds::parse_agent_fill_form_payload(raw, max_chars)?;
+        let prev = self.agent_snapshots.latest(tab).map(str::to_owned);
+
+        self.next_agent_snapshot_seq = self.next_agent_snapshot_seq.saturating_add(1);
+        let snap_id = format!("s{}", self.next_agent_snapshot_seq);
+        self.agent_snapshots
+            .insert(tab, snap_id.clone(), snap.tree.clone());
+
+        let (diff, changed) = match prev {
+            Some(prev_tree) => {
+                let (d, ch, _) = crate::cmds::diff_trees(&prev_tree, &snap.tree, max_chars);
+                (d, ch)
+            }
+            None => ("(no prior snapshot)".to_owned(), true),
+        };
+        let out = crate::cmds::AgentFillFormOutput {
+            results,
+            snapshot_id: snap_id,
+            diff,
+            changed,
+        };
+        serde_json::to_value(out)
+            .map_err(|e| EngineError::new(ErrorCode::Internal, format!("fillForm answer: {e}")))
+    }
+
     /// Resolves every wait on `tab` (`Loaded`, `Eval`, `Find` or `Reader`) with an error: the tab is gone,
     /// or its page is, and nothing will answer them.
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
@@ -1175,6 +1209,9 @@ impl Engine {
                     Wait::Eval(t)
                         | Wait::AgentSnapshot { tab: t, .. }
                         | Wait::AgentAct { tab: t, .. }
+                        | Wait::AgentFillForm { tab: t, .. }
+                        | Wait::AgentWaitFor { tab: t, .. }
+                        | Wait::AgentFindRefs { tab: t, .. }
                         if *t == tab
                 )
             })
@@ -1261,6 +1298,58 @@ impl Engine {
                             None
                         }
                     };
+                }
+                if let Some(Wait::AgentFillForm { tab, max_chars }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentFillForm { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => self.finish_agent_fill_form(tab, text, max_chars),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
+                }
+                if let Some(Wait::AgentWaitFor { condition, .. }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentWaitFor { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => crate::cmds::parse_agent_wait_for_payload(text, condition)
+                            .and_then(|out| {
+                                serde_json::to_value(out).map_err(|e| {
+                                    EngineError::new(
+                                        ErrorCode::Internal,
+                                        format!("waitFor answer: {e}"),
+                                    )
+                                })
+                            }),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
+                }
+                if let Some(Wait::AgentFindRefs { max_results, .. }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentFindRefs { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => crate::cmds::parse_agent_find_refs_payload(text, max_results)
+                            .and_then(|out| {
+                                serde_json::to_value(out).map_err(|e| {
+                                    EngineError::new(
+                                        ErrorCode::Internal,
+                                        format!("findRefs answer: {e}"),
+                                    )
+                                })
+                            }),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
                 }
                 if let Some(Wait::AgentAct { tab, max_chars }) =
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentAct { .. }))
@@ -1491,6 +1580,9 @@ impl Engine {
                         | Wait::Eval(_)
                         | Wait::AgentSnapshot { .. }
                         | Wait::AgentAct { .. }
+                        | Wait::AgentFillForm { .. }
+                        | Wait::AgentWaitFor { .. }
+                        | Wait::AgentFindRefs { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {

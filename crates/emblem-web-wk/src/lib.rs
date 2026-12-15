@@ -990,6 +990,74 @@ impl WebEngine for WkEngine {
                 );
                 Ok(None)
             }
+            Effect::AgentFillForm {
+                tab,
+                fields,
+                max_chars,
+                reply,
+                max_units,
+            } => {
+                let view = self.view(*tab)?;
+                agent_frames::fill_form_on_tab(
+                    &view.web,
+                    &view.delegate,
+                    &self.content_world,
+                    agent_frames::FillFormRequest {
+                        fields,
+                        max_chars: *max_chars,
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::AgentWaitFor {
+                tab,
+                condition,
+                value,
+                timeout_ms,
+                reply,
+                max_units,
+            } => {
+                let view = self.view(*tab)?;
+                agent_frames::wait_for_on_tab(
+                    &view.web,
+                    &view.delegate,
+                    &self.content_world,
+                    agent_frames::WaitForRequest {
+                        condition: *condition,
+                        value: value.as_deref(),
+                        timeout_ms: *timeout_ms,
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
+            Effect::AgentFindRefs {
+                tab,
+                query,
+                max_results,
+                reply,
+                max_units,
+            } => {
+                let view = self.view(*tab)?;
+                agent_frames::find_refs_on_tab(
+                    &view.web,
+                    &view.delegate,
+                    &self.content_world,
+                    agent_frames::FindRefsRequest {
+                        query,
+                        max_results: *max_results,
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
             Effect::Screenshot { tab, name, reply } => {
                 self.screenshot(*tab, name, *reply).map(|()| None)
             }

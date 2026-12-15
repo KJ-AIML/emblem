@@ -43,11 +43,12 @@ Real-profile access, user consent UI, origin grants, and audit logging (Phase 3)
    - The MCP `capabilities` tool queries the engine and reports the active engine, OS, mode (`test`), and per-capability fidelity so clients know what is supported without guessing.
    - On macOS, Emblem competes on accuracy and safety rather than subresource network depth (public WKWebView API cannot see subresource traffic). On Windows, engine-side commands can be built and tested against WebView2, while MCP reachability waits on the Windows script pipe (#17, parity entry `G-05`).
 
-5. **Mac trusted input: spike first, honest `isTrusted:false` fallback.**
-   - Slice 1d runs a time-boxed (2–3 day) spike to determine whether native macOS events can reach a `WKWebView` that is not currently on screen.
-   - Until that spike answers, `agent.act` on macOS dispatches JavaScript events from the isolated world and explicitly marks its result `isTrusted:false`.
+5. **Mac trusted input: native `NSEvent` path (proven by Slice 1d spike) with honest `isTrusted:false` fallback.**
+   - The Slice 1d spike (`agent_trusted_input_offscreen_spike`) empirically verified that in-process AppKit `NSEvent`s (`mouseDown:`/`mouseUp:`, `mouseMoved:`, `keyDown:`/`keyUp:`) delivered directly to a `WKWebView` produce `event.isTrusted === true` in all 6 hosting states — visible, hidden in window (`setHidden(true)`), detached (`window == None`), offscreen never-ordered `NSWindow`, offscreen `orderBack` (`alpha = 0`), and brand-new never-attached tab — without selecting the person's tab, unhiding the view, or activating the app.
+   - `agent.act` on macOS uses this native trusted path (`is_trusted: true`, `agent_trusted_input: true` in test worlds) for main-frame `click`, `dblclick`, `hover`, and `press` actions (with an isolated-world `elementFromPoint` hit-test before native pointer actions so obscured targets report `"obscured: ..."` instead of clicking an overlay).
+   - Actions better handled atomically in the isolated world (`fill`, `select`, `check`, `scroll`, `focus`), subframe refs (`f<M>:e<N>`), zero-area elements, and unrecognized key names fall back cleanly to isolated-world JavaScript events and explicitly report `is_trusted: false`.
    - Emblem **never** selects another tab to make input work on macOS, because switching the selected tab changes what a person sees.
-   - On Windows, `agent.act` uses WebView2 CDP `Input.*` (trusted input).
+   - On Windows, `agent.act` uses WebView2 CDP `Input.*` (trusted input, Slice 1g).
 
 6. **Host-drawn marks on screenshots.**
    - Set-of-marks overlays (`screenshot` with `marks: true`) are rendered in Rust directly onto the PNG image bytes, never injected into the DOM.

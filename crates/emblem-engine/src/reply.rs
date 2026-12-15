@@ -101,4 +101,16 @@ pub enum Wait {
     /// post-action snapshot on `tab`. Resolved by `WebEvent::EvalResult` (parsed into
     /// `AgentActOutput` with one-line summary + diff against latest cached snapshot).
     AgentAct { tab: TabId, max_chars: usize },
+    /// `agent.fillForm` (ADR-009 Slice 1e): `Effect::AgentFillForm` running multi-field fills +
+    /// post-action snapshot on `tab`. Resolved by `WebEvent::EvalResult`.
+    AgentFillForm { tab: TabId, max_chars: usize },
+    /// `agent.waitFor` (ADR-009 Slice 1e): `Effect::AgentWaitFor` waiting for a page condition on
+    /// `tab`. Resolved by `WebEvent::EvalResult`.
+    AgentWaitFor {
+        tab: TabId,
+        condition: crate::cmds::AgentWaitCondition,
+    },
+    /// `agent.findRefs` (ADR-009 Slice 1e): `Effect::AgentFindRefs` searching refs across frames
+    /// on `tab`. Resolved by `WebEvent::EvalResult`.
+    AgentFindRefs { tab: TabId, max_results: usize },
 }

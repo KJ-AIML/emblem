@@ -9,7 +9,8 @@
 //! (vault is UI-only) and R4 (private tabs hidden from scripts outside test worlds) apply as on
 //! every other `Surfaces::SCRIPT` command.
 
-use emblem_domain::BrowserState;
+use emblem_domain::dialogs::MAX_ANSWER;
+use emblem_domain::{BrowserState, DialogAnswer, DialogKind, Event};
 use emblem_primitives::{DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,38 @@ pub const MAX_SNAPSHOT_EVAL_UNITS: usize = 1 << 18;
 
 /// How long `agent.act` waits for the isolated-world action + post-action snapshot.
 pub const ACT_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum byte length for `agent.act` `value`, `agent.fillForm` field `value`, and
+/// `agent.handleDialog` `text` (16 KiB).
+pub const MAX_ACT_VALUE_BYTES: usize = 16 * 1024;
+
+/// Maximum character length for `agent.act` `keys` chord spec.
+pub const MAX_ACT_KEYS_CHARS: usize = 64;
+
+/// Maximum number of fields in a single `agent.fillForm` call.
+pub const MAX_FILL_FORM_FIELDS: usize = 100;
+
+/// Maximum character length for `agent.findRefs` `query`.
+pub const MAX_FIND_REFS_QUERY_CHARS: usize = 256;
+
+/// Default maximum results returned by `agent.findRefs`.
+pub const DEFAULT_FIND_REFS_MAX: usize = 20;
+
+/// Hard maximum results returned by `agent.findRefs`.
+pub const MAX_FIND_REFS_RESULTS: usize = 100;
+
+/// Default timeout for `agent.waitFor` (milliseconds).
+pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 5_000;
+
+/// Minimum timeout for `agent.waitFor` (milliseconds).
+pub const MIN_WAIT_FOR_TIMEOUT_MS: u64 = 50;
+
+/// Maximum timeout for `agent.waitFor` (milliseconds).
+pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 30_000;
+
+const AGENT_FILL_FORM_JS: &str = include_str!("agent_fill_form.js");
+const AGENT_WAIT_FOR_JS: &str = include_str!("agent_wait_for.js");
+const AGENT_FIND_REFS_JS: &str = include_str!("agent_find_refs.js");
 
 /// The ported Playwright ARIA role/name and snapshot script (Apache-2.0).
 const AGENT_SNAPSHOT_JS: &str = include_str!("agent_snapshot.js");
@@ -150,12 +183,6 @@ impl Command for AgentCapabilities {
             },
         }))
     }
-}
-
-// ---- Phase 1 skeletons (answer Unavailable: "not built yet") ----------------------------------
-
-fn not_built_yet() -> CmdError {
-    CmdError::new(ErrorCode::Unavailable, NOT_BUILT_YET)
 }
 
 // ---- agent.snapshot ---------------------------------------------------------------------------
@@ -702,6 +729,20 @@ impl Command for AgentAct {
                 "cross-frame agent.act is not supported by this engine",
             ));
         }
+        if let Some(val) = p.value.as_deref()
+            && val.len() > MAX_ACT_VALUE_BYTES
+        {
+            return Err(CmdError::bad_params(format!(
+                "value exceeds {MAX_ACT_VALUE_BYTES} bytes"
+            )));
+        }
+        if let Some(k) = p.keys.as_deref()
+            && k.chars().count() > MAX_ACT_KEYS_CHARS
+        {
+            return Err(CmdError::bad_params(format!(
+                "keys exceeds {MAX_ACT_KEYS_CHARS} characters"
+            )));
+        }
         match p.action {
             AgentAction::Fill | AgentAction::Select if p.value.is_none() => {
                 return Err(CmdError::bad_params(
@@ -749,17 +790,89 @@ impl Command for AgentAct {
 /// One field entry for `agent.fillForm`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentFormField {
-    ref_id: String,
-    value: String,
+pub struct AgentFormField {
+    pub ref_id: String,
+    pub value: String,
 }
 
-/// Parameters for `agent.fillForm` (implemented in Slices 1e, 1g).
+/// Parameters for `agent.fillForm` (ADR-009 Slice 1e).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentFillFormParams {
-    id: TabId,
-    fields: Vec<AgentFormField>,
+pub struct AgentFillFormParams {
+    pub id: TabId,
+    pub fields: Vec<AgentFormField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+}
+
+/// Per-field outcome in `AgentFillFormOutput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FillFieldResult {
+    pub ref_id: String,
+    pub ok: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Output of `agent.fillForm` (ADR-009 Slice 1e).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentFillFormOutput {
+    pub results: Vec<FillFieldResult>,
+    pub snapshot_id: String,
+    pub diff: String,
+    pub changed: bool,
+}
+
+/// Builds the isolated-world JavaScript invocation for `agent.fillForm`.
+/// Arguments are serialized as JSON data, never hand-spliced into code.
+pub fn agent_fill_form_script(fields: &[(String, String)]) -> String {
+    let list: Vec<serde_json::Value> = fields
+        .iter()
+        .map(|(ref_id, value)| serde_json::json!({ "ref_id": ref_id, "value": value }))
+        .collect();
+    let opts = serde_json::json!({ "fields": list });
+    format!("({AGENT_FILL_FORM_JS})({opts})")
+}
+
+/// Parses the `{ fill, snapshot }` JSON envelope returned by `Effect::AgentFillForm`.
+pub(crate) fn parse_agent_fill_form_payload(
+    raw: &str,
+    max_chars: usize,
+) -> Result<(Vec<FillFieldResult>, AgentSnapshotOutput), EngineError> {
+    #[derive(Deserialize)]
+    struct ScriptError {
+        error: String,
+    }
+    #[derive(Deserialize)]
+    struct RawFill {
+        results: Vec<FillFieldResult>,
+    }
+    #[derive(Deserialize)]
+    struct FillEnvelope {
+        fill: RawFill,
+        snapshot: serde_json::Value,
+    }
+    if let Ok(err) = serde_json::from_str::<ScriptError>(raw) {
+        if err.error.starts_with("stale-ref:") {
+            return Err(EngineError::new(ErrorCode::NotFound, STALE_REF_MESSAGE));
+        }
+        if err.error.starts_with("frame-not-found:") {
+            return Err(EngineError::new(
+                ErrorCode::NotFound,
+                FRAME_NOT_FOUND_MESSAGE,
+            ));
+        }
+        return Err(EngineError::new(ErrorCode::WebEngine, err.error));
+    }
+    let env: FillEnvelope = serde_json::from_str(raw).map_err(|e| {
+        EngineError::new(
+            ErrorCode::WebEngine,
+            format!("invalid fillForm payload: {e}"),
+        )
+    })?;
+    let snap = parse_agent_snapshot_payload(&env.snapshot.to_string(), max_chars)?;
+    Ok((env.fill.results, snap))
 }
 
 struct AgentFillForm;
@@ -770,44 +883,162 @@ impl Command for AgentFillForm {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::SCRIPT;
     type Params = AgentFillFormParams;
-    type Output = serde_json::Value;
+    type Output = AgentFillFormOutput;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
         agent_test_world_only(s)
     }
 
     fn examples() -> Vec<Example<AgentFillFormParams>> {
-        vec![Example::err(
+        vec![Example::ok(
             AgentFillFormParams {
                 id: TabId(1),
                 fields: vec![AgentFormField {
                     ref_id: "e1".to_owned(),
                     value: "hello".to_owned(),
                 }],
+                max_chars: None,
             },
-            ErrorCode::Unavailable,
-            "skeleton until Slice 1e lands",
+            "fill form fields by ref and return per-field results plus diff",
         )]
     }
 
     fn run(
-        _ctx: &mut Ctx<'_>,
-        _p: AgentFillFormParams,
-    ) -> Result<Outcome<serde_json::Value>, CmdError> {
-        Err(not_built_yet())
+        ctx: &mut Ctx<'_>,
+        p: AgentFillFormParams,
+    ) -> Result<Outcome<AgentFillFormOutput>, CmdError> {
+        let caps = ctx.caps();
+        if !caps.agent_js_input && !caps.agent_trusted_input {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "agent.fillForm is not supported by this engine",
+            ));
+        }
+        if p.fields.is_empty() || p.fields.len() > MAX_FILL_FORM_FIELDS {
+            return Err(CmdError::bad_params(format!(
+                "fields must contain from 1 to {MAX_FILL_FORM_FIELDS} entries"
+            )));
+        }
+        let mut pairs = Vec::with_capacity(p.fields.len());
+        for f in p.fields {
+            if !is_valid_ref(&f.ref_id) {
+                return Err(CmdError::bad_params(
+                    "every ref_id must be e<N> or f<M>:e<N> (a ref from snapshot)",
+                ));
+            }
+            if f.ref_id.contains(':') && !caps.agent_frames {
+                return Err(CmdError::new(
+                    ErrorCode::Unavailable,
+                    "cross-frame agent.fillForm is not supported by this engine",
+                ));
+            }
+            if f.value.len() > MAX_ACT_VALUE_BYTES {
+                return Err(CmdError::bad_params(format!(
+                    "field value exceeds {MAX_ACT_VALUE_BYTES} bytes"
+                )));
+            }
+            pairs.push((f.ref_id, f.value));
+        }
+        let max_chars = p.max_chars.unwrap_or(DEFAULT_SNAPSHOT_CHARS);
+        if max_chars == 0 || max_chars > MAX_SNAPSHOT_CHARS {
+            return Err(CmdError::bad_params(format!(
+                "max_chars must be from 1 to {MAX_SNAPSHOT_CHARS}"
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentFillForm {
+            tab: tab.id,
+            max_chars,
+        });
+        ctx.effect(Effect::AgentFillForm {
+            tab: tab.id,
+            fields: pairs,
+            max_chars,
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: ACT_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
     }
 }
 
-/// Parameters for `agent.waitFor` (implemented in Slices 1e, 1g).
+/// Condition supported by `agent.waitFor` (ADR-009 Slice 1e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentWaitCondition {
+    Load,
+    Text,
+    RefVisible,
+    RefGone,
+    NetworkIdle,
+}
+
+impl AgentWaitCondition {
+    /// Wire name passed into `agent_wait_for.js`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Text => "text",
+            Self::RefVisible => "ref_visible",
+            Self::RefGone => "ref_gone",
+            Self::NetworkIdle => "network_idle",
+        }
+    }
+}
+
+/// Parameters for `agent.waitFor` (ADR-009 Slice 1e).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentWaitForParams {
-    id: TabId,
-    condition: String,
+pub struct AgentWaitForParams {
+    pub id: TabId,
+    pub condition: AgentWaitCondition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    value: Option<String>,
+    pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    timeout_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Output of `agent.waitFor` (ADR-009 Slice 1e).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentWaitForOutput {
+    pub condition: AgentWaitCondition,
+    pub met: bool,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Returns the async JS body for `agent.waitFor` (`callAsyncJavaScript` with `opts` argument).
+pub fn agent_wait_for_body() -> &'static str {
+    AGENT_WAIT_FOR_JS
+}
+
+/// Parses the JSON returned by `Effect::AgentWaitFor`.
+pub(crate) fn parse_agent_wait_for_payload(
+    raw: &str,
+    condition: AgentWaitCondition,
+) -> Result<AgentWaitForOutput, EngineError> {
+    #[derive(Deserialize)]
+    struct RawWait {
+        met: bool,
+        timed_out: bool,
+        elapsed_ms: u64,
+    }
+    let r: RawWait = serde_json::from_str(raw).map_err(|e| {
+        EngineError::new(
+            ErrorCode::WebEngine,
+            format!("invalid waitFor payload: {e}"),
+        )
+    })?;
+    Ok(AgentWaitForOutput {
+        condition,
+        met: r.met,
+        timed_out: r.timed_out,
+        elapsed_ms: r.elapsed_ms,
+    })
 }
 
 struct AgentWaitFor;
@@ -818,41 +1049,110 @@ impl Command for AgentWaitFor {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::SCRIPT;
     type Params = AgentWaitForParams;
-    type Output = serde_json::Value;
+    type Output = AgentWaitForOutput;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
         agent_test_world_only(s)
     }
 
     fn examples() -> Vec<Example<AgentWaitForParams>> {
-        vec![Example::err(
+        vec![Example::ok(
             AgentWaitForParams {
                 id: TabId(1),
-                condition: "load".to_owned(),
+                condition: AgentWaitCondition::Load,
                 value: None,
                 timeout_ms: Some(5_000),
             },
-            ErrorCode::Unavailable,
-            "skeleton until Slice 1e lands",
+            "wait until the tab document finishes loading",
         )]
     }
 
     fn run(
-        _ctx: &mut Ctx<'_>,
-        _p: AgentWaitForParams,
-    ) -> Result<Outcome<serde_json::Value>, CmdError> {
-        Err(not_built_yet())
+        ctx: &mut Ctx<'_>,
+        p: AgentWaitForParams,
+    ) -> Result<Outcome<AgentWaitForOutput>, CmdError> {
+        let caps = ctx.caps();
+        if !caps.agent_snapshot {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "agent.waitFor is not supported by this engine",
+            ));
+        }
+        match p.condition {
+            AgentWaitCondition::Text => {
+                let Some(val) = p.value.as_deref() else {
+                    return Err(CmdError::bad_params("text condition requires `value`"));
+                };
+                if val.is_empty() || val.chars().count() > MAX_FIND_REFS_QUERY_CHARS {
+                    return Err(CmdError::bad_params(format!(
+                        "text value must be 1..={MAX_FIND_REFS_QUERY_CHARS} characters"
+                    )));
+                }
+            }
+            AgentWaitCondition::RefVisible | AgentWaitCondition::RefGone => {
+                let Some(rid) = p.value.as_deref() else {
+                    return Err(CmdError::bad_params(
+                        "ref_visible and ref_gone conditions require `value` (a ref id)",
+                    ));
+                };
+                if !is_valid_ref(rid) {
+                    return Err(CmdError::bad_params(
+                        "value must be e<N> or f<M>:e<N> (a ref from snapshot)",
+                    ));
+                }
+                if rid.contains(':') && !caps.agent_frames {
+                    return Err(CmdError::new(
+                        ErrorCode::Unavailable,
+                        "cross-frame agent.waitFor is not supported by this engine",
+                    ));
+                }
+            }
+            AgentWaitCondition::Load | AgentWaitCondition::NetworkIdle => {}
+        }
+        let timeout_ms = p.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS);
+        if !(MIN_WAIT_FOR_TIMEOUT_MS..=MAX_WAIT_FOR_TIMEOUT_MS).contains(&timeout_ms) {
+            return Err(CmdError::bad_params(format!(
+                "timeout_ms must be from {MIN_WAIT_FOR_TIMEOUT_MS} to {MAX_WAIT_FOR_TIMEOUT_MS}"
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentWaitFor {
+            tab: tab.id,
+            condition: p.condition,
+        });
+        ctx.effect(Effect::AgentWaitFor {
+            tab: tab.id,
+            condition: p.condition,
+            value: p.value,
+            timeout_ms,
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: timeout_ms.saturating_add(2_000),
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
     }
 }
 
-/// Parameters for `agent.handleDialog` (implemented in Slices 1e, 1g).
+/// Parameters for `agent.handleDialog` (ADR-009 Slice 1e).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentHandleDialogParams {
-    id: TabId,
-    accept: bool,
+pub struct AgentHandleDialogParams {
+    pub id: TabId,
+    pub accept: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
+    pub text: Option<String>,
+}
+
+/// Output of `agent.handleDialog` (ADR-009 Slice 1e).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentHandleDialogOutput {
+    pub handled: bool,
+    pub kind: String,
+    pub message: String,
 }
 
 struct AgentHandleDialog;
@@ -863,7 +1163,7 @@ impl Command for AgentHandleDialog {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::SCRIPT;
     type Params = AgentHandleDialogParams;
-    type Output = serde_json::Value;
+    type Output = AgentHandleDialogOutput;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
         agent_test_world_only(s)
@@ -876,25 +1176,158 @@ impl Command for AgentHandleDialog {
                 accept: true,
                 text: None,
             },
-            ErrorCode::Unavailable,
-            "skeleton until Slice 1e lands",
+            ErrorCode::NotFound,
+            "returns NotFound when no JavaScript dialog is waiting on tab 1",
         )]
     }
 
     fn run(
-        _ctx: &mut Ctx<'_>,
-        _p: AgentHandleDialogParams,
-    ) -> Result<Outcome<serde_json::Value>, CmdError> {
-        Err(not_built_yet())
+        ctx: &mut Ctx<'_>,
+        p: AgentHandleDialogParams,
+    ) -> Result<Outcome<AgentHandleDialogOutput>, CmdError> {
+        if let Some(ref t) = p.text
+            && (t.len() > MAX_ACT_VALUE_BYTES || t.len() > MAX_ANSWER)
+        {
+            return Err(CmdError::bad_params(format!(
+                "text exceeds maximum dialog answer length ({MAX_ANSWER} bytes)"
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        let dialog = tab
+            .dialogs
+            .first()
+            .ok_or_else(|| CmdError::not_found("no dialog is waiting on this tab"))?;
+        let dialog_id = dialog.id;
+        let tab_id = tab.id;
+        let (kind_name, message, answer) = match &dialog.kind {
+            DialogKind::Alert { message } => (
+                "alert".to_owned(),
+                message.clone(),
+                if p.accept {
+                    DialogAnswer::Accept
+                } else {
+                    DialogAnswer::Cancel
+                },
+            ),
+            DialogKind::Confirm { message } => (
+                "confirm".to_owned(),
+                message.clone(),
+                if p.accept {
+                    DialogAnswer::Accept
+                } else {
+                    DialogAnswer::Cancel
+                },
+            ),
+            DialogKind::Prompt { message, default } => (
+                "prompt".to_owned(),
+                message.clone(),
+                if p.accept {
+                    DialogAnswer::Text(p.text.unwrap_or_else(|| default.clone()))
+                } else {
+                    DialogAnswer::Cancel
+                },
+            ),
+            _ => {
+                return Err(CmdError::new(
+                    ErrorCode::Unavailable,
+                    "agent.handleDialog only handles JavaScript alert, confirm, and prompt dialogs",
+                ));
+            }
+        };
+        ctx.emit(Event::DialogClosed {
+            tab: tab_id,
+            id: dialog_id,
+        });
+        ctx.effect(Effect::AnswerDialog {
+            id: dialog_id,
+            answer,
+        });
+        Ok(Outcome::Ready(AgentHandleDialogOutput {
+            handled: true,
+            kind: kind_name,
+            message,
+        }))
     }
 }
 
-/// Parameters for `agent.findRefs` (implemented in Slices 1e, 1g).
+/// Parameters for `agent.findRefs` (ADR-009 Slice 1e).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentFindRefsParams {
-    id: TabId,
-    query: String,
+pub struct AgentFindRefsParams {
+    pub id: TabId,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+}
+
+/// One matching ref returned by `agent.findRefs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentRefMatch {
+    pub ref_id: String,
+    pub role: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Output of `agent.findRefs` (ADR-009 Slice 1e).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentFindRefsOutput {
+    pub matches: Vec<AgentRefMatch>,
+    pub count: usize,
+    pub truncated: bool,
+}
+
+/// Builds the isolated-world JavaScript invocation for `agent.findRefs`.
+/// Arguments are serialized as JSON data, never hand-spliced into code.
+pub fn agent_find_refs_script(query: &str, max_results: usize) -> String {
+    let opts = serde_json::json!({
+        "query": query,
+        "maxResults": max_results,
+    });
+    format!("({AGENT_FIND_REFS_JS})({opts})")
+}
+
+/// Parses the single-frame or multi-frame `{ main, frames }` JSON returned by `Effect::AgentFindRefs`.
+pub(crate) fn parse_agent_find_refs_payload(
+    raw: &str,
+    max_results: usize,
+) -> Result<AgentFindRefsOutput, EngineError> {
+    #[derive(Deserialize)]
+    struct MultiFind {
+        main: AgentFindRefsOutput,
+        frames: Vec<AgentFindRefsOutput>,
+    }
+    if let Ok(multi) = serde_json::from_str::<MultiFind>(raw) {
+        let mut matches = multi.main.matches;
+        let mut count = multi.main.count;
+        for f in multi.frames {
+            count = count.saturating_add(f.count);
+            for m in f.matches {
+                if matches.len() < max_results {
+                    matches.push(m);
+                }
+            }
+        }
+        matches.truncate(max_results);
+        let truncated = count > matches.len();
+        return Ok(AgentFindRefsOutput {
+            matches,
+            count,
+            truncated,
+        });
+    }
+    let mut out: AgentFindRefsOutput = serde_json::from_str(raw).map_err(|e| {
+        EngineError::new(
+            ErrorCode::WebEngine,
+            format!("invalid findRefs payload: {e}"),
+        )
+    })?;
+    if out.matches.len() > max_results {
+        out.matches.truncate(max_results);
+    }
+    out.truncated = out.count > out.matches.len();
+    Ok(out)
 }
 
 struct AgentFindRefs;
@@ -905,27 +1338,62 @@ impl Command for AgentFindRefs {
     const ACCESS: Access = Access::Open;
     const SURFACES: Surfaces = Surfaces::SCRIPT;
     type Params = AgentFindRefsParams;
-    type Output = serde_json::Value;
+    type Output = AgentFindRefsOutput;
 
     fn available(s: &BrowserState) -> Result<(), DisabledReason> {
         agent_test_world_only(s)
     }
 
     fn examples() -> Vec<Example<AgentFindRefsParams>> {
-        vec![Example::err(
+        vec![Example::ok(
             AgentFindRefsParams {
                 id: TabId(1),
                 query: "submit".to_owned(),
+                max_results: None,
             },
-            ErrorCode::Unavailable,
-            "skeleton until Slice 1e lands",
+            "find interactive refs matching \"submit\" in tab 1",
         )]
     }
 
     fn run(
-        _ctx: &mut Ctx<'_>,
-        _p: AgentFindRefsParams,
-    ) -> Result<Outcome<serde_json::Value>, CmdError> {
-        Err(not_built_yet())
+        ctx: &mut Ctx<'_>,
+        p: AgentFindRefsParams,
+    ) -> Result<Outcome<AgentFindRefsOutput>, CmdError> {
+        if !ctx.caps().agent_snapshot {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "agent.findRefs is not supported by this engine",
+            ));
+        }
+        let trimmed = p.query.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_FIND_REFS_QUERY_CHARS {
+            return Err(CmdError::bad_params(format!(
+                "query must be 1..={MAX_FIND_REFS_QUERY_CHARS} non-whitespace characters"
+            )));
+        }
+        let max_results = p.max_results.unwrap_or(DEFAULT_FIND_REFS_MAX);
+        if max_results == 0 || max_results > MAX_FIND_REFS_RESULTS {
+            return Err(CmdError::bad_params(format!(
+                "max_results must be from 1 to {MAX_FIND_REFS_RESULTS}"
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentFindRefs {
+            tab: tab.id,
+            max_results,
+        });
+        ctx.effect(Effect::AgentFindRefs {
+            tab: tab.id,
+            query: trimmed.to_owned(),
+            max_results,
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: SNAPSHOT_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
     }
 }

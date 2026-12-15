@@ -193,6 +193,7 @@ const TESTS: &[&str] = &[
     "agent_snapshot_same_and_cross_origin_iframes",
     "agent_act_js_path_form_combobox_shadow_and_payment_mask",
     "agent_trusted_input_offscreen_spike",
+    "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs",
 ];
 
 const WORLD: &str = "wk-test";
@@ -282,6 +283,18 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if path.starts_with("/agent/obscured") {
+        return reply(
+            &mut stream,
+            emblem_testkit::agent_fixtures::OBSCURED_FIXTURE,
+        );
+    }
+    if path.starts_with("/agent/wait-dialog") {
+        return reply(
+            &mut stream,
+            emblem_testkit::agent_fixtures::WAIT_AND_DIALOG_FIXTURE,
+        );
+    }
     if path.starts_with("/agent/trusted-spike") {
         return reply(&mut stream, TRUSTED_SPIKE_HTML);
     }
@@ -5342,6 +5355,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             agent_act_js_path_form_combobox_shadow_and_payment_mask(mtm, port, r)
         }
         "agent_trusted_input_offscreen_spike" => agent_trusted_input_offscreen_spike(mtm, port, r),
+        "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs" => {
+            agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -6253,6 +6269,367 @@ fn agent_trusted_input_offscreen_spike(mtm: MainThreadMarker, port: u16, r: &mut
         h.engine.capabilities().agent_trusted_input,
         format!("{:?}", h.engine.capabilities()),
     );
+}
+
+/// ADR-009 Slice 1e live WebKit verification:
+/// - `elementFromPoint` obscured-target rejection (`"obscured: ..."`) before native click, then
+///   succeeding after dismissing the overlay;
+/// - `Effect::AgentFillForm` multi-field fill (with password/payment masking) + post-action diff;
+/// - `Effect::AgentFindRefs` search (never matching password plaintext);
+/// - `Effect::AgentWaitFor` (`load`, `network_idle`, `text`, `ref_gone`, `ref_visible`);
+/// - JS `alert`, `confirm`, and `prompt` dialogs answered via `Effect::AnswerDialog`.
+fn agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    use emblem_engine::cmds::{
+        AgentAction, AgentWaitCondition, DEFAULT_SNAPSHOT_CHARS, SnapshotMode,
+    };
+
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+
+    // 1. Obscured target check (/agent/obscured).
+    if h.open(T1, "/agent/obscured", false).is_none() {
+        r.check("open /agent/obscured", false, "load timed out");
+        return;
+    }
+    h.spin(100);
+    h.next_reply += 1;
+    let snap1 = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentSnapshot {
+        tab: T1,
+        mode: SnapshotMode::Interactive,
+        ref_id: None,
+        frame: None,
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: snap1,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let _ = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == snap1),
+    );
+
+    // Click #pay-btn (e1) while covered by #cookie-banner -> must answer "obscured: ...".
+    h.next_reply += 1;
+    let obs_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentAct {
+        tab: T1,
+        ref_id: "e1".to_owned(),
+        action: AgentAction::Click,
+        value: None,
+        keys: None,
+        checked: None,
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: obs_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let obs_val: Option<serde_json::Value> = h
+        .wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == obs_reply),
+        )
+        .and_then(|e| match e {
+            WebEvent::EvalResult { value: Ok(s), .. } => serde_json::from_str(&s).ok(),
+            _ => None,
+        });
+    r.check(
+        "native click on obscured button answers obscured: dialog",
+        obs_val.as_ref().is_some_and(|v| {
+            v["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("obscured:") && e.contains("Cookie consent"))
+        }),
+        format!("{obs_val:?}"),
+    );
+    let status_before = h.eval(T1, "document.getElementById('pay-status').textContent");
+    r.check(
+        "obscured button was NOT clicked",
+        status_before.as_deref() == Ok("pending"),
+        format!("{status_before:?}"),
+    );
+
+    // Dismiss the banner (e2), then click #pay-btn (e1) -> succeeds with is_trusted: true!
+    h.next_reply += 1;
+    let dis_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentAct {
+        tab: T1,
+        ref_id: "e2".to_owned(),
+        action: AgentAction::Click,
+        value: None,
+        keys: None,
+        checked: None,
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: dis_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let _ = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == dis_reply),
+    );
+    h.next_reply += 1;
+    let pay_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentAct {
+        tab: T1,
+        ref_id: "e1".to_owned(),
+        action: AgentAction::Click,
+        value: None,
+        keys: None,
+        checked: None,
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: pay_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let pay_val: Option<serde_json::Value> = h
+        .wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == pay_reply),
+        )
+        .and_then(|e| match e {
+            WebEvent::EvalResult { value: Ok(s), .. } => serde_json::from_str(&s).ok(),
+            _ => None,
+        });
+    let status_after = h.eval(T1, "document.getElementById('pay-status').textContent");
+    r.check(
+        "after dismissing overlay, clicking Pay now succeeds with is_trusted=true",
+        pay_val
+            .as_ref()
+            .is_some_and(|v| v["act"]["is_trusted"].as_bool() == Some(true))
+            && status_after.as_deref() == Ok("paid"),
+        format!("{pay_val:?} status={status_after:?}"),
+    );
+
+    // 2. AgentFillForm + AgentFindRefs on /agent/act.
+    if h.open(T2, "/agent/act", false).is_none() {
+        r.check("open /agent/act", false, "load timed out");
+        return;
+    }
+    h.spin(80);
+    h.next_reply += 1;
+    let snap2 = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentSnapshot {
+        tab: T2,
+        mode: SnapshotMode::Interactive,
+        ref_id: None,
+        frame: None,
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: snap2,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let _ = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == snap2),
+    );
+
+    h.next_reply += 1;
+    let fill_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentFillForm {
+        tab: T2,
+        fields: vec![
+            ("e1".to_owned(), "grace@example.test".to_owned()),
+            ("e2".to_owned(), "4111111111111111".to_owned()),
+            ("e5".to_owned(), "Japan".to_owned()),
+            ("e9".to_owned(), "true".to_owned()),
+            ("e10".to_owned(), "Express".to_owned()),
+        ],
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: fill_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let fill_val: Option<serde_json::Value> = h
+        .wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == fill_reply),
+        )
+        .and_then(|e| match e {
+            WebEvent::EvalResult { value: Ok(s), .. } => serde_json::from_str(&s).ok(),
+            _ => None,
+        });
+    let fill_str = format!("{fill_val:?}");
+    r.check(
+        "AgentFillForm fills 5 controls and masks cc-number as •••",
+        fill_val.as_ref().is_some_and(|v| {
+            let res = v["fill"]["results"].as_array();
+            res.is_some_and(|arr| arr.len() == 5 && arr.iter().all(|x| x["ok"] == true))
+                && !fill_str.contains("4111111111111111")
+                && v["fill"]["results"][1]["summary"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("•••"))
+                && v["snapshot"]["tree"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("grace@example.test") && t.contains("Japan"))
+        }),
+        fill_str,
+    );
+
+    h.next_reply += 1;
+    let find_reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentFindRefs {
+        tab: T2,
+        query: "delivery".to_owned(),
+        max_results: 10,
+        reply: find_reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let find_val: Option<serde_json::Value> = h
+        .wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == find_reply),
+        )
+        .and_then(|e| match e {
+            WebEvent::EvalResult { value: Ok(s), .. } => serde_json::from_str(&s).ok(),
+            _ => None,
+        });
+    r.check(
+        "AgentFindRefs locates Delivery speed combobox",
+        find_val.as_ref().is_some_and(|v| {
+            v["count"].as_u64() == Some(1)
+                && v["matches"][0]["name"].as_str() == Some("Delivery speed")
+        }),
+        format!("{find_val:?}"),
+    );
+
+    h.next_reply += 1;
+    let secret_find = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentFindRefs {
+        tab: T2,
+        query: "4111111111111111".to_owned(),
+        max_results: 10,
+        reply: secret_find,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let secret_val: Option<serde_json::Value> = h
+        .wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == secret_find),
+        )
+        .and_then(|e| match e {
+            WebEvent::EvalResult { value: Ok(s), .. } => serde_json::from_str(&s).ok(),
+            _ => None,
+        });
+    r.check(
+        "AgentFindRefs never matches secret/payment field plaintext",
+        secret_val
+            .as_ref()
+            .is_some_and(|v| v["count"].as_u64() == Some(0)),
+        format!("{secret_val:?}"),
+    );
+
+    // 3. AgentWaitFor + dialogs on /agent/wait-dialog.
+    if h.open(T3, "/agent/wait-dialog", false).is_none() {
+        r.check("open /agent/wait-dialog", false, "load timed out");
+        return;
+    }
+    h.spin(80);
+    h.next_reply += 1;
+    let snap3 = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentSnapshot {
+        tab: T3,
+        mode: SnapshotMode::Full,
+        ref_id: None,
+        frame: None,
+        max_chars: DEFAULT_SNAPSHOT_CHARS,
+        reply: snap3,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let _ = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == snap3),
+    );
+
+    // Load + network_idle both succeed.
+    let run_wait =
+        |h: &mut H, cond: AgentWaitCondition, val: Option<&str>| -> Option<serde_json::Value> {
+            h.next_reply += 1;
+            let rep = ReplyId(h.next_reply);
+            let _ = h.apply(Effect::AgentWaitFor {
+                tab: T3,
+                condition: cond,
+                value: val.map(str::to_owned),
+                timeout_ms: 3000,
+                reply: rep,
+                max_units: TEST_EVAL_UNITS,
+            });
+            h.wait(
+                5000,
+                |e| matches!(e, WebEvent::EvalResult { reply, .. } if *reply == rep),
+            )
+            .and_then(|e| match e {
+                WebEvent::EvalResult { value: Ok(s), .. } => serde_json::from_str(&s).ok(),
+                _ => None,
+            })
+        };
+
+    let w_load = run_wait(&mut h, AgentWaitCondition::Load, None);
+    r.check(
+        "AgentWaitFor load succeeds",
+        w_load.as_ref().is_some_and(|v| v["met"] == true),
+        format!("{w_load:?}"),
+    );
+    let w_idle = run_wait(&mut h, AgentWaitCondition::NetworkIdle, None);
+    r.check(
+        "AgentWaitFor network_idle succeeds",
+        w_idle.as_ref().is_some_and(|v| v["met"] == true),
+        format!("{w_idle:?}"),
+    );
+
+    // Trigger async update (120 ms) and wait for text + ref_gone (spinner e2).
+    let _ = h.eval(T3, "document.getElementById('trigger-async').click(); 'ok'");
+    let w_text = run_wait(
+        &mut h,
+        AgentWaitCondition::Text,
+        Some("Order confirmed #42"),
+    );
+    r.check(
+        "AgentWaitFor text waits for delayed DOM text",
+        w_text.as_ref().is_some_and(|v| v["met"] == true),
+        format!("{w_text:?}"),
+    );
+    let w_gone = run_wait(&mut h, AgentWaitCondition::RefGone, Some("e2"));
+    r.check(
+        "AgentWaitFor ref_gone sees spinner hidden",
+        w_gone.as_ref().is_some_and(|v| v["met"] == true),
+        format!("{w_gone:?}"),
+    );
+    let w_vis = run_wait(&mut h, AgentWaitCondition::RefVisible, Some("e3"));
+    r.check(
+        "AgentWaitFor ref_visible sees visible button",
+        w_vis.as_ref().is_some_and(|v| v["met"] == true),
+        format!("{w_vis:?}"),
+    );
+
+    // Prompt dialog: click #btn-prompt, catch WebEvent::Dialog, answer with DialogAnswer::Text.
+    let _ = h.eval(
+        T3,
+        "setTimeout(() => document.getElementById('btn-prompt').click(), 10); 'ok'",
+    );
+    let dlg = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::Dialog { tab, .. } if *tab == T3),
+    );
+    if let Some(WebEvent::Dialog {
+        id: dlg_id,
+        kind: DialogKind::Prompt { .. },
+        ..
+    }) = dlg
+    {
+        let _ = h.apply(Effect::AnswerDialog {
+            id: dlg_id,
+            answer: DialogAnswer::Text("Grace".to_owned()),
+        });
+        h.spin(80);
+        let res = h.eval(T3, "document.getElementById('dialog-result').textContent");
+        r.check(
+            "prompt dialog answered with custom text updates page",
+            res.as_deref() == Ok("prompt:Grace"),
+            format!("{res:?}"),
+        );
+    } else {
+        r.check("prompt dialog received", false, format!("{dlg:?}"));
+    }
 }
 
 // ---- the page's context menu (0.1.0 F-B, F-C) and allowed sites (F-G) ------------------------

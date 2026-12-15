@@ -19,15 +19,16 @@ use std::rc::Rc;
 use block2::RcBlock;
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, FRAME_NOT_FOUND_MESSAGE, LocateOutcome, SnapshotMode, agent_act_locate_script,
-    agent_act_script, agent_snapshot_script_for_frame, format_agent_act_result,
+    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome, SnapshotMode,
+    agent_act_locate_script, agent_act_script, agent_fill_form_script, agent_find_refs_script,
+    agent_snapshot_script_for_frame, agent_wait_for_body, format_agent_act_result,
     parse_agent_act_locate,
 };
 use emblem_primitives::ReplyId;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKScriptMessage, WKScriptMessageHandler, WKUserContentController,
     WKUserScript, WKUserScriptInjectionTime, WKWebView,
@@ -614,4 +615,302 @@ fn run_js_script_then_snapshot(
             }
         },
     );
+}
+
+/// Arguments for `fill_form_on_tab`.
+pub(crate) struct FillFormRequest<'a> {
+    pub(crate) fields: &'a [(String, String)],
+    pub(crate) max_chars: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Executes `Effect::AgentFillForm` in `WKContentWorld` `"Emblem"` and chains a post-action
+/// snapshot so the engine returns per-field results + short diff in one round-trip.
+pub(crate) fn fill_form_on_tab(
+    web: &Retained<WKWebView>,
+    delegate: &Retained<Delegate>,
+    world: &Retained<WKContentWorld>,
+    req: FillFormRequest<'_>,
+    events: crate::Events,
+) {
+    // Route to a single target frame if all fields share one frame prefix (`f<M>:`), otherwise
+    // main frame. (Mixed cross-frame fills fall back to main frame where unknown refs report
+    // `stale-ref` cleanly.)
+    let frame_prefix = req
+        .fields
+        .first()
+        .and_then(|(r, _)| r.split_once(':').map(|(f, _)| f));
+    let target_frame = if let Some(fid) = frame_prefix
+        && req
+            .fields
+            .iter()
+            .all(|(r, _)| r.split_once(':').map(|(f, _)| f) == Some(fid))
+    {
+        match delegate.agent_frame(fid) {
+            Some(f) => Some(f),
+            None => {
+                let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+                events(WebEvent::EvalResult {
+                    reply: req.reply,
+                    value: Ok(err_json),
+                });
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let script = agent_fill_form_script(req.fields);
+    let ctx = ActContext {
+        web: web.clone(),
+        delegate: delegate.clone(),
+        world: world.clone(),
+        max_chars: req.max_chars,
+        reply: req.reply,
+        max_units: req.max_units,
+        events,
+    };
+    let web_for_eval = ctx.web.clone();
+    let world_for_eval = ctx.world.clone();
+    let max_units = ctx.max_units;
+    eval_in_frame(
+        &web_for_eval,
+        &world_for_eval,
+        target_frame.as_deref(),
+        &script,
+        max_units,
+        move |res| match res {
+            Err(e) => (ctx.events)(WebEvent::EvalResult {
+                reply: ctx.reply,
+                value: Err(e),
+            }),
+            Ok(fill_json) => {
+                if fill_json.contains(r#""error":"#) && !fill_json.contains(r#""results":"#) {
+                    (ctx.events)(WebEvent::EvalResult {
+                        reply: ctx.reply,
+                        value: Ok(fill_json),
+                    });
+                    return;
+                }
+                let outer_events = Rc::clone(&ctx.events);
+                let reply = ctx.reply;
+                let combined: crate::Events = Rc::new(move |ev| {
+                    if let WebEvent::EvalResult { value, .. } = ev {
+                        let wrapped = value.map(|snap_json| {
+                            format!(r#"{{"fill":{fill_json},"snapshot":{snap_json}}}"#)
+                        });
+                        outer_events(WebEvent::EvalResult {
+                            reply,
+                            value: wrapped,
+                        });
+                    }
+                });
+                snapshot_tab(
+                    &ctx.web,
+                    &ctx.delegate,
+                    &ctx.world,
+                    SnapshotRequest {
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: ctx.max_chars,
+                        reply: ctx.reply,
+                        max_units: ctx.max_units,
+                    },
+                    combined,
+                );
+            }
+        },
+    );
+}
+
+/// Arguments for `wait_for_on_tab`.
+pub(crate) struct WaitForRequest<'a> {
+    pub(crate) condition: AgentWaitCondition,
+    pub(crate) value: Option<&'a str>,
+    pub(crate) timeout_ms: u64,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Executes `Effect::AgentWaitFor` via `callAsyncJavaScript` in `WKContentWorld` `"Emblem"`.
+pub(crate) fn wait_for_on_tab(
+    web: &WKWebView,
+    delegate: &Delegate,
+    world: &WKContentWorld,
+    req: WaitForRequest<'_>,
+    events: crate::Events,
+) {
+    let target_frame = if matches!(
+        req.condition,
+        AgentWaitCondition::RefVisible | AgentWaitCondition::RefGone
+    ) && let Some(rid) = req.value
+        && let Some((fid, _)) = rid.split_once(':')
+    {
+        match delegate.agent_frame(fid) {
+            Some(f) => Some(f),
+            None => {
+                let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+                events(WebEvent::EvalResult {
+                    reply: req.reply,
+                    value: Ok(err_json),
+                });
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let reply = req.reply;
+    let max_units = req.max_units;
+    let done = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+        wk::guard(|| {
+            let value = match NonNull::new(error) {
+                // SAFETY: WebKit passes a live NSError for the duration of the completion block.
+                Some(e) => Err(eval::error_text(unsafe { e.as_ref() })),
+                // SAFETY: WebKit passes a live object or nil for the duration of the block.
+                None => eval::result_text(unsafe { result.as_ref() }, max_units),
+            };
+            events(WebEvent::EvalResult { reply, value });
+        });
+    });
+
+    let cond_ns = NSString::from_str(req.condition.as_str());
+    let val_ns = NSString::from_str(req.value.unwrap_or(""));
+    let timeout_ns = NSNumber::new_u64(req.timeout_ms);
+    let keys = [
+        &*NSString::from_str("condition"),
+        &*NSString::from_str("value"),
+        &*NSString::from_str("timeoutMs"),
+    ];
+    let values: [&AnyObject; 3] = [&cond_ns, &val_ns, &timeout_ns];
+    let arguments: Retained<NSDictionary<NSString, AnyObject>> =
+        NSDictionary::from_slices(&keys, &values);
+
+    // SAFETY: `web`, the script body, the arguments (strings and number only), `world`, optional
+    // `WKFrameInfo`, and the completion block are live on the main thread; WebKit copies the
+    // completion block and invokes it once on the main thread when the Promise settles.
+    unsafe {
+        web.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(agent_wait_for_body()),
+            Some(&arguments),
+            target_frame.as_deref(),
+            world,
+            Some(&done),
+        );
+    }
+}
+
+/// Arguments for `find_refs_on_tab`.
+pub(crate) struct FindRefsRequest<'a> {
+    pub(crate) query: &'a str,
+    pub(crate) max_results: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Executes `Effect::AgentFindRefs` across the main frame and tracked child frames in
+/// `WKContentWorld` `"Emblem"`.
+pub(crate) fn find_refs_on_tab(
+    web: &WKWebView,
+    delegate: &Delegate,
+    world: &WKContentWorld,
+    req: FindRefsRequest<'_>,
+    events: crate::Events,
+) {
+    let FindRefsRequest {
+        query,
+        max_results,
+        reply,
+        max_units,
+    } = req;
+    let script = agent_find_refs_script(query, max_results);
+    let children = delegate.agent_frames_list();
+    if children.is_empty() {
+        eval_in_frame(web, world, None, &script, max_units, move |value| {
+            events(WebEvent::EvalResult { reply, value });
+        });
+        return;
+    }
+
+    struct FindCollector {
+        remaining: usize,
+        main: Option<Result<String, String>>,
+        children: Vec<Option<String>>,
+        events: crate::Events,
+        reply: ReplyId,
+    }
+
+    impl FindCollector {
+        fn maybe_finish(&mut self) {
+            if self.remaining > 0 {
+                return;
+            }
+            let value = match self.main.take() {
+                Some(Ok(main_json)) => {
+                    let mut buf = String::from("[");
+                    let mut first = true;
+                    for child_json in self.children.iter().flatten() {
+                        if child_json.starts_with('{') {
+                            if !first {
+                                buf.push(',');
+                            }
+                            first = false;
+                            buf.push_str(child_json);
+                        }
+                    }
+                    buf.push(']');
+                    Ok(format!(r#"{{"main":{main_json},"frames":{buf}}}"#))
+                }
+                Some(Err(e)) => Err(e),
+                None => Err("missing main frame findRefs result".to_owned()),
+            };
+            (self.events)(WebEvent::EvalResult {
+                reply: self.reply,
+                value,
+            });
+        }
+    }
+
+    let collector = Rc::new(RefCell::new(FindCollector {
+        remaining: 1 + children.len(),
+        main: None,
+        children: vec![None; children.len()],
+        events,
+        reply,
+    }));
+
+    let c_main = Rc::clone(&collector);
+    eval_in_frame(web, world, None, &script, max_units, move |res| {
+        if let Ok(mut c) = c_main.try_borrow_mut() {
+            c.main = Some(res);
+            c.remaining = c.remaining.saturating_sub(1);
+            c.maybe_finish();
+        }
+    });
+
+    for (idx, (_fid, frame_info)) in children.into_iter().enumerate() {
+        let c_child = Rc::clone(&collector);
+        eval_in_frame(
+            web,
+            world,
+            Some(&frame_info),
+            &script,
+            max_units,
+            move |res| {
+                if let Ok(mut c) = c_child.try_borrow_mut() {
+                    if let Ok(json) = res
+                        && let Some(slot) = c.children.get_mut(idx)
+                    {
+                        *slot = Some(json);
+                    }
+                    c.remaining = c.remaining.saturating_sub(1);
+                    c.maybe_finish();
+                }
+            },
+        );
+    }
 }
