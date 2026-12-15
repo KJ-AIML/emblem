@@ -5,13 +5,26 @@
 
 use std::io::Cursor;
 
-use image::{ImageFormat, Rgba, RgbaImage};
+use image::{ImageError, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 const AGENT_MARKS_JS: &str = include_str!("agent_marks.js");
 
 /// Hard cap on marks drawn onto one screenshot (R1).
 pub const MAX_SCREENSHOT_MARKS: usize = 200;
+
+/// Maximum decoded PNG width in pixels (R1).
+pub const MAX_DECODE_WIDTH: u32 = 8_192;
+
+/// Maximum decoded PNG height in pixels (R1).
+pub const MAX_DECODE_HEIGHT: u32 = 16_384;
+
+/// Maximum decoded PNG buffer allocation in bytes (192 MiB, R1).
+pub const MAX_DECODE_ALLOC_BYTES: u64 = 192 * 1024 * 1024;
+
+/// Error message returned when a screenshot exceeds the bounded PNG decode limits.
+pub const SCREENSHOT_TOO_LARGE_MESSAGE: &str =
+    "screenshot too large to mark; use ref_id or a smaller viewport";
 
 /// High-contrast border and badge background color (`#DC2626`, red-600).
 pub const MARK_COLOR: Rgba<u8> = Rgba([220, 38, 38, 255]);
@@ -60,6 +73,21 @@ pub fn parse_agent_marks_payload(raw: &str) -> Result<MarksPayload, String> {
     serde_json::from_str::<MarksPayload>(raw).map_err(|e| format!("invalid marks payload: {e}"))
 }
 
+fn decode_png_bounded(png_bytes: &[u8]) -> Result<RgbaImage, String> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_WIDTH);
+    limits.max_image_height = Some(MAX_DECODE_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::with_format(Cursor::new(png_bytes), ImageFormat::Png);
+    reader.limits(limits);
+    let dyn_img = reader.decode().map_err(|e| match e {
+        ImageError::Limits(_) => SCREENSHOT_TOO_LARGE_MESSAGE.to_owned(),
+        other => format!("decode png: {other}"),
+    })?;
+    Ok(dyn_img.to_rgba8())
+}
+
 /// Renders set-of-marks bounding boxes and ref-id badges onto `png_bytes` in Rust.
 pub fn render_marks_on_png(
     png_bytes: &[u8],
@@ -67,9 +95,7 @@ pub fn render_marks_on_png(
     viewport_width: f64,
     viewport_height: f64,
 ) -> Result<Vec<u8>, String> {
-    let dyn_img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .map_err(|e| format!("decode png: {e}"))?;
-    let mut img = dyn_img.to_rgba8();
+    let mut img = decode_png_bounded(png_bytes)?;
     draw_marks(&mut img, marks, viewport_width, viewport_height);
     encode_png(&img)
 }
@@ -81,9 +107,7 @@ pub fn crop_png_to_rect(
     viewport_width: f64,
     viewport_height: f64,
 ) -> Result<Vec<u8>, String> {
-    let dyn_img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .map_err(|e| format!("decode png: {e}"))?;
-    let img = dyn_img.to_rgba8();
+    let img = decode_png_bounded(png_bytes)?;
     let (img_w, img_h) = img.dimensions();
     if img_w == 0 || img_h == 0 {
         return Err("empty screenshot image".to_owned());
@@ -402,5 +426,29 @@ mod tests {
             .expect("decode crop")
             .to_rgba8();
         assert_eq!(cropped.dimensions(), (120, 60));
+    }
+
+    #[test]
+    fn refuses_png_exceeding_decode_dimension_limits() {
+        // 9000x1 PNG compresses to ~100 bytes on disk but exceeds MAX_DECODE_WIDTH (8192).
+        let wide = white_png(MAX_DECODE_WIDTH + 1, 1);
+        let mark = MarkRect {
+            ref_id: "e1".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 1.0,
+        };
+        let err_mark =
+            render_marks_on_png(&wide, std::slice::from_ref(&mark), 9000.0, 1.0).unwrap_err();
+        assert_eq!(err_mark, SCREENSHOT_TOO_LARGE_MESSAGE);
+
+        let err_crop = crop_png_to_rect(&wide, &mark, 9000.0, 1.0).unwrap_err();
+        assert_eq!(err_crop, SCREENSHOT_TOO_LARGE_MESSAGE);
+
+        // Normal Retina screenshot (2880x1800) decodes and marks cleanly.
+        let retina = white_png(2880, 1800);
+        let ok = render_marks_on_png(&retina, std::slice::from_ref(&mark), 1440.0, 900.0);
+        assert!(ok.is_ok(), "normal Retina screenshot should mark: {ok:?}");
     }
 }
