@@ -1397,6 +1397,21 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
+            Effect::AgentPageShim { reply, .. } => {
+                (self.events)(WebEvent::EvalResult {
+                    reply: *reply,
+                    value: Ok(serde_json::json!({
+                        "enabled": false,
+                        "active": false,
+                        "tampered": false,
+                        "tampered_apis": [],
+                        "console": [],
+                        "network": []
+                    })
+                    .to_string()),
+                });
+                Ok(None)
+            }
             Effect::Screenshot { tab, name, reply } => {
                 self.run_on_view(
                     *tab,

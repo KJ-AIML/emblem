@@ -653,7 +653,10 @@ define_class!(
                     let seq = self.ivars().nav_diag_seq.get().saturating_add(1);
                     self.ivars().nav_diag_seq.set(seq);
                     let entry = crate::agent_network::main_doc_entry(http, seq);
-                    (self.ivars().events)(WebEvent::AgentNetwork { tab, entry });
+                    (self.ivars().events)(WebEvent::AgentNetwork {
+                        tab,
+                        entry: Box::new(entry),
+                    });
                 }
                 let disposition = http_resp
                     .and_then(|h| h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))

@@ -343,7 +343,7 @@ pub enum WebEvent {
     /// only).
     AgentNetwork {
         tab: TabId,
-        entry: crate::cmds::NetworkEntry,
+        entry: Box<crate::cmds::NetworkEntry>,
     },
     /// The answer to an `Effect::Screenshot`.
     ScreenshotDone { reply: ReplyId, ok: bool },

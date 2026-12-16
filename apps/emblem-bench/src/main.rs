@@ -125,6 +125,7 @@ agent.findRefs
 agent.consoleMessages
 agent.networkRequests
 agent.networkRequest
+agent.enableShim
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.

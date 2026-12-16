@@ -317,6 +317,16 @@ pub enum Effect {
         max_bytes: usize,
         reply: ReplyId,
     },
+    /// Install, drain, or remove the opt-in page-world diagnostic shim (`agent.enableShim`, Phase
+    /// 2d, macOS WebKit test worlds only; off by default per tab). Evaluates `script` in the page
+    /// world and answers via `WebEvent::EvalResult`.
+    AgentPageShim {
+        tab: TabId,
+        enabled: bool,
+        script: String,
+        reply: ReplyId,
+        max_units: usize,
+    },
     /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
     /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there
     /// are, and whether the script stopped at a limit. The query is matched as plain text, never

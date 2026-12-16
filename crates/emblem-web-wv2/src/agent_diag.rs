@@ -75,7 +75,10 @@ pub(crate) fn install_cdp_diag(
             if let Some(tab) = tab_getter()
                 && let Some(entry) = parse_request_will_be_sent(&raw)
             {
-                events(WebEvent::AgentNetwork { tab, entry });
+                events(WebEvent::AgentNetwork {
+                    tab,
+                    entry: Box::new(entry),
+                });
             }
         }
     });
@@ -87,7 +90,10 @@ pub(crate) fn install_cdp_diag(
             if let Some(tab) = tab_getter()
                 && let Some(entry) = parse_response_received(&raw)
             {
-                events(WebEvent::AgentNetwork { tab, entry });
+                events(WebEvent::AgentNetwork {
+                    tab,
+                    entry: Box::new(entry),
+                });
             }
         }
     });
@@ -99,7 +105,10 @@ pub(crate) fn install_cdp_diag(
             if let Some(tab) = tab_getter()
                 && let Some(entry) = parse_loading_finished(&raw)
             {
-                events(WebEvent::AgentNetwork { tab, entry });
+                events(WebEvent::AgentNetwork {
+                    tab,
+                    entry: Box::new(entry),
+                });
             }
         }
     });
@@ -111,7 +120,10 @@ pub(crate) fn install_cdp_diag(
             if let Some(tab) = tab_getter()
                 && let Some(entry) = parse_loading_failed(&raw)
             {
-                events(WebEvent::AgentNetwork { tab, entry });
+                events(WebEvent::AgentNetwork {
+                    tab,
+                    entry: Box::new(entry),
+                });
             }
         }
     });
@@ -451,6 +463,8 @@ pub(crate) fn parse_request_will_be_sent(raw: &str) -> Option<NetworkEntry> {
         from_cache: false,
         started_ms,
         source: "cdp".to_owned(),
+        shim_request_body: None,
+        shim_response_body: None,
     })
 }
 
@@ -516,6 +530,8 @@ pub(crate) fn parse_response_received(raw: &str) -> Option<NetworkEntry> {
         from_cache,
         started_ms: 0,
         source: "cdp".to_owned(),
+        shim_request_body: None,
+        shim_response_body: None,
     })
 }
 
@@ -546,6 +562,8 @@ pub(crate) fn parse_loading_finished(raw: &str) -> Option<NetworkEntry> {
         from_cache: false,
         started_ms: 0,
         source: "cdp".to_owned(),
+        shim_request_body: None,
+        shim_response_body: None,
     })
 }
 
@@ -593,6 +611,8 @@ pub(crate) fn parse_loading_failed(raw: &str) -> Option<NetworkEntry> {
         from_cache: false,
         started_ms: 0,
         source: "cdp".to_owned(),
+        shim_request_body: None,
+        shim_response_body: None,
     })
 }
 

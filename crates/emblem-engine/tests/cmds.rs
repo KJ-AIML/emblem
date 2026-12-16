@@ -4504,6 +4504,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("agent.consoleMessages", &[Surface::Script]),
     ("agent.networkRequests", &[Surface::Script]),
     ("agent.networkRequest", &[Surface::Script]),
+    ("agent.enableShim", &[Surface::Script]),
 ];
 
 #[test]
@@ -4519,7 +4520,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 147);
+    assert_eq!(registry.len(), 148);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -5586,7 +5587,7 @@ fn agent_console_and_network_diagnostics_work_in_test_worlds_only() -> Res<()> {
     })?;
     w.web_event(WebEvent::AgentNetwork {
         tab,
-        entry: cmds::NetworkEntry {
+        entry: Box::new(cmds::NetworkEntry {
             seq: 0,
             id: "r1".into(),
             method: "POST".into(),
@@ -5606,7 +5607,9 @@ fn agent_console_and_network_diagnostics_work_in_test_worlds_only() -> Res<()> {
             from_cache: false,
             started_ms: 1000,
             source: "cdp".into(),
-        },
+            shim_request_body: None,
+            shim_response_body: None,
+        }),
     })?;
 
     let c_val = w.script("agent.consoleMessages", json!({ "id": 1 }))?;
@@ -5682,6 +5685,73 @@ fn agent_console_and_network_diagnostics_work_in_test_worlds_only() -> Res<()> {
         .err()
         .ok_or("expected unavailable")?;
     assert_eq!(unavail.code, ErrorCode::Unavailable);
+
+    // 4. Phase 2d: opt-in page-world shim on macOS ingests console + fetch/XHR bodies, redacts
+    //    secrets, and surfaces tamper detection.
+    w.web.caps.agent_console_native = false;
+    let Outcome::Pending(shim_reply) = w.engine.execute(
+        "agent.enableShim",
+        json!({ "id": tab_id, "enabled": true }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected pending AgentPageShim".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: shim_reply,
+        value: Ok(json!({
+            "enabled": true,
+            "active": true,
+            "tampered": true,
+            "tampered_apis": ["window.fetch"],
+            "console": [
+                { "level": "error", "text": "shim err Bearer supersecret77777", "source": "shim" }
+            ],
+            "network": [
+                {
+                    "id": "wk-shim-1",
+                    "method": "POST",
+                    "url": "http://127.0.0.1/login?token=abc",
+                    "resource_type": "Fetch",
+                    "status": 422,
+                    "response_headers": [["Set-Cookie", "sid=secret"]],
+                    "duration_ms": 15,
+                    "failed": true,
+                    "request_body": "{\"pass\":\"Bearer supersecret88888\"}",
+                    "response_body": "{\"detail\":\"bad input\"}"
+                }
+            ]
+        })
+        .to_string()),
+    })?;
+    let shim_out = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == shim_reply)
+        .ok_or("shim reply")?
+        .1
+        .clone()?;
+    assert_eq!(shim_out["active"], true);
+    assert_eq!(shim_out["tampered"], true);
+    assert_eq!(shim_out["detectable_by_page"], true);
+    assert_eq!(shim_out["drained_console"], 1);
+    assert_eq!(shim_out["drained_network"], 1);
+
+    // Shim-captured body is readable via agent.networkRequest on macOS and redacted!
+    let shim_req = w.script(
+        "agent.networkRequest",
+        json!({ "id": tab_id, "request_id": "wk-shim-1", "body": "both" }),
+    )?;
+    assert!(
+        !shim_req["request_body"]
+            .as_str()
+            .ok_or("req_body")?
+            .contains("supersecret88888")
+    );
+    assert_eq!(shim_req["response_body"], "{\"detail\":\"bad input\"}");
     Ok(())
 }
 

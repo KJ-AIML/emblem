@@ -556,6 +556,7 @@ impl Engine {
                         | Wait::AgentWaitFor { .. }
                         | Wait::AgentFindRefs { .. }
                         | Wait::AgentNetworkBody { .. }
+                        | Wait::AgentPageShim { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -888,6 +889,7 @@ impl Engine {
             | Effect::AgentFindRefs { tab, .. }
             | Effect::AgentScreenshot { tab, .. }
             | Effect::AgentNetworkBody { tab, .. }
+            | Effect::AgentPageShim { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -1032,6 +1034,7 @@ impl Engine {
         | Effect::AgentFindRefs { reply, .. }
         | Effect::AgentScreenshot { reply, .. }
         | Effect::AgentNetworkBody { reply, .. }
+        | Effect::AgentPageShim { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
@@ -1223,6 +1226,147 @@ impl Engine {
             .map_err(|e| EngineError::new(ErrorCode::Internal, format!("networkRequest: {e}")))
     }
 
+    /// Parses the JSON reply from `Effect::AgentPageShim` (Phase 2d), ingests any drained
+    /// console + fetch/XHR entries into `self.agent_diag` (redacted on ingest), and returns
+    /// `AgentEnableShimOutput` including tamper detection status.
+    fn finish_agent_page_shim(&mut self, tab: TabId, raw: &str) -> Result<Value, EngineError> {
+        let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+            EngineError::new(
+                ErrorCode::WebEngine,
+                format!("malformed page shim payload: {e}"),
+            )
+        })?;
+        let enabled = parsed
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active = parsed
+            .get("active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tampered = parsed
+            .get("tampered")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tampered_apis: Vec<String> = parsed
+            .get("tampered_apis")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut drained_console = 0_usize;
+        if let Some(items) = parsed.get("console").and_then(Value::as_array) {
+            for item in items {
+                if let Ok(entry) = serde_json::from_value::<crate::cmds::ConsoleEntry>(item.clone())
+                {
+                    self.agent_diag.push_console(tab, entry);
+                    drained_console += 1;
+                }
+            }
+        }
+
+        let mut drained_network = 0_usize;
+        if let Some(items) = parsed.get("network").and_then(Value::as_array) {
+            for item in items {
+                let Some(id) = item.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let entry = crate::cmds::NetworkEntry {
+                    seq: 0,
+                    id: id.to_owned(),
+                    method: item
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("GET")
+                        .to_owned(),
+                    url: item
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    resource_type: item
+                        .get("resource_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Fetch")
+                        .to_owned(),
+                    status: item
+                        .get("status")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok()),
+                    status_text: item
+                        .get("status_text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    mime_type: item
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    request_headers: Vec::new(),
+                    response_headers: item
+                        .get("response_headers")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|pair| {
+                                    let p = pair.as_array()?;
+                                    Some((
+                                        p.first()?.as_str()?.to_owned(),
+                                        p.get(1)?.as_str()?.to_owned(),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    encoded_data_length: None,
+                    duration_ms: item.get("duration_ms").and_then(Value::as_u64),
+                    failed: item.get("failed").and_then(Value::as_bool).unwrap_or(false),
+                    error_text: item
+                        .get("error_text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    blocked_reason: None,
+                    cors_error: None,
+                    from_cache: false,
+                    started_ms: item.get("started_ms").and_then(Value::as_u64).unwrap_or(0),
+                    source: "shim".to_owned(),
+                    shim_request_body: item
+                        .get("request_body")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    shim_response_body: item
+                        .get("response_body")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                };
+                self.agent_diag.upsert_network(tab, entry);
+                drained_network += 1;
+            }
+        }
+
+        let note = if active {
+            "Opt-in page-world shim is active for this tab (test worlds only). Note: pages can detect patched globals (e.g. via Function.prototype.toString or property inspection)."
+        } else {
+            "Opt-in page-world shim is disabled for this tab."
+        };
+        let out = crate::cmds::AgentEnableShimOutput {
+            enabled,
+            active,
+            tampered,
+            tampered_apis,
+            drained_console,
+            drained_network,
+            detectable_by_page: active,
+            note: note.to_owned(),
+        };
+        serde_json::to_value(out)
+            .map_err(|e| EngineError::new(ErrorCode::Internal, format!("enableShim: {e}")))
+    }
+
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
         self.agent_snapshots.remove_tab(tab);
         self.agent_diag.remove_tab(tab);
@@ -1237,6 +1381,7 @@ impl Engine {
                         | Wait::AgentSnapshot { tab: t, .. }
                         | Wait::AgentAct { tab: t, .. }
                         | Wait::AgentNetworkBody { tab: t, .. }
+                        | Wait::AgentPageShim { tab: t }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1297,6 +1442,7 @@ impl Engine {
                         | Wait::AgentWaitFor { tab: t, .. }
                         | Wait::AgentFindRefs { tab: t, .. }
                         | Wait::AgentNetworkBody { tab: t, .. }
+                        | Wait::AgentPageShim { tab: t }
                         if *t == tab
                 )
             })
@@ -1409,6 +1555,18 @@ impl Engine {
                                     )
                                 })
                             }),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
+                }
+                if let Some(Wait::AgentPageShim { tab }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentPageShim { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => self.finish_agent_page_shim(tab, text),
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -1684,6 +1842,7 @@ impl Engine {
                         | Wait::AgentWaitFor { .. }
                         | Wait::AgentFindRefs { .. }
                         | Wait::AgentNetworkBody { .. }
+                        | Wait::AgentPageShim { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {
@@ -1723,7 +1882,7 @@ impl Engine {
             }
             WebEvent::AgentNetwork { tab, entry } => {
                 if self.state.world_is_test {
-                    self.agent_diag.upsert_network(*tab, entry.clone());
+                    self.agent_diag.upsert_network(*tab, (**entry).clone());
                 }
                 return None;
             }

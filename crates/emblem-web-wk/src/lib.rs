@@ -1070,6 +1070,35 @@ impl WebEngine for WkEngine {
                 });
                 Ok(None)
             }
+            Effect::AgentPageShim {
+                tab,
+                script,
+                reply,
+                max_units,
+                ..
+            } => {
+                if !self.caps.agent_snapshot {
+                    (self.events)(WebEvent::EvalResult {
+                        reply: *reply,
+                        value: Err("page shim is allowed only in test worlds".to_owned()),
+                    });
+                    return Ok(None);
+                }
+                let view = self.view(*tab)?;
+                // SAFETY: `WKContentWorld::pageWorld()` is a public WebKit class property on the
+                // main thread; only invoked when the user explicitly opted into `agent.enableShim`
+                // on a test-world tab.
+                let page_world = unsafe { objc2_web_kit::WKContentWorld::pageWorld(self.mtm) };
+                eval::eval(
+                    &view.web,
+                    &page_world,
+                    script,
+                    *reply,
+                    *max_units,
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
             Effect::AgentScreenshot {
                 tab,
                 name,

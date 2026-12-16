@@ -92,6 +92,8 @@ pub(crate) fn main_doc_entry(resp: &NSHTTPURLResponse, seq: u64) -> NetworkEntry
         from_cache: false,
         started_ms: 0,
         source: "navigation".to_owned(),
+        shim_request_body: None,
+        shim_response_body: None,
     }
 }
 
@@ -113,7 +115,10 @@ pub(crate) fn collect_resource_timing(
                 return;
             };
             for entry in parse_resource_timing_json(&text) {
-                events(WebEvent::AgentNetwork { tab, entry });
+                events(WebEvent::AgentNetwork {
+                    tab,
+                    entry: Box::new(entry),
+                });
             }
         });
     });
