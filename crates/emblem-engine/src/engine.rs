@@ -557,6 +557,7 @@ impl Engine {
                         | Wait::AgentFindRefs { .. }
                         | Wait::AgentNetworkBody { .. }
                         | Wait::AgentPageShim { .. }
+                        | Wait::AgentStorage { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -890,6 +891,7 @@ impl Engine {
             | Effect::AgentScreenshot { tab, .. }
             | Effect::AgentNetworkBody { tab, .. }
             | Effect::AgentPageShim { tab, .. }
+            | Effect::AgentStorage { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -1035,6 +1037,7 @@ impl Engine {
         | Effect::AgentScreenshot { reply, .. }
         | Effect::AgentNetworkBody { reply, .. }
         | Effect::AgentPageShim { reply, .. }
+        | Effect::AgentStorage { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
@@ -1382,6 +1385,7 @@ impl Engine {
                         | Wait::AgentAct { tab: t, .. }
                         | Wait::AgentNetworkBody { tab: t, .. }
                         | Wait::AgentPageShim { tab: t }
+                        | Wait::AgentStorage { tab: t, .. }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1443,6 +1447,7 @@ impl Engine {
                         | Wait::AgentFindRefs { tab: t, .. }
                         | Wait::AgentNetworkBody { tab: t, .. }
                         | Wait::AgentPageShim { tab: t }
+                        | Wait::AgentStorage { tab: t, .. }
                         if *t == tab
                 )
             })
@@ -1552,6 +1557,36 @@ impl Engine {
                                     EngineError::new(
                                         ErrorCode::Internal,
                                         format!("waitFor answer: {e}"),
+                                    )
+                                })
+                            }),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
+                }
+                if let Some(Wait::AgentStorage { kind, .. }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentStorage { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => serde_json::from_str::<crate::cmds::AgentStorageOutput>(text)
+                            .map_err(|e| {
+                                EngineError::new(
+                                    ErrorCode::WebEngine,
+                                    format!("malformed storage payload: {e}"),
+                                )
+                            })
+                            .map(|mut out| {
+                                out.kind = kind;
+                                crate::cmds::redact_storage_output(out)
+                            })
+                            .and_then(|out| {
+                                serde_json::to_value(out).map_err(|e| {
+                                    EngineError::new(
+                                        ErrorCode::Internal,
+                                        format!("storage answer: {e}"),
                                     )
                                 })
                             }),
@@ -1843,6 +1878,7 @@ impl Engine {
                         | Wait::AgentFindRefs { .. }
                         | Wait::AgentNetworkBody { .. }
                         | Wait::AgentPageShim { .. }
+                        | Wait::AgentStorage { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {

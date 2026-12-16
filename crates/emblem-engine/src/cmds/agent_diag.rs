@@ -600,6 +600,14 @@ fn truncate_utf8(s: &mut String, max_bytes: usize) {
     s.truncate(end);
 }
 
+/// Serializes an `AgentStorageOutput` to JSON (used by `emblem-web-wk` without adding a direct
+/// `serde_json` dependency).
+pub fn serialize_storage_output(out: &super::AgentStorageOutput) -> String {
+    serde_json::to_string(out).unwrap_or_else(|_| {
+        r#"{"kind":"cookies","entries":[],"total":0,"truncated":false}"#.to_owned()
+    })
+}
+
 /// Parses the JSON array returned by the macOS WebKit Resource Timing collector into
 /// `NetworkEntry` records (Phase 2c).
 pub fn parse_resource_timing_json(raw: &str) -> Vec<NetworkEntry> {

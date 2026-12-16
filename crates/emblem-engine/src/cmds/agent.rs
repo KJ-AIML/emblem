@@ -86,6 +86,7 @@ const AGENT_FILL_FORM_JS: &str = include_str!("agent_fill_form.js");
 const AGENT_WAIT_FOR_JS: &str = include_str!("agent_wait_for.js");
 const AGENT_FIND_REFS_JS: &str = include_str!("agent_find_refs.js");
 const AGENT_SHIM_JS: &str = include_str!("agent_shim.js");
+const AGENT_STORAGE_JS: &str = include_str!("agent_storage.js");
 
 /// The ported Playwright ARIA role/name and snapshot script (Apache-2.0).
 const AGENT_SNAPSHOT_JS: &str = include_str!("agent_snapshot.js");
@@ -117,6 +118,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<AgentNetworkRequests>(),
         spec::<AgentNetworkRequest>(),
         spec::<AgentEnableShim>(),
+        spec::<AgentStorage>(),
     ]
 }
 
@@ -1829,6 +1831,175 @@ impl Command for AgentEnableShim {
             tab: tab.id,
             enabled: p.enabled,
             script: build_agent_shim_script(p.enabled),
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: SNAPSHOT_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
+    }
+}
+
+// ---- agent.storage (Phase 2e) -----------------------------------------------------------------
+
+/// Storage kind inspected by `agent.storage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStorageKind {
+    Cookies,
+    Local,
+    Session,
+    Indexeddb,
+}
+
+impl AgentStorageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cookies => "cookies",
+            Self::Local => "local",
+            Self::Session => "session",
+            Self::Indexeddb => "indexeddb",
+        }
+    }
+}
+
+/// Parameters for `agent.storage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentStorageParams {
+    /// Tab to inspect.
+    pub id: TabId,
+    /// Storage backend (`cookies`, `local`, `session`, `indexeddb`).
+    pub kind: AgentStorageKind,
+    /// Optional exact key/cookie/database name filter.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// One redacted storage or cookie metadata entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StorageEntry {
+    pub name: String,
+    /// Redacted value (`"•••"` for all cookies and sensitive storage keys; token-scrubbed for
+    /// benign local/session storage values; omitted for IndexedDB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_len: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+}
+
+/// Output of `agent.storage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentStorageOutput {
+    pub kind: AgentStorageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    pub entries: Vec<StorageEntry>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+/// Builds the async isolated-world script body for `agent.storage` (`local`, `session`,
+/// `indexeddb`).
+pub fn build_agent_storage_script(kind: AgentStorageKind, key: Option<&str>) -> String {
+    let k_json = serde_json::to_string(kind.as_str()).unwrap_or_else(|_| "\"local\"".to_owned());
+    let key_json = match key {
+        Some(k) => serde_json::to_string(k).unwrap_or_else(|_| "null".to_owned()),
+        None => "null".to_owned(),
+    };
+    format!("{AGENT_STORAGE_JS}\nreturn await collectStorage({k_json}, {key_json});")
+}
+
+/// Redacts every entry in `AgentStorageOutput` using `emblem_primitives::redact` (defense in
+/// depth: cookies ALWAYS become `"•••"`, sensitive storage keys become `"•••"`, other values are
+/// token-scrubbed, and IndexedDB never returns values).
+pub fn redact_storage_output(mut out: AgentStorageOutput) -> AgentStorageOutput {
+    for entry in &mut out.entries {
+        match out.kind {
+            AgentStorageKind::Cookies => {
+                entry.value = Some(emblem_primitives::redact::redact_cookie_value("").to_owned());
+            }
+            AgentStorageKind::Local | AgentStorageKind::Session => {
+                if let Some(ref val) = entry.value {
+                    entry.value = Some(emblem_primitives::redact::redact_storage_value(
+                        &entry.name,
+                        val,
+                    ));
+                }
+            }
+            AgentStorageKind::Indexeddb => {
+                entry.value = None;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) struct AgentStorage;
+
+impl Command for AgentStorage {
+    const ID: &'static str = "agent.storage";
+    const KIND: Kind = Kind::Action;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    const ACCESS: Access = Access::Open;
+    type Params = AgentStorageParams;
+    type Output = AgentStorageOutput;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentStorageParams>> {
+        vec![Example::ok(
+            AgentStorageParams {
+                id: TabId(1),
+                kind: AgentStorageKind::Local,
+                key: None,
+            },
+            "list redacted localStorage metadata for tab 1",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentStorageParams,
+    ) -> Result<Outcome<AgentStorageOutput>, CmdError> {
+        if let Some(ref k) = p.key
+            && (k.is_empty() || k.len() > 256)
+        {
+            return Err(CmdError::bad_params("key must be 1..=256 bytes"));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentStorage {
+            tab: tab.id,
+            kind: p.kind,
+        });
+        let script = if p.kind == AgentStorageKind::Cookies {
+            String::new()
+        } else {
+            build_agent_storage_script(p.kind, p.key.as_deref())
+        };
+        ctx.effect(Effect::AgentStorage {
+            tab: tab.id,
+            kind: p.kind,
+            key: p.key,
+            script,
             reply,
             max_units: MAX_SNAPSHOT_EVAL_UNITS,
         });

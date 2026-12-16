@@ -1099,6 +1099,46 @@ impl WebEngine for WkEngine {
                 );
                 Ok(None)
             }
+            Effect::AgentStorage {
+                tab,
+                kind,
+                key,
+                script,
+                reply,
+                max_units,
+            } => {
+                if !self.caps.agent_snapshot {
+                    (self.events)(WebEvent::EvalResult {
+                        reply: *reply,
+                        value: Err("agent.storage is allowed only in test worlds".to_owned()),
+                    });
+                    return Ok(None);
+                }
+                let view = self.view(*tab)?;
+                if *kind == emblem_engine::cmds::AgentStorageKind::Cookies {
+                    let host = view
+                        .delegate
+                        .committed_page()
+                        .and_then(|u| u.host_str().map(str::to_owned));
+                    agent_network::collect_cookies(
+                        &view.store,
+                        host,
+                        key.clone(),
+                        *reply,
+                        Rc::clone(&self.events),
+                    );
+                } else {
+                    agent_network::collect_web_storage(
+                        &view.web,
+                        &self.content_world,
+                        script,
+                        *reply,
+                        *max_units,
+                        Rc::clone(&self.events),
+                    );
+                }
+                Ok(None)
+            }
             Effect::AgentScreenshot {
                 tab,
                 name,
