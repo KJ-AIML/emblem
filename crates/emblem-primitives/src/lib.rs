@@ -10,6 +10,7 @@
 mod clock;
 mod error;
 mod ids;
+pub mod redact;
 mod secret;
 mod spaces;
 mod url;
