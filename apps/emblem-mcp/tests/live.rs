@@ -187,7 +187,7 @@ fn the_real_mcp_drives_a_real_test_world() -> Res<()> {
     )?;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     let listed = mcp.request("tools/list", json!({}))?;
-    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(8));
+    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(13));
 
     // An address that is not http(s) is refused before it gets anywhere.
     let refused = mcp.tool("open_tab", json!({ "url": "file:///etc/passwd" }))?;
