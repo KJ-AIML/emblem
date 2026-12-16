@@ -17,6 +17,51 @@ mod reader_tests {
     use emblem_primitives::SiteUrl;
     use std::time::{Duration, Instant};
 
+    /// The bound a hostile shape must be read within on a quiet machine (the unoptimised test
+    /// build): the slowest shape takes about 1.7 s there. It catches a square, not a slow machine.
+    const HOSTILE_BOUND: Duration = Duration::from_secs(4);
+    /// What `machine_speed` takes on a quiet machine (the author's Mac, the same test build; the
+    /// task and the number are `rank_perf`'s, #64).
+    const QUIET_SPEED: Duration = Duration::from_millis(66);
+    /// The most the bound is scaled up: more than that is a regression, not a busy machine.
+    const MAX_SLOWDOWN: f64 = 4.0;
+
+    /// How fast this machine is now: the best of five runs of a fixed CPU task (sorting 300_000
+    /// pseudo-random numbers), so a machine busy for the whole of it shows as slow and one busy
+    /// for a moment does not. A loaded Mac or a GitHub runner took the shapes past 4 s with
+    /// nothing wrong in the code (4.44 s, the CI of #100); the bound follows the machine instead.
+    fn machine_speed() -> Duration {
+        (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+                let mut numbers: Vec<u64> = (0..300_000)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x
+                    })
+                    .collect();
+                numbers.sort_unstable();
+                let sum = numbers
+                    .iter()
+                    .step_by(997)
+                    .fold(0_u64, |a, b| a.wrapping_add(*b));
+                std::hint::black_box(sum);
+                start.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    }
+
+    /// `HOSTILE_BOUND`, scaled by how much slower than `QUIET_SPEED` the machine is now (never
+    /// below 1, never above `MAX_SLOWDOWN`).
+    fn hostile_bound_now() -> Duration {
+        let slowdown = machine_speed().as_secs_f64() / QUIET_SPEED.as_secs_f64();
+        HOSTILE_BOUND.mul_f64(slowdown.clamp(1.0, MAX_SLOWDOWN))
+    }
+
     const CLEAN: &str = include_str!("reader/clean.html");
     const NOISY: &str = include_str!("reader/noisy.html");
     const LINKFARM: &str = include_str!("reader/linkfarm.html");
@@ -658,10 +703,11 @@ mod reader_tests {
             {
                 continue;
             }
+            let bound = hostile_bound_now();
             let start = Instant::now();
             let _ = extract(&page);
             let took = start.elapsed();
-            assert!(took < Duration::from_secs(4), "{name}: {took:?}");
+            assert!(took < bound, "{name}: {took:?} (bound {bound:?})");
         }
     }
 
@@ -669,12 +715,13 @@ mod reader_tests {
     fn every_hostile_shape_is_cut_by_a_real_clock_and_still_gives_the_article_it_can() {
         let limit = Duration::from_millis(250);
         for (name, page) in hostile_shapes() {
+            let bound = hostile_bound_now();
             let budget = Within::new(limit);
             let article = reader::extract(&page, &base(), &budget);
             let took = budget.start.elapsed();
             // The limit, and what a debug build takes to notice it (a chunk of the parse is the most
             // it is ever late by): far under the seconds the page costs without one.
-            assert!(took < Duration::from_secs(4), "{name}: {took:?}");
+            assert!(took < bound, "{name}: {took:?} (bound {bound:?})");
             // Where the page has an article after the junk, the junk was either read through (and
             // the article is there) or the clock cut it first (and it is not): never a panic, never
             // a block that is not the page's.
