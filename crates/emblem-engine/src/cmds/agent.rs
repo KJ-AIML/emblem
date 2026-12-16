@@ -112,6 +112,9 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<AgentWaitFor>(),
         spec::<AgentHandleDialog>(),
         spec::<AgentFindRefs>(),
+        spec::<AgentConsoleMessages>(),
+        spec::<AgentNetworkRequests>(),
+        spec::<AgentNetworkRequest>(),
     ]
 }
 
@@ -496,7 +499,6 @@ impl Command for AgentSnapshot {
         Ok(Outcome::Pending(reply))
     }
 }
-
 // ---- agent.act --------------------------------------------------------------------------------
 
 /// Supported actions for `agent.act` (ADR-009).
@@ -1389,6 +1391,323 @@ impl Command for AgentFindRefs {
             max_results,
             reply,
             max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: SNAPSHOT_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
+    }
+}
+
+// ---- agent.consoleMessages (Phase 2b / 2d) ----------------------------------------------------
+
+/// Default maximum entries returned by `agent.consoleMessages` and `agent.networkRequests`.
+pub const DEFAULT_DIAG_LIMIT: usize = 50;
+/// Hard ceiling on entries returned by `agent.consoleMessages` and `agent.networkRequests`.
+pub const MAX_DIAG_LIMIT: usize = 200;
+
+/// Parameters for `agent.consoleMessages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentConsoleMessagesParams {
+    /// Tab to query.
+    pub id: TabId,
+    /// Optional severity filter (`log`, `info`, `warning`, `error`, `debug`, `trace`).
+    #[serde(default)]
+    pub level: Option<String>,
+    /// Return only entries with `seq > since`.
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// Maximum entries to return (1..=200; default 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Output of `agent.consoleMessages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentConsoleMessagesOutput {
+    pub messages: Vec<super::ConsoleEntry>,
+    pub total: usize,
+    pub truncated: bool,
+    /// Whether native CDP console capture is active (`true` on Windows WebView2 test worlds,
+    /// `false` on macOS WebKit where console requires the opt-in page-world shim).
+    pub native: bool,
+}
+
+pub(crate) struct AgentConsoleMessages;
+
+impl Command for AgentConsoleMessages {
+    const ID: &'static str = "agent.consoleMessages";
+    const KIND: Kind = Kind::Query;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    const ACCESS: Access = Access::Open;
+    type Params = AgentConsoleMessagesParams;
+    type Output = AgentConsoleMessagesOutput;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentConsoleMessagesParams>> {
+        vec![Example::ok(
+            AgentConsoleMessagesParams {
+                id: TabId(1),
+                level: None,
+                since: None,
+                limit: Some(50),
+            },
+            "list up to 50 recent console messages for tab 1",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentConsoleMessagesParams,
+    ) -> Result<Outcome<AgentConsoleMessagesOutput>, CmdError> {
+        let limit = p.limit.unwrap_or(DEFAULT_DIAG_LIMIT);
+        if limit == 0 || limit > MAX_DIAG_LIMIT {
+            return Err(CmdError::bad_params(format!(
+                "limit must be from 1 to {MAX_DIAG_LIMIT}"
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        let (messages, total, truncated) = ctx.agent_diag().map_or_else(
+            || (Vec::new(), 0, false),
+            |diag| diag.console_messages(tab.id, p.level.as_deref(), p.since, limit),
+        );
+        Ok(Outcome::Ready(AgentConsoleMessagesOutput {
+            messages,
+            total,
+            truncated,
+            native: ctx.caps().agent_console_native,
+        }))
+    }
+}
+
+// ---- agent.networkRequests (Phase 2b / 2c / 2d) -----------------------------------------------
+
+/// Parameters for `agent.networkRequests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentNetworkRequestsParams {
+    /// Tab to query.
+    pub id: TabId,
+    /// Case-insensitive substring filter on the redacted URL.
+    #[serde(default)]
+    pub url_contains: Option<String>,
+    /// Filter by exact HTTP status code.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// Filter by resource type (`Document`, `XHR`, `Fetch`, `Script`, ...).
+    #[serde(default)]
+    pub resource_type: Option<String>,
+    /// When `true`, return only failed requests (network error, blocked, CORS, or HTTP 4xx/5xx).
+    #[serde(default)]
+    pub failed_only: bool,
+    /// Filter by HTTP method (`GET`, `POST`, ...).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Return only entries with `seq > since`.
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// Maximum entries to return (1..=200; default 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Output of `agent.networkRequests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentNetworkRequestsOutput {
+    pub requests: Vec<super::NetworkRequestSummary>,
+    pub total: usize,
+    pub truncated: bool,
+    /// Whether native subresource headers and bodies are supported (`true` on Windows WebView2
+    /// test worlds, `false` on macOS WebKit).
+    pub bodies_supported: bool,
+}
+
+pub(crate) struct AgentNetworkRequests;
+
+impl Command for AgentNetworkRequests {
+    const ID: &'static str = "agent.networkRequests";
+    const KIND: Kind = Kind::Query;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    const ACCESS: Access = Access::Open;
+    type Params = AgentNetworkRequestsParams;
+    type Output = AgentNetworkRequestsOutput;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentNetworkRequestsParams>> {
+        vec![Example::ok(
+            AgentNetworkRequestsParams {
+                id: TabId(1),
+                url_contains: None,
+                status: None,
+                resource_type: None,
+                failed_only: false,
+                method: None,
+                since: None,
+                limit: Some(50),
+            },
+            "list up to 50 recent network requests for tab 1",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentNetworkRequestsParams,
+    ) -> Result<Outcome<AgentNetworkRequestsOutput>, CmdError> {
+        let limit = p.limit.unwrap_or(DEFAULT_DIAG_LIMIT);
+        if limit == 0 || limit > MAX_DIAG_LIMIT {
+            return Err(CmdError::bad_params(format!(
+                "limit must be from 1 to {MAX_DIAG_LIMIT}"
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        let filter = super::NetworkFilter {
+            url_contains: p.url_contains.as_deref(),
+            status: p.status,
+            resource_type: p.resource_type.as_deref(),
+            failed_only: p.failed_only,
+            method: p.method.as_deref(),
+            since: p.since,
+        };
+        let (requests, total, truncated) = ctx.agent_diag().map_or_else(
+            || (Vec::new(), 0, false),
+            |diag| diag.network_requests(tab.id, &filter, limit),
+        );
+        Ok(Outcome::Ready(AgentNetworkRequestsOutput {
+            requests,
+            total,
+            truncated,
+            bodies_supported: ctx.caps().agent_network_bodies,
+        }))
+    }
+}
+
+// ---- agent.networkRequest (Phase 2b / 2c / 2d) ------------------------------------------------
+
+/// Which bodies `agent.networkRequest` should fetch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentNetworkBodyKind {
+    #[default]
+    None,
+    Request,
+    Response,
+    Both,
+}
+
+/// Parameters for `agent.networkRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentNetworkRequestParams {
+    /// Tab that owns the request.
+    pub id: TabId,
+    /// Request id from `agent.networkRequests`.
+    pub request_id: String,
+    /// Whether to include request/response bodies (`none`, `request`, `response`, `both`).
+    #[serde(default)]
+    pub body: AgentNetworkBodyKind,
+    /// Maximum UTF-8 bytes per body (1..=262_144; default 65_536).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+/// Output of `agent.networkRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentNetworkRequestOutput {
+    pub request: super::NetworkEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body: Option<String>,
+    pub body_truncated: bool,
+}
+
+pub(crate) struct AgentNetworkRequest;
+
+impl Command for AgentNetworkRequest {
+    const ID: &'static str = "agent.networkRequest";
+    const KIND: Kind = Kind::Action;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    const ACCESS: Access = Access::Open;
+    type Params = AgentNetworkRequestParams;
+    type Output = AgentNetworkRequestOutput;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentNetworkRequestParams>> {
+        vec![Example::err(
+            AgentNetworkRequestParams {
+                id: TabId(1),
+                request_id: "req-missing".to_owned(),
+                body: AgentNetworkBodyKind::None,
+                max_bytes: None,
+            },
+            ErrorCode::NotFound,
+            "unknown request id returns not-found",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentNetworkRequestParams,
+    ) -> Result<Outcome<AgentNetworkRequestOutput>, CmdError> {
+        let trimmed = p.request_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(CmdError::bad_params(
+                "request_id must be 1..=128 non-whitespace characters",
+            ));
+        }
+        let max_bytes = p.max_bytes.unwrap_or(super::DEFAULT_BODY_MAX_BYTES);
+        if max_bytes == 0 || max_bytes > super::HARD_BODY_MAX_BYTES {
+            return Err(CmdError::bad_params(format!(
+                "max_bytes must be from 1 to {}",
+                super::HARD_BODY_MAX_BYTES
+            )));
+        }
+        let tab = target(ctx, Some(p.id))?;
+        let Some(entry) = ctx
+            .agent_diag()
+            .and_then(|diag| diag.network_request(tab.id, trimmed))
+        else {
+            return Err(CmdError::new(
+                ErrorCode::NotFound,
+                format!("network request not found: {trimmed}"),
+            ));
+        };
+
+        if p.body == AgentNetworkBodyKind::None {
+            return Ok(Outcome::Ready(AgentNetworkRequestOutput {
+                request: entry,
+                request_body: None,
+                response_body: None,
+                body_truncated: false,
+            }));
+        }
+
+        if !ctx.caps().agent_network_bodies {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "network request/response bodies are not supported by this engine",
+            ));
+        }
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentNetworkBody {
+            tab: tab.id,
+            seq: entry.seq,
+            max_bytes,
+        });
+        ctx.effect(Effect::AgentNetworkBody {
+            tab: tab.id,
+            request_id: trimmed.to_owned(),
+            body: p.body,
+            max_bytes,
+            reply,
         });
         ctx.effect(Effect::Timer {
             after_ms: SNAPSHOT_TIMEOUT_MS,

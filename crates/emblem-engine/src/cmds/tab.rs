@@ -1433,6 +1433,8 @@ impl Command for TabWebEvent {
                     close_tab(ctx, t);
                 }
             }
+            // Handled directly by `Engine::on_web_event` into `AgentDiagCache`.
+            WebEvent::AgentConsole { .. } | WebEvent::AgentNetwork { .. } => {}
         }
         Ok(Outcome::Ready(()))
     }
@@ -1540,7 +1542,9 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::PageSaved { .. }
         | WebEvent::FindResult { .. }
         | WebEvent::TimerFired { .. }
-        | WebEvent::IconFetched { .. } => None,
+        | WebEvent::IconFetched { .. }
+        | WebEvent::AgentConsole { .. }
+        | WebEvent::AgentNetwork { .. } => None,
     }
 }
 

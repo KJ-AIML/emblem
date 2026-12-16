@@ -194,6 +194,8 @@ pub struct Engine {
     waits: BTreeMap<ReplyId, Wait>,
     /// Bounded per-tab snapshot cache (512 KiB/tab, 8 MiB engine-wide, R1) for `since` diffs.
     agent_snapshots: crate::cmds::SnapshotCache,
+    /// Bounded per-tab console + network diagnostic caches (512 KiB/tab, 8 MiB engine-wide, R1).
+    agent_diag: crate::cmds::AgentDiagCache,
     /// Monotonic host-side sequence number for `agent.snapshot` ids (`s1`, `s2`, …).
     next_agent_snapshot_seq: u32,
     /// What the web engine refused during the latest `execute`.
@@ -218,6 +220,7 @@ impl Engine {
             clock,
             waits: BTreeMap::new(),
             agent_snapshots: crate::cmds::SnapshotCache::default(),
+            agent_diag: crate::cmds::AgentDiagCache::default(),
             next_agent_snapshot_seq: 0,
             effect_errors: Vec::new(),
             watching_downloads: false,
@@ -315,7 +318,8 @@ impl Engine {
             || -> Result<(Outcome<Value>, CtxOutput), EngineError> {
                 let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone())
                     .with_stopwatch(self.stopwatch.clone())
-                    .with_caps(web.capabilities());
+                    .with_caps(web.capabilities())
+                    .with_agent_diag(&self.agent_diag);
                 let outcome = (spec.run)(&mut ctx, params)?;
                 Ok((outcome, ctx.finish()))
             },
@@ -537,6 +541,7 @@ impl Engine {
     ) {
         self.effect_errors.clear();
         self.agent_snapshots.clear();
+        self.agent_diag.clear();
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -550,6 +555,7 @@ impl Engine {
                         | Wait::AgentFillForm { .. }
                         | Wait::AgentWaitFor { .. }
                         | Wait::AgentFindRefs { .. }
+                        | Wait::AgentNetworkBody { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -881,6 +887,7 @@ impl Engine {
             | Effect::AgentWaitFor { tab, .. }
             | Effect::AgentFindRefs { tab, .. }
             | Effect::AgentScreenshot { tab, .. }
+            | Effect::AgentNetworkBody { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -1024,6 +1031,7 @@ impl Engine {
         | Effect::AgentWaitFor { reply, .. }
         | Effect::AgentFindRefs { reply, .. }
         | Effect::AgentScreenshot { reply, .. }
+        | Effect::AgentNetworkBody { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
@@ -1159,8 +1167,65 @@ impl Engine {
 
     /// Resolves every wait on `tab` (`Loaded`, `Eval`, `Find` or `Reader`) with an error: the tab is gone,
     /// or its page is, and nothing will answer them.
+    /// Parses `{ request_body?, response_body?, truncated? }` from `Effect::AgentNetworkBody`,
+    /// redacts token-looking strings, caps each body to `max_bytes`, and attaches the cached
+    /// `NetworkEntry`.
+    fn finish_agent_network_body(
+        &self,
+        tab: TabId,
+        seq: u64,
+        max_bytes: usize,
+        raw: &str,
+    ) -> Result<Value, EngineError> {
+        let Some(entry) = self.agent_diag.network_request_by_seq(tab, seq) else {
+            return Err(EngineError::new(
+                ErrorCode::NotFound,
+                format!("network request seq {seq} evicted or not found"),
+            ));
+        };
+        let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+            EngineError::new(
+                ErrorCode::WebEngine,
+                format!("malformed network body payload: {e}"),
+            )
+        })?;
+        let mut truncated = parsed
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let redact_and_cap = |s: &str, truncated: &mut bool| -> String {
+            let mut clean = emblem_primitives::redact::redact_tokens(s);
+            if clean.len() > max_bytes {
+                *truncated = true;
+                let mut end = max_bytes;
+                while end > 0 && !clean.is_char_boundary(end) {
+                    end -= 1;
+                }
+                clean.truncate(end);
+            }
+            clean
+        };
+        let request_body = parsed
+            .get("request_body")
+            .and_then(Value::as_str)
+            .map(|s| redact_and_cap(s, &mut truncated));
+        let response_body = parsed
+            .get("response_body")
+            .and_then(Value::as_str)
+            .map(|s| redact_and_cap(s, &mut truncated));
+        let out = crate::cmds::AgentNetworkRequestOutput {
+            request: entry,
+            request_body,
+            response_body,
+            body_truncated: truncated,
+        };
+        serde_json::to_value(out)
+            .map_err(|e| EngineError::new(ErrorCode::Internal, format!("networkRequest: {e}")))
+    }
+
     fn fail_waits_of(&mut self, tab: TabId, code: ErrorCode, why: &str, host: &mut dyn Host) {
         self.agent_snapshots.remove_tab(tab);
+        self.agent_diag.remove_tab(tab);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -1171,6 +1236,7 @@ impl Engine {
                         | Wait::Eval(t)
                         | Wait::AgentSnapshot { tab: t, .. }
                         | Wait::AgentAct { tab: t, .. }
+                        | Wait::AgentNetworkBody { tab: t, .. }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1230,6 +1296,7 @@ impl Engine {
                         | Wait::AgentFillForm { tab: t, .. }
                         | Wait::AgentWaitFor { tab: t, .. }
                         | Wait::AgentFindRefs { tab: t, .. }
+                        | Wait::AgentNetworkBody { tab: t, .. }
                         if *t == tab
                 )
             })
@@ -1342,6 +1409,21 @@ impl Engine {
                                     )
                                 })
                             }),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
+                }
+                if let Some(Wait::AgentNetworkBody {
+                    tab,
+                    seq,
+                    max_bytes,
+                }) = self.take_wait(*reply, |w| matches!(w, Wait::AgentNetworkBody { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => self.finish_agent_network_body(tab, seq, max_bytes, text),
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -1601,6 +1683,7 @@ impl Engine {
                         | Wait::AgentFillForm { .. }
                         | Wait::AgentWaitFor { .. }
                         | Wait::AgentFindRefs { .. }
+                        | Wait::AgentNetworkBody { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {
@@ -1631,6 +1714,18 @@ impl Engine {
                 self.fail_find_waits_of(*tab, "the page navigated", host);
                 self.fail_pick_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
                 self.fail_pip_waits_of(*tab, ErrorCode::NotFound, "the page navigated", host);
+            }
+            WebEvent::AgentConsole { tab, entry } => {
+                if self.state.world_is_test {
+                    self.agent_diag.push_console(*tab, entry.clone());
+                }
+                return None;
+            }
+            WebEvent::AgentNetwork { tab, entry } => {
+                if self.state.world_is_test {
+                    self.agent_diag.upsert_network(*tab, entry.clone());
+                }
+                return None;
             }
             // `LoadFinished` follows it: the waits end there.
             WebEvent::Title { .. }

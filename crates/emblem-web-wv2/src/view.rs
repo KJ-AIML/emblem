@@ -154,6 +154,12 @@ pub(crate) enum PendingOp {
     AgentWaitFor(crate::agent::WaitForRequest),
     AgentFindRefs(crate::agent::FindRefsRequest),
     AgentScreenshot(crate::agent::AgentScreenshotRequest),
+    AgentNetworkBody {
+        request_id: String,
+        body: emblem_engine::cmds::AgentNetworkBodyKind,
+        max_bytes: usize,
+        reply: ReplyId,
+    },
     Screenshot {
         name: String,
         reply: ReplyId,
@@ -183,6 +189,7 @@ pub(crate) struct ViewInner {
     pub(crate) tab: Option<TabId>,
     pub(crate) surface: SurfaceId,
     pub(crate) private: bool,
+    pub(crate) agent_diag: bool,
     pub(crate) store: StoreKey,
     pub(crate) env_generation: u64,
     pub(crate) hwnd: HWND,
@@ -615,6 +622,7 @@ pub(crate) struct ViewParams {
     pub(crate) tab: Option<TabId>,
     pub(crate) surface: SurfaceId,
     pub(crate) private: bool,
+    pub(crate) agent_diag: bool,
     pub(crate) store: StoreKey,
     pub(crate) env_generation: u64,
     pub(crate) initial_url: Option<SiteUrl>,
@@ -642,6 +650,7 @@ impl View {
             tab,
             surface,
             private,
+            agent_diag,
             store,
             env_generation,
             initial_url,
@@ -699,6 +708,7 @@ impl View {
             tab,
             surface,
             private,
+            agent_diag,
             store,
             env_generation,
             hwnd,
@@ -2516,6 +2526,18 @@ fn register_event_handlers(
             }
         });
     }
+
+    // 16. Phase 2b CDP console + network capture (test worlds only).
+    if rc.borrow().agent_diag {
+        let events = Rc::clone(&rc.borrow().events);
+        let weak = Rc::downgrade(rc);
+        crate::agent_diag::install_cdp_diag(webview, &events, move || {
+            weak.upgrade().and_then(|r| {
+                let inner = r.borrow();
+                if inner.inactive() { None } else { inner.tab }
+            })
+        });
+    }
 }
 
 pub(crate) fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
@@ -2784,6 +2806,23 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
         }
         PendingOp::AgentScreenshot(req) => {
             crate::agent::screenshot_with_marks(&webview, profile_dir, req, events);
+        }
+        PendingOp::AgentNetworkBody {
+            request_id,
+            body,
+            max_bytes,
+            reply,
+        } => {
+            let events_cb = Rc::clone(&events);
+            crate::agent_diag::fetch_network_body(
+                &webview,
+                &request_id,
+                body,
+                max_bytes,
+                move |value| {
+                    events_cb(WebEvent::EvalResult { reply, value });
+                },
+            );
         }
         PendingOp::SetZoom(permille) => {
             if let Some(ctrl) = controller {

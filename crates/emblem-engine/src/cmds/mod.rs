@@ -81,6 +81,7 @@
 //! reader tab does, and wakes from the page the state keeps for it (`Effect::CreateReaderView`).
 
 mod agent;
+pub mod agent_diag;
 mod agent_diff;
 mod agent_marks;
 mod bookmark;
@@ -112,21 +113,28 @@ mod zoom;
 
 pub use agent::{
     ACT_TIMEOUT_MS, AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction, AgentCapabilitiesAnswer,
-    AgentCapabilityFlags, AgentFillFormOutput, AgentFindRefsOutput, AgentFormField,
-    AgentHandleDialogOutput, AgentRefMatch, AgentSnapshotOutput, AgentWaitCondition,
-    AgentWaitForOutput, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS, DEFAULT_WAIT_FOR_TIMEOUT_MS,
-    FRAME_NOT_FOUND_MESSAGE, FillFieldResult, FrameSummary, LocateOutcome, MAX_ACT_KEYS_CHARS,
-    MAX_ACT_VALUE_BYTES, MAX_FILL_FORM_FIELDS, MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS,
-    MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS, MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS,
-    NOT_BUILT_YET, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, STALE_SNAPSHOT_MESSAGE, SnapshotMode,
-    agent_act_locate_script, agent_act_script, agent_fill_form_script, agent_find_refs_script,
-    agent_snapshot_script, agent_snapshot_script_for_frame, agent_wait_for_body,
-    format_agent_act_result, is_valid_frame_id, is_valid_ref, parse_agent_act_locate,
-    parse_snapshot_id,
+    AgentCapabilityFlags, AgentConsoleMessagesOutput, AgentFillFormOutput, AgentFindRefsOutput,
+    AgentFormField, AgentHandleDialogOutput, AgentNetworkBodyKind, AgentNetworkRequestOutput,
+    AgentNetworkRequestsOutput, AgentRefMatch, AgentSnapshotOutput, AgentWaitCondition,
+    AgentWaitForOutput, DEFAULT_DIAG_LIMIT, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS, FRAME_NOT_FOUND_MESSAGE, FillFieldResult, FrameSummary,
+    LocateOutcome, MAX_ACT_KEYS_CHARS, MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT, MAX_FILL_FORM_FIELDS,
+    MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS,
+    MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET, SNAPSHOT_TIMEOUT_MS,
+    STALE_REF_MESSAGE, STALE_SNAPSHOT_MESSAGE, SnapshotMode, agent_act_locate_script,
+    agent_act_script, agent_fill_form_script, agent_find_refs_script, agent_snapshot_script,
+    agent_snapshot_script_for_frame, agent_wait_for_body, format_agent_act_result,
+    is_valid_frame_id, is_valid_ref, parse_agent_act_locate, parse_snapshot_id,
 };
 pub(crate) use agent::{
     parse_agent_act_payload, parse_agent_fill_form_payload, parse_agent_find_refs_payload,
     parse_agent_snapshot_payload, parse_agent_wait_for_payload,
+};
+pub use agent_diag::{
+    AgentDiagCache, ConsoleEntry, DEFAULT_BODY_MAX_BYTES, HARD_BODY_MAX_BYTES,
+    MAX_CONSOLE_BYTES_PER_TAB, MAX_CONSOLE_BYTES_TOTAL, MAX_CONSOLE_PER_TAB,
+    MAX_NETWORK_BYTES_PER_TAB, MAX_NETWORK_BYTES_TOTAL, MAX_NETWORK_PER_TAB, NetworkEntry,
+    NetworkFilter, NetworkRequestSummary,
 };
 pub use agent_diff::{
     MAX_SNAPSHOT_BYTES_PER_TAB, MAX_SNAPSHOT_BYTES_TOTAL, MAX_SNAPSHOTS_PER_TAB, SnapshotCache,

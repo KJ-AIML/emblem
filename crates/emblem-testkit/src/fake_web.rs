@@ -485,6 +485,7 @@ impl WebEngine for FakeWeb {
             | Effect::AgentWaitFor { .. }
             | Effect::AgentFindRefs { .. }
             | Effect::AgentScreenshot { .. }
+            | Effect::AgentNetworkBody { .. }
             | Effect::Screenshot { .. }
             | Effect::Find { .. }
             | Effect::FindEnd { .. }

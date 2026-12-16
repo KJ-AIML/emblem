@@ -306,6 +306,17 @@ pub enum Effect {
         ref_id: Option<String>,
         reply: ReplyId,
     },
+    /// Fetch request and/or response body for a captured network request (`agent.networkRequest`,
+    /// Phase 2b; test worlds only via CDP `Network.getResponseBody` / `Network.getRequestPostData`
+    /// on WebView2). Answers via `WebEvent::EvalResult` with JSON
+    /// `{ request_body?, response_body?, truncated }`.
+    AgentNetworkBody {
+        tab: TabId,
+        request_id: String,
+        body: crate::cmds::AgentNetworkBodyKind,
+        max_bytes: usize,
+        reply: ReplyId,
+    },
     /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
     /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there
     /// are, and whether the script stopped at a limit. The query is matched as plain text, never

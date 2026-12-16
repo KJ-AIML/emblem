@@ -122,6 +122,9 @@ agent.fillForm
 agent.waitFor
 agent.handleDialog
 agent.findRefs
+agent.consoleMessages
+agent.networkRequests
+agent.networkRequest
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.
