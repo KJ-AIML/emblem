@@ -7,6 +7,7 @@
 apps/emblem-bench/src/main.rs                   34  G-05
 apps/emblem-mcp/src/main.rs                     17  G-05
 apps/emblem-mcp/src/world.rs                     1  G-05
+apps/emblem-mcp/tests/bench.rs                   1  D-19 G-05
 apps/emblem-mcp/tests/live.rs                    1  D-19 G-05
 apps/emblem-mcp/tests/stdio.rs                   1  G-05
 apps/emblem/src/app.rs                          15  D-06 D-09 D-19 G-05
