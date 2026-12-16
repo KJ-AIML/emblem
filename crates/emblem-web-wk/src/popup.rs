@@ -175,6 +175,7 @@ impl Popups {
                 desk: self.desk.clone(),
                 downloads: self.downloads.clone(),
                 curtain: self.curtain.clone(),
+                agent_diag: false,
             },
         );
         if !gesture {

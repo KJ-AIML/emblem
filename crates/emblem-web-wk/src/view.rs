@@ -35,6 +35,8 @@ pub(crate) struct Links {
     pub(crate) downloads: Weak<Downloads>,
     /// What to hide (`curtain`).
     pub(crate) curtain: Weak<crate::curtain::Curtain>,
+    /// Capture public-API network metadata (main-doc headers + Resource Timing) in test worlds.
+    pub(crate) agent_diag: bool,
 }
 
 pub(crate) struct View {

@@ -584,6 +584,88 @@ fn truncate_utf8(s: &mut String, max_bytes: usize) {
     s.truncate(end);
 }
 
+/// Parses the JSON array returned by the macOS WebKit Resource Timing collector into
+/// `NetworkEntry` records (Phase 2c).
+pub fn parse_resource_timing_json(raw: &str) -> Vec<NetworkEntry> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(url) = item.get("url").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        let idx = item
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let initiator = item
+            .get("initiator")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("other");
+        let resource_type = match initiator.to_ascii_lowercase().as_str() {
+            "fetch" => "Fetch",
+            "xmlhttprequest" => "XHR",
+            "script" => "Script",
+            "link" | "css" => "Stylesheet",
+            "img" | "image" => "Image",
+            "iframe" | "navigation" => "Document",
+            "font" => "Font",
+            _ => "Other",
+        }
+        .to_owned();
+        let duration_ms = item.get("duration_ms").and_then(serde_json::Value::as_u64);
+        let transfer = item
+            .get("transfer_size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let encoded = item
+            .get("encoded_size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let encoded_data_length = if transfer > 0 {
+            Some(transfer)
+        } else if encoded > 0 {
+            Some(encoded)
+        } else {
+            None
+        };
+        let status = item
+            .get("status")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok());
+        let started_ms = item
+            .get("start_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        out.push(NetworkEntry {
+            seq: 0,
+            id: format!("wk-rt-{idx}"),
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            resource_type,
+            status,
+            status_text: None,
+            mime_type: None,
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+            encoded_data_length,
+            duration_ms,
+            failed: status.is_some_and(|s| s >= 400),
+            error_text: None,
+            blocked_reason: None,
+            cors_error: None,
+            from_cache: transfer == 0 && encoded > 0,
+            started_ms,
+            source: "resource-timing".to_owned(),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

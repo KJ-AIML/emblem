@@ -92,6 +92,7 @@ pub(crate) fn create(
             desk: std::rc::Rc::downgrade(&engine.desk),
             downloads: std::rc::Rc::downgrade(&engine.downloads),
             curtain: std::rc::Rc::downgrade(&engine.curtain),
+            agent_diag: false,
         },
     );
     if let Ok(mut rules) = engine.rules.try_borrow_mut() {
