@@ -129,4 +129,7 @@ pub enum Wait {
         tab: TabId,
         kind: crate::cmds::AgentStorageKind,
     },
+    /// `agent.pageInfo` (Phase 2f): `Effect::Eval` running `agent_page_info.js` in the isolated
+    /// world on `tab`. Resolved by `WebEvent::EvalResult`.
+    AgentPageInfo { tab: TabId },
 }

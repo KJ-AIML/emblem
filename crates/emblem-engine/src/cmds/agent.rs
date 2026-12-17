@@ -87,6 +87,7 @@ const AGENT_WAIT_FOR_JS: &str = include_str!("agent_wait_for.js");
 const AGENT_FIND_REFS_JS: &str = include_str!("agent_find_refs.js");
 const AGENT_SHIM_JS: &str = include_str!("agent_shim.js");
 const AGENT_STORAGE_JS: &str = include_str!("agent_storage.js");
+const AGENT_PAGE_INFO_JS: &str = include_str!("agent_page_info.js");
 
 /// The ported Playwright ARIA role/name and snapshot script (Apache-2.0).
 const AGENT_SNAPSHOT_JS: &str = include_str!("agent_snapshot.js");
@@ -119,6 +120,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<AgentNetworkRequest>(),
         spec::<AgentEnableShim>(),
         spec::<AgentStorage>(),
+        spec::<AgentPageInfo>(),
     ]
 }
 
@@ -2000,6 +2002,142 @@ impl Command for AgentStorage {
             kind: p.kind,
             key: p.key,
             script,
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: SNAPSHOT_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
+    }
+}
+
+// ---- agent.pageInfo (Phase 2f) ----------------------------------------------------------------
+
+/// Parameters for `agent.pageInfo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentPageInfoParams {
+    /// Tab to inspect.
+    pub id: TabId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PageFrameInfo {
+    pub index: usize,
+    pub src: String,
+    pub name: String,
+    pub title: String,
+    pub same_origin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DetectedFramework {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub signal: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PageScriptInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
+    pub inline: bool,
+    pub module: bool,
+    pub async_attr: bool,
+    pub defer: bool,
+    pub has_source_map_hint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PageSourceMapsInfo {
+    pub inline_hints: usize,
+    pub scripts_scanned: usize,
+    #[serde(default)]
+    pub detected: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WebVitalsInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lcp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cls: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_content_loaded_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_ms: Option<u64>,
+}
+
+/// Output of `agent.pageInfo`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentPageInfoOutput {
+    pub url: String,
+    pub title: String,
+    pub ready_state: String,
+    #[serde(default)]
+    pub frames: Vec<PageFrameInfo>,
+    #[serde(default)]
+    pub frameworks: Vec<DetectedFramework>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundler: Option<String>,
+    #[serde(default)]
+    pub scripts: Vec<PageScriptInfo>,
+    pub source_maps: PageSourceMapsInfo,
+    pub web_vitals: WebVitalsInfo,
+}
+
+/// Redacts URLs and tokens in `AgentPageInfoOutput` using `emblem_primitives::redact`.
+pub fn redact_page_info_output(mut out: AgentPageInfoOutput) -> AgentPageInfoOutput {
+    out.url = emblem_primitives::redact::redact_url(&out.url);
+    for f in &mut out.frames {
+        f.src = emblem_primitives::redact::redact_url(&f.src);
+    }
+    for s in &mut out.scripts {
+        s.src = s.src.as_deref().map(emblem_primitives::redact::redact_url);
+    }
+    for m in &mut out.source_maps.detected {
+        *m = emblem_primitives::redact::redact_url(m);
+    }
+    out
+}
+
+pub(crate) struct AgentPageInfo;
+
+impl Command for AgentPageInfo {
+    const ID: &'static str = "agent.pageInfo";
+    const KIND: Kind = Kind::Action;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    const ACCESS: Access = Access::Open;
+    type Params = AgentPageInfoParams;
+    type Output = AgentPageInfoOutput;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentPageInfoParams>> {
+        vec![Example::ok(
+            AgentPageInfoParams { id: TabId(1) },
+            "inspect frames, frameworks, scripts, source maps, and web vitals for tab 1",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentPageInfoParams,
+    ) -> Result<Outcome<AgentPageInfoOutput>, CmdError> {
+        let tab = target(ctx, Some(p.id))?;
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentPageInfo { tab: tab.id });
+        ctx.effect(Effect::Eval {
+            tab: tab.id,
+            script: AGENT_PAGE_INFO_JS.to_owned(),
             reply,
             max_units: MAX_SNAPSHOT_EVAL_UNITS,
         });
