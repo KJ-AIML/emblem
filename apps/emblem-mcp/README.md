@@ -76,6 +76,12 @@ generic `evaluate`, `cdp`, or `run_code` tool, so an agent cannot reach the wind
 | `act` | `tab`, `ref_id`, `action`, `value?`, `keys?`, `checked?`, `max_chars?` | Runs `click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, or `focus` on a snapshot ref and returns a one-line summary, `is_trusted`, and post-action diff inside an untrusted block. Refuses obscured click targets. | `agent.act` |
 | `fill_form` | `tab`, `fields`, `max_chars?` | Fills up to 100 `{ref_id, value}` form controls in one call (masking secret/payment values as `•••`) and returns per-field results + diff inside an untrusted block. | `agent.fillForm` |
 | `handle_dialog` | `tab`, `accept`, `text?` | Answers a waiting JavaScript `alert`, `confirm`, or `prompt` dialog (security/permission dialogs are refused). Returns the dialog kind and message inside an untrusted block. | `agent.handleDialog` |
+| `console_messages` | `tab`, `level?`, `since?`, `limit?` | Recent console messages (exact `level` filter; `limit` 1..=200, default 50), tokens and credentials redacted. macOS needs `page_hooks` on for this tab (public WebKit API has no console). Untrusted block. | `agent.consoleMessages` |
+| `network_requests` | `tab`, `url_contains?`, `status?`, `type?`, `failed_only?`, `method?`, `since?`, `limit?` | Recent requests with redacted URLs and headers, status, type, size, timing and failure/CORS reason. macOS: URLs and timings only (Resource Timing) unless `page_hooks` is on. Untrusted block. | `agent.networkRequests` |
+| `network_request` | `tab`, `request_id`, `body?`, `max_bytes?` | One request in detail; with `body` (`request`, `response`, `both`) its bodies, test worlds only, at most 256 KiB each (default 64 KiB), token-looking strings redacted. Untrusted block. | `agent.networkRequest` |
+| `storage` | `tab`, `kind`, `key?` | Storage metadata: `cookies` (values always `•••`), `local` / `session` (secret-looking values `•••`), `indexeddb` (names only, never values). Untrusted block. | `agent.storage` |
+| `page_info` | `tab` | URL, frames, frameworks and versions, bundler hints, scripts with source-map hints, web vitals; read in an isolated world, URLs redacted. Untrusted block. | `agent.pageInfo` |
+| `page_hooks` | `tab`, `enabled` | Installs or removes page-world hooks on `fetch`, `XMLHttpRequest` and `console` (off by default). The page can detect and tamper with them; the answer reports `tampered`. | `agent.enableShim` |
 
 `tab` is the number `open_tab` and `list_tabs` give. `screenshot` selects the tab it pictures
 (`tab.select`) because the app can only picture a page that is on screen; a picture that fails because
@@ -109,7 +115,7 @@ All fixed:
 ### Untrusted content
 
 Text that comes from a web page is data an attacker may have written (prompt injection). `read_page`,
-`list_tabs`, `snapshot`, `act` (summary and diff), `fill_form`, `handle_dialog`, and `find { refs: true }`
+`list_tabs`, `snapshot`, `act` (summary and diff), `fill_form`, `handle_dialog`, `find { refs: true }`, `console_messages`, `network_requests`, `network_request`, `storage`, `page_info` and `page_hooks`
 all return page-derived strings inside a block whose first line is always
 
 ```text

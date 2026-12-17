@@ -70,6 +70,17 @@ pub const MAX_PNG_BYTES: u64 = 5 << 20;
 pub const MAX_ACT_VALUE_BYTES: usize = 16 * 1024;
 /// Maximum character length for `act` `keys`.
 pub const MAX_ACT_KEYS_CHARS: usize = 64;
+
+/// Most entries `console_messages` / `network_requests` return in one call (the engine's
+/// `MAX_DIAG_LIMIT`; default 50).
+pub const MAX_DIAG_ENTRIES: u64 = 200;
+
+/// Most body bytes `network_request` returns per body (the engine's `HARD_BODY_MAX_BYTES`;
+/// default 64 KiB).
+pub const MAX_BODY_BYTES: u64 = 256 * 1024;
+
+/// Longest substring filter or storage key `network_requests` / `storage` accept.
+pub const MAX_FILTER_CHARS: usize = 512;
 /// Maximum fields accepted by `fill_form`.
 pub const MAX_FILL_FORM_FIELDS: usize = 100;
 /// Default and maximum matches returned by `find { refs: true }`.
@@ -491,6 +502,100 @@ pub fn definitions() -> Value {
                 "required": ["tab", "accept"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "console_messages",
+            "description": format!(
+                "Lists recent console messages of a tab (level, text, source location; stack traces where the engine gives them), newest last, at most {MAX_DIAG_ENTRIES} per call. Pass `since` (a prior `seq`) for only newer ones. Tokens, cookies and credentials are redacted (`•••`). On macOS public WebKit API gives no console: turn on `page_hooks` for this tab first (the page can detect it). Returned inside a nonce-delimited untrusted block."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "level": { "type": "string", "maxLength": 16, "description": "Only messages of exactly this level (`log`, `info`, `warning`, `error`, `debug`, `trace`, ...)." },
+                    "since": { "type": "integer", "minimum": 0, "description": "Only messages with `seq` greater than this." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_DIAG_ENTRIES, "description": "Most messages to return (default 50)." }
+                },
+                "required": ["tab"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "network_requests",
+            "description": format!(
+                "Lists a tab's recent network requests (id, method, redacted URL, status, type, size, timing, failure or CORS/blocked reason), at most {MAX_DIAG_ENTRIES} per call, filtered as asked. Authorization, Cookie and Set-Cookie headers and token-looking strings are redacted (`•••`). macOS gives URLs and timings only (Resource Timing) unless `page_hooks` is on. Returned inside a nonce-delimited untrusted block."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "url_contains": { "type": "string", "maxLength": MAX_FILTER_CHARS, "description": "Case-insensitive substring of the (redacted) URL." },
+                    "status": { "type": "integer", "minimum": 100, "maximum": 599, "description": "Exact HTTP status." },
+                    "type": { "type": "string", "maxLength": 32, "description": "Resource type (`Document`, `XHR`, `Fetch`, `Script`, ...)." },
+                    "failed_only": { "type": "boolean", "description": "Only failed requests (network error, blocked, CORS, HTTP 4xx/5xx)." },
+                    "method": { "type": "string", "maxLength": 16, "description": "HTTP method (`GET`, `POST`, ...)." },
+                    "since": { "type": "integer", "minimum": 0, "description": "Only entries with `seq` greater than this." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_DIAG_ENTRIES, "description": "Most entries to return (default 50)." }
+                },
+                "required": ["tab"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "network_request",
+            "description": format!(
+                "One request from `network_requests` in detail: redacted headers and, in a test world, its request and/or response body (at most {MAX_BODY_BYTES} bytes each, marked when cut; token-looking strings redacted). Returned inside a nonce-delimited untrusted block."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "request_id": { "type": "string", "maxLength": 128, "description": "The `id` from `network_requests`." },
+                    "body": { "type": "string", "enum": ["none", "request", "response", "both"], "description": "Which bodies to include (default `none`)." },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_BODY_BYTES, "description": "Most bytes per body (default 65536)." }
+                },
+                "required": ["tab", "request_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "storage",
+            "description": "Lists a tab's site storage as metadata: cookies (name, domain, path, flags; values always `•••`), localStorage and sessionStorage (keys; values redacted when the key or value looks secret), IndexedDB (database and store names, never values). Returned inside a nonce-delimited untrusted block.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "kind": { "type": "string", "enum": ["cookies", "local", "session", "indexeddb"], "description": "Which storage to list." },
+                    "key": { "type": "string", "maxLength": MAX_FILTER_CHARS, "description": "Only this key (or cookie name)." }
+                },
+                "required": ["tab", "kind"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "page_info",
+            "description": "Describes a tab's page: URL, frames, detected frameworks and versions (React, Next.js, Vue, Nuxt, Angular, Svelte, Astro, jQuery), bundler hints, scripts with source-map hints, and web vitals (TTFB, FCP, LCP, CLS, DOMContentLoaded, load). Read in an isolated world; URLs redacted. Returned inside a nonce-delimited untrusted block.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab
+                },
+                "required": ["tab"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "page_hooks",
+            "description": "Turns a tab's page-world diagnostic hooks on or off (test worlds only, off by default). On, Emblem wraps the page's own `fetch`, `XMLHttpRequest` and `console` so `console_messages` and `network_requests` see them on macOS too. The page CAN detect and tamper with these hooks: the answer says whether it did (`tampered`). Leave them off unless you need them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "enabled": { "type": "boolean", "description": "True to install the hooks, false to remove them." }
+                },
+                "required": ["tab", "enabled"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -543,6 +648,12 @@ impl Tools {
             "act" => self.act(args),
             "fill_form" => self.fill_form(args),
             "handle_dialog" => self.handle_dialog(args),
+            "console_messages" => self.console_messages(args),
+            "network_requests" => self.network_requests(args),
+            "network_request" => self.network_request(args),
+            "storage" => self.storage(args),
+            "page_info" => self.page_info(args),
+            "page_hooks" => self.page_hooks(args),
             _ => Err("unknown tool".to_owned()),
         }
     }
@@ -1162,6 +1273,170 @@ impl Tools {
             },
         )
     }
+
+    /// Runs `cmd` with `params` and returns its answer, cleaned and inside the untrusted block
+    /// (every Phase 2 answer is page-derived).
+    fn page_derived(
+        &mut self,
+        cmd: &str,
+        params: Map<String, Value>,
+        within: Duration,
+    ) -> ToolOutput {
+        let end = Instant::now() + within;
+        match self.rpc(cmd, Value::Object(params), within, end) {
+            Ok(reply) => {
+                let body = clean_json_strings(&reply).to_string();
+                success(self.block(&body))
+            }
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    fn console_messages(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab", "level", "since", "limit"])?;
+        let tab = required_number(args, "tab")?;
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        if let Some(level) = text(args, "level")? {
+            if level.is_empty() || level.chars().count() > 16 {
+                return Err("level must be 1 to 16 characters".to_owned());
+            }
+            params.insert("level".to_owned(), json!(level));
+        }
+        diag_window(args, &mut params)?;
+        Ok(self.page_derived("agent.consoleMessages", params, self.limits.quick))
+    }
+
+    fn network_requests(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(
+            args,
+            &[
+                "tab",
+                "url_contains",
+                "status",
+                "type",
+                "failed_only",
+                "method",
+                "since",
+                "limit",
+            ],
+        )?;
+        let tab = required_number(args, "tab")?;
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        if let Some(part) = text(args, "url_contains")? {
+            if part.chars().count() > MAX_FILTER_CHARS {
+                return Err(format!(
+                    "url_contains is longer than {MAX_FILTER_CHARS} characters"
+                ));
+            }
+            params.insert("url_contains".to_owned(), json!(part));
+        }
+        if let Some(status) = whole_number(args, "status")? {
+            if !(100..=599).contains(&status) {
+                return Err("status must be from 100 to 599".to_owned());
+            }
+            params.insert("status".to_owned(), json!(status));
+        }
+        if let Some(kind) = text(args, "type")? {
+            if kind.chars().count() > 32 {
+                return Err("type is longer than 32 characters".to_owned());
+            }
+            params.insert("resource_type".to_owned(), json!(kind));
+        }
+        if let Some(failed) = flag(args, "failed_only")? {
+            params.insert("failed_only".to_owned(), json!(failed));
+        }
+        if let Some(method) = text(args, "method")? {
+            if method.chars().count() > 16 {
+                return Err("method is longer than 16 characters".to_owned());
+            }
+            params.insert("method".to_owned(), json!(method));
+        }
+        diag_window(args, &mut params)?;
+        Ok(self.page_derived("agent.networkRequests", params, self.limits.quick))
+    }
+
+    fn network_request(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab", "request_id", "body", "max_bytes"])?;
+        let tab = required_number(args, "tab")?;
+        let request_id = required_text(args, "request_id")?;
+        if request_id.is_empty() || request_id.chars().count() > 128 {
+            return Err("request_id must be 1 to 128 characters".to_owned());
+        }
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        params.insert("request_id".to_owned(), json!(request_id));
+        if let Some(body) = text(args, "body")? {
+            if !matches!(body, "none" | "request" | "response" | "both") {
+                return Err("body must be none, request, response or both".to_owned());
+            }
+            params.insert("body".to_owned(), json!(body));
+        }
+        if let Some(max) = whole_number(args, "max_bytes")? {
+            if max == 0 || max > MAX_BODY_BYTES {
+                return Err(format!("max_bytes must be from 1 to {MAX_BODY_BYTES}"));
+            }
+            params.insert("max_bytes".to_owned(), json!(max));
+        }
+        // A body is fetched from the page's engine: give it the page's time.
+        Ok(self.page_derived("agent.networkRequest", params, self.limits.page))
+    }
+
+    fn storage(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab", "kind", "key"])?;
+        let tab = required_number(args, "tab")?;
+        let kind = required_text(args, "kind")?;
+        if !matches!(kind, "cookies" | "local" | "session" | "indexeddb") {
+            return Err("kind must be cookies, local, session or indexeddb".to_owned());
+        }
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        params.insert("kind".to_owned(), json!(kind));
+        if let Some(key) = text(args, "key")? {
+            if key.chars().count() > MAX_FILTER_CHARS {
+                return Err(format!("key is longer than {MAX_FILTER_CHARS} characters"));
+            }
+            params.insert("key".to_owned(), json!(key));
+        }
+        Ok(self.page_derived("agent.storage", params, self.limits.page))
+    }
+
+    fn page_info(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab"])?;
+        let tab = required_number(args, "tab")?;
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        Ok(self.page_derived("agent.pageInfo", params, self.limits.page))
+    }
+
+    fn page_hooks(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab", "enabled"])?;
+        let tab = required_number(args, "tab")?;
+        let enabled =
+            flag(args, "enabled")?.ok_or_else(|| "missing argument enabled".to_owned())?;
+        let mut params = Map::new();
+        params.insert("id".to_owned(), json!(tab));
+        params.insert("enabled".to_owned(), json!(enabled));
+        Ok(self.page_derived("agent.enableShim", params, self.limits.page))
+    }
+}
+
+/// `since` and `limit` of the two diagnostic lists, checked and copied into `params`.
+fn diag_window(
+    args: &Map<String, Value>,
+    params: &mut Map<String, Value>,
+) -> Result<(), BadArguments> {
+    if let Some(since) = whole_number(args, "since")? {
+        params.insert("since".to_owned(), json!(since));
+    }
+    if let Some(limit) = whole_number(args, "limit")? {
+        if limit == 0 || limit > MAX_DIAG_ENTRIES {
+            return Err(format!("limit must be from 1 to {MAX_DIAG_ENTRIES}"));
+        }
+        params.insert("limit".to_owned(), json!(limit));
+    }
+    Ok(())
 }
 
 /// Recursively strips NUL and control characters (other than `\n`, `\r`, `\t`) from every string
