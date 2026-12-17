@@ -584,6 +584,10 @@ pub(crate) struct Ivars {
     /// What the engine told us to hide (`curtain`), and the sheet this view has on its controller.
     curtain: Weak<Curtain>,
     slot: RefCell<Slot>,
+    /// Capture public-API network metadata (main-doc headers + Resource Timing) in test worlds.
+    agent_diag: bool,
+    /// Monotonic counter for main-document navigation responses in `agent_diag`.
+    nav_diag_seq: Cell<u64>,
 }
 
 define_class!(
@@ -640,8 +644,18 @@ define_class!(
                 let (main, can_show, answer) = unsafe {
                     (response.isForMainFrame(), response.canShowMIMEType(), response.response())
                 };
-                let disposition = answer
-                    .downcast_ref::<NSHTTPURLResponse>()
+                let http_resp = answer.downcast_ref::<NSHTTPURLResponse>();
+                if main
+                    && self.ivars().agent_diag
+                    && let Some(http) = http_resp
+                    && let Some(tab) = self.tab()
+                {
+                    let seq = self.ivars().nav_diag_seq.get().saturating_add(1);
+                    self.ivars().nav_diag_seq.set(seq);
+                    let entry = crate::agent_network::main_doc_entry(http, seq);
+                    (self.ivars().events)(WebEvent::AgentNetwork { tab, entry });
+                }
+                let disposition = http_resp
                     .and_then(|h| h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
                     // Its type is at its start: a prefix is enough to tell an attachment.
                     .map(|d| crate::text::text_prefix(&d, crate::text::MAX_DISPOSITION_UNITS));
@@ -810,6 +824,15 @@ define_class!(
                 if let (true, Some(tab)) = (self.ivars().icons, self.tab()) {
                     let world = eval::isolated_world(self.mtm());
                     collect::icon_links(web, &world, tab, self.ivars().events.clone());
+                }
+                if let (true, Some(tab)) = (self.ivars().agent_diag, self.tab()) {
+                    let world = eval::isolated_world(self.mtm());
+                    crate::agent_network::collect_resource_timing(
+                        web,
+                        &world,
+                        tab,
+                        self.ivars().events.clone(),
+                    );
                 }
             });
         }
@@ -1137,6 +1160,7 @@ impl Delegate {
             desk,
             downloads,
             curtain,
+            agent_diag,
         } = links;
         let this = Self::alloc(mtm).set_ivars(Ivars {
             tab: Cell::new(tab),
@@ -1165,6 +1189,8 @@ impl Delegate {
             gate: RefCell::new(Gate::expecting_first()),
             curtain,
             slot: RefCell::new(Slot::default()),
+            agent_diag: agent_diag && !private && !reader,
+            nav_diag_seq: Cell::new(0),
         });
         // SAFETY: NSObject's `init` on a freshly allocated Delegate whose ivars are set.
         unsafe { msg_send![super(this), init] }

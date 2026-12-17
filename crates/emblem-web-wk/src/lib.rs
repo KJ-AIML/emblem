@@ -67,6 +67,7 @@
 
 mod agent_frames;
 mod agent_input;
+mod agent_network;
 mod collect;
 pub mod config;
 mod context_menu;
@@ -618,6 +619,7 @@ impl WkEngine {
                 desk: Rc::downgrade(&self.desk),
                 downloads: Rc::downgrade(&self.downloads),
                 curtain: Rc::downgrade(&self.curtain),
+                agent_diag: self.caps.agent_snapshot && !private,
             },
         );
         if let Ok(mut rules) = self.rules.try_borrow_mut() {
