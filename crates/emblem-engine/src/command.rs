@@ -142,6 +142,8 @@ impl UserGesture {
 pub struct Call {
     pub(crate) surface: Surface,
     pub(crate) gesture: Option<UserGesture>,
+    /// The approved agent session the call comes from (ADR-010), or `None`.
+    pub(crate) agent: Option<crate::agent_access::AgentGrant>,
 }
 
 impl Call {
@@ -150,6 +152,7 @@ impl Call {
         Call {
             surface: Surface::Ui,
             gesture: None,
+            agent: None,
         }
     }
 
@@ -159,6 +162,7 @@ impl Call {
         Call {
             surface: Surface::Ui,
             gesture: Some(UserGesture::mint()),
+            agent: None,
         }
     }
 
@@ -167,6 +171,17 @@ impl Call {
         Call {
             surface: Surface::Script,
             gesture: None,
+            agent: None,
+        }
+    }
+
+    /// A call from the script socket on a connection the person approved as an agent session in
+    /// Emblem's own UI (ADR-010). The app makes it, never the script.
+    pub const fn script_for_agent(grant: crate::agent_access::AgentGrant) -> Call {
+        Call {
+            surface: Surface::Script,
+            gesture: None,
+            agent: Some(grant),
         }
     }
 
@@ -175,6 +190,7 @@ impl Call {
         Call {
             surface: Surface::Internal,
             gesture: None,
+            agent: None,
         }
     }
 
@@ -184,6 +200,11 @@ impl Call {
 
     pub const fn gesture(&self) -> Option<&UserGesture> {
         self.gesture.as_ref()
+    }
+
+    /// The approved agent session the call comes from, if any.
+    pub const fn agent(&self) -> Option<&crate::agent_access::AgentGrant> {
+        self.agent.as_ref()
     }
 }
 

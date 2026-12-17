@@ -4587,6 +4587,86 @@ fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
     Ok(())
 }
 
+/// ADR-010 (Phase 3a): on the real profile a call from an approved agent session is checked
+/// against its mode before anything of the command runs, through `Engine::execute` itself: a mode
+/// too weak, or a command outside the agent allow-list, is refused with a sentence naming why.
+/// A test world is ADR-009's and untouched by the grant.
+#[test]
+fn an_agent_sessions_mode_gates_its_calls_on_the_real_profile() -> Res<()> {
+    use emblem_engine::agent_access::{AgentGrant, AgentMode};
+    let observe = || Call::script_for_agent(AgentGrant::approved(7, AgentMode::Observe));
+    let act = || Call::script_for_agent(AgentGrant::approved(7, AgentMode::Act));
+
+    let mut w = World::new()?; // the real profile
+    // Observe may not act, may not read bodies, may not change settings: refused by the gate.
+    for (id, params, needs) in [
+        (
+            "agent.act",
+            json!({ "id": 1, "ref_id": "e1", "action": "click" }),
+            "act",
+        ),
+        (
+            "tab.navigate",
+            json!({ "id": 1, "url": "https://example.com/" }),
+            "act",
+        ),
+        (
+            "agent.networkRequest",
+            json!({ "id": 1, "request_id": "r1" }),
+            "dev",
+        ),
+    ] {
+        let err = w.exec(id, params, observe()).expect_err(id);
+        assert_eq!(err.code, ErrorCode::Unavailable, "{id}");
+        assert!(
+            err.message
+                .contains(&format!("needs an agent session in {needs} mode")),
+            "{id}: {}",
+            err.message
+        );
+    }
+    // Outside the allow-list: refused to every mode, whatever the command would do.
+    for id in [
+        "settings.setForTest",
+        "tab.newPrivate",
+        "history.clearForTest",
+    ] {
+        let err = w.exec(id, json!({}), act()).expect_err(id);
+        assert!(
+            err.message.contains("not available to agent sessions"),
+            "{id}: {}",
+            err.message
+        );
+    }
+    // A read the mode allows passes the gate (and, until Phase 3b opens the real profile, is then
+    // refused by the command's own test-world check, not by the gate).
+    let err = w
+        .exec("agent.snapshot", json!({ "id": 1 }), observe())
+        .expect_err("still test-world only until 3b");
+    assert_eq!(err.message, cmds::AGENT_TEST_WORLD_ONLY);
+    // A script call without a grant is as before Phase 3.
+    let err = w.script(
+        "agent.act",
+        json!({ "id": 1, "ref_id": "e1", "action": "click" }),
+    );
+    assert_eq!(
+        err.map_err(|e| e.message).unwrap_err(),
+        cmds::AGENT_TEST_WORLD_ONLY
+    );
+
+    // A test world: the grant changes nothing (no mode refusal).
+    let mut t = World::test_world()?;
+    let got = t.exec(
+        "agent.act",
+        json!({ "id": 1, "ref_id": "e1", "action": "click" }),
+        observe(),
+    );
+    if let Err(e) = got {
+        assert!(!e.message.contains("agent session"), "{}", e.message);
+    }
+    Ok(())
+}
+
 /// ADR-009 (Slice 0b): `agent.capabilities` reports the engine's declared capabilities on SCRIPT
 /// and is refused on UI; Phase 1 `agent.*` skeletons answer `Unavailable` ("not built yet").
 #[test]

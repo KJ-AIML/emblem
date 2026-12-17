@@ -280,6 +280,15 @@ impl Engine {
                     format!("`{id}` needs a user gesture"),
                 ));
             }
+            // ADR-010: an approved agent session on the real profile calls only what its mode
+            // allows (an allow-list), checked here so no command can forget it. A test world is
+            // ADR-009's and untouched.
+            if let Some(grant) = call.agent()
+                && !self.state.world_is_test
+            {
+                crate::agent_access::permits(grant, id)
+                    .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+            }
         }
 
         // `available`, the params reader and `run` are the command's own code, each under the
