@@ -24,6 +24,7 @@
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers).
 
+pub mod agent_access;
 pub mod cmds;
 mod command;
 mod ctx;

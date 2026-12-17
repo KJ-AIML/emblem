@@ -1,6 +1,6 @@
 # ADR-010: `emblem-mcp` Phase 3: real-profile consent, scope, and safety model
 
-- **Status:** Proposed 2026-12-16 (document only; **no code may reach the real profile until this ADR is accepted and merged**)
+- **Status:** **Accepted 2026-12-17 by the owner** (proposed 2026-12-16). Implementation follows `docs/plans/2026-12-17-emblem-mcp-phase3-plan.md`; every Phase 3 feature stays off by default (decision 1).
 - **Date:** 2026-12-16
 - **Decided by:** the builder agent, under the owner's delegation and research section 6 (`docs/emblem/research/2026-12-09-emblem-mcp-v2.md`) `[decided-by-agent]`. The owner accepts or rejects it.
 - **Changes:** defines the security, consent, scoping, redaction, and auditing architecture required before `emblem-mcp` may connect to the real profile (Phase 3). When accepted and implemented, this ADR supersedes ADR-004 decision 3 ("test worlds only") **only** for the explicit opt-in modes (`observe`, `act`, `dev`) defined below. ADR-001 invariants R1–R9, ADR-002 (unsafe crates), ADR-004 decision 6 (out of the app bundle until explicitly revisited), R3 (vault `Surfaces::UI` only), and R4 (private tabs invisible on the script surface) remain strictly unchanged.
