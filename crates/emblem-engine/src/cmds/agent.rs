@@ -85,6 +85,7 @@ pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 30_000;
 const AGENT_FILL_FORM_JS: &str = include_str!("agent_fill_form.js");
 const AGENT_WAIT_FOR_JS: &str = include_str!("agent_wait_for.js");
 const AGENT_FIND_REFS_JS: &str = include_str!("agent_find_refs.js");
+const AGENT_SHIM_JS: &str = include_str!("agent_shim.js");
 
 /// The ported Playwright ARIA role/name and snapshot script (Apache-2.0).
 const AGENT_SNAPSHOT_JS: &str = include_str!("agent_snapshot.js");
@@ -115,6 +116,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<AgentConsoleMessages>(),
         spec::<AgentNetworkRequests>(),
         spec::<AgentNetworkRequest>(),
+        spec::<AgentEnableShim>(),
     ]
 }
 
@@ -1691,9 +1693,31 @@ impl Command for AgentNetworkRequest {
         }
 
         if !ctx.caps().agent_network_bodies {
+            // On macOS WebKit, if the opt-in page-world shim captured request/response bodies for
+            // this entry, return them directly (already redacted on ingest).
+            if entry.source == "shim" {
+                let req_body = matches!(
+                    p.body,
+                    AgentNetworkBodyKind::Request | AgentNetworkBodyKind::Both
+                )
+                .then(|| entry.shim_request_body.clone())
+                .flatten();
+                let resp_body = matches!(
+                    p.body,
+                    AgentNetworkBodyKind::Response | AgentNetworkBodyKind::Both
+                )
+                .then(|| entry.shim_response_body.clone())
+                .flatten();
+                return Ok(Outcome::Ready(AgentNetworkRequestOutput {
+                    request: entry,
+                    request_body: req_body,
+                    response_body: resp_body,
+                    body_truncated: false,
+                }));
+            }
             return Err(CmdError::new(
                 ErrorCode::Unavailable,
-                "network request/response bodies are not supported by this engine",
+                "network request/response bodies are not supported by this engine (on macOS, opt in per tab with agent.enableShim for fetch/XHR bodies)",
             ));
         }
         require_view(tab)?;
@@ -1708,6 +1732,105 @@ impl Command for AgentNetworkRequest {
             body: p.body,
             max_bytes,
             reply,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: SNAPSHOT_TIMEOUT_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
+    }
+}
+
+// ---- agent.enableShim (Phase 2d: macOS opt-in page-world shim) --------------------------------
+
+/// Parameters for `agent.enableShim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentEnableShimParams {
+    /// Tab to install, drain, or remove the opt-in page-world shim on.
+    pub id: TabId,
+    /// `true` to install (or drain if already installed); `false` to disable and restore globals.
+    pub enabled: bool,
+}
+
+/// Output of `agent.enableShim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentEnableShimOutput {
+    pub enabled: bool,
+    pub active: bool,
+    /// `true` if page scripts overwrote any shimmed global (`window.fetch`, `XMLHttpRequest`,
+    /// `console.*`) after the shim was installed.
+    pub tampered: bool,
+    #[serde(default)]
+    pub tampered_apis: Vec<String>,
+    /// Number of console entries drained into `agent.consoleMessages` during this call.
+    pub drained_console: usize,
+    /// Number of fetch/XHR entries drained into `agent.networkRequests` during this call.
+    pub drained_network: usize,
+    /// `true` when the page-world shim is active on this engine (pages can detect patched
+    /// globals via `Function.prototype.toString`, stack frames, or property inspection).
+    pub detectable_by_page: bool,
+    pub note: String,
+}
+
+/// Builds the page-world IIFE call for `agent.enableShim`.
+pub fn build_agent_shim_script(enabled: bool) -> String {
+    let params = serde_json::json!({ "enabled": enabled }).to_string();
+    let encoded = serde_json::to_string(&params).unwrap_or_else(|_| "\"{}\"".to_owned());
+    format!("({AGENT_SHIM_JS})({encoded})")
+}
+
+pub(crate) struct AgentEnableShim;
+
+impl Command for AgentEnableShim {
+    const ID: &'static str = "agent.enableShim";
+    const KIND: Kind = Kind::Action;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    const ACCESS: Access = Access::Open;
+    type Params = AgentEnableShimParams;
+    type Output = AgentEnableShimOutput;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentEnableShimParams>> {
+        vec![Example::ok(
+            AgentEnableShimParams {
+                id: TabId(1),
+                enabled: false,
+            },
+            "disable the opt-in page-world shim on tab 1",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentEnableShimParams,
+    ) -> Result<Outcome<AgentEnableShimOutput>, CmdError> {
+        let tab = target(ctx, Some(p.id))?;
+        // On engines with native CDP console + network (Windows WebView2), no page-world shim is
+        // needed and nothing is injected into the page world.
+        if ctx.caps().agent_console_native && ctx.caps().agent_network_bodies {
+            return Ok(Outcome::Ready(AgentEnableShimOutput {
+                enabled: false,
+                active: false,
+                tampered: false,
+                tampered_apis: Vec::new(),
+                drained_console: 0,
+                drained_network: 0,
+                detectable_by_page: false,
+                note: "Native CDP console and network capture is active; page-world shim is not needed."
+                    .to_owned(),
+            }));
+        }
+        require_view(tab)?;
+        let reply = ctx.pending(Wait::AgentPageShim { tab: tab.id });
+        ctx.effect(Effect::AgentPageShim {
+            tab: tab.id,
+            enabled: p.enabled,
+            script: build_agent_shim_script(p.enabled),
+            reply,
+            max_units: MAX_SNAPSHOT_EVAL_UNITS,
         });
         ctx.effect(Effect::Timer {
             after_ms: SNAPSHOT_TIMEOUT_MS,

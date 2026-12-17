@@ -138,6 +138,12 @@ pub struct NetworkEntry {
     /// Capture source (`cdp`, `resource-timing`, `navigation`, `shim`).
     #[serde(default)]
     pub source: String,
+    /// Redacted request body captured by the opt-in macOS page-world shim (Phase 2d), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_request_body: Option<String>,
+    /// Redacted response body captured by the opt-in macOS page-world shim (Phase 2d), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_response_body: Option<String>,
 }
 
 impl NetworkEntry {
@@ -165,6 +171,8 @@ impl NetworkEntry {
             .saturating_add(self.blocked_reason.as_ref().map_or(0, String::len))
             .saturating_add(self.cors_error.as_ref().map_or(0, String::len))
             .saturating_add(self.source.len())
+            .saturating_add(self.shim_request_body.as_ref().map_or(0, String::len))
+            .saturating_add(self.shim_response_body.as_ref().map_or(0, String::len))
             .saturating_add(96)
     }
 
@@ -173,6 +181,8 @@ impl NetworkEntry {
         self.request_headers = redact_headers(self.request_headers);
         self.response_headers = redact_headers(self.response_headers);
         self.error_text = self.error_text.as_deref().map(redact_tokens);
+        self.shim_request_body = self.shim_request_body.as_deref().map(redact_tokens);
+        self.shim_response_body = self.shim_response_body.as_deref().map(redact_tokens);
         self
     }
 
@@ -229,6 +239,12 @@ impl NetworkEntry {
         }
         if !incoming.source.is_empty() {
             self.source = incoming.source;
+        }
+        if incoming.shim_request_body.is_some() {
+            self.shim_request_body = incoming.shim_request_body;
+        }
+        if incoming.shim_response_body.is_some() {
+            self.shim_response_body = incoming.shim_response_body;
         }
     }
 }
@@ -661,6 +677,8 @@ pub fn parse_resource_timing_json(raw: &str) -> Vec<NetworkEntry> {
             from_cache: transfer == 0 && encoded > 0,
             started_ms,
             source: "resource-timing".to_owned(),
+            shim_request_body: None,
+            shim_response_body: None,
         });
     }
     out
@@ -773,6 +791,8 @@ mod tests {
                 from_cache: false,
                 started_ms: 100,
                 source: "cdp".into(),
+                shim_request_body: None,
+                shim_response_body: None,
             },
         );
         // Merge response + failure (CORS).
@@ -798,6 +818,8 @@ mod tests {
                 from_cache: false,
                 started_ms: 0,
                 source: "cdp".into(),
+                shim_request_body: None,
+                shim_response_body: None,
             },
         );
 
@@ -847,6 +869,8 @@ mod tests {
                         from_cache: false,
                         started_ms: 0,
                         source: "cdp".into(),
+                        shim_request_body: None,
+                        shim_response_body: None,
                     },
                 );
             }

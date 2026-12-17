@@ -120,4 +120,7 @@ pub enum Wait {
         seq: u64,
         max_bytes: usize,
     },
+    /// `agent.enableShim` (Phase 2d): `Effect::AgentPageShim` installing, draining, or disabling
+    /// the opt-in page-world console/fetch/XHR shim on `tab`. Resolved by `WebEvent::EvalResult`.
+    AgentPageShim { tab: TabId },
 }
