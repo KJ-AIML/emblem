@@ -48,6 +48,8 @@ Every MCP connection declares one mode during handshake; the mode cannot be esca
   - Every tab the agent reads or acts on displays a non-spoofable native **agent banner** at the top of the tab ("Controlled by `<client>` (`<mode>`)") with a **Stop** button.
   - The window toolbar displays an active-agent indicator with **Stop** whenever any real-profile session is live.
   - Clicking **Stop** immediately revokes the session token, cancels in-flight actions, closes the agent's connection, and clears any temporary origin grants.
+- **Session lifetime:** an approved session ends after 30 minutes without a tool call, when Emblem quits, when the Mac sleeps or the Windows session locks, and when the profile changes; a new connection always asks again. "Allow for this session" never outlives these.
+- **Agent input never reaches Emblem's own UI:** native input the agent causes (Slice 1d: `NSEvent`s delivered straight to a page's `WKWebView`; WebView2 CDP `Input.*`) is addressed to one page's web view only. It can never press, type into, or focus Emblem's chrome: the approval sheet, the agent banner and Stop, the confirmation sheets, the address field, menus or Settings. Those are drawn by GPUI, take only real HID input, and every approval waits for a real person's click or Touch ID / Windows Hello. A test proves an agent-caused event aimed at a sheet's button does nothing.
 
 ### 4. Scope: "Agent" Space default and per-session origin grants
 
@@ -104,6 +106,7 @@ Emblem itself—never the LLM or the MCP client—decides when an action is cons
 |---|---|
 | Prompt injection causes agent to exfiltrate email/bank data | Default logged-out "Agent" Space; separate `read`/`act` origin grants; cross-origin > 256 B query/fragment heuristic; non-spoofable tab banner + Stop. |
 | Prompt injection tricks agent into clicking "Pay" / "Delete" / "Send" | Emblem-enforced consequential-action confirmation sheet; Touch ID / Windows Hello on high-risk origins. |
+| Hijacked agent approves its own request or presses Stop/Allow | Agent input is addressed to a page's web view only; Emblem's sheets, banner and Settings take only real HID input (decision 3). |
 | Malicious local process connects to real-world socket | Socket off by default (R6); peer PID + executable path + code-signature verification in approval sheet; per-session random token. |
 | Agent harvests cookies, JWTs, or passwords via debug tools | `emblem_primitives::redact` across headers, cookies, storage, console, URLs; `•••` masking for password/OTP/cc-*; vault R3 unreachable. |
 | Agent inspects private browsing | Private tabs excluded on `Surfaces::SCRIPT` (R4) and never logged. |
