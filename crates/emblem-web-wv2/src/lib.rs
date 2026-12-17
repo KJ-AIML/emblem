@@ -7,6 +7,7 @@
 //! with `emblem-sys-win` through `apps/emblem`.
 
 mod agent;
+mod agent_diag;
 mod cdp;
 pub mod collect;
 pub mod context_menu;
@@ -402,8 +403,8 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         agent_trusted_input: world.is_test(),
         agent_js_input: world.is_test(),
         agent_screenshot_marks: world.is_test(),
-        agent_network_bodies: false,
-        agent_console_native: false,
+        agent_network_bodies: world.is_test(),
+        agent_console_native: world.is_test(),
     }
 }
 
@@ -617,6 +618,7 @@ impl WvEngine {
             let on_exit_cb = Rc::clone(&on_browser_exit);
             let on_ctrl_fail_cb = Rc::clone(&on_controller_failed);
             let profile_dir_cb = profile_dir.clone();
+            let world_is_test = world.is_test();
             let noop_pending: OpenPendingCallback = Rc::new(|_, _, _, _| None);
             Rc::new(
                 move |opener: TabId,
@@ -652,6 +654,7 @@ impl WvEngine {
                         desk: desk_weak.clone(),
                         popups: popups_weak.clone(),
                         downloads: downloads_weak.clone(),
+                        agent_diag: world_is_test,
                     })
                     .ok()?;
                     view.attach_environment(&ready_env);
@@ -947,6 +950,7 @@ impl WvEngine {
             desk: Rc::downgrade(&self.desk),
             popups: Rc::downgrade(&self.popups),
             downloads: Rc::downgrade(&self.downloads),
+            agent_diag: self.world.is_test(),
         })?;
 
         let ready_env = {
@@ -1368,6 +1372,31 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
+            Effect::AgentNetworkBody {
+                tab,
+                request_id,
+                body,
+                max_bytes,
+                reply,
+            } => {
+                if !self.world.is_test() {
+                    (self.events)(WebEvent::EvalResult {
+                        reply: *reply,
+                        value: Err("network bodies are allowed only in test worlds".to_owned()),
+                    });
+                    return Ok(None);
+                }
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentNetworkBody {
+                        request_id: request_id.clone(),
+                        body: *body,
+                        max_bytes: *max_bytes,
+                        reply: *reply,
+                    },
+                )?;
+                Ok(None)
+            }
             Effect::Screenshot { tab, name, reply } => {
                 self.run_on_view(
                     *tab,
@@ -1559,7 +1588,7 @@ mod tests {
         assert!(test_caps.agent_trusted_input);
         assert!(test_caps.agent_js_input);
         assert!(test_caps.agent_screenshot_marks);
-        assert!(!test_caps.agent_network_bodies);
-        assert!(!test_caps.agent_console_native);
+        assert!(test_caps.agent_network_bodies);
+        assert!(test_caps.agent_console_native);
     }
 }

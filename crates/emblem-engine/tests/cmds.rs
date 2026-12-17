@@ -4501,6 +4501,9 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("agent.waitFor", &[Surface::Script]),
     ("agent.handleDialog", &[Surface::Script]),
     ("agent.findRefs", &[Surface::Script]),
+    ("agent.consoleMessages", &[Surface::Script]),
+    ("agent.networkRequests", &[Surface::Script]),
+    ("agent.networkRequest", &[Surface::Script]),
 ];
 
 #[test]
@@ -4516,7 +4519,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 144);
+    assert_eq!(registry.len(), 147);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -5537,6 +5540,148 @@ fn page_screenshot_marks_requires_test_world_and_capability() -> Res<()> {
         .1
         .clone()?;
     assert_eq!(done, Value::Null);
+    Ok(())
+}
+
+/// Phase 2b: `agent.consoleMessages`, `agent.networkRequests`, and `agent.networkRequest` ingest
+/// `WebEvent::AgentConsole` / `WebEvent::AgentNetwork` into bounded redacted caches in test worlds
+/// only, and `body != none` gates on `agent_network_bodies`.
+#[test]
+fn agent_console_and_network_diagnostics_work_in_test_worlds_only() -> Res<()> {
+    // 1. Real world refuses all three commands with AGENT_TEST_WORLD_ONLY.
+    let mut real = World::new()?;
+    for (cmd, params) in [
+        ("agent.consoleMessages", json!({ "id": 1 })),
+        ("agent.networkRequests", json!({ "id": 1 })),
+        (
+            "agent.networkRequest",
+            json!({ "id": 1, "request_id": "r1" }),
+        ),
+    ] {
+        let err = real.script(cmd, params).err().ok_or("expected refusal")?;
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.message, cmds::AGENT_TEST_WORLD_ONLY);
+    }
+
+    // 2. Test world ingests console + network events, redacts secrets, and serves queries.
+    let mut w = World::test_world()?;
+    w.web.caps.agent_console_native = true;
+    w.web.caps.agent_network_bodies = true;
+    let opened = w.script("tab.new", json!({ "url": "http://127.0.0.1/" }))?;
+    let tab_id = opened["id"].as_u64().ok_or("tab id")?;
+    let tab = TabId(tab_id);
+    w.web_event(WebEvent::AgentConsole {
+        tab,
+        entry: cmds::ConsoleEntry {
+            seq: 0,
+            level: "error".into(),
+            text: "failed with Bearer supersecret12345".into(),
+            source: Some("console".into()),
+            url: Some("http://127.0.0.1/app.js?token=abc".into()),
+            line: Some(42),
+            column: Some(5),
+            stack: None,
+            timestamp_ms: 1000,
+        },
+    })?;
+    w.web_event(WebEvent::AgentNetwork {
+        tab,
+        entry: cmds::NetworkEntry {
+            seq: 0,
+            id: "r1".into(),
+            method: "POST".into(),
+            url: "http://127.0.0.1/api?api_key=topsecret".into(),
+            resource_type: "Fetch".into(),
+            status: Some(422),
+            status_text: Some("Unprocessable".into()),
+            mime_type: Some("application/json".into()),
+            request_headers: vec![("Authorization".into(), "Bearer supersecret12345".into())],
+            response_headers: vec![("Set-Cookie".into(), "sid=hidden".into())],
+            encoded_data_length: Some(64),
+            duration_ms: Some(12),
+            failed: true,
+            error_text: Some("net::ERR_FAILED".into()),
+            blocked_reason: Some("origin".into()),
+            cors_error: Some("MissingAllowOriginHeader".into()),
+            from_cache: false,
+            started_ms: 1000,
+            source: "cdp".into(),
+        },
+    })?;
+
+    let c_val = w.script("agent.consoleMessages", json!({ "id": 1 }))?;
+    assert_eq!(c_val["total"], 1);
+    assert_eq!(c_val["native"], true);
+    let msg_text = c_val["messages"][0]["text"].as_str().ok_or("text")?;
+    assert!(!msg_text.contains("supersecret12345"));
+    assert!(msg_text.contains("•••"));
+
+    let n_val = w.script(
+        "agent.networkRequests",
+        json!({ "id": 1, "failed_only": true }),
+    )?;
+    assert_eq!(n_val["total"], 1);
+    assert_eq!(n_val["bodies_supported"], true);
+    assert_eq!(
+        n_val["requests"][0]["cors_error"],
+        "MissingAllowOriginHeader"
+    );
+    assert_eq!(
+        n_val["requests"][0]["url"],
+        "http://127.0.0.1/api?api_key=•••"
+    );
+
+    // Body fetch emits Effect::AgentNetworkBody and redacts returned body tokens.
+    let Outcome::Pending(reply) = w.engine.execute(
+        "agent.networkRequest",
+        json!({ "id": 1, "request_id": "r1", "body": "response" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected pending AgentNetworkBody".into());
+    };
+    assert!(w.web.applied.iter().any(|e| matches!(
+        e,
+        Effect::AgentNetworkBody {
+            request_id,
+            reply: r,
+            ..
+        } if request_id == "r1" && *r == reply
+    )));
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(json!({
+            "response_body": "{\"error\":\"bad\",\"token\":\"Bearer supersecret99999\"}",
+            "truncated": false
+        })
+        .to_string()),
+    })?;
+    let body_ans = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == reply)
+        .ok_or("reply")?
+        .1
+        .clone()?;
+    let resp_body = body_ans["response_body"].as_str().ok_or("response_body")?;
+    assert!(!resp_body.contains("supersecret99999"));
+    assert!(resp_body.contains("•••"));
+    assert_eq!(body_ans["request"]["request_headers"][0][1], "•••");
+    assert_eq!(body_ans["request"]["response_headers"][0][1], "•••");
+
+    // 3. When agent_network_bodies is false (macOS), body != none is refused with Unavailable.
+    w.web.caps.agent_network_bodies = false;
+    let unavail = w
+        .script(
+            "agent.networkRequest",
+            json!({ "id": 1, "request_id": "r1", "body": "response" }),
+        )
+        .err()
+        .ok_or("expected unavailable")?;
+    assert_eq!(unavail.code, ErrorCode::Unavailable);
     Ok(())
 }
 

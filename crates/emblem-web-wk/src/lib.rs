@@ -1061,6 +1061,13 @@ impl WebEngine for WkEngine {
             Effect::Screenshot { tab, name, reply } => {
                 self.screenshot(*tab, name, *reply).map(|()| None)
             }
+            Effect::AgentNetworkBody { reply, .. } => {
+                (self.events)(WebEvent::EvalResult {
+                    reply: *reply,
+                    value: Err("network bodies are not available on macOS WebKit".to_owned()),
+                });
+                Ok(None)
+            }
             Effect::AgentScreenshot {
                 tab,
                 name,

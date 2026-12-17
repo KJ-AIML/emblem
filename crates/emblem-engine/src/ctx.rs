@@ -27,6 +27,7 @@ pub struct Ctx<'a> {
     pendings: Vec<(ReplyId, Wait)>,
     stopwatch: Option<Arc<dyn Stopwatch>>,
     caps: Capabilities,
+    agent_diag: Option<&'a crate::cmds::AgentDiagCache>,
 }
 
 /// Everything a command collected, in order, for the engine to apply: events first (to the state,
@@ -61,7 +62,20 @@ impl<'a> Ctx<'a> {
             pendings: Vec::new(),
             stopwatch: None,
             caps: Capabilities::default(),
+            agent_diag: None,
         }
+    }
+
+    /// Diagnostic ring buffers (console + network) for `agent.consoleMessages`,
+    /// `agent.networkRequests`, and `agent.networkRequest` (Phase 2b).
+    pub(crate) fn with_agent_diag(mut self, diag: &'a crate::cmds::AgentDiagCache) -> Self {
+        self.agent_diag = Some(diag);
+        self
+    }
+
+    /// Read-only access to the engine's bounded console + network caches.
+    pub fn agent_diag(&self) -> Option<&'a crate::cmds::AgentDiagCache> {
+        self.agent_diag
     }
 
     /// The engine's capabilities for this call (`agent.capabilities` and future capability checks).

@@ -334,6 +334,17 @@ pub enum WebEvent {
         reply: ReplyId,
         value: Result<String, String>,
     },
+    /// A console or browser log entry captured on `tab` (Phase 2b/2d, test worlds only).
+    AgentConsole {
+        tab: TabId,
+        entry: crate::cmds::ConsoleEntry,
+    },
+    /// A network request/response lifecycle update captured on `tab` (Phase 2b/2c/2d, test worlds
+    /// only).
+    AgentNetwork {
+        tab: TabId,
+        entry: crate::cmds::NetworkEntry,
+    },
     /// The answer to an `Effect::Screenshot`.
     ScreenshotDone { reply: ReplyId, ok: bool },
     /// The answer to an `Effect::SavePage`: the bytes written, or why not (never the path).

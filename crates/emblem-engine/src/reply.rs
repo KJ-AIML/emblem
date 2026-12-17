@@ -113,4 +113,11 @@ pub enum Wait {
     /// `agent.findRefs` (ADR-009 Slice 1e): `Effect::AgentFindRefs` searching refs across frames
     /// on `tab`. Resolved by `WebEvent::EvalResult`.
     AgentFindRefs { tab: TabId, max_results: usize },
+    /// `agent.networkRequest` (Phase 2b): `Effect::AgentNetworkBody` fetching request/response
+    /// bodies for entry `seq` on `tab`. Resolved by `WebEvent::EvalResult`.
+    AgentNetworkBody {
+        tab: TabId,
+        seq: u64,
+        max_bytes: usize,
+    },
 }
