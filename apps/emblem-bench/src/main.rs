@@ -127,6 +127,7 @@ agent.networkRequests
 agent.networkRequest
 agent.enableShim
 agent.storage
+agent.pageInfo
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.

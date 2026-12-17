@@ -4506,6 +4506,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("agent.networkRequest", &[Surface::Script]),
     ("agent.enableShim", &[Surface::Script]),
     ("agent.storage", &[Surface::Script]),
+    ("agent.pageInfo", &[Surface::Script]),
 ];
 
 #[test]
@@ -4521,7 +4522,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 149);
+    assert_eq!(registry.len(), 150);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -5794,6 +5795,49 @@ fn agent_console_and_network_diagnostics_work_in_test_worlds_only() -> Res<()> {
         .clone()?;
     assert_eq!(st_out["entries"][0]["value"], "•••");
     assert_eq!(st_out["entries"][0]["http_only"], true);
+
+    // 6. Phase 2f: agent.pageInfo runs in isolated world via Effect::Eval and redacts URLs.
+    let Outcome::Pending(pi_reply) = w.engine.execute(
+        "agent.pageInfo",
+        json!({ "id": tab_id }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected pending AgentPageInfo".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: pi_reply,
+        value: Ok(json!({
+            "url": "http://127.0.0.1/app?access_token=secret123",
+            "title": "Demo",
+            "ready_state": "complete",
+            "frames": [{ "index": 0, "src": "http://127.0.0.1/sub?api_key=k", "name": "", "title": "", "same_origin": true }],
+            "frameworks": [{ "name": "React", "version": "19.0.0", "signal": "[data-reactroot]" }],
+            "bundler": "vite",
+            "scripts": [{ "src": "http://127.0.0.1/@vite/client?token=t", "inline": false, "module": true, "async_attr": false, "defer": false, "has_source_map_hint": false }],
+            "source_maps": { "inline_hints": 1, "scripts_scanned": 1, "detected": ["app.js.map"] },
+            "web_vitals": { "ttfb_ms": 12, "fcp_ms": 40, "lcp_ms": 80, "cls": 0.01, "dom_content_loaded_ms": 30, "load_ms": 55 }
+        })
+        .to_string()),
+    })?;
+    let pi_out = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == pi_reply)
+        .ok_or("pageInfo reply")?
+        .1
+        .clone()?;
+    assert_eq!(pi_out["url"], "http://127.0.0.1/app?access_token=•••");
+    assert_eq!(
+        pi_out["frames"][0]["src"],
+        "http://127.0.0.1/sub?api_key=•••"
+    );
+    assert_eq!(pi_out["frameworks"][0]["name"], "React");
+    assert_eq!(pi_out["bundler"], "vite");
+    assert_eq!(pi_out["web_vitals"]["lcp_ms"], 80);
     Ok(())
 }
 

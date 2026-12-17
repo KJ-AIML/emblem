@@ -558,6 +558,7 @@ impl Engine {
                         | Wait::AgentNetworkBody { .. }
                         | Wait::AgentPageShim { .. }
                         | Wait::AgentStorage { .. }
+                        | Wait::AgentPageInfo { .. }
                         | Wait::Find(_)
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
@@ -1386,6 +1387,7 @@ impl Engine {
                         | Wait::AgentNetworkBody { tab: t, .. }
                         | Wait::AgentPageShim { tab: t }
                         | Wait::AgentStorage { tab: t, .. }
+                        | Wait::AgentPageInfo { tab: t }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1448,6 +1450,7 @@ impl Engine {
                         | Wait::AgentNetworkBody { tab: t, .. }
                         | Wait::AgentPageShim { tab: t }
                         | Wait::AgentStorage { tab: t, .. }
+                        | Wait::AgentPageInfo { tab: t }
                         if *t == tab
                 )
             })
@@ -1557,6 +1560,33 @@ impl Engine {
                                     EngineError::new(
                                         ErrorCode::Internal,
                                         format!("waitFor answer: {e}"),
+                                    )
+                                })
+                            }),
+                        Err(page_error) => {
+                            Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
+                        }
+                    };
+                    self.deliver(host, *reply, answer);
+                    return None;
+                }
+                if let Some(Wait::AgentPageInfo { .. }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentPageInfo { .. }))
+                {
+                    let answer = match value {
+                        Ok(text) => serde_json::from_str::<crate::cmds::AgentPageInfoOutput>(text)
+                            .map_err(|e| {
+                                EngineError::new(
+                                    ErrorCode::WebEngine,
+                                    format!("malformed pageInfo payload: {e}"),
+                                )
+                            })
+                            .map(crate::cmds::redact_page_info_output)
+                            .and_then(|out| {
+                                serde_json::to_value(out).map_err(|e| {
+                                    EngineError::new(
+                                        ErrorCode::Internal,
+                                        format!("pageInfo answer: {e}"),
                                     )
                                 })
                             }),
@@ -1879,6 +1909,7 @@ impl Engine {
                         | Wait::AgentNetworkBody { .. }
                         | Wait::AgentPageShim { .. }
                         | Wait::AgentStorage { .. }
+                        | Wait::AgentPageInfo { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {
