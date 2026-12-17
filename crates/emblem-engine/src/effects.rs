@@ -327,6 +327,18 @@ pub enum Effect {
         reply: ReplyId,
         max_units: usize,
     },
+    /// Inspect cookies (`WKHTTPCookieStore` / CDP `Network.getCookies`), `localStorage`,
+    /// `sessionStorage`, or IndexedDB database names (`agent.storage`, Phase 2e, test worlds
+    /// only). Answers via `WebEvent::EvalResult` with JSON `AgentStorageOutput` (redacted in the
+    /// engine before delivery).
+    AgentStorage {
+        tab: TabId,
+        kind: crate::cmds::AgentStorageKind,
+        key: Option<String>,
+        script: String,
+        reply: ReplyId,
+        max_units: usize,
+    },
     /// Search the page of `tab` for `query` in the isolated world (find on page, `page.find`)
     /// and answer `WebEvent::FindResult` with `reply`: which match is current, how many there
     /// are, and whether the script stopped at a limit. The query is matched as plain text, never

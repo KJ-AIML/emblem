@@ -126,6 +126,7 @@ agent.consoleMessages
 agent.networkRequests
 agent.networkRequest
 agent.enableShim
+agent.storage
 ";
 
 /// `wait`'s timeout when none is given, in milliseconds.

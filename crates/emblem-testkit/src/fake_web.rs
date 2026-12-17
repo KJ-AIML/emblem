@@ -487,6 +487,7 @@ impl WebEngine for FakeWeb {
             | Effect::AgentScreenshot { .. }
             | Effect::AgentNetworkBody { .. }
             | Effect::AgentPageShim { .. }
+            | Effect::AgentStorage { .. }
             | Effect::Screenshot { .. }
             | Effect::Find { .. }
             | Effect::FindEnd { .. }

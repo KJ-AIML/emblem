@@ -1412,6 +1412,32 @@ impl WebEngine for WvEngine {
                 });
                 Ok(None)
             }
+            Effect::AgentStorage {
+                tab,
+                kind,
+                key,
+                script,
+                reply,
+                ..
+            } => {
+                if !self.world.is_test() {
+                    (self.events)(WebEvent::EvalResult {
+                        reply: *reply,
+                        value: Err("agent.storage is allowed only in test worlds".to_owned()),
+                    });
+                    return Ok(None);
+                }
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentStorage {
+                        kind: *kind,
+                        key: key.clone(),
+                        script: script.clone(),
+                        reply: *reply,
+                    },
+                )?;
+                Ok(None)
+            }
             Effect::Screenshot { tab, name, reply } => {
                 self.run_on_view(
                     *tab,

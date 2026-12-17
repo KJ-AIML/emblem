@@ -160,6 +160,12 @@ pub(crate) enum PendingOp {
         max_bytes: usize,
         reply: ReplyId,
     },
+    AgentStorage {
+        kind: emblem_engine::cmds::AgentStorageKind,
+        key: Option<String>,
+        script: String,
+        reply: ReplyId,
+    },
     Screenshot {
         name: String,
         reply: ReplyId,
@@ -2819,6 +2825,25 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                 &request_id,
                 body,
                 max_bytes,
+                move |value| {
+                    events_cb(WebEvent::EvalResult { reply, value });
+                },
+            );
+        }
+        PendingOp::AgentStorage {
+            kind,
+            key,
+            script,
+            reply,
+        } => {
+            let current_url = rc.borrow().last_url.as_ref().map(|u| u.as_str().to_owned());
+            let events_cb = Rc::clone(&events);
+            crate::agent_diag::collect_storage(
+                &webview,
+                kind,
+                key,
+                script,
+                current_url,
                 move |value| {
                     events_cb(WebEvent::EvalResult { reply, value });
                 },

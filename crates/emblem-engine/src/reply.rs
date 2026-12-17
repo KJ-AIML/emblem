@@ -123,4 +123,10 @@ pub enum Wait {
     /// `agent.enableShim` (Phase 2d): `Effect::AgentPageShim` installing, draining, or disabling
     /// the opt-in page-world console/fetch/XHR shim on `tab`. Resolved by `WebEvent::EvalResult`.
     AgentPageShim { tab: TabId },
+    /// `agent.storage` (Phase 2e): `Effect::AgentStorage` inspecting cookies/storage/IndexedDB
+    /// metadata on `tab`. Resolved by `WebEvent::EvalResult`.
+    AgentStorage {
+        tab: TabId,
+        kind: crate::cmds::AgentStorageKind,
+    },
 }

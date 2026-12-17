@@ -4505,6 +4505,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("agent.networkRequests", &[Surface::Script]),
     ("agent.networkRequest", &[Surface::Script]),
     ("agent.enableShim", &[Surface::Script]),
+    ("agent.storage", &[Surface::Script]),
 ];
 
 #[test]
@@ -4520,7 +4521,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 148);
+    assert_eq!(registry.len(), 149);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -5752,6 +5753,47 @@ fn agent_console_and_network_diagnostics_work_in_test_worlds_only() -> Res<()> {
             .contains("supersecret88888")
     );
     assert_eq!(shim_req["response_body"], "{\"detail\":\"bad input\"}");
+
+    // 5. Phase 2e: agent.storage redacts cookies (always "•••") and sensitive localStorage keys.
+    let Outcome::Pending(st_reply) = w.engine.execute(
+        "agent.storage",
+        json!({ "id": tab_id, "kind": "cookies" }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?
+    else {
+        return Err("expected pending AgentStorage".into());
+    };
+    w.web_event(WebEvent::EvalResult {
+        reply: st_reply,
+        value: Ok(json!({
+            "kind": "cookies",
+            "origin": "127.0.0.1",
+            "entries": [{
+                "name": "sid",
+                "value": "raw-cookie-should-never-leak",
+                "value_len": 28,
+                "domain": "127.0.0.1",
+                "path": "/",
+                "secure": false,
+                "http_only": true
+            }],
+            "total": 1,
+            "truncated": false
+        })
+        .to_string()),
+    })?;
+    let st_out = w
+        .host
+        .replies
+        .iter()
+        .find(|(r, _)| *r == st_reply)
+        .ok_or("storage reply")?
+        .1
+        .clone()?;
+    assert_eq!(st_out["entries"][0]["value"], "•••");
+    assert_eq!(st_out["entries"][0]["http_only"], true);
     Ok(())
 }
 

@@ -14,7 +14,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use emblem_engine::WebEvent;
-use emblem_engine::cmds::{AgentNetworkBodyKind, ConsoleEntry, NetworkEntry};
+use emblem_engine::cmds::{
+    AgentNetworkBodyKind, AgentStorageKind, AgentStorageOutput, ConsoleEntry, NetworkEntry,
+    StorageEntry,
+};
 use emblem_primitives::TabId;
 use serde_json::{Value, json};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -297,6 +300,130 @@ fn parse_response_body(raw: Option<&str>, max_bytes: usize) -> (Option<String>, 
     };
     let (capped, trunc) = cap_string(text, max_bytes);
     (Some(capped), trunc)
+}
+
+/// Inspects cookies (`Network.getCookies`), `localStorage`, `sessionStorage`, or IndexedDB
+/// database names on WebView2 (Phase 2e, test worlds only). Cookie values are ALWAYS redacted to
+/// `"•••"`.
+pub(crate) fn collect_storage(
+    webview: &ICoreWebView2,
+    kind: AgentStorageKind,
+    key: Option<String>,
+    script: String,
+    current_url: Option<String>,
+    done: impl FnOnce(Result<String, String>) + 'static,
+) {
+    if kind == AgentStorageKind::Cookies {
+        let params = match &current_url {
+            Some(u) => json!({ "urls": [u] }),
+            None => json!({}),
+        };
+        let origin = current_url;
+        cdp::call(webview, "Network.getCookies", &params, move |raw| {
+            let Some(s) = raw else {
+                done(Err("Network.getCookies failed".to_owned()));
+                return;
+            };
+            let out = parse_cdp_cookies(&s, origin, key.as_deref());
+            match serde_json::to_string(&out) {
+                Ok(text) => done(Ok(text)),
+                Err(e) => done(Err(format!("serialize cookies: {e}"))),
+            }
+        });
+        return;
+    }
+
+    let expr = format!("(async () => {{ {script} }})()");
+    let wv2 = webview.clone();
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_raw| {
+        let frame_id = tree_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| {
+                v.get("frameTree")
+                    .and_then(|ft| ft.get("frame"))
+                    .and_then(|f| f.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        let Some(fid) = frame_id else {
+            done(Err("could not locate main frame for storage".to_owned()));
+            return;
+        };
+        cdp::eval_in_frame(
+            &wv2,
+            cdp::EvalInFrameRequest {
+                frame_id: &fid,
+                session_id: None,
+                world_name: "Emblem",
+                expression: expr,
+                user_gesture: false,
+                await_promise: true,
+            },
+            move |eval_raw| {
+                let Some(s) = eval_raw else {
+                    done(Err("storage eval failed".to_owned()));
+                    return;
+                };
+                match cdp::extract_string_result(&s, emblem_engine::cmds::MAX_SNAPSHOT_EVAL_UNITS) {
+                    Some(text) => done(Ok(text)),
+                    None => done(Err("storage eval returned non-string".to_owned())),
+                }
+            },
+        );
+    });
+}
+
+pub(crate) fn parse_cdp_cookies(
+    raw: &str,
+    origin: Option<String>,
+    filter_key: Option<&str>,
+) -> AgentStorageOutput {
+    let mut entries = Vec::new();
+    let mut total = 0_usize;
+    if let Ok(v) = serde_json::from_str::<Value>(raw)
+        && let Some(arr) = v.get("cookies").and_then(Value::as_array)
+    {
+        for c in arr {
+            let Some(name) = c.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(fk) = filter_key
+                && fk != name
+            {
+                continue;
+            }
+            total += 1;
+            if entries.len() >= 200 {
+                continue;
+            }
+            let val_len = c.get("value").and_then(Value::as_str).map(str::len);
+            let expires_ms = c
+                .get("expires")
+                .and_then(Value::as_f64)
+                .filter(|&e| e > 0.0)
+                .and_then(|e| non_neg_f64_to_u64(e * 1000.0));
+            entries.push(StorageEntry {
+                name: name.to_owned(),
+                value: Some(emblem_primitives::redact::REDACTED.to_owned()),
+                value_len: val_len,
+                domain: c.get("domain").and_then(Value::as_str).map(str::to_owned),
+                path: c.get("path").and_then(Value::as_str).map(str::to_owned),
+                secure: c.get("secure").and_then(Value::as_bool),
+                http_only: c.get("httpOnly").and_then(Value::as_bool),
+                same_site: c.get("sameSite").and_then(Value::as_str).map(str::to_owned),
+                expires_ms,
+                version: None,
+            });
+        }
+    }
+    AgentStorageOutput {
+        kind: AgentStorageKind::Cookies,
+        origin,
+        truncated: total > entries.len(),
+        entries,
+        total,
+    }
 }
 
 // ---- CDP JSON parsers -------------------------------------------------------------------------

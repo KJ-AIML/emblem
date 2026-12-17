@@ -15,11 +15,14 @@
 
 use block2::RcBlock;
 use emblem_engine::WebEvent;
-use emblem_engine::cmds::{NetworkEntry, agent_diag::parse_resource_timing_json};
-use emblem_primitives::TabId;
+use emblem_engine::cmds::{
+    AgentStorageKind, AgentStorageOutput, NetworkEntry, StorageEntry,
+    agent_diag::{parse_resource_timing_json, serialize_storage_output},
+};
+use emblem_primitives::{ReplyId, TabId};
 use objc2::runtime::AnyObject;
-use objc2_foundation::{NSError, NSHTTPURLResponse, NSString};
-use objc2_web_kit::{WKContentWorld, WKWebView};
+use objc2_foundation::{NSArray, NSError, NSHTTPCookie, NSHTTPURLResponse, NSString};
+use objc2_web_kit::{WKContentWorld, WKWebView, WKWebsiteDataStore};
 
 use crate::{eval, wk};
 
@@ -133,6 +136,125 @@ pub(crate) fn collect_resource_timing(
             Some(&done),
         );
     }
+}
+
+/// Inspects cookies for `host` via public `WKHTTPCookieStore::getAllCookies:` (Phase 2e, test
+/// worlds only). Cookie values are ALWAYS redacted to `"•••"`; metadata only is returned.
+pub(crate) fn collect_cookies(
+    store: &WKWebsiteDataStore,
+    host: Option<String>,
+    filter_key: Option<String>,
+    reply: ReplyId,
+    events: crate::Events,
+) {
+    let done = RcBlock::new(move |cookies: std::ptr::NonNull<NSArray<NSHTTPCookie>>| {
+        wk::guard(|| {
+            // SAFETY: WebKit passes a live `NSArray<NSHTTPCookie>` on the main thread.
+            let list = unsafe { cookies.as_ref() };
+            let mut entries = Vec::new();
+            let mut total = 0_usize;
+            for cookie in list.iter() {
+                let domain = cookie.domain().to_string();
+                if let Some(ref h) = host
+                    && !cookie_matches_host(&domain, h)
+                {
+                    continue;
+                }
+                let name = cookie.name().to_string();
+                if let Some(ref fk) = filter_key
+                    && fk != &name
+                {
+                    continue;
+                }
+                total += 1;
+                if entries.len() >= 200 {
+                    continue;
+                }
+                let val_len = cookie.value().to_string().len();
+                let path = cookie.path().to_string();
+                let expires_ms = cookie.expiresDate().and_then(|d| {
+                    let secs = d.timeIntervalSince1970();
+                    if secs.is_finite() && secs >= 0.0 {
+                        let s = format!("{:.0}", (secs * 1000.0).floor());
+                        s.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                });
+                let same_site = cookie.sameSitePolicy().map(|s| s.to_string());
+                entries.push(StorageEntry {
+                    name,
+                    value: Some(emblem_primitives::redact::REDACTED.to_owned()),
+                    value_len: Some(val_len),
+                    domain: Some(domain),
+                    path: Some(path),
+                    secure: Some(cookie.isSecure()),
+                    http_only: Some(cookie.isHTTPOnly()),
+                    same_site,
+                    expires_ms,
+                    version: None,
+                });
+            }
+            let out = AgentStorageOutput {
+                kind: AgentStorageKind::Cookies,
+                origin: host.clone(),
+                truncated: total > entries.len(),
+                entries,
+                total,
+            };
+            events(WebEvent::EvalResult {
+                reply,
+                value: Ok(serialize_storage_output(&out)),
+            });
+        });
+    });
+    // SAFETY: public `WKWebsiteDataStore.httpCookieStore.getAllCookies:` on the main thread.
+    unsafe {
+        let cookie_store = store.httpCookieStore();
+        cookie_store.getAllCookies(&done);
+    }
+}
+
+/// Runs `script` via `callAsyncJavaScript` in the isolated `world` for `local`, `session`, or
+/// `indexeddb` storage inspection (Phase 2e, test worlds only).
+pub(crate) fn collect_web_storage(
+    web: &WKWebView,
+    world: &WKContentWorld,
+    script: &str,
+    reply: ReplyId,
+    max_units: usize,
+    events: crate::Events,
+) {
+    let done = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+        wk::guard(|| {
+            let value = if !error.is_null() {
+                // SAFETY: non-null NSError provided by WebKit on the main thread.
+                Err(eval::error_text(unsafe { &*error }))
+            } else {
+                // SAFETY: WebKit hands a valid object or nil on the main thread.
+                eval::result_text(unsafe { result.as_ref() }, max_units)
+            };
+            events(WebEvent::EvalResult { reply, value });
+        });
+    });
+    let js = NSString::from_str(script);
+    // SAFETY: public `callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:` on
+    // the main thread with a guarded completion block.
+    unsafe {
+        web.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &js,
+            None,
+            None,
+            world,
+            Some(&done),
+        );
+    }
+}
+
+fn cookie_matches_host(domain: &str, host: &str) -> bool {
+    let d = domain.trim_start_matches('.').to_ascii_lowercase();
+    let h = host.to_ascii_lowercase();
+    h == d || h.ends_with(&format!(".{d}"))
 }
 
 #[cfg(test)]
