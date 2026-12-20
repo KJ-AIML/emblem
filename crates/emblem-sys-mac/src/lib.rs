@@ -29,6 +29,7 @@ pub mod os;
 pub mod overlay;
 pub mod panels;
 pub mod pasteboard;
+pub mod peer;
 pub mod pressure;
 pub mod proc;
 pub mod quarantine;
