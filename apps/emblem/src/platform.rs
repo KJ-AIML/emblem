@@ -112,3 +112,100 @@ pub fn prewarm_web_engine(
 pub fn data_root() -> Option<PathBuf> {
     emblem_store::data_root(emblem_store::Platform::Windows, |k| std::env::var_os(k))
 }
+
+/// Who is on the other end of the script socket (ADR-010 decision 3), as a label for the approval
+/// sheet: `{pid, path, signing}`, read from the socket's audit token (`emblem_sys_mac::peer`).
+/// Windows has no script socket yet (parity `G-05`), so nothing there asks; Authenticode is
+/// MCP Phase 3h.
+#[cfg(target_os = "macos")]
+pub fn peer_label(stream: &std::os::unix::net::UnixStream) -> Option<serde_json::Value> {
+    Some(describe_peer(&emblem_sys_mac::peer::identify(stream)))
+}
+
+/// `peer_label`'s JSON for `peer`. The signature is a sentence: `signed <identifier> team <team>`,
+/// `ad-hoc signed <identifier>` (a valid signature with no team: ad hoc, or the system's own),
+/// `unsigned`, `invalid signature` or `unknown`. A missing pid or path is `null`.
+#[cfg(target_os = "macos")]
+fn describe_peer(peer: &emblem_sys_mac::peer::PeerIdentity) -> serde_json::Value {
+    use emblem_sys_mac::peer::Signing;
+    let signing = match &peer.signing {
+        Signing::Signed { identifier, team } => {
+            let identifier = identifier.as_deref().unwrap_or("(no identifier)");
+            match team {
+                Some(team) => format!("signed {identifier} team {team}"),
+                None => format!("ad-hoc signed {identifier}"),
+            }
+        }
+        Signing::Unsigned => "unsigned".to_owned(),
+        Signing::Invalid => "invalid signature".to_owned(),
+        Signing::Unknown => "unknown".to_owned(),
+    };
+    serde_json::json!({ "pid": peer.pid, "path": peer.path, "signing": signing })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use emblem_sys_mac::peer::{PeerIdentity, Signing};
+    use serde_json::json;
+
+    use super::describe_peer;
+
+    fn with(signing: Signing) -> PeerIdentity {
+        PeerIdentity {
+            pid: Some(42),
+            path: Some("/Applications/Agent.app/Contents/MacOS/agent".to_owned()),
+            signing,
+        }
+    }
+
+    #[test]
+    fn the_peer_label_says_the_signature_in_words() {
+        let signed = Signing::Signed {
+            identifier: Some("com.example.agent".to_owned()),
+            team: Some("ABCDE12345".to_owned()),
+        };
+        assert_eq!(
+            describe_peer(&with(signed)),
+            json!({
+                "pid": 42,
+                "path": "/Applications/Agent.app/Contents/MacOS/agent",
+                "signing": "signed com.example.agent team ABCDE12345",
+            })
+        );
+        let ad_hoc = Signing::Signed {
+            identifier: Some("agent-5555".to_owned()),
+            team: None,
+        };
+        assert_eq!(
+            describe_peer(&with(ad_hoc))["signing"],
+            "ad-hoc signed agent-5555"
+        );
+        assert_eq!(
+            describe_peer(&with(Signing::Unsigned))["signing"],
+            "unsigned"
+        );
+        assert_eq!(
+            describe_peer(&with(Signing::Invalid))["signing"],
+            "invalid signature"
+        );
+        assert_eq!(describe_peer(&with(Signing::Unknown))["signing"], "unknown");
+        let nothing = PeerIdentity {
+            pid: None,
+            path: None,
+            signing: Signing::Unknown,
+        };
+        assert_eq!(
+            describe_peer(&nothing),
+            json!({ "pid": null, "path": null, "signing": "unknown" })
+        );
+    }
+
+    /// The label of a real socket: both ends of a pair are this test process.
+    #[test]
+    fn the_peer_label_of_a_socket_pair_is_this_process() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let label = super::peer_label(&a).unwrap();
+        assert_eq!(label["pid"], json!(std::process::id()));
+        assert!(label["signing"].is_string());
+    }
+}

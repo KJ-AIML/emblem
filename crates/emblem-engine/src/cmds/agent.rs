@@ -35,10 +35,12 @@ pub const AGENT_TEST_WORLD_ONLY: &str = "agent commands work only in a test worl
 pub const AGENT_NEEDS_SESSION: &str =
     "this needs an approved agent session: call agent.requestSession first (ADR-010)";
 
-/// Message returned by `agent.requestSession` on the real profile until the approval sheet lands
-/// (MCP Phase 3c): no session can be approved yet, so none is.
-pub const AGENT_APPROVAL_NOT_BUILT: &str =
-    "the approval sheet for agent sessions is not built yet (MCP Phase 3c)";
+/// Message returned by `agent.requestSession` on the real profile when the person said no, or did
+/// not answer within `AGENT_SESSION_ASK_MS` (ADR-010 decision 3).
+pub const AGENT_SESSION_DENIED: &str = "the person denied this agent session";
+
+/// How long `agent.requestSession` waits for the person on the real profile before it is denied.
+pub const AGENT_SESSION_ASK_MS: u64 = 120_000;
 
 /// Message returned when a ref is no longer valid in the current document (ADR-009 decision 2).
 pub const STALE_REF_MESSAGE: &str = "stale-ref: take a new snapshot";
@@ -179,6 +181,13 @@ pub struct AgentRequestSessionParams {
     pub version: String,
     /// The mode it asks for.
     pub mode: crate::agent_access::AgentMode,
+    /// Who is on the other end of the socket (pid, executable path, code signature), as the app's
+    /// script router read it from the connection (ADR-010 decision 3), for the approval sheet.
+    /// **A client-supplied value is always replaced:** the router strips any `peer` a client sent
+    /// and puts in its own (or none, where the platform cannot tell), so this is never the
+    /// client's word. Shown to the person only; nothing trusts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<serde_json::Value>,
 }
 
 /// What `agent.requestSession` answers: the session's mode (`test` in a test world, where no
@@ -190,9 +199,12 @@ pub struct AgentSessionAnswer {
 }
 
 /// `agent.requestSession {client, version, mode}`, SCRIPT: an agent asks to use this profile.
-/// In a test world it is granted at once (`mode: "test"`). On the real profile the person
-/// approves or denies it in Emblem's own window (ADR-010 decision 3); until that sheet lands
-/// (Phase 3c) it is refused, so no real-profile session can exist yet.
+/// In a test world it is granted at once (`mode: "test"`, session 0). On the real profile (with
+/// Settings › Agent access on) the call waits for the person (ADR-010 decision 3): `Pending`, with
+/// `Effect::AskAgentSession` for the app and a `AGENT_SESSION_ASK_MS` timer. The app answers with
+/// `WebEvent::AgentSessionDecided`: approved, the answer is a new session id (never 0) and the mode
+/// the person chose (never stronger than asked); denied or timed out, `Unavailable`
+/// (`AGENT_SESSION_DENIED`).
 struct AgentRequestSession;
 
 impl Command for AgentRequestSession {
@@ -213,6 +225,7 @@ impl Command for AgentRequestSession {
                 client: "claude-code".to_owned(),
                 version: "2.1".to_owned(),
                 mode: crate::agent_access::AgentMode::Observe,
+                peer: None,
             },
             "ask for an observe session (granted at once in a test world)",
         )]
@@ -239,10 +252,19 @@ impl Command for AgentRequestSession {
                 mode: "test".to_owned(),
             }));
         }
-        Err(CmdError::new(
-            ErrorCode::Unavailable,
-            AGENT_APPROVAL_NOT_BUILT,
-        ))
+        let reply = ctx.pending(Wait::AgentSession { mode: p.mode });
+        ctx.effect(Effect::AskAgentSession {
+            reply,
+            client: client.to_owned(),
+            version: p.version,
+            mode: p.mode,
+            peer: p.peer,
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: AGENT_SESSION_ASK_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
     }
 }
 

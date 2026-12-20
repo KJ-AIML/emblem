@@ -1541,6 +1541,7 @@ impl WebEngine for WvEngine {
             | Effect::DeleteProfile { .. }
             | Effect::ChooseSavePath { .. }
             | Effect::Share { .. }
+            | Effect::AskAgentSession { .. }
             | Effect::VaultLoadIndex
             | Effect::VaultFill { .. }
             | Effect::VaultCompare { .. }

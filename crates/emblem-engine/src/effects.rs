@@ -545,6 +545,19 @@ pub enum Effect {
         path: String,
         reply: ReplyId,
     },
+    /// An agent asks to use this profile (`agent.requestSession` on the real profile, ADR-010
+    /// decision 3): the app asks the person in Emblem's own window and answers
+    /// `WebEvent::AgentSessionDecided { reply, approved }`. A `Timer` on the same reply denies it
+    /// if nobody answers. `client`, `version` and `mode` are what the agent said; `peer` is who the
+    /// app's script router saw on the socket (`{pid, path, signing}`, never the client's word), or
+    /// `None` where the platform cannot tell. The web engine has nothing to do.
+    AskAgentSession {
+        reply: ReplyId,
+        client: String,
+        version: String,
+        mode: crate::agent_access::AgentMode,
+        peer: Option<serde_json::Value>,
+    },
     /// Show the share picker for `url` (`page.share`): the app does it (`emblem_sys_mac::share`),
     /// anchored near the page's top-right corner; a test world shows nothing and logs (R9). The web
     /// engine has nothing to do.

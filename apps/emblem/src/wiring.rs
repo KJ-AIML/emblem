@@ -665,6 +665,41 @@ pub struct Owed {
     pub shares: Vec<SiteUrl>,
     /// The vault's effects (P4), in order, for `vault::effects::run`. None holds a secret.
     pub vault: Vec<Effect>,
+    /// `Effect::AskAgentSession` (ADR-010 decision 3): agents asking to use this profile, for the
+    /// person to approve or deny (`decide_agent_asks`).
+    pub agent_asks: Vec<AgentAsk>,
+}
+
+/// An agent asking to use this profile (`Effect::AskAgentSession`): what it said (`client`,
+/// `version`, `mode`) and who the script router saw on the socket (`peer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAsk {
+    pub reply: ReplyId,
+    pub client: String,
+    pub version: String,
+    pub mode: emblem_engine::agent_access::AgentMode,
+    pub peer: Option<Value>,
+}
+
+/// The app's answer to each agent ask, in order, with the line it logs: in MCP Phase 3c-i there is
+/// no approval sheet yet, so every ask is denied at once and the real profile stays closed. The
+/// browser sends each `WebEvent::AgentSessionDecided` to the engine (`Engine::on_web_event`),
+/// which answers the agent `Unavailable`. Phase 3c-ii puts the sheet here: the person's choice
+/// becomes `approved: Some(mode)`.
+pub fn decide_agent_asks(asks: Vec<AgentAsk>) -> Vec<(emblem_engine::WebEvent, String)> {
+    asks.into_iter()
+        .map(|ask| {
+            let line = format!(
+                "agent session asked by {}: denied (approval sheet arrives in 3c-ii)",
+                ask.client
+            );
+            let decided = emblem_engine::WebEvent::AgentSessionDecided {
+                reply: ask.reply,
+                approved: None,
+            };
+            (decided, line)
+        })
+        .collect()
 }
 
 /// What the engine asked of the app about profiles (P5): enter a profile (`Effect::SwitchProfile`),
@@ -678,8 +713,8 @@ pub enum ProfileOp {
 
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
 /// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed`,
-/// `Effect::UpdateStage`, `Effect::SwitchProfile`, `Effect::DeleteProfile`, `Effect::ChooseSavePath`
-/// and `Effect::Share` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
+/// `Effect::UpdateStage`, `Effect::SwitchProfile`, `Effect::DeleteProfile`, `Effect::ChooseSavePath`,
+/// `Effect::Share` and `Effect::AskAgentSession` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
 /// once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
@@ -789,6 +824,23 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
             }
             Effect::Share { url } => {
                 self.owed.shares.push(url.clone());
+                Ok(None)
+            }
+            // ADR-010: the person answers an agent's ask in Emblem's own window.
+            Effect::AskAgentSession {
+                reply,
+                client,
+                version,
+                mode,
+                peer,
+            } => {
+                self.owed.agent_asks.push(AgentAsk {
+                    reply: *reply,
+                    client: client.clone(),
+                    version: version.clone(),
+                    mode: *mode,
+                    peer: peer.clone(),
+                });
                 Ok(None)
             }
             // P4: the vault's effects are the app's (`vault::effects::run`, after the call).
@@ -1884,6 +1936,91 @@ mod tests {
         }
     }
 
+    /// ADR-010, MCP Phase 3c-i: an agent's ask reaches the app (never the page side), and the app
+    /// denies every one at once (no approval sheet yet), so the agent hears `Unavailable` and the
+    /// real profile stays closed. The browser's `settle` does exactly this with each owed ask.
+    #[test]
+    fn every_agent_ask_is_denied_at_once_until_the_approval_sheet() {
+        use emblem_engine::agent_access::AgentMode;
+        use emblem_engine::{Registry, WebEvent, cmds};
+        use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState::default(), // the real profile
+            Arc::new(FakeClock::new(1_000)),
+        );
+        let mut web = AppWeb::new(FakeWeb::new());
+        let mut host = FakeHost::new();
+        let on = json_value(r#"{ "key": "agent_access", "value": true }"#);
+        engine
+            .execute("settings.set", on, Call::ui(), &mut web, &mut host)
+            .unwrap();
+        let _ = web.take_owed();
+        let ask = json_value(
+            r#"{ "client": "claude-code", "version": "2.1", "mode": "observe",
+                 "peer": { "pid": 42, "path": null, "signing": "unknown" } }"#,
+        );
+        let out = engine
+            .execute(
+                "agent.requestSession",
+                ask,
+                Call::script(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let Outcome::Pending(reply) = out else {
+            panic!("expected Pending, got {out:?}");
+        };
+        let owed = web.take_owed();
+        assert_eq!(
+            owed.agent_asks,
+            vec![AgentAsk {
+                reply,
+                client: "claude-code".to_owned(),
+                version: "2.1".to_owned(),
+                mode: AgentMode::Observe,
+                peer: Some(json_value(
+                    r#"{ "pid": 42, "path": null, "signing": "unknown" }"#
+                )),
+            }]
+        );
+        assert!(owed.timers.contains(&(cmds::AGENT_SESSION_ASK_MS, reply)));
+        // The page side never saw it.
+        assert!(
+            !web.page
+                .applied
+                .iter()
+                .any(|e| matches!(e, Effect::AskAgentSession { .. }))
+        );
+        // The app's answer: denied, with the line it logs.
+        let decided = decide_agent_asks(owed.agent_asks);
+        assert_eq!(
+            decided,
+            vec![(
+                WebEvent::AgentSessionDecided {
+                    reply,
+                    approved: None
+                },
+                "agent session asked by claude-code: denied (approval sheet arrives in 3c-ii)"
+                    .to_owned()
+            )]
+        );
+        for (event, _line) in decided {
+            engine.on_web_event(event, &mut web, &mut host).unwrap();
+        }
+        let answers: Vec<_> = host.replies.iter().filter(|(r, _)| *r == reply).collect();
+        assert_eq!(answers.len(), 1);
+        let err = answers[0].1.clone().unwrap_err();
+        assert_eq!(err.code, emblem_primitives::ErrorCode::Unavailable);
+        assert_eq!(err.message, cmds::AGENT_SESSION_DENIED);
+        assert!(decide_agent_asks(Vec::new()).is_empty());
+    }
+
+    fn json_value(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
     #[test]
     fn app_web_asks_the_page_side_what_floats() {
         // The engine asks the web engine through the app's wrapper before the sleeper runs: the
@@ -1975,6 +2112,7 @@ mod tests {
                 )],
                 shares: vec![page],
                 vault: vec![load, reveal],
+                agent_asks: vec![],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

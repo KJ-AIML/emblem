@@ -549,8 +549,11 @@ impl WebEngine for FakeWeb {
             }
             // Nothing to close here: `applied` keeps it for the tests.
             Effect::InspectorOff => None,
-            // The app's (a panel, the share picker): nothing for the web engine.
-            Effect::ChooseSavePath { .. } | Effect::Share { .. } => None,
+            // The app's (a panel, the share picker, the agent approval sheet): nothing for the
+            // web engine.
+            Effect::ChooseSavePath { .. }
+            | Effect::Share { .. }
+            | Effect::AskAgentSession { .. } => None,
             // Passwords (P4): the vault's are the app's, and the forms switch is kept in
             // `applied` for the tests.
             Effect::VaultLoadIndex

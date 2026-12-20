@@ -62,6 +62,18 @@
 //!   router, however many other answers land meanwhile; one that landed before `execute` returned
 //!   is the `Ready` answer).
 //!
+//! **Agent sessions (ADR-010 decision 3).** When a connection is accepted, after the uid check and
+//! the cap, the server reads who is on the other end once (`platform::peer_label`: pid, executable
+//! path and code signature from the socket's audit token on the Mac) and every request of the
+//! connection carries that label. The router puts it in an `agent.requestSession`'s params as
+//! `peer`, after taking out any `peer` the client sent, so the approval sheet never shows the
+//! client's own word. When the answer to that request is an approved session (`{session, mode}`,
+//! session not 0), the router binds `AgentGrant::approved(session, mode)` to the connection, and
+//! every later request on it runs with `Call::script_for_agent(grant)`. The grant goes when the
+//! connection ends (`closed`), when the person stops the session (`revoke`), or when a new approval
+//! on the same connection replaces it. A denial, a timeout and a test world's session (0, `test`)
+//! bind nothing.
+//!
 //! **Caps and bounds.** These are the limits on what the browser holds for the clients of the
 //! socket (every one has a test that fails without it, but for one, the transient parse: that the
 //! reader builds no tree is by construction, because it scans the line and keeps the text, and a
@@ -148,6 +160,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use emblem_engine::agent_access::{AgentGrant, AgentMode};
+use emblem_engine::cmds::AgentSessionAnswer;
 use emblem_engine::{EngineError, Outcome};
 use emblem_primitives::{ErrorCode, ReplyId, World};
 use serde::Deserialize;
@@ -586,6 +600,10 @@ impl Drop for Responder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnId(pub u64);
 
+/// The command an agent starts a session with (ADR-010 decision 3): the router gives it the
+/// connection's peer and binds an approved session to the connection.
+pub const REQUEST_SESSION: &str = "agent.requestSession";
+
 /// A request on its way to the main thread.
 pub struct Request {
     pub conn: ConnId,
@@ -593,6 +611,11 @@ pub struct Request {
     /// The params as the client wrote them (see `Wire`).
     pub params: Box<RawValue>,
     pub reply: Responder,
+    /// Who is on the other end of the connection, read once when it was accepted
+    /// (`{pid, path, signing}`, `platform::peer_label`), or `None` where the platform cannot tell.
+    /// The router puts it in an `agent.requestSession`'s params in place of anything the client
+    /// sent.
+    pub peer: Option<Arc<Value>>,
 }
 
 /// What the socket's threads tell the main thread, in the order it happened on each connection.
@@ -611,13 +634,20 @@ pub trait Target {
     /// unknown one `not-found` (the engine's own answer, the same words) without parsing anything.
     fn knows(&self, cmd: &str) -> bool;
 
-    /// `Engine::execute(cmd, params, Call::script(), …)`.
+    /// `Engine::execute(cmd, params, Call::script(), …)`, or with `Call::script_for_agent(grant)`
+    /// when the connection holds an approved agent session (`grant`, from the router; never from
+    /// the client).
     ///
     /// A `Pending(id)` is a promise: when the answer for `id` lands, the target hands it to
     /// `Router::deliver` (in the app: the host claims `id` and sends it to the task that owns the
     /// router, `replies::Replies::claim_outcome`). An answer that has landed already is returned
     /// as `Ready` (or an error) instead.
-    fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError>;
+    fn execute(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        grant: Option<AgentGrant>,
+    ) -> Result<Outcome<Value>, EngineError>;
 }
 
 /// What the app's browser gives the router (`app::ScriptRun`), apart from the window: run a command as
@@ -626,8 +656,14 @@ pub trait Target {
 pub trait Runs {
     /// Is `cmd` a command of the engine's registry (`Engine::knows`)?
     fn knows(&self, cmd: &str) -> bool;
-    /// `Engine::execute(cmd, params, Call::script(), …)` (and what the browser settles after it).
-    fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError>;
+    /// `Engine::execute(cmd, params, Call::script(), …)`, or `Call::script_for_agent(grant)` with a
+    /// grant (and what the browser settles after it).
+    fn run(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        grant: Option<AgentGrant>,
+    ) -> Result<Outcome<Value>, EngineError>;
     /// The host the engine's answers land in.
     fn host(&mut self) -> &mut AppHost;
 }
@@ -642,8 +678,13 @@ impl<R: Runs> Target for Hosted<R> {
         self.0.knows(cmd)
     }
 
-    fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
-        let out = self.0.run(cmd, params);
+    fn execute(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        grant: Option<AgentGrant>,
+    ) -> Result<Outcome<Value>, EngineError> {
+        let out = self.0.run(cmd, params, grant);
         self.0.host().claim_outcome(out)
     }
 }
@@ -652,11 +693,18 @@ impl<R: Runs> Target for Hosted<R> {
 struct Parked {
     conn: ConnId,
     reply: Responder,
+    /// An `agent.requestSession`: an approved answer binds the session to `conn`.
+    binds: bool,
 }
 
 /// The requests waiting for a `Pending` answer, by reply id (see the module docs for the caps).
 pub struct Router {
     parked: HashMap<ReplyId, Parked>,
+    /// The approved agent session of each connection (ADR-010 decision 3): bound when the answer
+    /// to that connection's `agent.requestSession` is an approval, dropped when the connection
+    /// ends (`closed`) or the session is stopped (`revoke`). Every request on the connection runs
+    /// with it (`Target::execute`'s `grant`).
+    sessions: HashMap<ConnId, AgentGrant>,
     /// The requests whose connection closed, by reply id, with when: their command still runs in
     /// the engine, so they count toward `MAX_PARKED` until the answer lands or `orphan_ttl` passes.
     orphans: HashMap<ReplyId, Instant>,
@@ -676,6 +724,7 @@ impl Router {
     pub fn with_orphan_ttl(orphan_ttl: Duration) -> Router {
         Router {
             parked: HashMap::new(),
+            sessions: HashMap::new(),
             orphans: HashMap::new(),
             orphan_ttl,
             #[cfg(test)]
@@ -701,6 +750,7 @@ impl Router {
             cmd,
             params,
             reply,
+            peer,
         } = req;
         if self.waiting() >= MAX_PARKED {
             reply.answer(Err(busy_requests()));
@@ -718,7 +768,7 @@ impl Router {
         {
             self.trees = self.trees.saturating_add(1);
         }
-        let params = match serde_json::from_str::<Value>(params.get()) {
+        let mut params = match serde_json::from_str::<Value>(params.get()) {
             Ok(params) => params,
             Err(e) => {
                 let message = format!("not a request: params: {e}");
@@ -726,29 +776,84 @@ impl Router {
                 return;
             }
         };
-        match target.execute(&cmd, params) {
-            Ok(Outcome::Ready(v)) => reply.answer(Ok(v)),
+        let binds = cmd == REQUEST_SESSION;
+        if binds {
+            put_peer(&mut params, peer.as_deref());
+        }
+        let grant = self.sessions.get(&conn).copied();
+        match target.execute(&cmd, params, grant) {
+            Ok(Outcome::Ready(v)) => {
+                let answer = Ok(v);
+                if binds {
+                    self.bind(conn, &answer);
+                }
+                reply.answer(answer);
+            }
             Ok(Outcome::Pending(id)) => {
-                self.parked.insert(id, Parked { conn, reply });
+                self.parked.insert(id, Parked { conn, reply, binds });
             }
             Err(e) => reply.answer(Err(e)),
         }
+    }
+
+    /// The answer to `conn`'s `agent.requestSession`: an approved session (`{session, mode}` with a
+    /// session other than 0, a test world's, and a mode of `AgentMode`) becomes the connection's
+    /// grant, in place of one it held. Anything else (a denial, a test world's `test`) binds
+    /// nothing and leaves what the connection held.
+    fn bind(&mut self, conn: ConnId, answer: &Result<Value, EngineError>) {
+        let Ok(value) = answer else {
+            return;
+        };
+        let Ok(AgentSessionAnswer { session, mode }) =
+            serde_json::from_value::<AgentSessionAnswer>(value.clone())
+        else {
+            return;
+        };
+        let Ok(mode) = serde_json::from_value::<AgentMode>(Value::String(mode)) else {
+            return;
+        };
+        if session == 0 {
+            return;
+        }
+        // A connection holds one session: a new approval ends the one it held, everywhere.
+        if let Some(old) = self.sessions.get(&conn).copied() {
+            self.revoke(old.session());
+        }
+        self.sessions
+            .insert(conn, AgentGrant::approved(session, mode));
+    }
+
+    /// Stops the agent session `session` (the person pressed **Stop**, ADR-010): no connection
+    /// holds its grant any more, so the next request on it runs as a plain script call (refused on
+    /// the real profile without a session). Requests already running are not cancelled here.
+    pub fn revoke(&mut self, session: u64) {
+        self.sessions.retain(|_, grant| grant.session() != session);
+    }
+
+    /// The approved agent session `conn` holds, if any.
+    #[cfg(test)]
+    pub fn session_of(&self, conn: ConnId) -> Option<AgentGrant> {
+        self.sessions.get(&conn).copied()
     }
 
     /// The answer for `id` landed: it goes to the request that waits for it. One whose connection
     /// has closed (or that was forgotten) is dropped without a word.
     pub fn deliver(&mut self, id: ReplyId, result: Result<Value, EngineError>) {
         if let Some(parked) = self.parked.remove(&id) {
+            if parked.binds {
+                self.bind(parked.conn, &result);
+            }
             parked.reply.answer(result);
         } else {
             self.orphans.remove(&id);
         }
     }
 
-    /// The connection `conn` has ended: the requests it parked are dropped, with no answer (there
-    /// is nobody to read it). Their commands keep running in the engine; the late answer finds
+    /// The connection `conn` has ended: its agent session, if it held one, ends with it, and the
+    /// requests it parked are dropped, with no answer (there is nobody to read it). Their commands keep running in the engine; the late answer finds
     /// nothing waiting (`deliver`), and until it comes each still counts toward the cap.
     pub fn closed(&mut self, conn: ConnId) {
+        self.sessions.remove(&conn);
         let gone: Vec<ReplyId> = self
             .parked
             .iter()
@@ -797,11 +902,30 @@ impl Router {
     }
 }
 
+/// Puts the connection's `peer` in an `agent.requestSession`'s params: a `peer` the client sent is
+/// always taken out first, so the person is never shown the client's own word for who it is.
+/// Params that are not an object are left for the engine to refuse.
+fn put_peer(params: &mut Value, peer: Option<&Value>) {
+    let Some(fields) = params.as_object_mut() else {
+        return;
+    };
+    fields.remove("peer");
+    if let Some(peer) = peer {
+        fields.insert("peer".to_owned(), peer.clone());
+    }
+}
+
 // ---- the socket -------------------------------------------------------------------------------
 
 /// How the server learns who is on the other end: the peer's uid. `getpeereid` in the app.
 #[cfg(unix)]
 pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
+
+/// How the server tells the person who is on the other end (ADR-010 decision 3): a label
+/// `{pid, path, signing}` read once per accepted connection, or `None` where the platform cannot
+/// tell. `platform::peer_label` in the app.
+#[cfg(unix)]
+pub type PeerLabel = fn(&UnixStream) -> Option<Value>;
 
 /// Where the reader hands what happens on its connection: `false` once the main thread is gone.
 #[cfg(unix)]
@@ -922,7 +1046,10 @@ pub fn open(
         serve(
             listener,
             our_uid(),
-            peer_uid,
+            Peers {
+                uid: peer_uid,
+                label: crate::platform::peer_label,
+            },
             forward,
             Arc::new(AtomicUsize::new(0)),
         )
@@ -962,15 +1089,24 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// What the server reads of each connection's peer: its uid (the check) and its label (for the
+/// approval sheet; read only for a connection that is admitted).
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub struct Peers {
+    pub uid: PeerUid,
+    pub label: PeerLabel,
+}
+
 /// Starts the accept thread on `listener`: a connection from a uid other than `ours` (as
-/// `peer_uid` says; a failed check counts as other) is closed at once, one beyond
-/// `MAX_CONNECTIONS` is answered `busy` and closed, every other gets its reader and writer
-/// threads. Answers how many connections are open.
+/// `peers.uid` says; a failed check counts as other) is closed at once, one beyond
+/// `MAX_CONNECTIONS` is answered `busy` and closed, every other gets its label (`peers.label`)
+/// and its reader and writer threads. Answers how many connections are open.
 #[cfg(unix)]
 pub fn serve(
     listener: UnixListener,
     ours: u32,
-    peer_uid: PeerUid,
+    peers: Peers,
     forward: Forward,
     queued_bytes: Arc<AtomicUsize>,
 ) -> io::Result<Live> {
@@ -985,7 +1121,7 @@ pub fn serve(
                     Ok(stream) => {
                         let conn = ConnId(next);
                         next = next.wrapping_add(1);
-                        admit(stream, conn, ours, peer_uid, &forward, &live, &queued_bytes);
+                        admit(stream, conn, ours, peers, &forward, &live, &queued_bytes);
                     }
                     Err(e) => {
                         log(&format!("script socket: accept: {e}"));
@@ -997,18 +1133,18 @@ pub fn serve(
         .map(|_| open_now)
 }
 
-/// The peer check, the cap, then the connection's threads.
+/// The peer check, the cap, the peer's label, then the connection's threads.
 #[cfg(unix)]
 fn admit(
     stream: UnixStream,
     conn: ConnId,
     ours: u32,
-    peer_uid: PeerUid,
+    peers: Peers,
     forward: &Forward,
     live: &Arc<AtomicUsize>,
     queued_bytes: &Arc<AtomicUsize>,
 ) {
-    match peer_uid(&stream) {
+    match (peers.uid)(&stream) {
         Ok(uid) if uid == ours => {}
         Ok(uid) => {
             log(&format!(
@@ -1036,6 +1172,9 @@ fn admit(
     }
     live.fetch_add(1, Ordering::SeqCst);
     let slot = Slot(Arc::clone(live));
+    // Read once, here, from the socket itself (the audit token on the Mac): every request of the
+    // connection carries it, and the router puts it in an `agent.requestSession`.
+    let peer = (peers.label)(&stream).map(Arc::new);
     let writer = match stream.try_clone() {
         Ok(w) => w,
         Err(e) => {
@@ -1061,7 +1200,7 @@ fn admit(
             let forward = Arc::clone(forward);
             std::thread::Builder::new()
                 .name("emblem-script-read".to_owned())
-                .spawn(move || read_loop(stream, conn, &to_writer, &forward, &state))
+                .spawn(move || read_loop(stream, conn, peer, &to_writer, &forward, &state))
         });
     if let Err(e) = spawned {
         log(&format!("script socket: no thread for a connection: {e}"));
@@ -1163,6 +1302,7 @@ impl Drop for Closing {
 fn read_loop(
     stream: UnixStream,
     conn: ConnId,
+    peer: Option<Arc<Value>>,
     to_writer: &mpsc::SyncSender<Queued>,
     forward: &Forward,
     state: &Arc<ConnState>,
@@ -1221,6 +1361,7 @@ fn read_loop(
                     cmd,
                     params,
                     reply,
+                    peer: peer.clone(),
                 })) {
                     close(&stream);
                     return;
@@ -1256,16 +1397,37 @@ mod tests {
     struct Fake {
         next: u64,
         ran: Vec<String>,
+        /// The grant each command ran with, in order.
+        grants: Vec<(String, Option<AgentGrant>)>,
+        /// The params of each `agent.requestSession`, as the target got them.
+        asks: Vec<Value>,
     }
 
     impl Target for Fake {
         fn knows(&self, cmd: &str) -> bool {
-            matches!(cmd, "echo" | "big" | "later")
+            matches!(cmd, "echo" | "big" | "later" | REQUEST_SESSION)
         }
 
-        fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+        fn execute(
+            &mut self,
+            cmd: &str,
+            params: Value,
+            grant: Option<AgentGrant>,
+        ) -> Result<Outcome<Value>, EngineError> {
             self.ran.push(cmd.to_owned());
+            self.grants.push((cmd.to_owned(), grant));
             match cmd {
+                // A test world's answer at once for the client `test-world`; otherwise it waits
+                // for the person, like the real profile.
+                REQUEST_SESSION => {
+                    let test_world = params["client"] == "test-world";
+                    self.asks.push(params);
+                    if test_world {
+                        return Ok(Outcome::Ready(json!({ "session": 0, "mode": "test" })));
+                    }
+                    self.next += 1;
+                    Ok(Outcome::Pending(ReplyId(self.next)))
+                }
                 "echo" => Ok(Outcome::Ready(params)),
                 // An answer of the size of a page's text: `{"bytes": N}` characters.
                 "big" => {
@@ -1301,7 +1463,12 @@ mod tests {
             matches!(cmd, "echo" | "later" | "early")
         }
 
-        fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+        fn execute(
+            &mut self,
+            cmd: &str,
+            params: Value,
+            _grant: Option<AgentGrant>,
+        ) -> Result<Outcome<Value>, EngineError> {
             self.ran += 1;
             let out = match cmd {
                 "echo" => Ok(Outcome::Ready(params)),
@@ -1338,6 +1505,7 @@ mod tests {
             cmd: cmd.to_owned(),
             params: raw(json!({ "n": id })),
             reply: Responder::new(id, tx, ConnState::detached()),
+            peer: None,
         };
         (req, rx)
     }
@@ -1372,6 +1540,157 @@ mod tests {
         assert_eq!(line(&rx1), json!({ "id": 1, "ok": "one" }));
         assert_eq!(router.parked(), 0);
         assert_eq!(router.outstanding(), 0);
+    }
+
+    // ---- agent sessions (ADR-010 decision 3, MCP Phase 3c-i) ----------------------------------
+
+    /// A request on `conn` with these params, from a peer the server labelled `peer`.
+    fn request_from(
+        conn: ConnId,
+        id: u64,
+        cmd: &str,
+        params: Value,
+        peer: Option<Value>,
+    ) -> (Request, mpsc::Receiver<Queued>) {
+        let (tx, rx) = mpsc::sync_channel(WRITER_QUEUE);
+        let req = Request {
+            conn,
+            cmd: cmd.to_owned(),
+            params: raw(params),
+            reply: Responder::new(id, tx, ConnState::detached()),
+            peer: peer.map(Arc::new),
+        };
+        (req, rx)
+    }
+
+    fn ask(client: &str) -> Value {
+        json!({ "client": client, "version": "1", "mode": "act" })
+    }
+
+    /// The grant the last command on the fake ran with.
+    fn last_grant(fake: &Fake) -> Option<AgentGrant> {
+        fake.grants.last().and_then(|(_, grant)| *grant)
+    }
+
+    #[test]
+    fn the_router_replaces_a_peer_the_client_sent_with_its_own() {
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        let ours = json!({ "pid": 42, "path": "/bin/agent", "signing": "unsigned" });
+        let mut lying = ask("agent");
+        lying["peer"] = json!({ "pid": 1, "signing": "signed com.apple.Safari team APPLE" });
+        let (req, _rx) = request_from(CONN, 1, REQUEST_SESSION, lying.clone(), Some(ours.clone()));
+        router.handle(req, &mut fake);
+        assert_eq!(fake.asks[0]["peer"], ours);
+        assert_eq!(fake.asks[0]["client"], "agent");
+        // A platform that cannot tell: the client's word is taken out all the same.
+        let (req, _rx) = request_from(CONN, 2, REQUEST_SESSION, lying.clone(), None);
+        router.handle(req, &mut fake);
+        assert!(fake.asks[1].get("peer").is_none(), "{}", fake.asks[1]);
+        // Another command's params are left as they came.
+        let (req, rx) = request_from(CONN, 3, "echo", lying.clone(), Some(ours));
+        router.handle(req, &mut fake);
+        assert_eq!(line(&rx)["ok"], lying);
+    }
+
+    #[test]
+    fn an_approved_session_binds_to_its_connection_only() {
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        let (a, b) = (ConnId(1), ConnId(2));
+        let (req, rx) = request_from(a, 1, REQUEST_SESSION, ask("agent"), None);
+        router.handle(req, &mut fake);
+        assert_eq!(router.parked(), 1);
+        assert_eq!(last_grant(&fake), None, "asked without a grant");
+        // The person approved: the answer reaches the client and the grant the connection.
+        router.deliver(ReplyId(1), Ok(json!({ "session": 5, "mode": "observe" })));
+        assert_eq!(
+            line(&rx),
+            json!({ "id": 1, "ok": { "session": 5, "mode": "observe" } })
+        );
+        let granted = Some(AgentGrant::approved(5, AgentMode::Observe));
+        assert_eq!(router.session_of(a), granted);
+        // Every later call on that connection carries it; another connection's does not.
+        let (req, _rx) = request_from(a, 2, "echo", json!({}), None);
+        router.handle(req, &mut fake);
+        assert_eq!(last_grant(&fake), granted);
+        let (req, _rx) = request_from(b, 3, "echo", json!({}), None);
+        router.handle(req, &mut fake);
+        assert_eq!(last_grant(&fake), None);
+        assert_eq!(router.session_of(b), None);
+        let (req, _rx) = request_from(a, 4, "later", json!({}), None);
+        router.handle(req, &mut fake);
+        assert_eq!(last_grant(&fake), granted);
+        // The connection ends: so does its session.
+        router.closed(a);
+        assert_eq!(router.session_of(a), None);
+    }
+
+    #[test]
+    fn revoke_ends_a_session_on_every_connection_that_holds_it() {
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        let (a, b) = (ConnId(1), ConnId(2));
+        for (conn, id, session) in [(a, 1_u64, 7_u64), (b, 2, 8)] {
+            let (req, _rx) = request_from(conn, id, REQUEST_SESSION, ask("agent"), None);
+            router.handle(req, &mut fake);
+            router.deliver(
+                ReplyId(id),
+                Ok(json!({ "session": session, "mode": "act" })),
+            );
+        }
+        router.revoke(7);
+        assert_eq!(router.session_of(a), None);
+        assert_eq!(
+            router.session_of(b),
+            Some(AgentGrant::approved(8, AgentMode::Act))
+        );
+        let (req, _rx) = request_from(a, 3, "echo", json!({}), None);
+        router.handle(req, &mut fake);
+        assert_eq!(last_grant(&fake), None, "a stopped session carries nothing");
+        // An unknown session: nothing changes.
+        router.revoke(99);
+        assert!(router.session_of(b).is_some());
+        // A new approval on a connection ends the session it held.
+        let (req, _rx) = request_from(b, 4, REQUEST_SESSION, ask("agent"), None);
+        router.handle(req, &mut fake);
+        assert_eq!(
+            last_grant(&fake),
+            Some(AgentGrant::approved(8, AgentMode::Act))
+        );
+        router.deliver(ReplyId(3), Ok(json!({ "session": 9, "mode": "dev" })));
+        assert_eq!(
+            router.session_of(b),
+            Some(AgentGrant::approved(9, AgentMode::Dev))
+        );
+    }
+
+    #[test]
+    fn a_denied_or_test_world_answer_binds_nothing() {
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        let (req, rx) = request_from(CONN, 1, REQUEST_SESSION, ask("agent"), None);
+        router.handle(req, &mut fake);
+        let denied = EngineError::new(ErrorCode::Unavailable, cmds::AGENT_SESSION_DENIED);
+        router.deliver(ReplyId(1), Err(denied));
+        assert_eq!(line(&rx)["err"]["message"], cmds::AGENT_SESSION_DENIED);
+        assert_eq!(router.session_of(CONN), None);
+        // A test world's session (0, `test`) is no grant: the engine needs none there.
+        let (req, rx) = request_from(CONN, 2, REQUEST_SESSION, ask("test-world"), None);
+        router.handle(req, &mut fake);
+        assert_eq!(line(&rx)["ok"]["mode"], "test");
+        assert_eq!(router.session_of(CONN), None);
+        // Only an answer to that connection's own `agent.requestSession` binds: the same words
+        // as the answer of another command do not.
+        let (req, _rx) = request_from(CONN, 3, "later", json!({}), None);
+        router.handle(req, &mut fake);
+        router.deliver(ReplyId(2), Ok(json!({ "session": 5, "mode": "dev" })));
+        assert_eq!(router.session_of(CONN), None);
+        // Nor an answer with a mode that is not one.
+        let (req, _rx) = request_from(CONN, 4, REQUEST_SESSION, ask("agent"), None);
+        router.handle(req, &mut fake);
+        router.deliver(ReplyId(3), Ok(json!({ "session": 5, "mode": "root" })));
+        assert_eq!(router.session_of(CONN), None);
     }
 
     #[test]
@@ -1807,7 +2126,11 @@ mod tests {
                     }
                 }
             });
-            let live = serve(listener, our_uid(), peer, forward, StdArc::clone(&queued)).unwrap();
+            let peers = Peers {
+                uid: peer,
+                label: |_| None,
+            };
+            let live = serve(listener, our_uid(), peers, forward, StdArc::clone(&queued)).unwrap();
             Served {
                 _dir: dir,
                 path,
@@ -2038,6 +2361,7 @@ mod tests {
                 cmd: wire.cmd,
                 params: wire.params,
                 reply: Responder::new(wire.id, tx, ConnState::detached()),
+                peer: None,
             };
             let mut fake = Fake::default();
             Router::default().handle(req, &mut fake);
@@ -2063,6 +2387,7 @@ mod tests {
                 cmd: wire.cmd,
                 params: wire.params,
                 reply: Responder::new(wire.id, tx, ConnState::detached()),
+                peer: None,
             };
             let mut fake = Fake::default();
             let mut router = Router::default();
@@ -3123,10 +3448,16 @@ mod tests {
             self.engine.knows(cmd)
         }
 
-        fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+        fn run(
+            &mut self,
+            cmd: &str,
+            params: Value,
+            grant: Option<AgentGrant>,
+        ) -> Result<Outcome<Value>, EngineError> {
             let web: &mut dyn WebEngine = &mut self.web;
             let host: &mut dyn Host = &mut self.host;
-            self.engine.execute(cmd, params, Call::script(), web, host)
+            let call = grant.map_or(Call::script(), Call::script_for_agent);
+            self.engine.execute(cmd, params, call, web, host)
         }
 
         fn host(&mut self) -> &mut crate::wiring::AppHost {
@@ -3171,6 +3502,7 @@ mod tests {
                 cmd: "tab.new".to_owned(),
                 params: raw(json!({ "url": "https://page.example/" })),
                 reply,
+                peer: None,
             },
             &mut target,
         );
@@ -3184,6 +3516,7 @@ mod tests {
                 cmd: "page.text".to_owned(),
                 params: raw(json!({ "id": tab })),
                 reply,
+                peer: None,
             },
             &mut target,
         );
@@ -3226,6 +3559,118 @@ mod tests {
         assert_eq!(target.0.host.replies.unclaimed(), 0);
     }
 
+    /// ADR-010 decision 3 through the app's glue (MCP Phase 3c-i): on the real profile with Agent
+    /// access on, a connection's `agent.requestSession` parks; when the person's approval reaches
+    /// the engine (`AgentSessionDecided`, which 3c-ii's sheet sends) the answer goes to the client,
+    /// the session is bound to that connection, and its later calls run with the grant: a read
+    /// passes, an action is too much for `observe`. Another connection still has no session.
+    #[test]
+    fn an_approved_session_reaches_the_engine_with_every_call_of_its_connection() {
+        use emblem_engine::{Effect, WebEvent};
+        let profile = tempfile::tempdir().unwrap();
+        let store = emblem_store::Store::open(profile.path()).unwrap();
+        let mut host = crate::wiring::AppHost::new(
+            crate::wiring::spawn_writer(store),
+            None,
+            std::collections::BTreeSet::new(),
+        );
+        let (sink, mut inbox) = futures::channel::mpsc::unbounded();
+        host.deliver_claimed_replies(sink);
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState::default(), // the real profile
+            StdArc::new(FakeClock::new(1_000)),
+        );
+        let mut web = FakeWeb::new();
+        engine
+            .execute(
+                "settings.set",
+                json!({ "key": "agent_access", "value": true }),
+                Call::ui(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let mut target = Hosted(EngineRuns {
+            engine,
+            web,
+            host,
+            _profile: profile,
+        });
+        let mut router = Router::default();
+        let (a, b) = (ConnId(1), ConnId(2));
+        let peer = json!({ "pid": 42, "path": "/bin/agent", "signing": "unsigned" });
+        let (req, rx) = request_from(
+            a,
+            1,
+            REQUEST_SESSION,
+            json!({ "client": "agent", "mode": "act", "peer": "forged" }),
+            Some(peer.clone()),
+        );
+        router.handle(req, &mut target);
+        assert_eq!(router.parked(), 1);
+        let (reply, seen) = target
+            .0
+            .web
+            .applied
+            .iter()
+            .find_map(|e| match e {
+                Effect::AskAgentSession { reply, peer, .. } => Some((*reply, peer.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(seen, Some(peer), "the router's peer, not the client's");
+        // The person approves, in a weaker mode than asked.
+        {
+            let EngineRuns {
+                engine, web, host, ..
+            } = &mut target.0;
+            engine
+                .on_web_event(
+                    WebEvent::AgentSessionDecided {
+                        reply,
+                        approved: Some(AgentMode::Observe),
+                    },
+                    web,
+                    host,
+                )
+                .unwrap();
+        }
+        let (id, answer) = inbox.try_recv().expect("the answer was not delivered");
+        router.deliver(id, answer);
+        let answer = line(&rx);
+        assert_eq!(answer["ok"]["mode"], "observe");
+        let session = answer["ok"]["session"].as_u64().unwrap();
+        assert!(session > 0);
+        assert_eq!(
+            router.session_of(a),
+            Some(AgentGrant::approved(session, AgentMode::Observe))
+        );
+        // A read passes the gate; an action needs `act`.
+        let (req, rx) = request_from(a, 2, "window.probe", json!({}), None);
+        router.handle(req, &mut target);
+        assert!(line(&rx)["ok"].is_object());
+        let (req, rx) = request_from(a, 3, "tab.new", json!({}), None);
+        router.handle(req, &mut target);
+        let refused = line(&rx);
+        assert!(
+            refused["err"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("needs an agent session in act mode"),
+            "{refused}"
+        );
+        // Another connection has no session.
+        let (req, rx) = request_from(b, 4, "window.probe", json!({}), None);
+        router.handle(req, &mut target);
+        assert_eq!(line(&rx)["err"]["message"], cmds::AGENT_NEEDS_SESSION);
+        // Stop: the connection's calls carry nothing again.
+        router.revoke(session);
+        let (req, rx) = request_from(a, 5, "window.probe", json!({}), None);
+        router.handle(req, &mut target);
+        assert_eq!(line(&rx)["err"]["message"], cmds::AGENT_NEEDS_SESSION);
+    }
+
     // ---- bench tabs, at the engine ----------------------------------------------------------
 
     /// The router over a real engine with the fakes of `emblem-testkit`.
@@ -3240,10 +3685,16 @@ mod tests {
             self.engine.knows(cmd)
         }
 
-        fn execute(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
+        fn execute(
+            &mut self,
+            cmd: &str,
+            params: Value,
+            grant: Option<AgentGrant>,
+        ) -> Result<Outcome<Value>, EngineError> {
             let web: &mut dyn WebEngine = &mut self.web;
             let host: &mut dyn Host = &mut self.host;
-            self.engine.execute(cmd, params, Call::script(), web, host)
+            let call = grant.map_or(Call::script(), Call::script_for_agent);
+            self.engine.execute(cmd, params, call, web, host)
         }
     }
 
@@ -3307,6 +3758,7 @@ mod tests {
                 cmd: "tab.new".to_owned(),
                 params: raw(json!({ "url": "https://bench.example/" })),
                 reply: Responder::new(1, tx, ConnState::detached()),
+                peer: None,
             },
             &mut t,
         );

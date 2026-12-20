@@ -358,6 +358,14 @@ pub enum WebEvent {
         reply: ReplyId,
         value: Result<FindStatus, String>,
     },
+    /// The person's answer to an `Effect::AskAgentSession` (ADR-010 decision 3), from the app:
+    /// `Some(mode)` approved it, in that mode (it may be weaker than the agent asked; never
+    /// stronger: the engine keeps the weaker of the two), `None` denied it. An answer for a reply
+    /// that is not waiting (unknown, answered, timed out) does nothing.
+    AgentSessionDecided {
+        reply: ReplyId,
+        approved: Option<crate::agent_access::AgentMode>,
+    },
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
     /// but it comes the same way so the engine has one entry point for what happens outside.
     TimerFired { reply: ReplyId },
@@ -580,6 +588,14 @@ mod tests {
                 value: Err("disk full".to_owned()),
             },
             WebEvent::TimerFired { reply: ReplyId(6) },
+            WebEvent::AgentSessionDecided {
+                reply: ReplyId(6),
+                approved: Some(crate::agent_access::AgentMode::Observe),
+            },
+            WebEvent::AgentSessionDecided {
+                reply: ReplyId(6),
+                approved: None,
+            },
             WebEvent::FindResult {
                 reply: ReplyId(7),
                 value: Ok(FindStatus {
