@@ -11,11 +11,13 @@
 //! - While pending, the view's `WebEvent`s are held inside the view (`HELD_CAP`) and replayed
 //!   under the adopting tab when `Effect::AdoptView { tab, surface }` runs.
 //! - `Effect::RejectView { surface }`, opener close/crash (`drop_of`), or expiry past
-//!   [`PENDING_TTL`] (pruned on `apply()`, zero timers) destroys the pending view cleanly (its
-//!   `PopupHandoff` completes any pending deferral with `Handled = true` and no `NewWindow`).
+//!   [`PENDING_TTL`] (pruned on `apply()`, zero timers) hands the pending view back as [`Gone`]
+//!   with its opener: the engine moves its downloads to the opener and keeps the view hidden
+//!   while it owns one (#115, #84), else destroys it (its `PopupHandoff` completes any pending
+//!   deferral with `Handled = true` and no `NewWindow`).
 //! - If the page calls `window.close()` while still pending, `close_by_page` moves the view to
-//!   the graveyard (dropped on next `prune()`, never inside WebView2's own callback) and records
-//!   its surface in `closed` so `AdoptView` returns `WebError::closed_by_page`.
+//!   the graveyard (handed back by the next `prune()`, never inside WebView2's own callback) and
+//!   records its surface in `closed` so `AdoptView` returns `WebError::closed_by_page`.
 
 #![allow(unsafe_code)]
 
@@ -93,13 +95,21 @@ struct Pending {
     made: Instant,
 }
 
+/// A pending view that will never be adopted, handed back to the engine with the tab that
+/// opened it (its downloads move there: `Downloads::orphaned`).
+pub(crate) struct Gone {
+    pub(crate) surface: SurfaceId,
+    pub(crate) opener: TabId,
+    pub(crate) view: View,
+}
+
 /// Manages surface IDs, pending popup views, closed-by-page markers, graveyard, and allowed popup
 /// sites (`Settings::popup_sites`) for one `WvEngine`.
 pub(crate) struct Popups {
     last_surface: Cell<u64>,
     pending: RefCell<BTreeMap<SurfaceId, Pending>>,
     closed: RefCell<Vec<SurfaceId>>,
-    graveyard: RefCell<Vec<View>>,
+    graveyard: RefCell<Vec<Gone>>,
     allowed: RefCell<BTreeSet<String>>,
 }
 
@@ -183,7 +193,11 @@ impl Popups {
             return false;
         };
         if let Ok(mut graveyard) = self.graveyard.try_borrow_mut() {
-            graveyard.push(gone.view);
+            graveyard.push(Gone {
+                surface,
+                opener: gone.opener,
+                view: gone.view,
+            });
         }
         if let Ok(mut closed) = self.closed.try_borrow_mut() {
             closed.push(surface);
@@ -205,30 +219,41 @@ impl Popups {
     }
 
     /// Takes a pending view out for `AdoptView` or `RejectView`.
-    pub(crate) fn take(&self, surface: SurfaceId) -> Option<View> {
+    pub(crate) fn take(&self, surface: SurfaceId) -> Option<Gone> {
         let mut pending = self.pending.try_borrow_mut().ok()?;
-        pending.remove(&surface).map(|p| p.view)
+        pending.remove(&surface).map(|p| Gone {
+            surface,
+            opener: p.opener,
+            view: p.view,
+        })
     }
 
-    /// Destroys every pending view opened by `opener` (when `opener` closes or crashes), returning
-    /// the dropped surfaces so any pending downloads for them can be cancelled.
-    pub(crate) fn drop_of(&self, opener: TabId) -> Vec<SurfaceId> {
+    /// Hands back every pending view opened by `opener` (when `opener` closes or crashes).
+    pub(crate) fn drop_of(&self, opener: TabId) -> Vec<Gone> {
         self.drop_where(|p| p.opener == opener)
     }
 
-    /// Destroys pending views older than [`PENDING_TTL`] and releases graveyards, returning the
-    /// expired surfaces.
-    pub(crate) fn prune(&self, now: Instant) -> Vec<SurfaceId> {
-        let expired = self.drop_where(|p| now.saturating_duration_since(p.made) > PENDING_TTL);
-        let buried = self
-            .graveyard
-            .try_borrow_mut()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        for view in buried {
-            view.destroy();
+    /// Moves every pending view opened by `opener` to the graveyard (its renderer crashed, inside
+    /// a WebView2 callback): the next `prune` hands them back to the engine.
+    pub(crate) fn bury_of(&self, opener: TabId) {
+        let gone = self.drop_where(|p| p.opener == opener);
+        if let Ok(mut graveyard) = self.graveyard.try_borrow_mut() {
+            graveyard.extend(gone);
+        } else {
+            for g in gone {
+                g.view.destroy();
+            }
         }
-        expired
+    }
+
+    /// Hands back pending views older than [`PENDING_TTL`] and those their page closed (the
+    /// graveyard).
+    pub(crate) fn prune(&self, now: Instant) -> Vec<Gone> {
+        let mut gone = self.drop_where(|p| now.saturating_duration_since(p.made) > PENDING_TTL);
+        if let Ok(mut g) = self.graveyard.try_borrow_mut() {
+            gone.append(&mut g);
+        }
+        gone
     }
 
     /// Destroys every remaining pending and graveyards view (engine teardown).
@@ -246,12 +271,12 @@ impl Popups {
             .try_borrow_mut()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
-        for view in buried {
-            view.destroy();
+        for gone in buried {
+            gone.view.destroy();
         }
     }
 
-    fn drop_where(&self, doomed: impl Fn(&Pending) -> bool) -> Vec<SurfaceId> {
+    fn drop_where(&self, doomed: impl Fn(&Pending) -> bool) -> Vec<Gone> {
         let gone: Vec<(SurfaceId, Pending)> = match self.pending.try_borrow_mut() {
             Ok(mut pending) => {
                 let keys: Vec<SurfaceId> = pending
@@ -265,12 +290,13 @@ impl Popups {
             }
             Err(_) => Vec::new(),
         };
-        let mut surfaces = Vec::with_capacity(gone.len());
-        for (s, p) in gone {
-            surfaces.push(s);
-            p.view.destroy();
-        }
-        surfaces
+        gone.into_iter()
+            .map(|(surface, p)| Gone {
+                surface,
+                opener: p.opener,
+                view: p.view,
+            })
+            .collect()
     }
 }
 

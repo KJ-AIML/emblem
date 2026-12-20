@@ -1700,13 +1700,11 @@ fn register_event_handlers(
                             if let Some(desk) = desk {
                                 desk.answer_all_of(surface);
                             }
-                            if let (Some(popups), Some(tab)) = (popups, tab) {
-                                let dropped = popups.drop_of(tab);
-                                if let Some(downloads) = rc.borrow().downloads.upgrade() {
-                                    for s in dropped {
-                                        downloads.view_rejected(s);
-                                    }
-                                }
+                            if let Some((popups, tab)) = popups.zip(tab) {
+                                // Handed to the engine on its next `apply` (`Popups::prune`),
+                                // which moves their downloads to this tab and keeps a view
+                                // that still owns one (#115).
+                                popups.bury_of(tab);
                             }
                             let _sent =
                                 emit_or_hold(&rc, WebEvent::ContentCrashed { tab: PENDING_TAB });

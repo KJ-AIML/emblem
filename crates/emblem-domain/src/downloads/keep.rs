@@ -144,8 +144,16 @@ mod tests {
 
     #[test]
     fn held_events_go_out_in_order_for_their_view_only() {
-        let mut held = vec![(7, "started"), (8, "other"), (7, "progress"), (7, "finished")];
-        assert_eq!(take_held(&mut held, &7), vec!["started", "progress", "finished"]);
+        let mut held = vec![
+            (7, "started"),
+            (8, "other"),
+            (7, "progress"),
+            (7, "finished"),
+        ];
+        assert_eq!(
+            take_held(&mut held, &7),
+            vec!["started", "progress", "finished"]
+        );
         assert_eq!(held, vec![(8, "other")]);
         assert!(take_held(&mut held, &7).is_empty());
         assert_eq!(held.len(), 1);
@@ -201,7 +209,10 @@ mod tests {
         let deeper = dir.join("sub").join("Setup.exe");
         let up = dir.join("..").join("Setup.exe");
         for p in [outside, deeper.as_path(), up.as_path(), dir] {
-            assert!(placeholders(dir, Some(p), Some((p, Some(0)))).is_empty(), "{p:?}");
+            assert!(
+                placeholders(dir, Some(p), Some((p, Some(0)))).is_empty(),
+                "{p:?}"
+            );
         }
         assert!(placeholders(dir, None, None).is_empty());
     }

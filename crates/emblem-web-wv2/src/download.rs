@@ -23,6 +23,15 @@
 //!   `Pause()`, `Resume()`, and `Cancel()`. Cancelling or erasing a profile's store removes any
 //!   partial file (`<path>` or `<path>.crdownload`) only when it is a regular file directly inside
 //!   the downloads folder (never following symlinks).
+//! - **Ended badly, cleaned up (#115):** a download that ends cancelled (by anything other than
+//!   the person, who goes through `cancel`) or failed without resume reports `DownloadFailed`
+//!   and loses its placeholders (`keep::placeholders`: Emblem's path, and WebView2's first
+//!   `ResultFilePath` when it differs and is empty). A `COMPLETED` with no byte of an announced
+//!   size is `DownloadFailed` too, never Done (`keep::finish_outcome`).
+//! - **A view that goes (#115, #84):** a pending popup that is never adopted hands its placed
+//!   downloads to its opener tab (`orphaned`), with the events held for them replayed under it.
+//!   The engine keeps any view that still owns a download (`live_on`) hidden until it ends, since
+//!   WebView2 stops the downloads of a view that closes (`WvEngine::dispose`).
 
 #![allow(unsafe_code)]
 
@@ -33,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use emblem_domain::downloads::keep::{self, Finish, Hold};
 use emblem_domain::{DialogKind, downloads, popups};
 use emblem_engine::WebEvent;
 use emblem_primitives::{DownloadId, SiteUrl, StoreKey, SurfaceId, TabId};
@@ -364,6 +374,9 @@ struct Item {
     bytes_token: Option<i64>,
     state_token: Option<i64>,
     path: Option<PathBuf>,
+    /// WebView2's own first `ResultFilePath`, before Emblem chose `path`: removed too when a
+    /// download ends cancelled or failed, if it differs, is empty and sits in the folder.
+    original: Option<PathBuf>,
     last: Option<(u64, Option<u64>)>,
     phase: Phase,
 }
@@ -481,6 +494,19 @@ impl Downloads {
         drop(gone);
     }
 
+    /// A download refused at its question goes: nothing of ours was placed, but an empty file at
+    /// WebView2's own first suggestion is removed (`keep::placeholders`).
+    fn drop_unplaced(&self, id: DownloadId) {
+        let gone = self
+            .items
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut items| items.remove(&id));
+        if let Some(item) = gone {
+            self.remove_placeholders(&item);
+        }
+    }
+
     /// Entry point from `ICoreWebView2_4::add_DownloadStarting` on the UI thread.
     pub(crate) fn on_starting(&self, source: Source, args: ICoreWebView2DownloadStartingEventArgs) {
         // Always suppress WebView2's built-in Edge download UI.
@@ -565,6 +591,7 @@ impl Downloads {
                     bytes_token: None,
                     state_token: None,
                     path: None,
+                    original: default_path.as_deref().map(PathBuf::from),
                     last: None,
                     phase: initial_phase,
                 },
@@ -615,7 +642,7 @@ impl Downloads {
             }),
             on_cancel: Box::new(move || {
                 if let Some(me) = me_cancel.upgrade() {
-                    me.drop_item(id);
+                    me.drop_unplaced(id);
                 }
             }),
         });
@@ -757,11 +784,26 @@ impl Downloads {
 
         match state {
             COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => {
-                // Always report final size right before finishing so finished rows display it even
-                // if `emblem://downloads` was not open during the transfer.
-                self.send_progress(id, true);
-                self.emit(id, WebEvent::DownloadFinished { id });
-                self.drop_item(id);
+                let mut done_raw = 0_i64;
+                let mut total_raw = -1_i64;
+                // SAFETY: queries `BytesReceived` on live download op.
+                let _d = unsafe { op.BytesReceived(&mut done_raw) };
+                // SAFETY: queries `TotalBytesToReceive` on live download op.
+                let _t = unsafe { op.TotalBytesToReceive(&mut total_raw) };
+                let (done, total) = progress_numbers(done_raw, total_raw);
+                match keep::finish_outcome(done, total) {
+                    Finish::Done => {
+                        // Always report final size right before finishing so finished rows
+                        // display it even if `emblem://downloads` was not open during the transfer.
+                        self.send_progress(id, true);
+                        self.emit(id, WebEvent::DownloadFinished { id });
+                        self.drop_item(id);
+                    }
+                    Finish::Empty => {
+                        // The server announced a size and nothing arrived (#115): never Done.
+                        self.fail_and_clean(id);
+                    }
+                }
             }
             COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => {
                 let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
@@ -790,18 +832,14 @@ impl Downloads {
                                 },
                             );
                         } else {
-                            self.emit(
-                                id,
-                                WebEvent::DownloadFailed {
-                                    id,
-                                    resumable: false,
-                                },
-                            );
-                            self.drop_item(id);
+                            self.fail_and_clean(id);
                         }
                     }
                     InterruptOutcome::Cancelled => {
-                        self.drop_item(id);
+                        // A cancel by the person goes through `cancel`, which drops the item
+                        // first; this one came from elsewhere (WebView2, the page), so the row
+                        // must not keep saying it runs.
+                        self.fail_and_clean(id);
                     }
                 }
             }
@@ -980,12 +1018,52 @@ impl Downloads {
             // SAFETY: cancels the live WebView2 download operation on the UI thread.
             let _ok = unsafe { op.Cancel() };
         }
-        if matches!(item.phase, Phase::Running | Phase::Paused | Phase::Failed)
-            && let Some(path) = &item.path
-        {
-            let _removed = remove_partial(&self.setup.dir, path);
-        }
+        // One still asking has no path of ours: only an empty WebView2 suggestion can go.
+        self.remove_placeholders(&item);
         drop(item);
+    }
+
+    /// Download `id` ended failed (not resumable) or cancelled by something other than the
+    /// person: `DownloadFailed`, its placeholders removed, the item dropped.
+    fn fail_and_clean(&self, id: DownloadId) {
+        self.emit(
+            id,
+            WebEvent::DownloadFailed {
+                id,
+                resumable: false,
+            },
+        );
+        let gone = self
+            .items
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut items| items.remove(&id));
+        if let Some(mut item) = gone {
+            item.detach_handlers();
+            self.remove_placeholders(&item);
+        }
+    }
+
+    /// Removes an ended download's placeholders (`keep::placeholders`): its own path (and its
+    /// `.crdownload`), and WebView2's first suggestion when that differs and is empty. Each only
+    /// as a regular file directly in the downloads folder, never through a link.
+    fn remove_placeholders(&self, item: &Item) {
+        let dir = &self.setup.dir;
+        let original = item.original.as_deref().map(|o| {
+            let len = o
+                .symlink_metadata()
+                .ok()
+                .filter(|m| m.file_type().is_file())
+                .map(|m| m.len());
+            (o, len)
+        });
+        for path in keep::placeholders(dir, item.path.as_deref(), original) {
+            if item.path.as_deref() == Some(path.as_path()) {
+                let _removed = remove_partial(dir, &path);
+            } else {
+                let _removed = remove_direct_file(dir, &path);
+            }
+        }
     }
 
     /// Cancels every download belonging to `key` (`Effect::EraseStore`). Emits
@@ -1033,15 +1111,15 @@ impl Downloads {
                 }
             }
         }
+        self.replay_held(surface, tab);
+    }
+
+    fn replay_held(&self, surface: SurfaceId, tab: TabId) {
         let out: Vec<WebEvent> = match self.held.try_borrow_mut() {
-            Ok(mut held) => {
-                let (mine, rest): (Vec<_>, Vec<_>) =
-                    held.drain(..).partition(|(s, _)| *s == surface);
-                *held = rest;
-                mine.into_iter()
-                    .map(|(_, e)| view::rebind_tab(e, tab))
-                    .collect()
-            }
+            Ok(mut held) => keep::take_held(&mut held, &surface)
+                .into_iter()
+                .map(|e| view::rebind_tab(e, tab))
+                .collect(),
             Err(_) => Vec::new(),
         };
         for event in out {
@@ -1049,26 +1127,93 @@ impl Downloads {
         }
     }
 
-    /// Pending popup view `surface` was rejected/closed/expired: cancel its downloads and drop
-    /// buffered events.
-    pub(crate) fn view_rejected(&self, surface: SurfaceId) {
+    /// Pending popup view `surface`, opened by `opener`, will never be adopted (rejected, its
+    /// page closed it, its opener went, or it expired: #115, #84). Its placed downloads are kept
+    /// and move to `opener`, and the events held for them go out under it; one still waiting
+    /// for an answer is cancelled (`keep::orphan_split`). The caller keeps the view alive,
+    /// hidden, while it owns a download (`live_on`).
+    pub(crate) fn orphaned(&self, surface: SurfaceId, opener: TabId) {
+        let (keep, cancel) = {
+            let Ok(mut items) = self.items.try_borrow_mut() else {
+                return;
+            };
+            let (keep, cancel) = keep::orphan_split(
+                items
+                    .iter()
+                    .filter(|(_, i)| i.pending() && i.source.surface == surface)
+                    .map(|(id, i)| {
+                        let hold = if i.phase == Phase::AwaitingDialog {
+                            Hold::Asking
+                        } else {
+                            Hold::Placed
+                        };
+                        (*id, hold)
+                    }),
+            );
+            for id in &keep {
+                if let Some(item) = items.get_mut(id) {
+                    item.source.tab = Some(opener);
+                }
+            }
+            (keep, cancel)
+        };
+        for id in cancel {
+            self.cancel(id);
+        }
+        // Their events, in order, under the opener; events of a cancelled one go with it.
+        if keep.is_empty() {
+            if let Ok(mut held) = self.held.try_borrow_mut() {
+                held.retain(|(s, _)| *s != surface);
+            }
+        } else {
+            self.replay_held(surface, opener);
+        }
+    }
+
+    /// How many downloads of view `surface` have a file and have not ended (running, paused,
+    /// failed and resumable): while any is left, the view must not be closed, since WebView2
+    /// stops the downloads of a view that closes. One still asking does not count: closing the
+    /// view answers its question with a cancel.
+    pub(crate) fn live_on(&self, surface: SurfaceId) -> usize {
+        self.items.try_borrow().map_or(0, |items| {
+            items
+                .values()
+                .filter(|i| i.source.surface == surface && i.phase != Phase::AwaitingDialog)
+                .count()
+        })
+    }
+
+    /// No room to keep view `surface` (`keep::KeepView::Full`): its downloads are reported failed
+    /// and cancelled (placeholders removed) before the view goes, never left looking like they run.
+    pub(crate) fn fail_all_of(&self, surface: SurfaceId) -> usize {
         let ids: Vec<DownloadId> = self
             .items
             .try_borrow()
             .map(|items| {
                 items
                     .iter()
-                    .filter(|(_, i)| i.pending() && i.source.surface == surface)
+                    .filter(|(_, i)| i.source.surface == surface)
                     .map(|(id, _)| *id)
                     .collect()
             })
             .unwrap_or_default();
-        for id in ids {
+        for &id in &ids {
+            let placed = self
+                .items
+                .try_borrow()
+                .is_ok_and(|items| items.get(&id).is_some_and(|i| i.path.is_some()));
+            if placed {
+                self.emit(
+                    id,
+                    WebEvent::DownloadFailed {
+                        id,
+                        resumable: false,
+                    },
+                );
+            }
             self.cancel(id);
         }
-        if let Ok(mut held) = self.held.try_borrow_mut() {
-            held.retain(|(s, _)| *s != surface);
-        }
+        ids.len()
     }
 
     /// Cancels all tracked downloads on engine teardown (`WvEngine::drop`).
