@@ -188,14 +188,26 @@ pub struct AgentRequestSessionParams {
     /// client's word. Shown to the person only; nothing trusts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<serde_json::Value>,
+    /// Test worlds only (the owner's hand test, ADR-010 3c-ii): `true` asks the person through the
+    /// same approval sheet as the real profile, instead of the test world's session granted at
+    /// once. Refused on the real profile, where the person is always asked anyway.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval: bool,
 }
 
+/// Message returned when `agent.requestSession {approval: true}` is sent on the real profile.
+pub const AGENT_APPROVAL_TEST_ONLY: &str =
+    "approval is for test worlds: the real profile always asks the person";
+
 /// What `agent.requestSession` answers: the session's mode (`test` in a test world, where no
-/// approval is needed, ADR-009) and its id.
+/// approval is needed, ADR-009) and its id. `once`: the person chose **Allow once**, so the
+/// session ends after its first completed tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentSessionAnswer {
     pub session: u64,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 /// `agent.requestSession {client, version, mode}`, SCRIPT: an agent asks to use this profile.
@@ -226,6 +238,7 @@ impl Command for AgentRequestSession {
                 version: "2.1".to_owned(),
                 mode: crate::agent_access::AgentMode::Observe,
                 peer: None,
+                approval: false,
             },
             "ask for an observe session (granted at once in a test world)",
         )]
@@ -246,10 +259,15 @@ impl Command for AgentRequestSession {
                 "version must be at most {MAX_AGENT_CLIENT_CHARS} characters"
             )));
         }
-        if ctx.state().world_is_test {
+        let test_world = ctx.state().world_is_test;
+        if p.approval && !test_world {
+            return Err(CmdError::bad_params(AGENT_APPROVAL_TEST_ONLY));
+        }
+        if test_world && !p.approval {
             return Ok(Outcome::Ready(AgentSessionAnswer {
                 session: 0,
                 mode: "test".to_owned(),
+                once: false,
             }));
         }
         let reply = ctx.pending(Wait::AgentSession { mode: p.mode });

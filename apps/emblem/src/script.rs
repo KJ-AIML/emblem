@@ -804,7 +804,7 @@ impl Router {
         let Ok(value) = answer else {
             return;
         };
-        let Ok(AgentSessionAnswer { session, mode }) =
+        let Ok(AgentSessionAnswer { session, mode, .. }) =
             serde_json::from_value::<AgentSessionAnswer>(value.clone())
         else {
             return;
@@ -3630,6 +3630,7 @@ mod tests {
                     WebEvent::AgentSessionDecided {
                         reply,
                         approved: Some(AgentMode::Observe),
+                        once: false,
                     },
                     web,
                     host,

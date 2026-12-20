@@ -696,6 +696,7 @@ pub fn decide_agent_asks(asks: Vec<AgentAsk>) -> Vec<(emblem_engine::WebEvent, S
             let decided = emblem_engine::WebEvent::AgentSessionDecided {
                 reply: ask.reply,
                 approved: None,
+                once: false,
             };
             (decided, line)
         })
@@ -2000,7 +2001,8 @@ mod tests {
             vec![(
                 WebEvent::AgentSessionDecided {
                     reply,
-                    approved: None
+                    approved: None,
+                    once: false,
                 },
                 "agent session asked by claude-code: denied (approval sheet arrives in 3c-ii)"
                     .to_owned()
