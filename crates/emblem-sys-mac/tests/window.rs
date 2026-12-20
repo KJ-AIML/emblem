@@ -49,6 +49,47 @@ actions!(window_test, [Ping]);
 /// Key-downs the probe page saw.
 static PROBE_KEYS: AtomicUsize = AtomicUsize::new(0);
 
+/// Mouse-downs and mouse-ups the mouse probe page saw.
+static PROBE_MOUSE: AtomicUsize = AtomicUsize::new(0);
+
+define_class!(
+    // SAFETY: NSView -> NSResponder -> NSObject; no ivars; two NSResponder overrides with their
+    // exact signatures.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "EmblemTestMouseProbe"]
+    struct MouseProbe;
+
+    impl MouseProbe {
+        // SAFETY: matches `- (void)mouseDown:(NSEvent *)event`. Like `WKWebView`, which hands a
+        // mouse event to its page and never up the responder chain, it keeps the event.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            trampoline::guard(|| {
+                PROBE_MOUSE.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+
+        // SAFETY: matches `- (void)mouseUp:(NSEvent *)event`.
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            trampoline::guard(|| {
+                PROBE_MOUSE.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    }
+);
+
+impl MouseProbe {
+    fn new_view(mtm: MainThreadMarker) -> Retained<NSView> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: NSView's designated initializer on a freshly allocated MouseProbe.
+        let probe: Retained<MouseProbe> =
+            unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        Retained::into_super(probe)
+    }
+}
+
 define_class!(
     // SAFETY: NSView -> NSResponder -> NSObject; no ivars; two NSResponder overrides with their
     // exact signatures.
@@ -97,12 +138,15 @@ struct Root {
     page: Option<Retained<NSView>>,
     keys: Vec<String>,
     pings: usize,
+    /// Left mouse-ups GPUI delivered to the bar (where the app draws the agent approval sheet).
+    bar_ups: Rc<Cell<usize>>,
 }
 
 impl Render for Root {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.host.clone();
         let page = self.page.clone();
+        let bar_ups = self.bar_ups.clone();
         div()
             .size_full()
             .flex()
@@ -113,7 +157,12 @@ impl Render for Root {
                 this.keys.push(event.keystroke.key.clone());
             }))
             .on_action(cx.listener(|this, _: &Ping, _, _| this.pings += 1))
-            .child(div().h(px(BAR)).w_full().bg(rgb(0xe4e4e7)))
+            .child(div().h(px(BAR)).w_full().bg(rgb(0xe4e4e7)).on_mouse_up(
+                MouseButton::Left,
+                move |_, _, _| {
+                    bar_ups.set(bar_ups.get() + 1);
+                },
+            ))
             .child(
                 div().flex_1().w_full().child(
                     canvas(
@@ -330,6 +379,7 @@ fn main() {
                     page: None,
                     keys: Vec::new(),
                     pings: 0,
+                    bar_ups: Rc::default(),
                 });
                 let focus = root.read(cx).focus.clone();
                 window.focus(&focus, cx);
@@ -435,6 +485,82 @@ fn click(mtm: MainThreadMarker, gpui_view: &NSView, window: &NSWindow, at: NSPoi
             app.sendEvent(&event);
         }
     }
+}
+
+/// See the call in `run`: an agent's native click, sent straight to the page view at the bar's
+/// position, never reaches GPUI's handler there; a real click there does.
+async fn agent_input_checks(
+    cx: &mut AsyncApp,
+    mtm: MainThreadMarker,
+    handle: &WindowHandle<Root>,
+    host: &Host,
+    gpui_view: &NSView,
+    ns_window: &NSWindow,
+    r: &mut Report,
+) {
+    let page = MouseProbe::new_view(mtm);
+    let placed = handle
+        .update(cx, |root, _, cx| {
+            root.page = Some(page.clone());
+            cx.notify();
+        })
+        .is_ok();
+    wait(cx, 300).await;
+    let bar_ups = || {
+        handle
+            .read_with(cx, |root, _| root.bar_ups.get())
+            .unwrap_or(usize::MAX)
+    };
+    let in_page = host
+        .borrow()
+        .as_ref()
+        .and_then(|h| h.container(PAGE))
+        .is_some_and(|c| page.isDescendantOf(&c));
+    let b = gpui_view.bounds();
+    let in_bar = gpui_view.convertPoint_toView(
+        NSPoint::new(b.size.width / 2.0, b.size.height - f64::from(BAR) / 2.0),
+        None,
+    );
+    let before_gpui = bar_ups();
+    let before_page = PROBE_MOUSE.load(Ordering::SeqCst);
+    // The agent's route: events made for the window, sent to the page view itself.
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, in_bar, NSEventModifierFlags::empty(), uptime(), ns_window.windowNumber(), None, 0, 1, 1.0,
+        );
+        if let Some(event) = event {
+            if kind == NSEventType::LeftMouseDown {
+                page.mouseDown(&event);
+            } else {
+                page.mouseUp(&event);
+            }
+        }
+    }
+    wait(cx, 150).await;
+    let agent_gpui = bar_ups().saturating_sub(before_gpui);
+    let agent_page = PROBE_MOUSE
+        .load(Ordering::SeqCst)
+        .saturating_sub(before_page);
+    r.check(
+        "agent input: a click sent to the page view at the sheet's position never reaches GPUI",
+        placed && in_page && agent_gpui == 0 && agent_page == 2,
+        format!("placed {placed}, in page {in_page}, GPUI {agent_gpui}, page {agent_page}"),
+    );
+    // The person's route, at the same point: GPUI's handler runs.
+    let before_gpui = bar_ups();
+    click(
+        mtm,
+        gpui_view,
+        ns_window,
+        NSPoint::new(b.size.width / 2.0, b.size.height - f64::from(BAR) / 2.0),
+    );
+    wait(cx, 150).await;
+    let real_gpui = bar_ups().saturating_sub(before_gpui);
+    r.check(
+        "agent input: the same click through NSApp sendEvent: reaches GPUI (the position is right)",
+        real_gpui == 1,
+        format!("GPUI {real_gpui}"),
+    );
 }
 
 /// What `container`'s backing layer says about its corners: (cornerRadius, cornerCurve,
@@ -1155,6 +1281,16 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         *clicked.borrow() == vec![PAGE],
         format!("{:?}", clicked.borrow()),
     );
+
+    // ---- agent input never reaches Emblem's own UI (ADR-010 decision 3) ----
+    // `emblem_web_wk::agent_input` delivers an agent's click as `mouseDown:`/`mouseUp:` called on
+    // the page's `WKWebView` itself. Aimed at the bar (where the app draws the approval sheet's
+    // buttons, above the page), such a click reaches the page view only, never GPUI's handler;
+    // the same click through `NSApp sendEvent:` (the route real input takes) does reach it, so the
+    // position is right and the check cannot pass vacuously.
+    agent_input_checks(cx, mtm, &handle, &host, &gpui_view, &ns_window, &mut r).await;
+    set_page(Some(probe.clone()), cx);
+    wait(cx, 100).await;
 
     // ---- hide and remove ----
     set_page(None, cx);

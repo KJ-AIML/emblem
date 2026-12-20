@@ -62,6 +62,20 @@ fn ensure_layout_frame(web: &WKWebView) {
     }
 }
 
+/// Is the CSS viewport point `(css_x, css_y)` inside a web view of `width` x `height` points at
+/// page zoom `scale`? A native event is only made for a point inside the page (ADR-010 decision 3:
+/// agent input is addressed to the page only): an element a page placed outside its viewport
+/// gets the isolated-world path instead, so no event ever carries a window position over Emblem's
+/// own chrome (the approval sheet, the banner). A view with no size yet (detached, laid out on
+/// demand) is not checked.
+fn inside_view(css_x: f64, css_y: f64, scale: f64, width: f64, height: f64) -> bool {
+    if width <= 0.0 || height <= 0.0 {
+        return true;
+    }
+    let (x, y) = (css_x * scale, css_y * scale);
+    (0.0..width).contains(&x) && (0.0..height).contains(&y)
+}
+
 /// Converts a CSS viewport point `(css_x, css_y)` to AppKit window coordinates (`locationInWindow`)
 /// and returns `(point, window_number)`.
 fn css_to_window_point(web: &WKWebView, css_x: f64, css_y: f64) -> (NSPoint, isize) {
@@ -94,6 +108,17 @@ pub(crate) fn dispatch_mouse(web: &WKWebView, action: AgentAction, css_x: f64, c
         return false;
     }
     ensure_layout_frame(web);
+    // SAFETY: `web` is a live `WKWebView` on the main thread; `pageZoom` returns a `CGFloat`.
+    let zoom = unsafe { web.pageZoom() };
+    let scale = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let size = web.bounds().size;
+    if !inside_view(css_x, css_y, scale, size.width, size.height) {
+        return false;
+    }
     let (pt, window_num) = css_to_window_point(web, css_x, css_y);
     let uptime = NSProcessInfo::processInfo().systemUptime();
     let make_mouse = |kind: NSEventType, click_count: isize, pressure: f32| {
@@ -334,6 +359,29 @@ mod tests {
         assert!(!can_use_native(AgentAction::Check, "e1"));
         assert!(!can_use_native(AgentAction::Scroll, "e1"));
         assert!(!can_use_native(AgentAction::Focus, "e1"));
+    }
+
+    /// ADR-010 decision 3: a native event is made only for a point inside the page; outside it
+    /// (an element the page put above or beside its viewport) the isolated-world path is used.
+    #[test]
+    fn native_input_only_lands_inside_the_page() {
+        assert!(inside_view(10.0, 10.0, 1.0, 800.0, 600.0));
+        assert!(inside_view(0.0, 0.0, 1.0, 800.0, 600.0));
+        assert!(
+            !inside_view(10.0, -5.0, 1.0, 800.0, 600.0),
+            "above the page"
+        );
+        assert!(!inside_view(-1.0, 10.0, 1.0, 800.0, 600.0));
+        assert!(!inside_view(800.0, 10.0, 1.0, 800.0, 600.0));
+        assert!(!inside_view(10.0, 600.0, 1.0, 800.0, 600.0));
+        assert!(
+            !inside_view(500.0, 10.0, 2.0, 800.0, 600.0),
+            "zoomed past the edge"
+        );
+        assert!(
+            inside_view(-50.0, -50.0, 1.0, 0.0, 0.0),
+            "no size yet: not checked"
+        );
     }
 
     #[test]
