@@ -901,6 +901,11 @@ impl Browser {
         for url in owed.shares {
             crate::page_tools::share(self, &url, cx);
         }
+        // ADR-010: an agent asks to use this profile. 3c-i has no approval sheet: denied at once.
+        for (decided, line) in wiring::decide_agent_asks(owed.agent_asks) {
+            log(&line);
+            self.web_event(decided, cx);
+        }
         // P4: the vault's effects (no secret in any), for its app half.
         if let Some(vault) = self.vault.as_mut() {
             for effect in &owed.vault {
@@ -1359,7 +1364,7 @@ enum Wake {
 }
 
 /// The browser as the script router sees it (`script::Runs`): a command runs as `Browser::run` with
-/// `Call::script()`; the claim of a `Pending` id is `script::Hosted`'s (tested without a window).
+/// `Call::script()`, or `Call::script_for_agent` on a connection with an approved agent session; the claim of a `Pending` id is `script::Hosted`'s (tested without a window).
 #[cfg(unix)]
 struct ScriptRun<'a, 'b> {
     browser: &'a mut Browser,
@@ -1372,8 +1377,16 @@ impl script::Runs for ScriptRun<'_, '_> {
         self.browser.engine.knows(cmd)
     }
 
-    fn run(&mut self, cmd: &str, params: Value) -> Result<Outcome<Value>, EngineError> {
-        let out = self.browser.run(cmd, params, Call::script(), self.cx);
+    fn run(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        grant: Option<emblem_engine::agent_access::AgentGrant>,
+    ) -> Result<Outcome<Value>, EngineError> {
+        // A connection the person approved as an agent session carries its grant (the router's,
+        // never the client's); every other call is a plain script call.
+        let call = grant.map_or(Call::script(), Call::script_for_agent);
+        let out = self.browser.run(cmd, params, call, self.cx);
         // A test world's probe gets the window's facts (the page slot, the save prompt's
         // buttons); a real world's has no `vault` and is returned as it is.
         match out {
