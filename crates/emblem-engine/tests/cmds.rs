@@ -4495,6 +4495,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("split.resize", &[Surface::Ui, Surface::Script]),
     // ADR-009 (emblem-mcp v2): `agent.*` commands are SCRIPT-only.
     ("agent.capabilities", &[Surface::Script]),
+    ("agent.requestSession", &[Surface::Script]),
     ("agent.snapshot", &[Surface::Script]),
     ("agent.act", &[Surface::Script]),
     ("agent.fillForm", &[Surface::Script]),
@@ -4522,7 +4523,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 150);
+    assert_eq!(registry.len(), 151);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -4664,6 +4665,63 @@ fn an_agent_sessions_mode_gates_its_calls_on_the_real_profile() -> Res<()> {
     if let Err(e) = got {
         assert!(!e.message.contains("agent session"), "{}", e.message);
     }
+    Ok(())
+}
+
+/// ADR-010 (Phase 3b): Settings › Agent access. Off, the real profile is as before. On, a script
+/// call without an approved session can only start one (`agent.requestSession`, refused until the
+/// approval sheet lands in 3c) or read `agent.capabilities`; every other `agent.*` command needs a
+/// session, and so does any other command while the socket is open only for agents. The person's
+/// own script socket (`script_socket` on) is unchanged. A test world grants a session at once.
+#[test]
+fn agent_access_opens_only_the_session_start_on_the_real_profile() -> Res<()> {
+    let act = json!({ "id": 1, "ref_id": "e1", "action": "click" });
+    let ask = json!({ "client": "claude-code", "version": "2.1", "mode": "observe" });
+    let mut w = World::new()?; // the real profile
+    // Off: as before Phase 3.
+    let off = w.script("agent.act", act.clone()).expect_err("off");
+    assert_eq!(off.message, cmds::AGENT_TEST_WORLD_ONLY);
+    // On.
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_access", "value": true }),
+    )?;
+    let err = w.script("agent.act", act.clone()).expect_err("no session");
+    assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
+    let err = w
+        .script("agent.snapshot", json!({ "id": 1 }))
+        .expect_err("no session");
+    assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
+    // The socket is open only for agents: the person's commands need a session too.
+    let err = w.script("tab.new", json!({})).expect_err("agents only");
+    assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
+    // Starting a session: allowed to ask, refused until the approval sheet exists (3c).
+    let err = w
+        .script("agent.requestSession", ask.clone())
+        .expect_err("no sheet yet");
+    assert_eq!(err.message, cmds::AGENT_APPROVAL_NOT_BUILT);
+    let caps = w.script("agent.capabilities", json!({}))?;
+    assert_eq!(caps["mode"], "real");
+    // The person's own script socket on as well: their commands are as before.
+    w.ui(
+        "settings.set",
+        json!({ "key": "script_socket", "value": true }),
+    )?;
+    assert!(w.script("tab.new", json!({})).is_ok());
+    let err = w
+        .script("agent.act", act)
+        .expect_err("agent.* still needs a session");
+    assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
+
+    // A test world: a session at once, in test mode.
+    let mut t = World::test_world()?;
+    let got = t.script("agent.requestSession", ask)?;
+    assert_eq!(got["mode"], "test");
+    let bad = t.script(
+        "agent.requestSession",
+        json!({ "client": "", "mode": "observe" }),
+    );
+    assert_eq!(bad.map_err(|e| e.code).unwrap_err(), ErrorCode::BadParams);
     Ok(())
 }
 

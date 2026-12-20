@@ -316,7 +316,11 @@ fn start(
     );
     let announced = ui::notice::announced(&profile.read_only);
     #[cfg(unix)]
-    let script_on = script::allowed(world, profile.settings.script_socket);
+    // The socket also opens for Agent access (ADR-010): agents then need an approved session.
+    let script_on = script::allowed(
+        world,
+        profile.settings.script_socket || profile.settings.agent_access,
+    );
     let profile_dir = profile.dir.clone();
     // The first download id the web engine hands out: after the ones the open profile has.
     let first_download_id =

@@ -27,8 +27,18 @@ use crate::{
 pub const NOT_BUILT_YET: &str = "not built yet";
 
 /// Message returned when an `agent.*` command (other than `agent.capabilities`) is called outside
-/// a test world (ADR-009 decision 1).
-pub const AGENT_TEST_WORLD_ONLY: &str = "agent commands work only in a test world (ADR-009)";
+/// a test world while Settings › Agent access is off (ADR-009 decision 1, ADR-010 decision 1).
+pub const AGENT_TEST_WORLD_ONLY: &str = "agent commands work only in a test world, or with Settings > Agent access on (ADR-009, ADR-010)";
+
+/// Message returned on the real profile, with Agent access on, to a call that has no approved
+/// agent session (ADR-010 decision 3).
+pub const AGENT_NEEDS_SESSION: &str =
+    "this needs an approved agent session: call agent.requestSession first (ADR-010)";
+
+/// Message returned by `agent.requestSession` on the real profile until the approval sheet lands
+/// (MCP Phase 3c): no session can be approved yet, so none is.
+pub const AGENT_APPROVAL_NOT_BUILT: &str =
+    "the approval sheet for agent sessions is not built yet (MCP Phase 3c)";
 
 /// Message returned when a ref is no longer valid in the current document (ADR-009 decision 2).
 pub const STALE_REF_MESSAGE: &str = "stale-ref: take a new snapshot";
@@ -96,7 +106,9 @@ const AGENT_SNAPSHOT_JS: &str = include_str!("agent_snapshot.js");
 const AGENT_ACT_JS: &str = include_str!("agent_act.js");
 
 fn agent_test_world_only(s: &BrowserState) -> Result<(), DisabledReason> {
-    if s.world_is_test {
+    // A test world (ADR-009), or the real profile with Agent access on (ADR-010): there the
+    // engine's central gate (`agent_access`) still needs an approved session for each call.
+    if s.world_is_test || s.settings.agent_access {
         Ok(())
     } else {
         Err(DisabledReason {
@@ -109,6 +121,7 @@ fn agent_test_world_only(s: &BrowserState) -> Result<(), DisabledReason> {
 pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<AgentCapabilities>(),
+        spec::<AgentRequestSession>(),
         spec::<AgentSnapshot>(),
         spec::<AgentAct>(),
         spec::<AgentFillForm>(),
@@ -152,6 +165,87 @@ pub struct AgentCapabilitiesAnswer {
 
 /// `agent.capabilities {}`, SCRIPT: reports the active web engine, OS, mode (`test` or `real`)
 /// and per-capability flags so `emblem-mcp` clients know what this platform supports.
+/// Longest client name and version `agent.requestSession` accepts.
+pub const MAX_AGENT_CLIENT_CHARS: usize = 100;
+
+/// Parameters for `agent.requestSession` (ADR-010 decision 3).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRequestSessionParams {
+    /// The client's name, as its MCP `initialize` gave it (shown to the person).
+    pub client: String,
+    /// The client's version.
+    #[serde(default)]
+    pub version: String,
+    /// The mode it asks for.
+    pub mode: crate::agent_access::AgentMode,
+}
+
+/// What `agent.requestSession` answers: the session's mode (`test` in a test world, where no
+/// approval is needed, ADR-009) and its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSessionAnswer {
+    pub session: u64,
+    pub mode: String,
+}
+
+/// `agent.requestSession {client, version, mode}`, SCRIPT: an agent asks to use this profile.
+/// In a test world it is granted at once (`mode: "test"`). On the real profile the person
+/// approves or denies it in Emblem's own window (ADR-010 decision 3); until that sheet lands
+/// (Phase 3c) it is refused, so no real-profile session can exist yet.
+struct AgentRequestSession;
+
+impl Command for AgentRequestSession {
+    const ID: &'static str = "agent.requestSession";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = AgentRequestSessionParams;
+    type Output = AgentSessionAnswer;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentRequestSessionParams>> {
+        vec![Example::ok(
+            AgentRequestSessionParams {
+                client: "claude-code".to_owned(),
+                version: "2.1".to_owned(),
+                mode: crate::agent_access::AgentMode::Observe,
+            },
+            "ask for an observe session (granted at once in a test world)",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentRequestSessionParams,
+    ) -> Result<Outcome<AgentSessionAnswer>, CmdError> {
+        let client = p.client.trim();
+        if client.is_empty() || client.chars().count() > MAX_AGENT_CLIENT_CHARS {
+            return Err(CmdError::bad_params(format!(
+                "client must be 1 to {MAX_AGENT_CLIENT_CHARS} characters"
+            )));
+        }
+        if p.version.chars().count() > MAX_AGENT_CLIENT_CHARS {
+            return Err(CmdError::bad_params(format!(
+                "version must be at most {MAX_AGENT_CLIENT_CHARS} characters"
+            )));
+        }
+        if ctx.state().world_is_test {
+            return Ok(Outcome::Ready(AgentSessionAnswer {
+                session: 0,
+                mode: "test".to_owned(),
+            }));
+        }
+        Err(CmdError::new(
+            ErrorCode::Unavailable,
+            AGENT_APPROVAL_NOT_BUILT,
+        ))
+    }
+}
+
 struct AgentCapabilities;
 
 impl Command for AgentCapabilities {
