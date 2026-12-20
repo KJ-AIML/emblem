@@ -66,6 +66,7 @@ mod win {
         "downloads_trusted_collision_disposition_and_seed",
         "downloads_untrusted_dialog_allow_privacy_and_gesture",
         "downloads_progress_pause_resume_cancel_and_erase_store",
+        "popup_download_outlives_pending_ttl_and_tab_close",
         "prewarm_warm_spare_adopts_and_shutdown_unlocks",
         "html5_fullscreen_and_picture_in_picture",
         "print_ui_and_http_error_no_false_load_failed",
@@ -78,6 +79,8 @@ mod win {
     const T2: TabId = TabId(2);
     const T3: TabId = TabId(3);
     const MAX_EVAL: usize = 1 << 20;
+    /// Size of `/dl/big`: 128 chunks of 64 KiB, one every 300 ms (~40 s).
+    const BIG_TOTAL: usize = 8 << 20;
 
     /// Private-tab disk-leak sentinel (R4): must never appear anywhere inside `<world>\WebView2\`.
     const PRIVATE_PATH: &str = "/private-sentinel-948271";
@@ -182,6 +185,33 @@ mod win {
             );
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(payload);
+            return;
+        }
+        // A large download that takes ~40 s (longer than `PENDING_TTL`), for a page-opened window
+        // that only downloads (#115, #84). Any query string is ignored.
+        if path == "/dl/big" || path.starts_with("/dl/big?") {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=\"big-setup.exe\"\r\n\
+                 Cache-Control: no-store\r\nContent-Length: {BIG_TOTAL}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            const CHUNK: usize = 65_536;
+            let mut offset = 0_usize;
+            while offset < BIG_TOTAL {
+                let end = (offset + CHUNK).min(BIG_TOTAL);
+                let buf: Vec<u8> = (offset..end)
+                    .map(|i| u8::try_from(i % 251).unwrap_or(0))
+                    .collect();
+                if stream.write_all(&buf).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                offset = end;
+                std::thread::sleep(Duration::from_millis(300));
+            }
             return;
         }
         if path == "/dl/slow" {
@@ -365,6 +395,15 @@ mod win {
                  <script>\
                  window.openChild = () => { window.childWin = window.open('/popup-child'); return !!window.childWin; };\
                  window.openMail = () => { window.open('mailto:hello@example.com'); };\
+                 </script></body></html>"
+                    .to_owned(),
+            ),
+            "/popup-dl-host" => (
+                "200 OK",
+                "",
+                "<!doctype html><html><head><title>Popup Download Host</title></head><body>\
+                 <script>\
+                 window.openDl = (q) => { window.dlWin = window.open('/dl/big?' + q); return !!window.dlWin; };\
                  </script></body></html>"
                     .to_owned(),
             ),
@@ -2493,6 +2532,137 @@ mod win {
                     );
                 }
                 let _ = h.apply(&Effect::WatchDownloads { on: false });
+            }
+
+            "popup_download_outlives_pending_ttl_and_tab_close" => {
+                // NEEDS THE WINDOWS PC (live WebView2), #115 / #84. ~90 s.
+                let Some(_s1) = create_and_load(
+                    &mut h,
+                    T1,
+                    url(port, "/popup-dl-host"),
+                    false,
+                    StoreKey::World,
+                    r,
+                ) else {
+                    h.shutdown();
+                    return;
+                };
+                let _ = h.apply(&Effect::WatchDownloads { on: true });
+
+                // A. Never adopted: the window stays blank past `PENDING_TTL` and is pruned. The
+                //    download moves to the opener T1 and must finish with every byte, as Done.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::GestureForTest { tab: T1 }).is_ok(),
+                    "GestureForTest (A)",
+                );
+                let _ = h.eval(T1, "window.openDl('a')");
+                let opened =
+                    h.wait_for(10_000, |e| matches!(e, WebEvent::Opened { opener: T1, .. }));
+                r.check(
+                    matches!(
+                        opened,
+                        Some(WebEvent::Opened {
+                            surface: Some(_),
+                            ..
+                        })
+                    ),
+                    &format!("A: pending popup surface, got {opened:?}"),
+                );
+                // `prune` runs on `apply`: keep applying a harmless effect while waiting.
+                let deadline = Instant::now() + Duration::from_secs(75);
+                let mut started_a: Option<(DownloadId, String)> = None;
+                let mut finished_a = false;
+                while Instant::now() < deadline && !finished_a {
+                    let _ = h.apply(&Effect::WatchDownloads { on: true });
+                    h.pump_for(500);
+                    for e in h.take_events() {
+                        match e {
+                            WebEvent::DownloadStarted { tab, id, path, .. } => {
+                                r.check(
+                                    tab == T1,
+                                    &format!("A: started under opener, tab={tab:?}"),
+                                );
+                                started_a = Some((id, path));
+                            }
+                            WebEvent::DownloadFinished { id }
+                                if started_a.as_ref().is_some_and(|(s, _)| *s == id) =>
+                            {
+                                finished_a = true;
+                            }
+                            WebEvent::DownloadFailed { id, .. } => {
+                                r.check(false, &format!("A: DownloadFailed {id:?}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                r.check(started_a.is_some(), "A: DownloadStarted replayed under T1");
+                r.check(finished_a, "A: DownloadFinished after the popup expired");
+                if let Some((_, path)) = &started_a {
+                    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    r.check(
+                        usize::try_from(len).ok() == Some(BIG_TOTAL),
+                        &format!("A: file has every byte: {len} of {BIG_TOTAL} at {path}"),
+                    );
+                }
+
+                // B. Adopted as T2, then its tab closes right after the download starts (what a
+                //    page's `window.close()` does). The download must still finish, as Done.
+                let _ = h.take_events();
+                r.check(
+                    h.apply(&Effect::GestureForTest { tab: T1 }).is_ok(),
+                    "GestureForTest (B)",
+                );
+                let _ = h.eval(T1, "window.openDl('b')");
+                let opened =
+                    h.wait_for(10_000, |e| matches!(e, WebEvent::Opened { opener: T1, .. }));
+                if let Some(WebEvent::Opened {
+                    surface: Some(surface),
+                    ..
+                }) = opened
+                {
+                    let adopted = h.apply(&Effect::AdoptView { tab: T2, surface });
+                    r.check(
+                        adopted == Ok(Some(surface)),
+                        &format!("B: AdoptView {adopted:?}"),
+                    );
+                } else {
+                    r.check(false, &format!("B: pending popup surface, got {opened:?}"));
+                }
+                let started_b = h.wait_for(15_000, |e| {
+                    matches!(e, WebEvent::DownloadStarted { tab: T2, .. })
+                });
+                if let Some(WebEvent::DownloadStarted { id, path, .. }) = started_b {
+                    let _ = h.apply(&Effect::DestroyView {
+                        tab: T2,
+                        snapshot: false,
+                    });
+                    let fin = h.wait_for(75_000, |e| {
+                        matches!(e, WebEvent::DownloadFinished { id: f } if *f == id)
+                            || matches!(e, WebEvent::DownloadFailed { id: f, .. } if *f == id)
+                    });
+                    r.check(
+                        fin == Some(WebEvent::DownloadFinished { id }),
+                        &format!("B: finished after its tab closed, got {fin:?}"),
+                    );
+                    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    r.check(
+                        usize::try_from(len).ok() == Some(BIG_TOTAL),
+                        &format!("B: file has every byte: {len} of {BIG_TOTAL}"),
+                    );
+                } else {
+                    r.check(
+                        false,
+                        &format!("B: DownloadStarted under T2, got {started_b:?}"),
+                    );
+                }
+                // The kept views go once their downloads ended (`sweep_keepers` on `apply`).
+                let _ = h.apply(&Effect::WatchDownloads { on: false });
+                r.check(
+                    h.engine.downloads_held() == 0,
+                    &format!("all downloads ended: held={}", h.engine.downloads_held()),
+                );
             }
 
             "html5_fullscreen_and_picture_in_picture" => {
