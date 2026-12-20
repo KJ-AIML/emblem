@@ -78,7 +78,7 @@ objc2-web-kit = "0.3.2"
 # Already in the tree through objc2-web-kit, with these features.
 # P4 (passwords): `SecItem`, `SecKeychain` and `SecBase` for emblem-sys-mac `keychain` (the login
 # keychain's internet-password items, and a test world's file keychain). Feature changes only.
-objc2-security = { version = "0.3.2", default-features = false, features = ["std", "objc2", "SecTrust", "SecItem", "SecKeychain", "SecBase"] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "objc2", "SecTrust", "SecItem", "SecKeychain", "SecBase", "CSCommon", "SecCode", "SecStaticCode"] }
 # CoreFoundation types for the keychain's queries (dictionaries, strings, data, numbers, arrays):
 # emblem-sys-mac `keychain` (P4). Already in the tree through objc2-security.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFBase", "CFString", "CFDictionary", "CFArray", "CFData", "CFNumber", "CFError"] }
