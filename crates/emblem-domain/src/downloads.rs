@@ -12,6 +12,9 @@
 //! - `Downloads` is the list: the entries by id, and which ids may have a row on disk
 //!   (`written`). A private tab's download is never written (R4); it is listed only while it
 //!   runs or is paused, and goes when it finishes, fails or is cancelled.
+//! - `keep`: what becomes of a download whose web view goes before it ends (#115, #84).
+
+pub mod keep;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

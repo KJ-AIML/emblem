@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use emblem_domain::downloads::keep::{self, KeepView};
 use emblem_domain::vault::Site;
 use emblem_engine::{Capabilities, Effect, WebEngine, WebError, WebEvent};
 use emblem_primitives::{
@@ -44,7 +45,7 @@ use windows::Win32::Foundation::HWND;
 use crate::dialog::Desk;
 use crate::download::Downloads;
 use crate::erase::Erasures;
-use crate::popup::{PopupHandoff, Popups};
+use crate::popup::{Gone, PopupHandoff, Popups};
 use crate::scroll::ScrollPos;
 use crate::view::{
     BrowserExitCallback, ControllerFailedCallback, OpenPendingCallback, PendingOp, View, ViewInner,
@@ -423,6 +424,10 @@ pub struct WvEngine {
     erasures: Erasures,
     desk: Rc<Desk>,
     popups: Rc<Popups>,
+    /// Views that went (a tab closed, a pop-up never adopted) but still own a download: hidden,
+    /// never placed, sending no events, destroyed once their downloads end (#115, #84;
+    /// `keep::MAX_KEEPERS` at most). WebView2 stops the downloads of a view that closes.
+    keepers: Vec<View>,
     on_accel: AcceleratorSlot,
     on_focus: FocusSlot,
     on_fullscreen: FullscreenSlot,
@@ -681,6 +686,7 @@ impl WvEngine {
             erasures,
             desk,
             popups,
+            keepers: Vec::new(),
             on_accel,
             on_focus,
             on_fullscreen,
@@ -733,6 +739,9 @@ impl WvEngine {
     pub fn shutdown(&mut self) {
         self.downloads.cancel_all();
         self.popups.clear_all();
+        for view in std::mem::take(&mut self.keepers) {
+            view.destroy();
+        }
         discard_warm_spare(&self.spare);
         let retiring = std::mem::take(&mut *self.retiring.borrow_mut());
         for ret in retiring.into_values() {
@@ -912,12 +921,12 @@ impl WvEngine {
         restore_scroll: Option<ScrollPos>,
     ) -> Result<SurfaceId, WebError> {
         self.drain_retiring(|r| r.tab == tab);
-        if let Some(old) = self.views.borrow_mut().remove(&tab) {
-            old.destroy();
+        let old = self.views.borrow_mut().remove(&tab);
+        if let Some(old) = old {
+            self.dispose(old);
         }
-        for dropped in self.popups.drop_of(tab) {
-            self.downloads.view_rejected(dropped);
-        }
+        let gone = self.popups.drop_of(tab);
+        self.let_go(gone);
         self.naps.borrow_mut().remove(&tab);
         if !private {
             self.erasures.cancel(&store);
@@ -1011,15 +1020,16 @@ impl WvEngine {
         if self.popups.take_closed(surface) {
             return Err(WebError::closed_by_page("the page closed its own window"));
         }
-        let Some(view) = self.popups.take(surface) else {
+        let Some(Gone { view, .. }) = self.popups.take(surface) else {
             return Err(WebError::new(format!(
                 "no pending view for surface {}",
                 surface.0
             )));
         };
         self.drain_retiring(|r| r.tab == tab);
-        if let Some(old) = self.views.borrow_mut().remove(&tab) {
-            old.destroy();
+        let old = self.views.borrow_mut().remove(&tab);
+        if let Some(old) = old {
+            self.dispose(old);
         }
         self.naps.borrow_mut().remove(&tab);
         let view_inner = Rc::clone(&view.inner);
@@ -1048,6 +1058,11 @@ impl WvEngine {
             scroll: None,
         };
         self.naps.borrow_mut().insert(tab, nap);
+        if self.downloads.live_on(view.surface()) > 0 {
+            // Its downloads would stop with it: keep it hidden instead (no scroll is kept).
+            self.dispose(view);
+            return;
+        }
         let Some(wv) = url.as_ref().and_then(|_| view.webview_for_scroll()) else {
             view.destroy();
             return;
@@ -1092,10 +1107,62 @@ impl WvEngine {
     fn forget_view(&mut self, tab: TabId) {
         self.drain_retiring(|r| r.tab == tab);
         self.naps.borrow_mut().remove(&tab);
-        for dropped in self.popups.drop_of(tab) {
-            self.downloads.view_rejected(dropped);
+        let gone = self.popups.drop_of(tab);
+        self.let_go(gone);
+        let view = self.views.borrow_mut().remove(&tab);
+        if let Some(view) = view {
+            self.dispose(view);
         }
-        if let Some(view) = self.views.borrow_mut().remove(&tab) {
+    }
+
+    /// Pending views that will never be adopted: their downloads move to their opener
+    /// (`Downloads::orphaned`), then each view goes (`dispose`).
+    fn let_go(&mut self, gone: Vec<Gone>) {
+        for Gone {
+            surface,
+            opener,
+            view,
+        } in gone
+        {
+            self.downloads.orphaned(surface, opener);
+            self.dispose(view);
+        }
+    }
+
+    /// A view that leaves its tab (or a pending view that goes): destroyed, unless it still owns
+    /// a download, which WebView2 would stop. Then it is hidden and kept (`keepers`) until those
+    /// end; past `keep::MAX_KEEPERS` its downloads are reported failed and it is destroyed.
+    fn dispose(&mut self, view: View) {
+        let surface = view.surface();
+        match keep::keep_view(self.downloads.live_on(surface), self.keepers.len()) {
+            KeepView::Destroy => view.destroy(),
+            KeepView::Keep => {
+                // Hides it, stops its events and answers its questions (a download still asking
+                // is cancelled).
+                view.begin_retiring();
+                self.keepers.push(view);
+            }
+            KeepView::Full => {
+                let failed = self.downloads.fail_all_of(surface);
+                view.destroy();
+                wv::report(&format!(
+                    "{} views are already kept for their downloads: {failed} download(s) of a closed view stopped",
+                    keep::MAX_KEEPERS
+                ));
+            }
+        }
+    }
+
+    /// Destroys the kept views whose downloads have all ended (`keep::keeper_done`).
+    fn sweep_keepers(&mut self) {
+        if self.keepers.is_empty() {
+            return;
+        }
+        let (done, kept): (Vec<View>, Vec<View>) = std::mem::take(&mut self.keepers)
+            .into_iter()
+            .partition(|v| keep::keeper_done(self.downloads.live_on(v.surface())));
+        self.keepers = kept;
+        for view in done {
             view.destroy();
         }
     }
@@ -1152,9 +1219,9 @@ impl WebEngine for WvEngine {
         // retiring sleep views (zero timers).
         self.erasures.sweep();
         self.drain_retiring(|r| now.saturating_duration_since(r.started) >= RETIRE_TIMEOUT);
-        for expired in self.popups.prune(now) {
-            self.downloads.view_rejected(expired);
-        }
+        let gone = self.popups.prune(now);
+        self.let_go(gone);
+        self.sweep_keepers();
 
         // Explicit arm for every Effect variant (no `_ =>` wildcard, per P7 plan).
         match e {
@@ -1169,10 +1236,9 @@ impl WebEngine for WvEngine {
                 .map(Some),
             Effect::AdoptView { tab, surface } => self.adopt_view(*tab, *surface).map(Some),
             Effect::RejectView { surface } => {
-                self.downloads.view_rejected(*surface);
                 let _was_closed = self.popups.take_closed(*surface);
-                if let Some(view) = self.popups.take(*surface) {
-                    view.destroy();
+                if let Some(gone) = self.popups.take(*surface) {
+                    self.let_go(vec![gone]);
                 }
                 Ok(None)
             }
