@@ -17,6 +17,7 @@
 
 pub mod app;
 pub mod auth;
+pub mod away;
 pub mod dock;
 mod error;
 pub mod host_view;
