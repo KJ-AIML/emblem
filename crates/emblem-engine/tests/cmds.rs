@@ -4591,7 +4591,7 @@ fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
 /// ADR-010 (Phase 3a): on the real profile a call from an approved agent session is checked
 /// against its mode before anything of the command runs, through `Engine::execute` itself: a mode
 /// too weak, or a command outside the agent allow-list, is refused with a sentence naming why.
-/// A test world is ADR-009's and untouched by the grant.
+/// With Settings › Agent access off, a grant opens nothing (3c-i). A test world is ADR-009's and untouched by the grant.
 #[test]
 fn an_agent_sessions_mode_gates_its_calls_on_the_real_profile() -> Res<()> {
     use emblem_engine::agent_access::{AgentGrant, AgentMode};
@@ -4599,6 +4599,16 @@ fn an_agent_sessions_mode_gates_its_calls_on_the_real_profile() -> Res<()> {
     let act = || Call::script_for_agent(AgentGrant::approved(7, AgentMode::Act));
 
     let mut w = World::new()?; // the real profile
+    // Agent access off (3c-i): a grant the app still holds opens nothing.
+    let err = w
+        .exec("agent.snapshot", json!({ "id": 1 }), observe())
+        .expect_err("agent access is off");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, cmds::AGENT_TEST_WORLD_ONLY);
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_access", "value": true }),
+    )?;
     // Observe may not act, may not read bodies, may not change settings: refused by the gate.
     for (id, params, needs) in [
         (
@@ -4639,20 +4649,20 @@ fn an_agent_sessions_mode_gates_its_calls_on_the_real_profile() -> Res<()> {
             err.message
         );
     }
-    // A read the mode allows passes the gate (and, until Phase 3b opens the real profile, is then
-    // refused by the command's own test-world check, not by the gate).
+    // A read the mode allows passes the gate (there is no tab 1: the command's own answer).
     let err = w
         .exec("agent.snapshot", json!({ "id": 1 }), observe())
-        .expect_err("still test-world only until 3b");
-    assert_eq!(err.message, cmds::AGENT_TEST_WORLD_ONLY);
-    // A script call without a grant is as before Phase 3.
+        .expect_err("no such tab");
+    assert!(!err.message.contains("agent session"), "{}", err.message);
+    assert_ne!(err.message, cmds::AGENT_TEST_WORLD_ONLY);
+    // A script call without a grant needs a session.
     let err = w.script(
         "agent.act",
         json!({ "id": 1, "ref_id": "e1", "action": "click" }),
     );
     assert_eq!(
         err.map_err(|e| e.message).unwrap_err(),
-        cmds::AGENT_TEST_WORLD_ONLY
+        cmds::AGENT_NEEDS_SESSION
     );
 
     // A test world: the grant changes nothing (no mode refusal).

@@ -289,6 +289,14 @@ impl Engine {
             // ADR-009's and untouched.
             if !self.state.world_is_test && call.surface() == Surface::Script {
                 match call.agent() {
+                    // Agent access turned off ends what a session may do at once, whatever the app
+                    // still holds: the setting is the person's switch (ADR-010 decision 1).
+                    Some(_) if !self.state.settings.agent_access => {
+                        return Err(EngineError::new(
+                            ErrorCode::Unavailable,
+                            crate::cmds::AGENT_TEST_WORLD_ONLY,
+                        ));
+                    }
                     Some(grant) => {
                         crate::agent_access::permits(grant, id)
                             .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
