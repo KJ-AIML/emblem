@@ -113,6 +113,32 @@ pub fn data_root() -> Option<PathBuf> {
     emblem_store::data_root(emblem_store::Platform::Windows, |k| std::env::var_os(k))
 }
 
+/// Calls `on` (with why, in words) when the Mac is about to sleep or its screen locks, so the app
+/// ends every agent session (ADR-010 decision 3, "Session lifetime"). The returned handle keeps
+/// the observers; dropping it removes them.
+#[cfg(target_os = "macos")]
+pub fn watch_away(on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::any::Any>> {
+    use emblem_sys_mac::away::{self, Away};
+    let subscription = away::subscribe(move |why| {
+        on(match why {
+            Away::Sleep => "the Mac went to sleep",
+            Away::Lock => "the screen locked",
+        });
+    });
+    if !subscription.is_active() {
+        return None;
+    }
+    let held: Box<dyn std::any::Any> = Box::new(subscription);
+    Some(held)
+}
+
+/// Windows: no agent session can exist yet (no script socket, parity `G-05`), so there is nothing
+/// to end; the session lock (`WTSRegisterSessionNotification`) is MCP Phase 3h.
+#[cfg(windows)]
+pub fn watch_away(_on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::any::Any>> {
+    None
+}
+
 /// Who is on the other end of the script socket (ADR-010 decision 3), as a label for the approval
 /// sheet: `{pid, path, signing}`, read from the socket's audit token (`emblem_sys_mac::peer`).
 /// Windows has no script socket yet (parity `G-05`), so nothing there asks; Authenticode is

@@ -69,6 +69,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
@@ -82,6 +83,7 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
+use crate::agent_session::{AgentBoard, Choice};
 use crate::menu::{CardKind, MenuModel};
 use crate::net::NetBridge;
 use crate::platform::PageEngine;
@@ -186,6 +188,16 @@ pub struct Browser {
     /// The vault's app half (P4): the backend and the secrets held for a moment. `None` until the
     /// launch gives it (`with_vault`).
     vault: Option<crate::vault::effects::VaultCtx>,
+    /// Agent sessions (ADR-010 decision 3): the approval sheet's queue, the live sessions, the tabs
+    /// they touched (`agent_session::AgentBoard`).
+    agents: AgentBoard,
+    /// Into the script socket's task: stop a session (`Some(id)`) or every one (`None`). Set by
+    /// `serve_script`; `None` where there is no socket.
+    agent_stops: Option<futures::channel::mpsc::UnboundedSender<Option<u64>>>,
+    /// The one timer that ends an idle session: it exists only while a session is live.
+    agent_idle: Option<Task<()>>,
+    /// The sleep and screen-lock observers (`platform::watch_away`).
+    away: Option<Box<dyn std::any::Any>>,
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -242,6 +254,10 @@ impl Browser {
             announced_update: None,
             save_waits: Vec::new(),
             vault: None,
+            agents: AgentBoard::default(),
+            agent_stops: None,
+            agent_idle: None,
+            away: None,
         }
     }
 
@@ -835,6 +851,12 @@ impl Browser {
 
     /// A web event (from WebKit, or a timer of ours) through `Engine::on_web_event`.
     pub fn web_event(&mut self, e: WebEvent, cx: &mut Context<Browser>) {
+        // An agent's ask whose 120 s ran out: the engine denies it, and its sheet closes.
+        if let WebEvent::TimerFired { reply } = &e
+            && self.agents.forget_ask(*reply)
+        {
+            log("agent session ask: nobody answered in time; denied");
+        }
         // A download that starts, finishes or fails says so in the notice bar (`notice::for_download`,
         // from its row before and after the engine took the event).
         let download = download_of(&e).map(|id| {
@@ -901,10 +923,15 @@ impl Browser {
         for url in owed.shares {
             crate::page_tools::share(self, &url, cx);
         }
-        // ADR-010: an agent asks to use this profile. 3c-i has no approval sheet: denied at once.
-        for (decided, line) in wiring::decide_agent_asks(owed.agent_asks) {
-            log(&line);
-            self.web_event(decided, cx);
+        // ADR-010: an agent asks to use this profile: the approval sheet asks the person
+        // (`ui::agent_sheet`), one ask at a time.
+        for ask in owed.agent_asks {
+            log(&format!(
+                "agent session asked by {} ({}): waiting for the person",
+                ask.client,
+                ask.mode.as_str()
+            ));
+            self.agents.ask(ask);
         }
         // P4: the vault's effects (no secret in any), for its app half.
         if let Some(vault) = self.vault.as_mut() {
@@ -915,6 +942,16 @@ impl Browser {
         // A profile switched or deleted (P5): the engine's half is done (the leaving profile's views
         // are gone); the app opens the files and gives the engine the new profile's state.
         if !owed.profile_ops.is_empty() {
+            // ADR-010: an agent session never outlives the profile it was approved for; the engine
+            // failed the asks that waited ("the profile changed").
+            if owed
+                .profile_ops
+                .iter()
+                .any(|op| matches!(op, ProfileOp::Switch(_)))
+            {
+                self.agents.forget_asks();
+                self.end_agent_sessions("the profile changed", cx);
+            }
             self.run_profile_ops(owed.profile_ops, cx);
         }
         // F-G: the web engine mirrors the sites allowed to open pop-ups (**Always allow**, a
@@ -1037,6 +1074,181 @@ impl Browser {
         self.pressure = Some(subscription);
     }
 
+    // ---- agent sessions (ADR-010 decision 3, MCP Phase 3c-ii) ------------------------------------
+
+    /// The approval sheet's queue and the live agent sessions, for the sheet, the toolbar's
+    /// indicator and the tabs' banners to draw.
+    pub fn agents(&self) -> &AgentBoard {
+        &self.agents
+    }
+
+    /// The person answered the agent ask `reply` in the approval sheet. **The only place an
+    /// approval is made:** `click` can only be built by the sheet's own GPUI handlers
+    /// (`ui::agent_sheet`), which only real input reaches (agent-caused input goes to a page's web
+    /// view, never to GPUI). The engine grants the weaker of the asked and the chosen mode; the
+    /// script router binds the session to the connection when the answer reaches it.
+    pub fn agent_decided(
+        &mut self,
+        click: crate::ui::agent_sheet::PersonsClick,
+        reply: ReplyId,
+        choice: Choice,
+        cx: &mut Context<Browser>,
+    ) {
+        let _spent = click;
+        let Some(decision) = self.agents.decide(reply, choice, Instant::now()) else {
+            return;
+        };
+        log(&format!(
+            "agent session {}: {}",
+            if decision.approved.is_some() {
+                "allowed"
+            } else {
+                "denied"
+            },
+            match (decision.approved, decision.once) {
+                (Some(mode), true) => format!("{} once", mode.as_str()),
+                (Some(mode), false) => mode.as_str().to_owned(),
+                (None, _) => "by the person".to_owned(),
+            }
+        ));
+        self.web_event(
+            WebEvent::AgentSessionDecided {
+                reply: decision.reply,
+                approved: decision.approved,
+                once: decision.once,
+            },
+            cx,
+        );
+    }
+
+    /// The person picked a lower mode for the ask `reply` in the sheet.
+    pub fn lower_agent_mode(
+        &mut self,
+        reply: ReplyId,
+        mode: emblem_engine::agent_access::AgentMode,
+        cx: &mut Context<Browser>,
+    ) {
+        self.agents.lower(reply, mode);
+        cx.notify();
+    }
+
+    /// **Stop** (the toolbar's indicator, a tab's banner) or an idle session: the session ends now
+    /// in the window, and the script socket's task revokes it, answers its waiting requests
+    /// (`script::AGENT_SESSION_STOPPED`) and closes its connection.
+    pub fn stop_agent(&mut self, session: u64, why: &str, cx: &mut Context<Browser>) {
+        if self.agents.ended(session) {
+            log(&format!("agent session {session} stopped: {why}"));
+        }
+        if let Some(stops) = &self.agent_stops {
+            let _gone = stops.unbounded_send(Some(session));
+        }
+        self.arm_agent_idle(cx);
+        cx.notify();
+    }
+
+    /// Every agent session ends (`why`: the Mac sleeps or locks, the profile changed, Emblem quits).
+    pub fn end_agent_sessions(&mut self, why: &str, cx: &mut Context<Browser>) {
+        let ended = self.agents.end_all();
+        if !ended.is_empty() {
+            log(&format!("agent sessions {ended:?} ended: {why}"));
+        }
+        if let Some(stops) = &self.agent_stops {
+            let _gone = stops.unbounded_send(None);
+        }
+        self.arm_agent_idle(cx);
+        cx.notify();
+    }
+
+    /// The one idle timer: due when the next live session has gone `agent_session::IDLE` without a
+    /// call; none while no session is live. Replacing the task cancels the one before.
+    fn arm_agent_idle(&mut self, cx: &mut Context<Browser>) {
+        let Some(due) = self.agents.next_idle() else {
+            self.agent_idle = None;
+            return;
+        };
+        let wait = due.saturating_duration_since(Instant::now());
+        self.agent_idle = Some(cx.spawn(
+            async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(wait).await;
+                with_weak_browser(&this, cx, |browser, cx| browser.end_idle_agents(cx));
+            },
+        ));
+    }
+
+    /// The idle timer ran out: every session idle for `IDLE` ends; the timer is set again for the
+    /// rest.
+    fn end_idle_agents(&mut self, cx: &mut Context<Browser>) {
+        if let Some(timer) = self.agent_idle.take() {
+            timer.detach();
+        }
+        for session in self.agents.idle_expired(Instant::now()) {
+            self.stop_agent(session, "30 minutes without a call", cx);
+        }
+        self.arm_agent_idle(cx);
+    }
+
+    /// Ends every agent session when the Mac is about to sleep or its screen locks.
+    pub fn watch_away(&mut self, cx: &mut Context<Browser>) {
+        let this = cx.weak_entity();
+        let async_cx = cx.to_async();
+        self.away = crate::platform::watch_away(move |why| {
+            let this = this.clone();
+            // Deferred to a task: the observer fires from the main queue, outside any GPUI update.
+            async_cx
+                .spawn(async move |cx: &mut AsyncApp| {
+                    with_weak_browser(&this, cx, |browser, cx| {
+                        browser.end_agent_sessions(why, cx);
+                    });
+                })
+                .detach();
+        });
+    }
+
+    /// What the script router said about its agent sessions (`script::AgentNews`), into the board.
+    #[cfg(unix)]
+    fn agent_news(&mut self, news: Vec<script::AgentNews>, cx: &mut Context<Browser>) {
+        if news.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for item in news {
+            match item {
+                script::AgentNews::Began {
+                    session,
+                    reply,
+                    client,
+                    mode,
+                    once,
+                } => {
+                    log(&format!(
+                        "agent session {session} began: {client} ({}{})",
+                        mode.as_str(),
+                        if once { ", once" } else { "" }
+                    ));
+                    self.agents.began(session, reply, client, mode, once, now);
+                }
+                script::AgentNews::Called { session, touch } => {
+                    let tab = match touch {
+                        script::Touch::Nothing => None,
+                        script::Touch::Tab(tab) => Some(tab),
+                        script::Touch::Selected => self.engine.snapshot().strip.selected,
+                    };
+                    self.agents.called(session, tab, now);
+                }
+                script::AgentNews::Ended { session } => {
+                    if self.agents.ended(session) {
+                        log(&format!("agent session {session} ended"));
+                    }
+                }
+                script::AgentNews::AskGone { reply } => {
+                    self.agents.forget_ask(reply);
+                }
+            }
+        }
+        self.arm_agent_idle(cx);
+        cx.notify();
+    }
+
     /// Serves the script socket `server`, whose threads push into `events`: one task takes each
     /// event (a request, or a connection that ended) and each answer the host delivers for an id the
     /// router claimed, and hands it to a `Router` inside the browser's lease (see the module docs).
@@ -1049,22 +1261,36 @@ impl Browser {
     ) {
         let (answers_in, answers) = futures::channel::mpsc::unbounded();
         self.host.deliver_claimed_replies(answers_in);
+        let (stops_in, stops) = futures::channel::mpsc::unbounded();
+        self.agent_stops = Some(stops_in);
         self.script = Some(server);
         cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
             let mut wakes = futures::stream::select(
-                events.map(Wake::Event),
-                answers.map(|(id, answer)| Wake::Answer(id, answer)),
+                futures::stream::select(
+                    events.map(Wake::Event),
+                    answers.map(|(id, answer)| Wake::Answer(id, answer)),
+                ),
+                stops.map(Wake::Stop),
             );
             let mut router = Router::default();
             while let Some(wake) = wakes.next().await {
                 // A panic is caught inside the lease; a request it held is answered `internal`
                 // when its responder drops. The loop ends only when the browser is gone.
-                let alive = with_weak_browser(&this, cx, |browser, cx| match wake {
-                    Wake::Event(event) => {
-                        let mut target = script::Hosted(ScriptRun { browser, cx });
-                        router.event(event, &mut target);
+                let alive = with_weak_browser(&this, cx, |browser, cx| {
+                    match wake {
+                        Wake::Event(event) => {
+                            let mut target = script::Hosted(ScriptRun {
+                                browser: &mut *browser,
+                                cx: &mut *cx,
+                            });
+                            router.event(event, &mut target);
+                        }
+                        Wake::Answer(id, answer) => router.deliver(id, answer),
+                        // ADR-010: Stop, an idle session, sleep, a profile switch, quit.
+                        Wake::Stop(Some(session)) => router.stop(session),
+                        Wake::Stop(None) => router.stop_all(),
                     }
-                    Wake::Answer(id, answer) => router.deliver(id, answer),
+                    browser.agent_news(router.take_news(), cx);
                 });
                 if alive.is_none() {
                     break;
@@ -1078,6 +1304,13 @@ impl Browser {
     /// timer (P4 V-M1: the timer dies with the process; cleared only if nothing was copied since),
     /// writes what is pending and stops the writer. Safe to call twice.
     pub fn shutdown(&mut self) {
+        // ADR-010: no agent session outlives Emblem (the process ending closes its connections;
+        // the socket's task is told too, in case it runs once more).
+        self.agents.end_all();
+        self.agents.forget_asks();
+        if let Some(stops) = &self.agent_stops {
+            let _gone = stops.unbounded_send(None);
+        }
         #[cfg(unix)]
         if let Some(server) = self.script.take() {
             server.remove();
@@ -1361,6 +1594,8 @@ enum Wake {
     Event(script::Event),
     /// The answer to a request the router parked (its id was claimed in the host).
     Answer(ReplyId, Result<Value, EngineError>),
+    /// Stop an agent session (`Some(id)`) or every one (`None`), from the window (ADR-010).
+    Stop(Option<u64>),
 }
 
 /// The browser as the script router sees it (`script::Runs`): a command runs as `Browser::run` with

@@ -76,6 +76,7 @@ fn guard_listener<V, E: ?Sized, W: ?Sized, C: ?Sized>(
     trampoline::guard(|| f(view, event, window, cx));
 }
 
+pub mod agent_sheet;
 pub mod blocked_popups;
 pub mod bookmarks_bar;
 pub mod dialog_banner;

@@ -67,6 +67,7 @@ use serde_json::json;
 
 use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::menu::CardKind;
+use crate::ui::agent_sheet::{self, AgentSheet, SheetEvent};
 use crate::ui::blocked_popups;
 use crate::ui::bookmarks_bar::{self, BookmarksBar};
 use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
@@ -710,6 +711,8 @@ pub struct WindowView {
     field: Entity<Field>,
     /// The selected tab's waiting dialog, over the top of the page slot.
     banner: Entity<DialogBanner>,
+    /// The approval sheet for agent sessions (ADR-010 decision 3).
+    agent_sheet: Entity<AgentSheet>,
     /// The find bar (⌘F), between the dialog banner and the page slot while it is open.
     find: Entity<FindBar>,
     /// The offer list (P4), beside the find bar.
@@ -884,6 +887,7 @@ impl WindowView {
     ) -> WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
         let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
+        let agent_sheet = cx.new(|cx| AgentSheet::new(browser.clone(), cx));
         let find = cx.new(|cx| FindBar::new(browser.clone(), window, cx));
         let offer_list = cx.new(|cx| OfferList::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
@@ -906,6 +910,22 @@ impl WindowView {
                     BannerEvent::Answered => this.focus_page(window, cx),
                 });
             }),
+            // An agent asks: the sheet takes the keyboard (Esc denies); answered, the page has it
+            // back.
+            cx.subscribe_in(
+                &agent_sheet,
+                window,
+                |this, _, e: &SheetEvent, window, cx| {
+                    trampoline::guard(|| match e {
+                        SheetEvent::WantsKeyboard(focus) => {
+                            this.leave_field(cx);
+                            window.focus(focus, cx);
+                            this.with_host(|host| host.focus_gpui());
+                        }
+                        SheetEvent::Answered => this.focus_page(window, cx),
+                    });
+                },
+            ),
             // Every engine notify (a command, a web event, a timer, the pressure, the tick):
             // pages the engine dropped leave the window now, not at the next paint, which a
             // hidden window never gets (I1), and an edit of the address field that began on
@@ -959,6 +979,7 @@ impl WindowView {
             browser,
             field,
             banner,
+            agent_sheet,
             find,
             offer_list,
             history,
@@ -2335,6 +2356,13 @@ impl Render for WindowView {
         let bookmarks_bar = bookmarks_bar::visible(state).then(|| self.bar.clone());
         let blocked = blocked_popups::bar(state, card_theme, &self.browser);
         let banner = self.banner.clone();
+        // ADR-010: the approval sheet, the selected tab's agent banner and the toolbar's indicator,
+        // all in the chrome (never in the page).
+        let agent_sheet = self.agent_sheet.clone();
+        let agents = self.browser.read(cx).agents();
+        let agent_banner =
+            agent_sheet::banner(state.strip.selected, card_theme, &self.browser, agents);
+        let agent_indicator = agent_sheet::indicator(theme, &self.browser, agents);
         // The page's ground is the card's in the Left window (the toolbar is its top), the page
         // colour in the Top one.
         let ground: Hsla = if left {
@@ -2438,6 +2466,7 @@ impl Render for WindowView {
                     toolbar::Slots {
                         leading: folded_menu,
                         field: pill.shown.then(|| field.into_any_element()),
+                        trailing: agent_indicator,
                     },
                 )
             });
@@ -2452,6 +2481,8 @@ impl Render for WindowView {
                 .rounded(px(plan.radius))
                 .bg(colours.card)
                 .children(bar)
+                .child(agent_sheet)
+                .children(agent_banner)
                 .children(notice)
                 .children(bookmarks_bar)
                 .children(blocked)
@@ -2723,7 +2754,8 @@ impl Render for WindowView {
                 .border_b_1()
                 .border_color(if loading { theme.accent } else { theme.rule })
                 .children(nav_buttons(&self.browser, theme, theme.tab_hover))
-                .child(field);
+                .child(field)
+                .children(agent_indicator);
             root.flex_col()
                 .child(
                     div()
@@ -2736,6 +2768,8 @@ impl Render for WindowView {
                         .children(captions),
                 )
                 .child(toolbar)
+                .child(agent_sheet)
+                .children(agent_banner)
                 .children(notice)
                 .children(bookmarks_bar)
                 .children(blocked)

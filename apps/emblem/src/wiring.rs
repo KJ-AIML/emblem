@@ -666,7 +666,7 @@ pub struct Owed {
     /// The vault's effects (P4), in order, for `vault::effects::run`. None holds a secret.
     pub vault: Vec<Effect>,
     /// `Effect::AskAgentSession` (ADR-010 decision 3): agents asking to use this profile, for the
-    /// person to approve or deny (`decide_agent_asks`).
+    /// person to approve or deny in the approval sheet (`agent_session::AgentBoard`).
     pub agent_asks: Vec<AgentAsk>,
 }
 
@@ -679,28 +679,6 @@ pub struct AgentAsk {
     pub version: String,
     pub mode: emblem_engine::agent_access::AgentMode,
     pub peer: Option<Value>,
-}
-
-/// The app's answer to each agent ask, in order, with the line it logs: in MCP Phase 3c-i there is
-/// no approval sheet yet, so every ask is denied at once and the real profile stays closed. The
-/// browser sends each `WebEvent::AgentSessionDecided` to the engine (`Engine::on_web_event`),
-/// which answers the agent `Unavailable`. Phase 3c-ii puts the sheet here: the person's choice
-/// becomes `approved: Some(mode)`.
-pub fn decide_agent_asks(asks: Vec<AgentAsk>) -> Vec<(emblem_engine::WebEvent, String)> {
-    asks.into_iter()
-        .map(|ask| {
-            let line = format!(
-                "agent session asked by {}: denied (approval sheet arrives in 3c-ii)",
-                ask.client
-            );
-            let decided = emblem_engine::WebEvent::AgentSessionDecided {
-                reply: ask.reply,
-                approved: None,
-                once: false,
-            };
-            (decided, line)
-        })
-        .collect()
 }
 
 /// What the engine asked of the app about profiles (P5): enter a profile (`Effect::SwitchProfile`),
@@ -1937,11 +1915,12 @@ mod tests {
         }
     }
 
-    /// ADR-010, MCP Phase 3c-i: an agent's ask reaches the app (never the page side), and the app
-    /// denies every one at once (no approval sheet yet), so the agent hears `Unavailable` and the
-    /// real profile stays closed. The browser's `settle` does exactly this with each owed ask.
+    /// ADR-010, MCP Phase 3c-ii: an agent's ask reaches the app (never the page side) and waits in
+    /// the approval sheet's queue (`settle` puts each owed ask there): nothing answers the agent
+    /// until the person does. Deny answers `Unavailable`; an approval (only the sheet's button makes
+    /// one: `Browser::agent_decided`) answers a session in the mode the person chose.
     #[test]
-    fn every_agent_ask_is_denied_at_once_until_the_approval_sheet() {
+    fn an_agent_ask_waits_in_the_sheet_until_the_person_answers() {
         use emblem_engine::agent_access::AgentMode;
         use emblem_engine::{Registry, WebEvent, cmds};
         use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
@@ -1994,29 +1973,63 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::AskAgentSession { .. }))
         );
-        // The app's answer: denied, with the line it logs.
-        let decided = decide_agent_asks(owed.agent_asks);
-        assert_eq!(
-            decided,
-            vec![(
-                WebEvent::AgentSessionDecided {
-                    reply,
-                    approved: None,
-                    once: false,
-                },
-                "agent session asked by claude-code: denied (approval sheet arrives in 3c-ii)"
-                    .to_owned()
-            )]
-        );
-        for (event, _line) in decided {
-            engine.on_web_event(event, &mut web, &mut host).unwrap();
+        // Into the sheet: nothing answers the agent yet.
+        let mut board = crate::agent_session::AgentBoard::default();
+        for ask in owed.agent_asks {
+            board.ask(ask);
         }
+        assert!(host.replies.iter().all(|(r, _)| *r != reply));
+        assert_eq!(board.shown().map(|a| a.ask.reply), Some(reply));
+        // The person denies.
+        let now = std::time::Instant::now();
+        let decided = board
+            .decide(reply, crate::agent_session::Choice::Deny, now)
+            .unwrap();
+        let event = |d: crate::agent_session::Decision| WebEvent::AgentSessionDecided {
+            reply: d.reply,
+            approved: d.approved,
+            once: d.once,
+        };
+        engine
+            .on_web_event(event(decided), &mut web, &mut host)
+            .unwrap();
         let answers: Vec<_> = host.replies.iter().filter(|(r, _)| *r == reply).collect();
         assert_eq!(answers.len(), 1);
         let err = answers[0].1.clone().unwrap_err();
         assert_eq!(err.code, emblem_primitives::ErrorCode::Unavailable);
         assert_eq!(err.message, cmds::AGENT_SESSION_DENIED);
-        assert!(decide_agent_asks(Vec::new()).is_empty());
+        // Another ask, allowed once in observe.
+        let ask = json_value(r#"{ "client": "claude-code", "mode": "act" }"#);
+        let Outcome::Pending(second) = engine
+            .execute(
+                "agent.requestSession",
+                ask,
+                Call::script(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap()
+        else {
+            panic!("expected Pending");
+        };
+        for ask in web.take_owed().agent_asks {
+            board.ask(ask);
+        }
+        board.lower(second, AgentMode::Observe);
+        let decided = board
+            .decide(second, crate::agent_session::Choice::AllowOnce, now)
+            .unwrap();
+        engine
+            .on_web_event(event(decided), &mut web, &mut host)
+            .unwrap();
+        let answer = host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == second)
+            .map(|(_, a)| a.clone().unwrap())
+            .unwrap();
+        assert_eq!(answer["mode"], "observe");
+        assert_eq!(answer["once"], true);
     }
 
     fn json_value(text: &str) -> Value {
