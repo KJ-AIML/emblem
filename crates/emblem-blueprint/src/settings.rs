@@ -160,6 +160,10 @@ pub struct Settings {
     pub search_engine: SearchEngine,
     /// The local script socket (`emblem-bench`). Off until turned on.
     pub script_socket: bool,
+    /// Agent access to this profile (ADR-010): AI agents may ask to connect, and each one is shown
+    /// to the person and approved or denied in Emblem's own window. Off until turned on (R6);
+    /// never turned on by a command-line flag or the environment.
+    pub agent_access: bool,
     /// Hosts whose tabs never sleep.
     pub keep_awake_hosts: BTreeSet<String>,
     /// How the sidebar changes when the person goes to another Space (`SpaceMotion`).
@@ -202,6 +206,7 @@ impl Default for Settings {
             shield_paused_hosts: BTreeSet::new(),
             search_engine: SearchEngine::DuckDuckGo,
             script_socket: false,
+            agent_access: false,
             keep_awake_hosts: BTreeSet::new(),
             space_motion: SpaceMotion::default(),
             popup_sites: BTreeSet::new(),
@@ -329,6 +334,15 @@ impl Settings {
             )
             .restart()
             .warns("Lets programs on this Mac drive Emblem."),
+            FieldMeta::new(
+                "agent_access",
+                Section::Advanced,
+                "Agent access",
+                "Lets AI agents ask to use this profile. Each one is shown to you with what it wants, and you allow or deny it; a banner with Stop stays on every tab it touches.",
+                FieldKind::Bool,
+            )
+            .restart()
+            .warns("Agents you allow can read and act on the sites you are signed in to."),
         ];
         FIELDS
     }
@@ -386,6 +400,7 @@ struct Stored {
     search_engine: Option<SearchEngine>,
     #[serde(deserialize_with = "tolerant")]
     script_socket: Option<bool>,
+    agent_access: Option<bool>,
     #[serde(deserialize_with = "tolerant")]
     keep_awake_hosts: Option<BTreeSet<String>>,
     #[serde(deserialize_with = "tolerant")]
@@ -422,6 +437,7 @@ impl From<Stored> for Settings {
                 .unwrap_or(default.shield_paused_hosts),
             search_engine: stored.search_engine.unwrap_or(default.search_engine),
             script_socket: stored.script_socket.unwrap_or(default.script_socket),
+            agent_access: stored.agent_access.unwrap_or(default.agent_access),
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
             space_motion: stored.space_motion.unwrap_or(default.space_motion),
             popup_sites: stored.popup_sites.unwrap_or(default.popup_sites),
@@ -756,6 +772,7 @@ mod tests {
             shield_paused_hosts: BTreeSet::from(["example.com".to_owned()]),
             search_engine: SearchEngine::Kagi,
             script_socket: true,
+            agent_access: true,
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
             space_motion: SpaceMotion::Fade,
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),
@@ -1145,9 +1162,25 @@ mod tests {
         assert_eq!(f.section, Section::Advanced);
         assert_eq!(f.status, Status::Available);
         assert_eq!(f.warning, Some("Lets programs on this Mac drive Emblem."));
+        // Agent access (ADR-010) opens the same socket at launch, and says what allowing an agent
+        // lets happen.
+        let a = Settings::field("agent_access").unwrap();
+        assert!(a.needs_restart);
+        assert_eq!(a.kind, FieldKind::Bool);
+        assert_eq!(a.section, Section::Advanced);
+        assert_eq!(
+            a.warning,
+            Some("Agents you allow can read and act on the sites you are signed in to.")
+        );
+        assert!(
+            !Settings::default().agent_access,
+            "off until turned on (R6)"
+        );
         // Nothing else is read only at launch but the sidebar flag (the sidebar starts folded
         // when a window opens), and no other field warns.
-        for other in Settings::every_field().filter(|o| o.key != "script_socket") {
+        for other in
+            Settings::every_field().filter(|o| o.key != "script_socket" && o.key != "agent_access")
+        {
             assert_eq!(
                 other.needs_restart,
                 other.key == "flags.sidebar_hides",

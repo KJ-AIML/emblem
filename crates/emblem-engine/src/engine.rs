@@ -283,11 +283,29 @@ impl Engine {
             // ADR-010: an approved agent session on the real profile calls only what its mode
             // allows (an allow-list), checked here so no command can forget it. A test world is
             // ADR-009's and untouched.
-            if let Some(grant) = call.agent()
-                && !self.state.world_is_test
-            {
-                crate::agent_access::permits(grant, id)
-                    .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+            if !self.state.world_is_test && call.surface() == Surface::Script {
+                match call.agent() {
+                    Some(grant) => {
+                        crate::agent_access::permits(grant, id)
+                            .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+                    }
+                    // With Agent access off, nothing here: the real profile is as before Phase
+                    // 3 (`agent.*` refused by its own `available`, the person's script socket
+                    // unchanged).
+                    None if self.state.settings.agent_access
+                        && crate::agent_access::needs_session(
+                            id,
+                            self.state.settings.agent_access,
+                            self.state.settings.script_socket,
+                        ) =>
+                    {
+                        return Err(EngineError::new(
+                            ErrorCode::Unavailable,
+                            crate::cmds::AGENT_NEEDS_SESSION,
+                        ));
+                    }
+                    None => {}
+                }
             }
         }
 

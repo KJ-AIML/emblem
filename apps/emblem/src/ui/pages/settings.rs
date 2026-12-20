@@ -1444,10 +1444,20 @@ mod tests {
             row(field("flags.sidebar_hides"), &json).notes,
             [Note::Restart]
         );
+        // Agent access (ADR-010) opens the same socket at launch and says what it lets happen.
+        assert_eq!(
+            row(field("agent_access"), &json).notes,
+            [
+                Note::Warning(
+                    "Agents you allow can read and act on the sites you are signed in to."
+                ),
+                Note::Restart
+            ]
+        );
         // No other row carries a note.
-        for f in Settings::every_field()
-            .filter(|f| f.key != "script_socket" && f.key != "flags.sidebar_hides")
-        {
+        for f in Settings::every_field().filter(|f| {
+            f.key != "script_socket" && f.key != "flags.sidebar_hides" && f.key != "agent_access"
+        }) {
             assert!(row(f, &json).notes.is_empty(), "{}", f.key);
         }
     }

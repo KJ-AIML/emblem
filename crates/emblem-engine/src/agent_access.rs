@@ -11,11 +11,14 @@
 //! The table is an allow-list: a command that is not in it is refused to every agent session,
 //! whatever its mode, so a new command never slips through by default.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// What an approved agent session may do (ADR-010 decision 2), weakest first: each mode allows
 /// everything the one before it does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentMode {
     /// Read-only tools.
@@ -88,6 +91,7 @@ pub fn class_of(id: &str) -> Option<AgentClass> {
     Some(match id {
         // What the person can see anyway, read through the isolated world.
         "agent.capabilities"
+        | "agent.requestSession"
         | "agent.snapshot"
         | "agent.findRefs"
         | "agent.waitFor"
@@ -107,6 +111,20 @@ pub fn class_of(id: &str) -> Option<AgentClass> {
         "agent.consoleMessages" | "agent.networkRequest" | "agent.enableShim" => Dev,
         _ => return None,
     })
+}
+
+/// On the real profile, does a script call to `id` that carries **no** grant need one?
+/// `agent_access` and `script_socket` are the two settings that open the socket there.
+/// - `agent.capabilities` and `agent.requestSession` never do: they are how a session starts.
+/// - Every other `agent.*` command always does (ADR-010 decision 1).
+/// - Any other command does when the socket is open only for agents (`script_socket` off): the
+///   person's own script socket (`emblem-bench`) is unchanged when they turned it on themselves.
+pub fn needs_session(id: &str, agent_access: bool, script_socket: bool) -> bool {
+    match id {
+        "agent.capabilities" | "agent.requestSession" => false,
+        _ if id.starts_with("agent.") => true,
+        _ => agent_access && !script_socket,
+    }
 }
 
 /// Does `grant` allow command `id`? `Err` says why not, in a sentence for the agent.
@@ -166,6 +184,30 @@ mod tests {
             let err = permits(&AgentGrant::approved(9, AgentMode::Dev), id).unwrap_err();
             assert!(err.contains("not available to agent sessions"), "{err}");
         }
+    }
+
+    #[test]
+    fn without_a_grant_only_the_session_start_is_open_on_the_real_profile() {
+        for (agent_access, script_socket) in [(true, false), (true, true), (false, true)] {
+            assert!(!needs_session(
+                "agent.capabilities",
+                agent_access,
+                script_socket
+            ));
+            assert!(!needs_session(
+                "agent.requestSession",
+                agent_access,
+                script_socket
+            ));
+            assert!(needs_session("agent.snapshot", agent_access, script_socket));
+            assert!(needs_session("agent.act", agent_access, script_socket));
+        }
+        // The socket open only for agents: everything else needs a session too.
+        assert!(needs_session("tab.new", true, false));
+        assert!(needs_session("page.text", true, false));
+        // The person's own script socket: as before Phase 3.
+        assert!(!needs_session("tab.new", true, true));
+        assert!(!needs_session("tab.new", false, true));
     }
 
     #[test]
