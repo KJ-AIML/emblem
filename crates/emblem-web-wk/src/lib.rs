@@ -1324,8 +1324,10 @@ impl WebEngine for WkEngine {
                 self.inspectors_off();
                 Ok(None)
             }
-            // The app's: a save panel, the share picker.
-            Effect::ChooseSavePath { .. } | Effect::Share { .. } => Ok(None),
+            // The app's: a save panel, the share picker, the agent approval sheet.
+            Effect::ChooseSavePath { .. }
+            | Effect::Share { .. }
+            | Effect::AskAgentSession { .. } => Ok(None),
             // P4: the vault's effects are the app's (it calls `vault_fill`, `vault_with_hold` and
             // `vault_drop_hold` itself); the forms switch and the check after a sign-in are the web
             // engine's (`forms`).

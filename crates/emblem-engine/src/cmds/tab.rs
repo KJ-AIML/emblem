@@ -1410,7 +1410,9 @@ impl Command for TabWebEvent {
             | WebEvent::PipResult { .. }
             | WebEvent::UpdateFeed { .. }
             | WebEvent::UpdateStaged { .. }
-            | WebEvent::UpdateFailed { .. } => {}
+            | WebEvent::UpdateFailed { .. }
+            // Resolved by `Engine::on_web_event` (the agent session's pending reply).
+            | WebEvent::AgentSessionDecided { .. } => {}
             WebEvent::TimerFired { reply } => super::vault::on_timer(ctx, reply),
             // Passwords (P4): the forms script's reports (`vault::on_web_event`).
             ev @ (WebEvent::SignInField { .. }
@@ -1542,6 +1544,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::PageSaved { .. }
         | WebEvent::FindResult { .. }
         | WebEvent::TimerFired { .. }
+        | WebEvent::AgentSessionDecided { .. }
         | WebEvent::IconFetched { .. }
         | WebEvent::AgentConsole { .. }
         | WebEvent::AgentNetwork { .. } => None,

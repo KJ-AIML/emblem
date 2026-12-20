@@ -198,6 +198,9 @@ pub struct Engine {
     agent_diag: crate::cmds::AgentDiagCache,
     /// Monotonic host-side sequence number for `agent.snapshot` ids (`s1`, `s2`, …).
     next_agent_snapshot_seq: u32,
+    /// The last agent session id handed out (ADR-010 decision 3): the next approval gets one more,
+    /// so ids are never 0 (a test world's) and never repeat within a run, across profiles too.
+    last_agent_session: u64,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
@@ -222,6 +225,7 @@ impl Engine {
             agent_snapshots: crate::cmds::SnapshotCache::default(),
             agent_diag: crate::cmds::AgentDiagCache::default(),
             next_agent_snapshot_seq: 0,
+            last_agent_session: 0,
             effect_errors: Vec::new(),
             watching_downloads: false,
             inspector_flag,
@@ -590,6 +594,8 @@ impl Engine {
                         | Wait::Pick(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. }
+                        // An ask for this profile is not one for the profile entered.
+                        | Wait::AgentSession { .. }
                 )
             })
             .map(|(reply, _)| *reply)
@@ -1882,6 +1888,26 @@ impl Engine {
                     self.deliver(host, *reply, answer);
                 }
             }
+            WebEvent::AgentSessionDecided { reply, approved } => {
+                if let Some(Wait::AgentSession { mode: asked }) =
+                    self.take_wait(*reply, |w| matches!(w, Wait::AgentSession { .. }))
+                {
+                    let answer = match approved {
+                        Some(chosen) => {
+                            self.last_agent_session = self.last_agent_session.saturating_add(1);
+                            let answer = crate::cmds::AgentSessionAnswer {
+                                session: self.last_agent_session,
+                                mode: (*chosen).min(asked).as_str().to_owned(),
+                            };
+                            serde_json::to_value(answer).map_err(|e| {
+                                EngineError::new(ErrorCode::Internal, format!("session: {e}"))
+                            })
+                        }
+                        None => Err(agent_session_denied()),
+                    };
+                    self.deliver(host, *reply, answer);
+                }
+            }
             WebEvent::TimerFired { reply } => {
                 // A timer is either what the reply waits for, or its timeout.
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
@@ -1916,6 +1942,8 @@ impl Engine {
                                 },
                             }));
                         }
+                        // Nobody answered the approval sheet in time: denied.
+                        Wait::AgentSession { .. } => Err(agent_session_denied()),
                         Wait::UpdateStage { silent, .. } => {
                             return Some(Answer::Update(UpdateAnswer {
                                 reply: *reply,
@@ -2189,6 +2217,11 @@ impl Engine {
 /// What `update.finish` answered, as the reply's answer: the report, or, when the step it ended
 /// failed (`UpdateReport::failure`), an error with that reason's fixed sentence and code (nothing the
 /// network said is in it).
+/// The answer to an agent session the person denied, or did not answer in time (ADR-010).
+fn agent_session_denied() -> EngineError {
+    EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_SESSION_DENIED)
+}
+
 fn report_answer(value: Value) -> Result<Value, EngineError> {
     match serde_json::from_value::<UpdateReport>(value.clone()) {
         Ok(UpdateReport {

@@ -4669,8 +4669,8 @@ fn an_agent_sessions_mode_gates_its_calls_on_the_real_profile() -> Res<()> {
 }
 
 /// ADR-010 (Phase 3b): Settings › Agent access. Off, the real profile is as before. On, a script
-/// call without an approved session can only start one (`agent.requestSession`, refused until the
-/// approval sheet lands in 3c) or read `agent.capabilities`; every other `agent.*` command needs a
+/// call without an approved session can only start one (`agent.requestSession`, which waits for
+/// the person, 3c) or read `agent.capabilities`; every other `agent.*` command needs a
 /// session, and so does any other command while the socket is open only for agents. The person's
 /// own script socket (`script_socket` on) is unchanged. A test world grants a session at once.
 #[test]
@@ -4695,11 +4695,9 @@ fn agent_access_opens_only_the_session_start_on_the_real_profile() -> Res<()> {
     // The socket is open only for agents: the person's commands need a session too.
     let err = w.script("tab.new", json!({})).expect_err("agents only");
     assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
-    // Starting a session: allowed to ask, refused until the approval sheet exists (3c).
-    let err = w
-        .script("agent.requestSession", ask.clone())
-        .expect_err("no sheet yet");
-    assert_eq!(err.message, cmds::AGENT_APPROVAL_NOT_BUILT);
+    // Starting a session: allowed to ask; it waits for the person (3c, below).
+    let asked = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+    assert!(w.answers(asked).is_empty());
     let caps = w.script("agent.capabilities", json!({}))?;
     assert_eq!(caps["mode"], "real");
     // The person's own script socket on as well: their commands are as before.
@@ -4722,6 +4720,167 @@ fn agent_access_opens_only_the_session_start_on_the_real_profile() -> Res<()> {
         json!({ "client": "", "mode": "observe" }),
     );
     assert_eq!(bad.map_err(|e| e.code).unwrap_err(), ErrorCode::BadParams);
+    Ok(())
+}
+
+/// The real profile with Settings › Agent access on.
+fn agent_access_on() -> Res<World> {
+    let mut w = World::new()?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_access", "value": true }),
+    )?;
+    Ok(w)
+}
+
+/// The `AskAgentSession` effects the web engine (the app, in the real one) got, as
+/// `(reply, client, version, mode, peer)`.
+fn agent_asks(
+    w: &World,
+) -> Vec<(
+    ReplyId,
+    String,
+    String,
+    emblem_engine::agent_access::AgentMode,
+    Option<Value>,
+)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AskAgentSession {
+                reply,
+                client,
+                version,
+                mode,
+                peer,
+            } => Some((*reply, client.clone(), version.clone(), *mode, peer.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// ADR-010 decision 3 (Phase 3c-i): on the real profile `agent.requestSession` waits for the
+/// person. The app is asked (`AskAgentSession`, with who asked and the mode), a 120 s timer is set
+/// on the same reply, and the app's answer (`AgentSessionDecided`) resolves it: approved, a new
+/// session id (never 0) in the mode the person chose, never stronger than asked; denied, or no
+/// answer in time, `Unavailable`. An answer for a reply that is not waiting does nothing.
+#[test]
+fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
+    let mut w = agent_access_on()?;
+    let ask = json!({
+        "client": "claude-code",
+        "version": "2.1",
+        "mode": "act",
+        "peer": { "pid": 42, "path": "/usr/local/bin/agent", "signing": "unsigned" },
+    });
+    let first = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+    assert!(
+        w.answers(first).is_empty(),
+        "nothing until the person answers"
+    );
+    assert_eq!(
+        agent_asks(&w),
+        vec![(
+            first,
+            "claude-code".to_owned(),
+            "2.1".to_owned(),
+            emblem_engine::agent_access::AgentMode::Act,
+            Some(json!({ "pid": 42, "path": "/usr/local/bin/agent", "signing": "unsigned" })),
+        )]
+    );
+    assert!(w.web.applied.contains(&Effect::Timer {
+        after_ms: cmds::AGENT_SESSION_ASK_MS,
+        reply: first,
+    }));
+    assert_eq!(cmds::AGENT_SESSION_ASK_MS, 120_000);
+
+    // Approved, in a weaker mode than asked.
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply: first,
+        approved: Some(emblem_engine::agent_access::AgentMode::Observe),
+    })?;
+    let got = w.answers(first);
+    assert_eq!(got.len(), 1);
+    let one = got[0].as_ref().map_err(|e| e.message.clone())?.clone();
+    assert_eq!(one["mode"], "observe");
+    let one_id = one["session"].as_u64().ok_or("no session id")?;
+    assert!(one_id > 0, "a real session id is never 0");
+    // The timer that comes later finds nothing waiting; a second answer does nothing either.
+    w.web_event(WebEvent::TimerFired { reply: first })?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply: first,
+        approved: None,
+    })?;
+    assert_eq!(w.answers(first).len(), 1);
+
+    // Approved in a stronger mode than asked: the asked one is kept.
+    let second = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply: second,
+        approved: Some(emblem_engine::agent_access::AgentMode::Dev),
+    })?;
+    let two = w.answers(second)[0]
+        .as_ref()
+        .map_err(|e| e.message.clone())?
+        .clone();
+    assert_eq!(two["mode"], "act");
+    let two_id = two["session"].as_u64().ok_or("no session id")?;
+    assert!(two_id > one_id, "a new id for each session");
+
+    // Denied.
+    let third = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply: third,
+        approved: None,
+    })?;
+    let err = w.answers(third)[0].clone().expect_err("denied");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, cmds::AGENT_SESSION_DENIED);
+
+    // Nobody answered within the time: denied; a late approval does nothing.
+    let fourth = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+    w.web_event(WebEvent::TimerFired { reply: fourth })?;
+    let err = w.answers(fourth)[0].clone().expect_err("timed out");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, cmds::AGENT_SESSION_DENIED);
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply: fourth,
+        approved: Some(emblem_engine::agent_access::AgentMode::Dev),
+    })?;
+    assert_eq!(w.answers(fourth).len(), 1);
+
+    // A decision for a reply nobody asked does nothing at all.
+    let replies = w.host.replies.len();
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply: ReplyId(9_999),
+        approved: Some(emblem_engine::agent_access::AgentMode::Dev),
+    })?;
+    assert_eq!(w.host.replies.len(), replies);
+
+    // Without a peer (a platform that cannot tell) the ask still goes, with `None`.
+    let fifth = w.pending(
+        "agent.requestSession",
+        json!({ "client": "x", "mode": "observe" }),
+        Call::script(),
+    )?;
+    let last = agent_asks(&w).pop().ok_or("no ask")?;
+    assert_eq!(last.0, fifth);
+    assert_eq!(last.4, None);
+    Ok(())
+}
+
+/// A test world is unchanged by 3c-i: a session at once, in test mode, and the app is never asked.
+#[test]
+fn agent_session_in_a_test_world_needs_no_person() -> Res<()> {
+    let mut t = World::test_world()?;
+    let got = t.script(
+        "agent.requestSession",
+        json!({ "client": "claude-code", "mode": "dev" }),
+    )?;
+    assert_eq!(got, json!({ "session": 0, "mode": "test" }));
+    assert!(agent_asks(&t).is_empty());
+    assert_eq!(t.count(|e| matches!(e, Effect::Timer { .. })), 0);
     Ok(())
 }
 

@@ -87,6 +87,12 @@ pub enum Wait {
     UpdateStage { build: u32, silent: bool },
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
+    /// `agent.requestSession` on the real profile (ADR-010 decision 3): the person's answer,
+    /// `WebEvent::AgentSessionDecided` carrying the reply's id, or the timer, which denies it.
+    /// `mode` is the mode the agent asked for: an approval never grants more.
+    AgentSession {
+        mode: crate::agent_access::AgentMode,
+    },
     /// `agent.snapshot` (ADR-009): `Effect::AgentSnapshot` running the isolated-world ARIA
     /// snapshot script on `tab` (main frame + tracked child frames, or a single `frame`).
     /// Resolved by `WebEvent::EvalResult` (parsed, stitched, cached, and optionally diffed
