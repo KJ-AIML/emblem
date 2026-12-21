@@ -2002,9 +2002,22 @@ mod tests {
     /// 3c-ii: **Stop**. The session's grant goes at once, every request its connection still waits
     /// on is answered "the person stopped this agent session" (the last one closes the connection
     /// once it is written), and with nothing waiting the connection is closed at once. Another
-    /// session is untouched; an unknown one changes nothing. Unix only: closing after the last
-    /// line is the socket writer's (`Queued::then_close`), and Windows has no script socket yet.
+    /// Whether the writer closes the connection after this line: `Queued::then_close` on unix,
+    /// where the socket writer reads it; Windows has no script socket yet, so no line closes one.
     #[cfg(unix)]
+    fn closes_after(queued: &Queued) -> bool {
+        queued.then_close
+    }
+
+    /// Windows: see the unix one.
+    #[cfg(not(unix))]
+    fn closes_after(_queued: &Queued) -> bool {
+        false
+    }
+
+    /// session is untouched; an unknown one changes nothing. Closing after the last line is the
+    /// unix socket writer's (`closes_after`); Windows has no script socket yet, so no line closes
+    /// one there.
     #[test]
     fn stop_revokes_answers_in_flight_requests_and_closes_the_connection() {
         let mut fake = Fake::default();
@@ -2042,12 +2055,12 @@ mod tests {
             let got: Value = serde_json::from_str(&queued.line).unwrap();
             assert_eq!(got["err"]["message"], AGENT_SESSION_STOPPED);
             assert_eq!(got["err"]["code"], "unavailable");
-            lines.push(queued.then_close);
+            lines.push(closes_after(&queued));
         }
         assert_eq!(
             lines.iter().filter(|c| **c).count(),
-            1,
-            "one line closes it"
+            usize::from(cfg!(unix)),
+            "one line closes it (on unix)"
         );
         assert_eq!(router.session_of(a), None);
         assert_eq!(router.take_news(), [AgentNews::Ended { session: 7 }]);
@@ -2061,7 +2074,7 @@ mod tests {
         // Its one waiting request is the last line, which closes the connection.
         router.stop(8);
         let queued = rx_b.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(queued.then_close);
+        assert_eq!(closes_after(&queued), cfg!(unix));
         assert!(queued.line.contains(AGENT_SESSION_STOPPED));
         assert_eq!(router.session_of(b), None);
         assert_eq!(router.take_news(), [AgentNews::Ended { session: 8 }]);
