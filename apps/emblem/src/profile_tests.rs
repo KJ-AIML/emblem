@@ -1192,6 +1192,7 @@ fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its
                         name: "Work".to_owned(),
                         icon: "🏠".to_owned(),
                         shares_sign_ins: true,
+                        agent: false,
                         accent: 0,
                     },
                     Space {
@@ -1199,6 +1200,7 @@ fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its
                         name: "Clients".to_owned(),
                         icon: "💼".to_owned(),
                         shares_sign_ins: false,
+                        agent: false,
                         accent: 0,
                     },
                 ],
@@ -1554,6 +1556,7 @@ fn two_spaces_state() -> BrowserState {
             name: "Work".to_owned(),
             icon: "💼".to_owned(),
             shares_sign_ins: true,
+            agent: false,
             accent: 0,
         },
     });

@@ -1519,6 +1519,7 @@ mod tests {
             name: name.to_owned(),
             icon: "💼".to_owned(),
             shares_sign_ins: true,
+            agent: false,
             accent: 0,
         }
     }

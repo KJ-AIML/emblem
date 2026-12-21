@@ -68,6 +68,13 @@ const FALLBACK_NAME: &str = "Space";
 /// The first space's name.
 pub(crate) const HOME_NAME: &str = "Personal";
 
+/// The Agent Space's name when Emblem makes it (ADR-010 decision 4, MCP 3d-ii). The person may
+/// rename it afterwards; what makes it the Agent Space is `Space::agent`, not its name.
+pub const AGENT_SPACE_NAME: &str = "Agent";
+
+/// The Agent Space's icon when Emblem makes it.
+pub const AGENT_SPACE_ICON: &str = "\u{1F916}";
+
 /// One space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
@@ -85,6 +92,14 @@ pub struct Space {
     /// no stored value fails the document it is in.
     #[serde(default, deserialize_with = "lenient_accent")]
     pub accent: u8,
+    /// Is this the profile's Agent Space (ADR-010 decision 4, MCP 3d-ii)? The space an approved
+    /// agent session works in by default. At most one space of a profile is, never the home space,
+    /// and it never shares the profile's sign-ins, so its own store starts signed out of
+    /// everything (`Spaces::from_parts` mends a file that says otherwise). A stored space with no
+    /// such field is not; a space that is not is written without it, so a list with no Agent
+    /// Space is written as before 3d-ii.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
 }
 
 fn yes() -> bool {
@@ -322,6 +337,7 @@ fn home() -> Space {
         icon: SPACE_ICONS[0].to_owned(),
         shares_sign_ins: true,
         accent: 0,
+        agent: false,
     }
 }
 
@@ -334,6 +350,9 @@ impl Spaces {
     ///   characters; "Personal" for the first space and "Space" for another when nothing is left);
     /// - an icon that is none (`valid_icon`) is replaced by the first palette icon no space has;
     /// - an accent above 7 becomes 7;
+    /// - the Agent Space (`Space::agent`) never shares sign-ins, the home space is never one, and
+    ///   only the first space that says it is one is (a later one keeps its own store and loses
+    ///   the mark);
     /// - the first space is added, at the front, when the list has none (and the list is never
     ///   empty);
     /// - a `current` that is in no space becomes the first space.
@@ -352,6 +371,12 @@ impl Spaces {
             };
             space.name = repair_name(&space.name, fallback);
             space.accent = space.accent.min(MAX_ACCENT);
+            if space.agent && (space.id == SpaceId::FIRST || kept.iter().any(|s| s.agent)) {
+                space.agent = false;
+            }
+            if space.agent {
+                space.shares_sign_ins = false;
+            }
             kept.push(space);
         }
         if !kept.iter().any(|s| s.id == SpaceId::FIRST) {
@@ -426,6 +451,25 @@ impl Spaces {
     /// Where the space with this id is in `list`.
     pub fn index_of(&self, id: SpaceId) -> Option<usize> {
         self.list.iter().position(|s| s.id == id)
+    }
+
+    /// The profile's Agent Space (ADR-010 decision 4), if it has one: there is at most one.
+    pub fn agent_space(&self) -> Option<&Space> {
+        self.list.iter().find(|s| s.agent)
+    }
+
+    /// The Agent Space Emblem makes for this profile when it has none (the first approved agent
+    /// session, MCP 3d-ii): the next id, "Agent", 🤖, the next free accent, signed out of
+    /// everything (a store of its own).
+    pub fn new_agent_space(&self) -> Space {
+        Space {
+            id: self.next_space_id(),
+            name: AGENT_SPACE_NAME.to_owned(),
+            icon: AGENT_SPACE_ICON.to_owned(),
+            shares_sign_ins: false,
+            accent: self.next_accent(),
+            agent: true,
+        }
     }
 
     /// Is there more than one space? (With one, the sidebar shows no switcher.)
@@ -572,6 +616,7 @@ mod tests {
             icon: icon.to_owned(),
             shares_sign_ins: true,
             accent: 0,
+            agent: false,
         }
     }
 
@@ -1207,5 +1252,84 @@ mod tests {
                 assert!(!is_hidden_mark(c), "{:04X}", u32::from(c));
             }
         }
+    }
+
+    fn agent(id: u64, shares: bool) -> Space {
+        Space {
+            agent: true,
+            shares_sign_ins: shares,
+            ..space(id, "Agent", AGENT_SPACE_ICON)
+        }
+    }
+
+    /// MCP 3d-ii: the `agent` field reads as false from a document written before it, is written
+    /// only when it is true (a list with no Agent Space is written as before), and round-trips.
+    #[test]
+    fn the_agent_mark_is_serde_defaulted_and_written_only_when_set() {
+        let old = r#"{"id":4,"name":"Work","icon":"💼","shares_sign_ins":false,"accent":2}"#;
+        let read = serde_json::from_str::<Space>(old).unwrap();
+        assert!(!read.agent);
+        assert_eq!(
+            serde_json::to_string(&read).unwrap(),
+            old,
+            "written as before"
+        );
+        let marked = agent(5, false);
+        let json = serde_json::to_string(&marked).unwrap();
+        assert!(json.ends_with(r#","agent":true}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Space>(&json).unwrap(), marked);
+        assert!(valid_icon(AGENT_SPACE_ICON));
+    }
+
+    /// MCP 3d-ii: a profile has at most one Agent Space, never the home space, and it never shares
+    /// sign-ins, whatever a file or an added space says.
+    #[test]
+    fn one_agent_space_per_profile_and_it_never_shares_sign_ins() {
+        let spaces = Spaces::from_parts(
+            vec![
+                Space {
+                    agent: true,
+                    ..home()
+                },
+                agent(2, true),
+                agent(3, false),
+            ],
+            SpaceId::FIRST,
+        );
+        let marked: Vec<u64> = spaces
+            .list()
+            .iter()
+            .filter(|s| s.agent)
+            .map(|s| s.id.get())
+            .collect();
+        assert_eq!(marked, [2], "the first one that is not home");
+        let it = spaces.agent_space().unwrap();
+        assert!(!it.shares_sign_ins, "mended to a store of its own");
+        assert!(spaces.get(SpaceId::FIRST).unwrap().shares_sign_ins);
+        // The later one keeps its own store and loses the mark.
+        let third = spaces.get(SpaceId::from_raw(3)).unwrap();
+        assert!(!third.agent && !third.shares_sign_ins);
+        // Adding a second one keeps one.
+        let mut spaces = spaces;
+        assert!(spaces.add(agent(9, false)));
+        assert_eq!(spaces.list().iter().filter(|s| s.agent).count(), 1);
+        assert_eq!(spaces.agent_space().map(|s| s.id.get()), Some(2));
+        // No Agent Space: none, and the one Emblem would make.
+        let plain = three();
+        assert!(plain.agent_space().is_none());
+        let made = plain.new_agent_space();
+        assert_eq!(
+            (made.id.get(), made.name.as_str(), made.icon.as_str()),
+            (4, "Agent", AGENT_SPACE_ICON)
+        );
+        assert!(made.agent && !made.shares_sign_ins);
+        assert_eq!(made.accent, plain.next_accent());
+        let mut plain = plain;
+        assert!(plain.add(made.clone()));
+        assert_eq!(plain.agent_space(), Some(&made));
+        // Deleted: none, and the next one gets a new id (its old store is never reused).
+        assert!(plain.remove(made.id));
+        assert!(plain.agent_space().is_none());
+        assert_eq!(plain.new_agent_space().id.get(), 5);
     }
 }

@@ -1058,6 +1058,7 @@ mod tests {
                     name: "Work".to_owned(),
                     icon: "💼".to_owned(),
                     shares_sign_ins: false,
+                    agent: false,
                     accent: 0,
                 },
             },
@@ -1125,6 +1126,7 @@ mod tests {
                     name: "Personal".to_owned(),
                     icon: "🏠".to_owned(),
                     shares_sign_ins: true,
+                    agent: false,
                     accent: 0,
                 },
                 crate::Space {
@@ -1132,6 +1134,7 @@ mod tests {
                     name: "Work".to_owned(),
                     icon: "💼".to_owned(),
                     shares_sign_ins: true,
+                    agent: false,
                     accent: 0,
                 },
             ],

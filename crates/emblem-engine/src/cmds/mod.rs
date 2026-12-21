@@ -596,6 +596,7 @@ mod tests {
             name: format!("Space {id}"),
             icon: "💼".to_owned(),
             shares_sign_ins: shares,
+            agent: false,
             accent: 0,
         }
     }

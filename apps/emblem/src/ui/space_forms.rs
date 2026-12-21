@@ -1822,6 +1822,7 @@ mod tests {
             name: name.to_owned(),
             icon: icon.to_owned(),
             shares_sign_ins: shares,
+            agent: false,
             accent: 0,
         }
     }

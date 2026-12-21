@@ -546,6 +546,20 @@ impl BrowserState {
                 self.zoom.forget_tab(*id);
                 self.vault.forget_tab(*id);
             }
+            // A tab of a space that is not on screen (an agent session's `tab.select` in a space
+            // it may use, MCP 3d-ii): that space's strip remembers it as its selection, for when
+            // the person goes there. Nothing on screen changes, and no tab of it is `Active`.
+            Event::TabSelected { id, at } if self.strip.get(*id).is_none() => {
+                if let Some(strip) = self
+                    .parked
+                    .values_mut()
+                    .find(|strip| strip.get(*id).is_some())
+                {
+                    strip.select(*id);
+                    strip.leave();
+                    strip.touch(*id, *at);
+                }
+            }
             Event::TabSelected { id, at } => {
                 self.vault.on_selected(*id);
                 // Every tab on screen before and after is in use until now (a split's partner
@@ -1121,6 +1135,67 @@ mod tests {
         assert_eq!(life(&st, 2), Life::Active);
     }
 
+    /// MCP 3d-ii: selecting a tab of a space that is not on screen makes it that space's
+    /// remembered tab and changes nothing on screen: the current space, its selection and lives
+    /// stay, no parked tab is `Active`, and the person finds it selected when they go there.
+    #[test]
+    fn selecting_a_parked_tab_is_remembered_in_its_space_only() {
+        let spaces = crate::Spaces::from_parts(
+            vec![
+                crate::Space {
+                    id: SpaceId::FIRST,
+                    name: "A".to_owned(),
+                    icon: "💼".to_owned(),
+                    shares_sign_ins: true,
+                    agent: false,
+                    accent: 0,
+                },
+                crate::Space {
+                    id: SpaceId::from_raw(2),
+                    name: "B".to_owned(),
+                    icon: "🎮".to_owned(),
+                    shares_sign_ins: true,
+                    agent: false,
+                    accent: 0,
+                },
+            ],
+            SpaceId::FIRST,
+        );
+        let mut st = BrowserState {
+            spaces,
+            ..BrowserState::default()
+        };
+        open(&mut st, 1, Life::Background);
+        open(&mut st, 2, Life::Background);
+        open(&mut st, 3, Life::Background);
+        for (id, space) in [(2, 2), (3, 2)] {
+            st.apply(&Event::TabMovedToSpace {
+                tab: TabId(id),
+                space: SpaceId::from_raw(space),
+            });
+        }
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(0),
+        });
+        st.apply(&Event::TabSelected {
+            id: TabId(3),
+            at: Millis(7),
+        });
+        assert_eq!(st.spaces.current(), SpaceId::FIRST);
+        assert_eq!(st.strip.selected, Some(TabId(1)));
+        assert_eq!(life(&st, 1), Life::Active);
+        let parked = &st.parked[&SpaceId::from_raw(2)];
+        assert_eq!(parked.selected, Some(TabId(3)));
+        assert!(parked.tabs.iter().all(|t| t.life == Life::Background));
+        assert_eq!(parked.get(TabId(3)).map(|t| t.last_used), Some(Millis(7)));
+        st.apply(&Event::SpaceEntered {
+            space: SpaceId::from_raw(2),
+        });
+        assert_eq!(st.strip.selected, Some(TabId(3)));
+        assert_eq!(life(&st, 3), Life::Active);
+    }
+
     #[test]
     fn a_parked_pair_has_no_active_page() {
         let mut st = BrowserState::default();
@@ -1132,6 +1207,7 @@ mod tests {
                     name: "A".to_owned(),
                     icon: "💼".to_owned(),
                     shares_sign_ins: true,
+                    agent: false,
                     accent: 0,
                 },
                 crate::Space {
@@ -1139,6 +1215,7 @@ mod tests {
                     name: "B".to_owned(),
                     icon: "💼".to_owned(),
                     shares_sign_ins: true,
+                    agent: false,
                     accent: 0,
                 },
             ],
@@ -3195,6 +3272,7 @@ mod tests {
             name: name.to_owned(),
             icon: "💼".to_owned(),
             shares_sign_ins: true,
+            agent: false,
             accent: 0,
         }
     }
