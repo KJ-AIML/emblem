@@ -68,6 +68,7 @@ use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
+use crate::agent_access::AgentGrant;
 use crate::cmds::{
     Finished, MAX_LABEL_BYTES, ONLY_IN_A_TEST_WORLD, PickResult, UpdateReport, store_key_for,
 };
@@ -78,6 +79,14 @@ use crate::error::EngineError;
 use crate::ports::{Host, PickEnd, PipAnswer, Stopwatch, WebEngine, WebEvent};
 use crate::registry::Registry;
 use crate::reply::{Outcome, Wait};
+
+/// What a waiting `agent.requestOrigin` asked the person (ADR-010 decision 4).
+#[derive(Debug, Clone)]
+struct OriginAsk {
+    session: u64,
+    origin: emblem_primitives::WebOrigin,
+    level: crate::agent_access::OriginLevel,
+}
 
 /// The command that `on_web_event` hands every web event to, once the registry has it.
 const WEB_EVENT_COMMAND: &str = "tab.webEvent";
@@ -201,6 +210,14 @@ pub struct Engine {
     /// The last agent session id handed out (ADR-010 decision 3): the next approval gets one more,
     /// so ids are never 0 (a test world's) and never repeat within a run, across profiles too.
     last_agent_session: u64,
+    /// The origins each live agent session holds (ADR-010 decision 4), by session id: memory only,
+    /// never stored (R4). Dropped when the app says the session ended (`end_agent_session`), on a
+    /// profile switch, and when Agent access goes off on the real profile.
+    agent_origins: BTreeMap<u64, crate::agent_access::SessionOrigins>,
+    /// What each waiting `agent.requestOrigin` asked (`Wait::AgentOrigin`): the session, the
+    /// origin and the level the person is shown. Read from the command's `Effect::AskAgentOrigin`
+    /// when it commits, and gone with its wait.
+    origin_asks: BTreeMap<ReplyId, OriginAsk>,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
@@ -226,6 +243,8 @@ impl Engine {
             agent_diag: crate::cmds::AgentDiagCache::default(),
             next_agent_snapshot_seq: 0,
             last_agent_session: 0,
+            agent_origins: BTreeMap::new(),
+            origin_asks: BTreeMap::new(),
             effect_errors: Vec::new(),
             watching_downloads: false,
             inspector_flag,
@@ -295,6 +314,7 @@ impl Engine {
             {
                 crate::agent_access::permits(grant, id)
                     .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+                self.check_origin(grant, id, &params)?;
             }
             if !self.state.world_is_test && call.surface() == Surface::Script {
                 match call.agent() {
@@ -309,6 +329,9 @@ impl Engine {
                     Some(grant) => {
                         crate::agent_access::permits(grant, id)
                             .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+                        // ADR-010 decision 4: changing a page, or developer tools on it, also
+                        // needs the page's origin granted to this session by the person.
+                        self.check_origin(grant, id, &params)?;
                     }
                     // With Agent access off, nothing here: the real profile is as before Phase
                     // 3 (`agent.*` refused by its own `available`, the person's script socket
@@ -361,13 +384,20 @@ impl Engine {
         self.sync_floating(id, &params, now, web, host);
         let spec = self.registry.get(id).ok_or_else(not_found)?;
 
+        // An agent session's call keeps its params for `saw_origin`, after the run took them.
+        let agent_params = call.agent().is_some().then(|| params.clone());
         stage.set("run");
         let ran = catch_unwind(AssertUnwindSafe(
             || -> Result<(Outcome<Value>, CtxOutput), EngineError> {
                 let mut ctx = Ctx::new(&self.state, now, call.surface(), self.state.ids.clone())
                     .with_stopwatch(self.stopwatch.clone())
                     .with_caps(web.capabilities())
-                    .with_agent_diag(&self.agent_diag);
+                    .with_agent_diag(&self.agent_diag)
+                    .with_agent(
+                        call.agent().copied(),
+                        call.agent()
+                            .and_then(|g| self.agent_origins.get(&g.session())),
+                    );
                 let outcome = (spec.run)(&mut ctx, params)?;
                 Ok((outcome, ctx.finish()))
             },
@@ -391,10 +421,193 @@ impl Engine {
             ));
         }
 
+        // ADR-010 decision 4: what an origin ask asked stays with its wait.
+        for effect in &out.effects {
+            if let Effect::AskAgentOrigin {
+                reply,
+                session,
+                origin,
+                level,
+                ..
+            } = effect
+            {
+                self.origin_asks.insert(
+                    *reply,
+                    OriginAsk {
+                        session: *session,
+                        origin: origin.clone(),
+                        level: *level,
+                    },
+                );
+            }
+        }
         let before = self.state.strip.selected;
         self.commit(out, web, host);
         self.float_what_was_left(before, web, host);
+        if let (Some(grant), Some(params)) = (call.agent(), agent_params.as_ref()) {
+            self.saw_origin(grant, id, params, &outcome);
+        }
+        // Agent access turned off on the real profile ends what every session held.
+        if !self.state.world_is_test && !self.state.settings.agent_access {
+            self.drop_agent_origins(host);
+        }
         Ok(outcome)
+    }
+
+    /// ADR-010 decision 4: may the approved session `grant` call `id` on its target tab's origin?
+    /// A command that changes a page from inside it needs an `act` grant on it, developer tools a
+    /// `dev` grant (`agent_access::origin_need`); the others need none. Every such command names
+    /// its tab with `id` (a test checks the schemas). A private tab is no tab (R4), an internal page
+    /// is never open, and a tab with no http(s) page has no origin to hold.
+    fn check_origin(
+        &self,
+        grant: &AgentGrant,
+        id: &str,
+        params: &Value,
+    ) -> Result<(), EngineError> {
+        let Some(level) = crate::agent_access::origin_need(id) else {
+            return Ok(());
+        };
+        let tab_id = params
+            .get("id")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<TabId>(v).ok())
+            .ok_or_else(|| {
+                EngineError::new(
+                    ErrorCode::BadParams,
+                    format!("`{id}` needs `id`, the tab it works on"),
+                )
+            })?;
+        let tab = self
+            .state
+            .strip
+            .get(tab_id)
+            .filter(|t| !t.private)
+            .ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("no tab {}", tab_id.0)))?;
+        let url = tab.url.as_ref();
+        if url.is_some_and(SiteUrl::is_internal) {
+            return Err(EngineError::new(
+                ErrorCode::Unavailable,
+                crate::cmds::AGENT_INTERNAL_PAGE,
+            ));
+        }
+        let origin = url.and_then(SiteUrl::web_origin).ok_or_else(|| {
+            EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_NO_WEB_ORIGIN)
+        })?;
+        let allowed = match self.agent_origins.get(&grant.session()) {
+            Some(held) => held.allows(grant.mode(), &origin, level),
+            None => {
+                crate::agent_access::SessionOrigins::default().allows(grant.mode(), &origin, level)
+            }
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(EngineError::new(
+                ErrorCode::Unavailable,
+                crate::agent_access::missing_grant(id, &origin, level),
+            ))
+        }
+    }
+
+    /// ADR-010 decision 4: the session `grant` read or navigated: the origin of the tab its call
+    /// named (`id`; the selected tab when it names none), or opened (`tab.new`'s answer), goes in
+    /// its `read` set. Asking for an origin is not reading it. Recorded after the
+    /// call went through; a private tab never is. Gates nothing in 3d-i.
+    fn saw_origin(
+        &mut self,
+        grant: &AgentGrant,
+        id: &str,
+        params: &Value,
+        outcome: &Outcome<Value>,
+    ) {
+        if matches!(
+            id,
+            "agent.capabilities" | "agent.requestSession" | "agent.requestOrigin" | "window.probe"
+        ) {
+            return;
+        }
+        let named = match outcome {
+            Outcome::Ready(answer) if id == "tab.new" => answer.get("id"),
+            _ => params.get("id"),
+        };
+        let tab = match named {
+            Some(v) => serde_json::from_value::<TabId>(v.clone())
+                .ok()
+                .and_then(|t| self.state.strip.get(t)),
+            None => self.state.strip.selected_tab(),
+        };
+        let Some(origin) = tab
+            .filter(|t| !t.private)
+            .and_then(|t| t.url.as_ref())
+            .and_then(SiteUrl::web_origin)
+        else {
+            return;
+        };
+        self.agent_origins
+            .entry(grant.session())
+            .or_default()
+            .saw(origin);
+    }
+
+    /// The agent session `session` ended (ADR-010 decision 4; the app says so when its script
+    /// router reports the end: Stop, 30 minutes idle, Allow once spent, sleep or lock, a profile
+    /// switch, Agent access off, its connection closed): the origins it held are dropped, and an
+    /// `agent.requestOrigin` of it still waiting is answered `Unavailable`
+    /// (`AGENT_ORIGIN_SESSION_ENDED`). Session ids never repeat, so nothing it held can ever apply
+    /// again. An unknown session does nothing.
+    pub fn end_agent_session(&mut self, session: u64, host: &mut dyn Host) {
+        self.agent_origins.remove(&session);
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| matches!(w, Wait::AgentOrigin { session: s } if *s == session))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.origin_asks.remove(&reply);
+            self.fail_wait(
+                reply,
+                EngineError::new(
+                    ErrorCode::Unavailable,
+                    crate::cmds::AGENT_ORIGIN_SESSION_ENDED,
+                ),
+                host,
+            );
+        }
+    }
+
+    /// Every session's origins go, and every origin ask still waiting is answered as for a session
+    /// that ended (Agent access off on the real profile).
+    fn drop_agent_origins(&mut self, host: &mut dyn Host) {
+        let sessions: Vec<u64> = self
+            .agent_origins
+            .keys()
+            .copied()
+            .chain(self.origin_asks.values().map(|a| a.session))
+            .collect();
+        for session in sessions {
+            self.end_agent_session(session, host);
+        }
+    }
+
+    /// The origins the agent session `session` holds, if any (tests, and 3e/3f later).
+    pub fn agent_origins_of(&self, session: u64) -> Option<&crate::agent_access::SessionOrigins> {
+        self.agent_origins.get(&session)
+    }
+
+    /// The person's answer to the origin ask `reply` is a denial (or none came in time): the
+    /// sentence names what was denied.
+    fn origin_denied(&mut self, reply: ReplyId) -> EngineError {
+        let what = self
+            .origin_asks
+            .remove(&reply)
+            .map(|a| format!(" {} on {}", a.level.as_str(), a.origin))
+            .unwrap_or_default();
+        EngineError::new(
+            ErrorCode::Unavailable,
+            format!("{}{what}", crate::cmds::AGENT_ORIGIN_DENIED),
+        )
     }
 
     /// Before the sleeper (`tabs.tick`, `tabs.memoryPressure`, `tabs.pressureForTest`) chooses which
@@ -613,6 +826,7 @@ impl Engine {
                         | Wait::Pip { .. }
                         // An ask for this profile is not one for the profile entered.
                         | Wait::AgentSession { .. }
+                        | Wait::AgentOrigin { .. }
                 )
             })
             .map(|(reply, _)| *reply)
@@ -624,6 +838,9 @@ impl Engine {
                 host,
             );
         }
+        // ADR-010: no agent session outlives its profile, nor what it was granted there.
+        self.agent_origins.clear();
+        self.origin_asks.clear();
         let old = std::mem::take(&mut self.state);
         self.state = next(old);
         // The web engine numbers new downloads from the profile it was started in: tell it where
@@ -1930,6 +2147,40 @@ impl Engine {
                     self.deliver(host, *reply, answer);
                 }
             }
+            WebEvent::AgentOriginDecided { reply, allowed } => {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::AgentOrigin { .. }))
+                    .is_some()
+                {
+                    let answer = if *allowed {
+                        match self.origin_asks.remove(reply) {
+                            Some(OriginAsk {
+                                session,
+                                origin,
+                                level,
+                            }) => {
+                                let answer = crate::cmds::AgentOriginAnswer {
+                                    origin: origin.to_string(),
+                                    level,
+                                    granted: true,
+                                };
+                                self.agent_origins
+                                    .entry(session)
+                                    .or_default()
+                                    .grant(origin, level);
+                                serde_json::to_value(answer).map_err(|e| {
+                                    EngineError::new(ErrorCode::Internal, format!("origin: {e}"))
+                                })
+                            }
+                            // An ask the engine kept no record of grants nothing.
+                            None => Err(self.origin_denied(*reply)),
+                        }
+                    } else {
+                        Err(self.origin_denied(*reply))
+                    };
+                    self.deliver(host, *reply, answer);
+                }
+            }
             WebEvent::TimerFired { reply } => {
                 // A timer is either what the reply waits for, or its timeout.
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
@@ -1966,6 +2217,7 @@ impl Engine {
                         }
                         // Nobody answered the approval sheet in time: denied.
                         Wait::AgentSession { .. } => Err(agent_session_denied()),
+                        Wait::AgentOrigin { .. } => Err(self.origin_denied(*reply)),
                         Wait::UpdateStage { silent, .. } => {
                             return Some(Answer::Update(UpdateAnswer {
                                 reply: *reply,

@@ -370,6 +370,10 @@ pub enum WebEvent {
         #[serde(default)]
         once: bool,
     },
+    /// The person's answer to an `Effect::AskAgentOrigin` (ADR-010 decision 4), from the app's
+    /// grant prompt: `allowed` grants the origin and level asked to the session that asked, for as
+    /// long as it lives. An answer for a reply that is not waiting does nothing.
+    AgentOriginDecided { reply: ReplyId, allowed: bool },
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
     /// but it comes the same way so the engine has one entry point for what happens outside.
     TimerFired { reply: ReplyId },
@@ -601,6 +605,10 @@ mod tests {
                 reply: ReplyId(6),
                 approved: None,
                 once: false,
+            },
+            WebEvent::AgentOriginDecided {
+                reply: ReplyId(6),
+                allowed: true,
             },
             WebEvent::FindResult {
                 reply: ReplyId(7),

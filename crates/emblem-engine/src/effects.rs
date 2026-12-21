@@ -558,6 +558,19 @@ pub enum Effect {
         mode: crate::agent_access::AgentMode,
         peer: Option<serde_json::Value>,
     },
+    /// An agent session asks for `level` on `origin` (`agent.requestOrigin`, ADR-010 decision 4):
+    /// the app shows the grant prompt in Emblem's own window ("<client> wants to act on <origin>",
+    /// with the title of tab `tab`) and answers `WebEvent::AgentOriginDecided { reply, allowed }`.
+    /// A `Timer` on the same reply denies it if nobody answers; the session's end denies it too
+    /// (`Engine::end_agent_session`). The web engine has nothing to do.
+    AskAgentOrigin {
+        reply: ReplyId,
+        session: u64,
+        tab: TabId,
+        origin: emblem_primitives::WebOrigin,
+        level: crate::agent_access::OriginLevel,
+        title: String,
+    },
     /// Show the share picker for `url` (`page.share`): the app does it (`emblem_sys_mac::share`),
     /// anchored near the page's top-right corner; a test world shows nothing and logs (R9). The web
     /// engine has nothing to do.

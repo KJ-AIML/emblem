@@ -4496,6 +4496,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     // ADR-009 (emblem-mcp v2): `agent.*` commands are SCRIPT-only.
     ("agent.capabilities", &[Surface::Script]),
     ("agent.requestSession", &[Surface::Script]),
+    ("agent.requestOrigin", &[Surface::Script]),
     ("agent.snapshot", &[Surface::Script]),
     ("agent.act", &[Surface::Script]),
     ("agent.fillForm", &[Surface::Script]),
@@ -4523,7 +4524,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 151);
+    assert_eq!(registry.len(), 152);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -5041,6 +5042,613 @@ fn no_command_approves_an_agent_session() -> Res<()> {
         let approved = w.answers(reply).into_iter().any(Result::is_ok);
         assert!(!approved, "`{id}` approved an agent session");
     }
+    Ok(())
+}
+
+/// ADR-010 decision 4, the same rule for the grant prompt (MCP 3d-i): with an origin ask
+/// waiting, no command of the registry, on any surface, with params that look like a decision
+/// (including a whole `agentOriginDecided` event for `tab.webEvent`), grants the origin. Only the
+/// app's own `Engine::on_web_event(AgentOriginDecided)` does, which only the prompt's click sends.
+#[test]
+fn no_command_grants_an_origin() -> Res<()> {
+    use emblem_engine::agent_access::{AgentGrant, AgentMode};
+    let ids: Vec<&'static str> = cmds::all().iter().flatten().map(|s| s.id()).collect();
+    let grant = AgentGrant::approved(5, AgentMode::Dev);
+    for id in ids {
+        let mut w = origin_world()?;
+        let a = w.open(json!({ "url": "https://a.example/" }))?;
+        let reply = w.pending(
+            "agent.requestOrigin",
+            json!({ "tab": a.0, "level": "dev" }),
+            Call::script_for_agent(grant),
+        )?;
+        let decision = json!({ "type": "agentOriginDecided", "reply": reply.0, "allowed": true });
+        let candidates = [
+            json!({}),
+            json!({ "reply": reply.0, "allowed": true, "id": a.0 }),
+            json!({ "event": decision }),
+        ];
+        for params in candidates {
+            for call in [
+                Call::script(),
+                Call::script_for_agent(grant),
+                Call::internal(),
+                Call::ui(),
+                Call::ui_with_gesture(),
+            ] {
+                let _ = w
+                    .engine
+                    .execute(id, params.clone(), call, &mut w.web, &mut w.host);
+            }
+        }
+        let granted = w.answers(reply).into_iter().any(Result::is_ok);
+        assert!(!granted, "`{id}` granted an origin");
+        let a_origin = origin_of("https://a.example/")?;
+        let held = w.engine.agent_origins_of(5).is_some_and(|o| {
+            o.allows(
+                AgentMode::Dev,
+                &a_origin,
+                emblem_engine::agent_access::OriginLevel::Act,
+            )
+        });
+        assert!(!held, "`{id}` left a grant behind");
+    }
+    Ok(())
+}
+
+// ---- origin grants (ADR-010 decision 4, MCP Phase 3d-i) -----------------------------------------
+
+/// The real profile with Agent access on, and a web engine that can act in a page.
+fn origin_world() -> Res<World> {
+    let mut w = agent_access_on()?;
+    w.web = FakeWeb::with_caps(agent_caps());
+    Ok(w)
+}
+
+/// A test world with a web engine that can act in a page.
+fn origin_test_world() -> Res<World> {
+    let mut w = World::test_world()?;
+    w.web = FakeWeb::with_caps(agent_caps());
+    Ok(w)
+}
+
+fn agent_caps() -> emblem_engine::Capabilities {
+    emblem_engine::Capabilities {
+        engine: emblem_engine::EngineKind::Fake,
+        isolated_world: true,
+        agent_snapshot: true,
+        agent_frames: true,
+        agent_js_input: true,
+        agent_trusted_input: true,
+        ..Default::default()
+    }
+}
+
+fn origin_of(s: &str) -> Res<emblem_primitives::WebOrigin> {
+    url(s)?
+        .web_origin()
+        .ok_or_else(|| format!("{s} has no origin").into())
+}
+
+fn session(id: u64, mode: emblem_engine::agent_access::AgentMode) -> Call {
+    Call::script_for_agent(emblem_engine::agent_access::AgentGrant::approved(id, mode))
+}
+
+/// `agent.act` on tab `tab` (a click on `e1`) for `call`: `Ok` when it went through to the page
+/// (it waits for the page's answer), else why not.
+fn act(w: &mut World, tab: TabId, call: Call) -> Result<ReplyId, EngineError> {
+    w.pending(
+        "agent.act",
+        json!({ "id": tab.0, "ref_id": "e1", "action": "click" }),
+        call,
+    )
+}
+
+/// `agent.consoleMessages` on tab `tab` for `call`.
+fn console(w: &mut World, tab: TabId, call: Call) -> Result<Value, EngineError> {
+    w.exec("agent.consoleMessages", json!({ "id": tab.0 }), call)
+}
+
+/// The `AskAgentOrigin` effects the app got, as `(reply, session, tab, origin, level, title)`.
+fn origin_asks(
+    w: &World,
+) -> Vec<(
+    ReplyId,
+    u64,
+    TabId,
+    String,
+    emblem_engine::agent_access::OriginLevel,
+    String,
+)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AskAgentOrigin {
+                reply,
+                session,
+                tab,
+                origin,
+                level,
+                title,
+            } => Some((
+                *reply,
+                *session,
+                *tab,
+                origin.to_string(),
+                *level,
+                title.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `agent.requestOrigin {tab, level}` for `call`, answered by the person with `allowed`: the
+/// answer.
+fn ask_origin(
+    w: &mut World,
+    tab: TabId,
+    level: &str,
+    call: Call,
+    allowed: bool,
+) -> Result<Value, EngineError> {
+    let reply = w.pending(
+        "agent.requestOrigin",
+        json!({ "tab": tab.0, "level": level }),
+        call,
+    )?;
+    w.web_event(WebEvent::AgentOriginDecided { reply, allowed })?;
+    match w.answers(reply).as_slice() {
+        [one] => (*one).clone(),
+        more => Err(EngineError::new(
+            ErrorCode::Internal,
+            format!("{} answers", more.len()),
+        )),
+    }
+}
+
+/// The heart of 3d-i on the real profile: `agent.act` is refused on an origin the person has not
+/// granted, with a sentence naming the origin and the command to call; `agent.requestOrigin` asks
+/// the person (the effect, the tab's title, a 120 s timer); allowed, the act goes through, and a
+/// second ask is answered at once. The grant covers that origin only: not another host, nor the
+/// same host on another port or scheme. Navigating needs no grant, and what was read is recorded.
+#[test]
+fn acting_on_a_page_needs_its_origin_granted() -> Res<()> {
+    use emblem_engine::agent_access::{AgentMode, OriginLevel};
+    let mut w = origin_world()?;
+    let a = w.open(json!({ "url": "https://a.example/inbox" }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    let a_http = w.open(json!({ "url": "http://a.example/" }))?;
+    let a_port = w.open(json!({ "url": "https://a.example:8443/" }))?;
+    let s = || session(3, AgentMode::Act);
+
+    let err = act(&mut w, a, s()).expect_err("no grant yet");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(
+        err.message,
+        "`agent.act` on https://a.example needs an act grant: call agent.requestOrigin"
+    );
+    // The other page-changing commands are held the same way; navigating is not.
+    for (cmd, params) in [
+        (
+            "agent.fillForm",
+            json!({ "id": a.0, "fields": [{ "ref_id": "e1", "value": "x" }] }),
+        ),
+        ("agent.handleDialog", json!({ "id": a.0, "accept": true })),
+    ] {
+        let err = w.exec(cmd, params, s()).expect_err(cmd);
+        assert!(
+            err.message.contains("needs an act grant"),
+            "{cmd}: {}",
+            err.message
+        );
+    }
+    w.exec(
+        "tab.navigate",
+        json!({ "id": b.0, "url": "https://c.example/" }),
+        s(),
+    )?;
+    w.exec(
+        "tab.navigate",
+        json!({ "id": b.0, "url": "https://b.example/" }),
+        s(),
+    )?;
+
+    // The ask: the app is asked, with the origin, the level and the tab's title, and a timer.
+    let reply = w.pending(
+        "agent.requestOrigin",
+        json!({ "tab": a.0, "level": "act" }),
+        s(),
+    )?;
+    let asks = origin_asks(&w);
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].0, reply);
+    assert_eq!(asks[0].1, 3);
+    assert_eq!(asks[0].2, a);
+    assert_eq!(asks[0].3, "https://a.example");
+    assert_eq!(asks[0].4, OriginLevel::Act);
+    assert_eq!(asks[0].5, w.tab(a)?.label());
+    assert!(w.web.applied.contains(&Effect::Timer {
+        after_ms: cmds::AGENT_ORIGIN_ASK_MS,
+        reply,
+    }));
+    assert_eq!(cmds::AGENT_ORIGIN_ASK_MS, 120_000);
+    assert!(
+        w.answers(reply).is_empty(),
+        "nothing until the person answers"
+    );
+    // The call was not held: the act is still refused while the ask waits.
+    assert!(act(&mut w, a, s()).is_err());
+    w.web_event(WebEvent::AgentOriginDecided {
+        reply,
+        allowed: true,
+    })?;
+    let got = w.answers(reply)[0].clone()?;
+    assert_eq!(
+        got,
+        json!({ "origin": "https://a.example", "level": "act", "granted": true })
+    );
+    act(&mut w, a, s())?;
+    // A second ask is answered at once, without the person.
+    let again = w.exec(
+        "agent.requestOrigin",
+        json!({ "tab": a.0, "level": "act" }),
+        s(),
+    )?;
+    assert_eq!(again["granted"], true);
+    assert_eq!(origin_asks(&w).len(), 1);
+
+    // Origin A does not cover B, nor A over http, nor A on another port.
+    for other in [b, a_http, a_port] {
+        let err = act(&mut w, other, s()).expect_err("another origin");
+        assert!(
+            err.message.contains("needs an act grant"),
+            "{}",
+            err.message
+        );
+    }
+    // Nor another session.
+    assert!(act(&mut w, a, session(4, AgentMode::Act)).is_err());
+
+    // What the session read or navigated is in its `read` set; it gates nothing.
+    w.pending("agent.snapshot", json!({ "id": a.0 }), s())?;
+    let read = w
+        .engine
+        .agent_origins_of(3)
+        .ok_or("no origins")?
+        .read()
+        .clone();
+    assert!(read.contains(&origin_of("https://a.example/")?));
+    assert!(read.contains(&origin_of("https://b.example/")?), "{read:?}");
+    Ok(())
+}
+
+/// Observe can't act, even on an origin its session holds; it can't be granted act either. Dev
+/// commands need a dev session and a dev grant; a dev grant covers act. A dev session holds
+/// localhost, 127.0.0.1, [::1] and `*.test` from the start; an act session does not.
+#[test]
+fn modes_and_levels_hold_with_grants() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    let mut w = origin_world()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let local = w.open(json!({ "url": "http://localhost:3000/" }))?;
+    let dot_test = w.open(json!({ "url": "https://app.test/" }))?;
+    let look_alike = w.open(json!({ "url": "http://localhost.evil.com/" }))?;
+
+    // Session 7 holds act on A, then is used in observe mode: still no act.
+    ask_origin(&mut w, a, "act", session(7, AgentMode::Act), true)?;
+    let err = act(&mut w, a, session(7, AgentMode::Observe)).expect_err("observe");
+    assert!(
+        err.message.contains("needs an agent session in act mode"),
+        "{}",
+        err.message
+    );
+    let err = w
+        .exec(
+            "agent.requestOrigin",
+            json!({ "tab": a.0, "level": "act" }),
+            session(8, AgentMode::Observe),
+        )
+        .expect_err("observe can't be granted act");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert!(err.message.contains("act mode"), "{}", err.message);
+
+    // Dev commands: an act session can't, whatever it holds; dev on an act session is refused.
+    let err = console(&mut w, a, session(7, AgentMode::Act)).expect_err("act can't debug");
+    assert!(err.message.contains("dev mode"), "{}", err.message);
+    let err = w
+        .exec(
+            "agent.requestOrigin",
+            json!({ "tab": a.0, "level": "dev" }),
+            session(7, AgentMode::Act),
+        )
+        .expect_err("dev needs a dev session");
+    assert!(err.message.contains("dev mode"), "{}", err.message);
+
+    // A dev session: dev tools need a dev grant on A; with it, act works too.
+    let d = || session(9, AgentMode::Dev);
+    let err = console(&mut w, a, d()).expect_err("no dev grant");
+    assert_eq!(
+        err.message,
+        "`agent.consoleMessages` on https://a.example needs a dev grant: call agent.requestOrigin"
+    );
+    assert!(act(&mut w, a, d()).is_err(), "nothing held yet");
+    // An act grant does not open dev tools.
+    ask_origin(&mut w, a, "act", d(), true)?;
+    act(&mut w, a, d())?;
+    assert!(console(&mut w, a, d()).is_err(), "act does not cover dev");
+    ask_origin(&mut w, a, "dev", d(), true)?;
+    console(&mut w, a, d())?;
+    let e = || session(10, AgentMode::Dev);
+    ask_origin(&mut w, a, "dev", e(), true)?;
+    act(&mut w, a, e())?;
+
+    // The dev defaults: a dev session needs no ask for localhost or *.test, an act session does,
+    // and a look-alike host is not one.
+    console(&mut w, local, d())?;
+    console(&mut w, dot_test, d())?;
+    act(&mut w, local, d())?;
+    let granted = w.exec(
+        "agent.requestOrigin",
+        json!({ "tab": local.0, "level": "dev" }),
+        d(),
+    )?;
+    assert_eq!(granted["origin"], "http://localhost:3000");
+    assert!(act(&mut w, local, session(11, AgentMode::Act)).is_err());
+    assert!(console(&mut w, look_alike, d()).is_err());
+    Ok(())
+}
+
+/// The person says no, or nothing for 120 s: the ask is answered "the person denied …", no grant
+/// is made, and a late answer changes nothing.
+#[test]
+fn a_denied_or_unanswered_origin_ask_grants_nothing() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    let mut w = origin_world()?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    let s = || session(12, AgentMode::Act);
+    let err = ask_origin(&mut w, b, "act", s(), false).expect_err("denied");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, "the person denied act on https://b.example");
+    assert!(act(&mut w, b, s()).is_err());
+
+    let reply = w.pending(
+        "agent.requestOrigin",
+        json!({ "tab": b.0, "level": "act" }),
+        s(),
+    )?;
+    w.web_event(WebEvent::TimerFired { reply })?;
+    let err = w.answers(reply)[0].clone().expect_err("timed out");
+    assert_eq!(err.message, "the person denied act on https://b.example");
+    w.web_event(WebEvent::AgentOriginDecided {
+        reply,
+        allowed: true,
+    })?;
+    assert_eq!(w.answers(reply).len(), 1);
+    assert!(act(&mut w, b, s()).is_err(), "a late yes grants nothing");
+    // A decision for a reply nobody asked does nothing.
+    let replies = w.host.replies.len();
+    w.web_event(WebEvent::AgentOriginDecided {
+        reply: ReplyId(9_999),
+        allowed: true,
+    })?;
+    assert_eq!(w.host.replies.len(), replies);
+    Ok(())
+}
+
+/// A session's grants die with it (the app tells the engine: Stop, idle, Allow once, sleep, its
+/// connection closed), and an ask of it still waiting is answered at once. Agent access turned off
+/// and a profile switch drop every session's grants.
+#[test]
+fn grants_end_with_their_session() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    let mut w = origin_world()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    let s = || session(20, AgentMode::Act);
+    ask_origin(&mut w, a, "act", s(), true)?;
+    act(&mut w, a, s())?;
+    let waiting = w.pending(
+        "agent.requestOrigin",
+        json!({ "tab": b.0, "level": "act" }),
+        s(),
+    )?;
+    // Another session's ask is left alone.
+    let other = w.pending(
+        "agent.requestOrigin",
+        json!({ "tab": b.0, "level": "act" }),
+        session(21, AgentMode::Act),
+    )?;
+    w.engine.end_agent_session(20, &mut w.host);
+    assert!(w.engine.agent_origins_of(20).is_none());
+    assert!(act(&mut w, a, s()).is_err(), "the grant is gone");
+    let err = w.answers(waiting)[0].clone().expect_err("ended");
+    assert_eq!(err.message, cmds::AGENT_ORIGIN_SESSION_ENDED);
+    assert!(w.answers(other).is_empty());
+    // The person's late yes for the ended session's ask grants nothing.
+    w.web_event(WebEvent::AgentOriginDecided {
+        reply: waiting,
+        allowed: true,
+    })?;
+    assert!(act(&mut w, b, s()).is_err());
+
+    // Agent access off: every session's grants go, and waiting asks are answered.
+    ask_origin(&mut w, a, "act", session(22, AgentMode::Act), true)?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_access", "value": false }),
+    )?;
+    assert!(w.engine.agent_origins_of(22).is_none());
+    assert_eq!(
+        w.answers(other)[0].clone().expect_err("ended").message,
+        cmds::AGENT_ORIGIN_SESSION_ENDED
+    );
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_access", "value": true }),
+    )?;
+    assert!(act(&mut w, a, session(22, AgentMode::Act)).is_err());
+
+    // A profile switch: gone too.
+    ask_origin(&mut w, a, "act", session(23, AgentMode::Act), true)?;
+    w.engine
+        .install_state(|state| state, &mut w.web, &mut w.host);
+    assert!(w.engine.agent_origins_of(23).is_none());
+    Ok(())
+}
+
+/// R4 and internal pages, through `execute` with a grant: a session can't see a private tab in
+/// the probe, can't target it with a read, an act or an ask (each answers as for a tab that does
+/// not exist), and can't read, act on or get a grant for `emblem://`. A tab with no http(s) page
+/// has no origin to grant.
+#[test]
+fn a_session_never_reaches_a_private_tab_or_an_internal_page() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    for test_world in [false, true] {
+        let mut w = if test_world {
+            origin_test_world()?
+        } else {
+            origin_world()?
+        };
+        let d = || session(30, AgentMode::Dev);
+        let private = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+        assert!(w.tab(private)?.private);
+        let probe = w.exec("window.probe", json!({}), d())?;
+        let listed: Vec<u64> = probe["tabs"]
+            .as_array()
+            .ok_or("no tabs")?
+            .iter()
+            .filter_map(|t| t["id"].as_u64())
+            .collect();
+        assert!(!listed.contains(&private.0), "{test_world}: {listed:?}");
+        assert_eq!(
+            probe["selected"],
+            Value::Null,
+            "the private tab is selected"
+        );
+        let nothing = format!("no tab {}", private.0);
+        for (cmd, params) in [
+            (
+                "agent.requestOrigin",
+                json!({ "tab": private.0, "level": "act" }),
+            ),
+            (
+                "agent.act",
+                json!({ "id": private.0, "ref_id": "e1", "action": "click" }),
+            ),
+            ("agent.consoleMessages", json!({ "id": private.0 })),
+            ("agent.snapshot", json!({ "id": private.0 })),
+            ("page.text", json!({ "id": private.0 })),
+        ] {
+            let err = w.exec(cmd, params, d()).expect_err(cmd);
+            assert_eq!(err.code, ErrorCode::NotFound, "{test_world} {cmd}");
+            assert_eq!(err.message, nothing, "{test_world} {cmd}");
+        }
+        assert!(origin_asks(&w).is_empty());
+
+        let settings = open_page(&mut w, "settings")?;
+        for (cmd, params) in [
+            (
+                "agent.requestOrigin",
+                json!({ "tab": settings.0, "level": "act" }),
+            ),
+            (
+                "agent.act",
+                json!({ "id": settings.0, "ref_id": "e1", "action": "click" }),
+            ),
+            (
+                "agent.enableShim",
+                json!({ "id": settings.0, "enabled": true }),
+            ),
+        ] {
+            let err = w.exec(cmd, params, d()).expect_err(cmd);
+            assert_eq!(err.code, ErrorCode::Unavailable, "{test_world} {cmd}");
+            assert_eq!(err.message, cmds::AGENT_INTERNAL_PAGE, "{test_world} {cmd}");
+        }
+        for (cmd, params) in [
+            ("agent.snapshot", json!({ "id": settings.0 })),
+            ("page.text", json!({ "id": settings.0 })),
+        ] {
+            let err = w.exec(cmd, params, d()).expect_err(cmd);
+            assert_eq!(err.code, ErrorCode::Unavailable, "{test_world} {cmd}");
+        }
+        let blank = w.open(json!({}))?;
+        let err = w
+            .exec(
+                "agent.requestOrigin",
+                json!({ "tab": blank.0, "level": "act" }),
+                d(),
+            )
+            .expect_err("blank");
+        assert_eq!(err.message, cmds::AGENT_NO_WEB_ORIGIN);
+        assert!(origin_asks(&w).is_empty());
+    }
+    Ok(())
+}
+
+/// In a test world: a session the person approved (`approval: true`) is held to the same origin
+/// rules; a plain script call is exactly as ADR-009 has it (acts with no grant, sees private
+/// tabs), and can't ask for an origin (it has no session).
+#[test]
+fn a_test_world_holds_approved_sessions_to_origins_and_leaves_plain_calls_alone() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    let mut t = origin_test_world()?;
+    let a = t.open(json!({ "url": "https://a.example/" }))?;
+    let private = t.open(json!({ "url": "https://p.example/", "private": true }))?;
+    // Plain calls: as before.
+    act(&mut t, a, Call::script())?;
+    console(&mut t, a, Call::script())?;
+    let probe = t.script("window.probe", json!({}))?;
+    assert!(probe.to_string().contains(&format!("\"id\":{}", private.0)));
+    let err = t
+        .exec(
+            "agent.requestOrigin",
+            json!({ "tab": a.0, "level": "act" }),
+            Call::script(),
+        )
+        .expect_err("no session");
+    assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
+
+    // A session approved through the sheet.
+    let reply = t.pending(
+        "agent.requestSession",
+        json!({ "client": "try-agent", "mode": "act", "approval": true }),
+        Call::script(),
+    )?;
+    t.web_event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(AgentMode::Act),
+        once: false,
+    })?;
+    let id = t.answers(reply)[0].clone()?["session"]
+        .as_u64()
+        .ok_or("no session")?;
+    let s = || session(id, AgentMode::Act);
+    let err = act(&mut t, a, s()).expect_err("needs a grant");
+    assert!(
+        err.message.contains("needs an act grant"),
+        "{}",
+        err.message
+    );
+    ask_origin(&mut t, a, "act", s(), true)?;
+    act(&mut t, a, s())?;
+    Ok(())
+}
+
+/// With Agent access on, the real profile still needs a session to ask for an origin.
+#[test]
+fn an_origin_ask_needs_a_session_on_the_real_profile() -> Res<()> {
+    let mut w = origin_world()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let err = w
+        .exec(
+            "agent.requestOrigin",
+            json!({ "tab": a.0, "level": "act" }),
+            Call::script(),
+        )
+        .expect_err("no session");
+    assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
     Ok(())
 }
 

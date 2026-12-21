@@ -124,6 +124,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<AgentCapabilities>(),
         spec::<AgentRequestSession>(),
+        spec::<AgentRequestOrigin>(),
         spec::<AgentSnapshot>(),
         spec::<AgentAct>(),
         spec::<AgentFillForm>(),
@@ -280,6 +281,143 @@ impl Command for AgentRequestSession {
         });
         ctx.effect(Effect::Timer {
             after_ms: AGENT_SESSION_ASK_MS,
+            reply,
+        });
+        Ok(Outcome::Pending(reply))
+    }
+}
+
+/// How long `agent.requestOrigin` waits for the person before it is denied.
+pub const AGENT_ORIGIN_ASK_MS: u64 = 120_000;
+
+/// The start of what `agent.requestOrigin` answers when the person said no, or did not answer
+/// within `AGENT_ORIGIN_ASK_MS`: "the person denied act on https://example.com".
+pub const AGENT_ORIGIN_DENIED: &str = "the person denied";
+
+/// What a pending `agent.requestOrigin` answers when its session ends first (Stop, idle, sleep,
+/// Allow once spent, a profile switch).
+pub const AGENT_ORIGIN_SESSION_ENDED: &str = "the agent session ended before the person answered";
+
+/// What a session is told about an internal page (`emblem://…`): never readable or scriptable
+/// (ADR-010 decision 4).
+pub const AGENT_INTERNAL_PAGE: &str = "internal pages (emblem://) are never open to agent sessions";
+
+/// What a session is told about a tab with no http or https page (a blank tab, `about:`,
+/// `file:`): there is no web origin to grant.
+pub const AGENT_NO_WEB_ORIGIN: &str = "only an http or https page has an origin to grant";
+
+/// Parameters for `agent.requestOrigin` (ADR-010 decision 4).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRequestOriginParams {
+    /// The tab whose page's origin the session asks for.
+    pub tab: TabId,
+    /// `act` (change pages of the origin) or `dev` (also developer tools; a dev session only).
+    pub level: crate::agent_access::OriginLevel,
+}
+
+/// What `agent.requestOrigin` answers when the origin is granted (now or before).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentOriginAnswer {
+    pub origin: String,
+    pub level: crate::agent_access::OriginLevel,
+    pub granted: bool,
+}
+
+/// `agent.requestOrigin {tab, level}`, SCRIPT, class Read (any session may ask): an approved
+/// agent session asks the person for `level` on the origin of tab `tab`'s page (ADR-010 decision
+/// 4). Already held: answered at once. Otherwise `Pending`, with `Effect::AskAgentOrigin` for the
+/// app's grant prompt and an `AGENT_ORIGIN_ASK_MS` timer; the app answers with
+/// `WebEvent::AgentOriginDecided`. Allowed: `{origin, level, granted: true}`, and the session holds
+/// the grant until it ends. Denied or timed out: `Unavailable` ("the person denied …").
+///
+/// Refused: with no session (`AGENT_NEEDS_SESSION`); for a private tab (R4: as if it did not
+/// exist, `NotFound`); for an internal page (`AGENT_INTERNAL_PAGE`) or a tab with no http(s) page
+/// (`AGENT_NO_WEB_ORIGIN`); `dev` on a session that isn't dev; `act` on an observe session (it
+/// could not use it).
+struct AgentRequestOrigin;
+
+impl Command for AgentRequestOrigin {
+    const ID: &'static str = "agent.requestOrigin";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::SCRIPT;
+    type Params = AgentRequestOriginParams;
+    type Output = AgentOriginAnswer;
+
+    fn available(s: &BrowserState) -> Result<(), DisabledReason> {
+        agent_test_world_only(s)
+    }
+
+    fn examples() -> Vec<Example<AgentRequestOriginParams>> {
+        vec![Example::err(
+            AgentRequestOriginParams {
+                tab: TabId(1),
+                level: crate::agent_access::OriginLevel::Act,
+            },
+            ErrorCode::Unavailable,
+            "ask the person to let this session act on tab 1's site (needs an approved session)",
+        )]
+    }
+
+    fn run(
+        ctx: &mut Ctx<'_>,
+        p: AgentRequestOriginParams,
+    ) -> Result<Outcome<AgentOriginAnswer>, CmdError> {
+        use crate::agent_access::{AgentMode, OriginLevel};
+        let Some(grant) = ctx.agent() else {
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_NEEDS_SESSION));
+        };
+        // A private tab does not exist for a session (R4, `target`).
+        let tab = target(ctx, Some(p.tab))?;
+        let origin = match tab.url.as_ref() {
+            Some(url) if url.is_internal() => {
+                return Err(CmdError::new(ErrorCode::Unavailable, AGENT_INTERNAL_PAGE));
+            }
+            Some(url) => url.web_origin(),
+            None => None,
+        };
+        let Some(origin) = origin else {
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_NO_WEB_ORIGIN));
+        };
+        let needs = match p.level {
+            OriginLevel::Act => AgentMode::Act,
+            OriginLevel::Dev => AgentMode::Dev,
+        };
+        if grant.mode() < needs {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "{} grants need an agent session in {} mode; this one is {}",
+                    p.level.as_str(),
+                    needs.as_str(),
+                    grant.mode().as_str()
+                ),
+            ));
+        }
+        if ctx
+            .agent_origins()
+            .is_some_and(|held| held.allows(grant.mode(), &origin, p.level))
+        {
+            return Ok(Outcome::Ready(AgentOriginAnswer {
+                origin: origin.to_string(),
+                level: p.level,
+                granted: true,
+            }));
+        }
+        let reply = ctx.pending(Wait::AgentOrigin {
+            session: grant.session(),
+        });
+        ctx.effect(Effect::AskAgentOrigin {
+            reply,
+            session: grant.session(),
+            tab: tab.id,
+            origin,
+            level: p.level,
+            title: tab.label().to_owned(),
+        });
+        ctx.effect(Effect::Timer {
+            after_ms: AGENT_ORIGIN_ASK_MS,
             reply,
         });
         Ok(Outcome::Pending(reply))

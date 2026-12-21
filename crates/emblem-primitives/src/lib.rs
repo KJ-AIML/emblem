@@ -23,5 +23,5 @@ pub use ids::{
 };
 pub use secret::{HoldId, LoginId, MAX_USERNAME_BYTES, PadId, Secret, SecretRef, Username};
 pub use spaces::{ProfileId, ProfileIdError, SpaceId, StoreKey};
-pub use url::{MAX_URL_BYTES, SiteUrl, UrlError};
+pub use url::{MAX_ORIGIN_HOST_BYTES, MAX_URL_BYTES, SiteUrl, UrlError, WebOrigin};
 pub use world::{World, WorldError, WorldName};

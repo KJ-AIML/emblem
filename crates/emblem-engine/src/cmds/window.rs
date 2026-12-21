@@ -314,7 +314,9 @@ impl Command for WindowProbe {
 
     fn run(ctx: &mut Ctx<'_>, _: NoParams) -> Result<Outcome<Probe>, CmdError> {
         let st = ctx.state();
-        let shown = |private: bool| !private || st.world_is_test;
+        // R4: a script on a real world, or an approved agent session anywhere, sees no private tab.
+        let hide_private = super::script_on_real_world(ctx);
+        let shown = |private: bool| !private || !hide_private;
         let tabs = st
             .strip
             .tabs
@@ -353,7 +355,7 @@ impl Command for WindowProbe {
                 state: d.state.name(),
             })
             .collect();
-        let vault = st.world_is_test.then(|| {
+        let vault = (st.world_is_test && ctx.agent().is_none()).then(|| {
             let offer = st.vault.offer.as_ref();
             ProbeVault {
                 offer_open: offer.is_some(),

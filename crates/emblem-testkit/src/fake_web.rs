@@ -553,7 +553,8 @@ impl WebEngine for FakeWeb {
             // web engine.
             Effect::ChooseSavePath { .. }
             | Effect::Share { .. }
-            | Effect::AskAgentSession { .. } => None,
+            | Effect::AskAgentSession { .. }
+            | Effect::AskAgentOrigin { .. } => None,
             // Passwords (P4): the vault's are the app's, and the forms switch is kept in
             // `applied` for the tests.
             Effect::VaultLoadIndex
