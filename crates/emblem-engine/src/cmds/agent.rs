@@ -311,7 +311,7 @@ pub const AGENT_NO_WEB_ORIGIN: &str = "only an http or https page has an origin 
 #[serde(deny_unknown_fields)]
 pub struct AgentRequestOriginParams {
     /// The tab whose page's origin the session asks for.
-    pub tab: TabId,
+    pub id: TabId,
     /// `act` (change pages of the origin) or `dev` (also developer tools; a dev session only).
     pub level: crate::agent_access::OriginLevel,
 }
@@ -324,8 +324,8 @@ pub struct AgentOriginAnswer {
     pub granted: bool,
 }
 
-/// `agent.requestOrigin {tab, level}`, SCRIPT, class Read (any session may ask): an approved
-/// agent session asks the person for `level` on the origin of tab `tab`'s page (ADR-010 decision
+/// `agent.requestOrigin {id, level}`, SCRIPT, class Read (any session may ask): an approved
+/// agent session asks the person for `level` on the origin of tab `id`'s page (ADR-010 decision
 /// 4). Already held: answered at once. Otherwise `Pending`, with `Effect::AskAgentOrigin` for the
 /// app's grant prompt and an `AGENT_ORIGIN_ASK_MS` timer; the app answers with
 /// `WebEvent::AgentOriginDecided`. Allowed: `{origin, level, granted: true}`, and the session holds
@@ -352,7 +352,7 @@ impl Command for AgentRequestOrigin {
     fn examples() -> Vec<Example<AgentRequestOriginParams>> {
         vec![Example::err(
             AgentRequestOriginParams {
-                tab: TabId(1),
+                id: TabId(1),
                 level: crate::agent_access::OriginLevel::Act,
             },
             ErrorCode::Unavailable,
@@ -369,7 +369,7 @@ impl Command for AgentRequestOrigin {
             return Err(CmdError::new(ErrorCode::Unavailable, AGENT_NEEDS_SESSION));
         };
         // A private tab does not exist for a session (R4, `target`).
-        let tab = target(ctx, Some(p.tab))?;
+        let tab = target(ctx, Some(p.id))?;
         let origin = match tab.url.as_ref() {
             Some(url) if url.is_internal() => {
                 return Err(CmdError::new(ErrorCode::Unavailable, AGENT_INTERNAL_PAGE));

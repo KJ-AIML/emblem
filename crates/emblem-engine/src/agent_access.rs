@@ -410,8 +410,13 @@ mod tests {
             assert_eq!(class_of(id), Some(AgentClass::Read), "{id}");
             assert_eq!(origin_need(id), None, "{id}");
         }
-        // Every origin-gated command names its tab with `id`, which the central gate reads.
-        for id in PAGE_ACT_COMMANDS.iter().chain(&PAGE_DEV_COMMANDS) {
+        // Every origin-gated command names its tab with `id`, which the central gate reads, and so
+        // does `agent.requestOrigin`, like every other agent command.
+        for id in PAGE_ACT_COMMANDS
+            .iter()
+            .chain(&PAGE_DEV_COMMANDS)
+            .chain(&["agent.requestOrigin"])
+        {
             let spec = registry.get(id).unwrap();
             let schema = serde_json::to_value(spec.params_schema()).unwrap();
             let required = schema["required"].as_array().cloned().unwrap_or_default();

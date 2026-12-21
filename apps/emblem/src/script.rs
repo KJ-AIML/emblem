@@ -4418,7 +4418,7 @@ mod tests {
             conn,
             3,
             "agent.requestOrigin",
-            json!({ "tab": a, "level": "act" }),
+            json!({ "id": a, "level": "act" }),
             None,
         );
         router.handle(req, &mut target);
@@ -4458,7 +4458,7 @@ mod tests {
             conn,
             5,
             "agent.requestOrigin",
-            json!({ "tab": b, "level": "act" }),
+            json!({ "id": b, "level": "act" }),
             None,
         );
         router.handle(req, &mut target);

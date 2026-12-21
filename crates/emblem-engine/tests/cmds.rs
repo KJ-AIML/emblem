@@ -5059,13 +5059,15 @@ fn no_command_grants_an_origin() -> Res<()> {
         let a = w.open(json!({ "url": "https://a.example/" }))?;
         let reply = w.pending(
             "agent.requestOrigin",
-            json!({ "tab": a.0, "level": "dev" }),
+            json!({ "id": a.0, "level": "dev" }),
             Call::script_for_agent(grant),
         )?;
         let decision = json!({ "type": "agentOriginDecided", "reply": reply.0, "allowed": true });
         let candidates = [
             json!({}),
             json!({ "reply": reply.0, "allowed": true, "id": a.0 }),
+            json!({ "id": a.0, "level": "dev", "allowed": true }),
+            json!({ "id": a.0, "level": "dev" }),
             json!({ "event": decision }),
         ];
         for params in candidates {
@@ -5184,7 +5186,7 @@ fn origin_asks(
         .collect()
 }
 
-/// `agent.requestOrigin {tab, level}` for `call`, answered by the person with `allowed`: the
+/// `agent.requestOrigin {id, level}` for `call`, answered by the person with `allowed`: the
 /// answer.
 fn ask_origin(
     w: &mut World,
@@ -5195,7 +5197,7 @@ fn ask_origin(
 ) -> Result<Value, EngineError> {
     let reply = w.pending(
         "agent.requestOrigin",
-        json!({ "tab": tab.0, "level": level }),
+        json!({ "id": tab.0, "level": level }),
         call,
     )?;
     w.web_event(WebEvent::AgentOriginDecided { reply, allowed })?;
@@ -5258,7 +5260,7 @@ fn acting_on_a_page_needs_its_origin_granted() -> Res<()> {
     // The ask: the app is asked, with the origin, the level and the tab's title, and a timer.
     let reply = w.pending(
         "agent.requestOrigin",
-        json!({ "tab": a.0, "level": "act" }),
+        json!({ "id": a.0, "level": "act" }),
         s(),
     )?;
     let asks = origin_asks(&w);
@@ -5293,7 +5295,7 @@ fn acting_on_a_page_needs_its_origin_granted() -> Res<()> {
     // A second ask is answered at once, without the person.
     let again = w.exec(
         "agent.requestOrigin",
-        json!({ "tab": a.0, "level": "act" }),
+        json!({ "id": a.0, "level": "act" }),
         s(),
     )?;
     assert_eq!(again["granted"], true);
@@ -5347,7 +5349,7 @@ fn modes_and_levels_hold_with_grants() -> Res<()> {
     let err = w
         .exec(
             "agent.requestOrigin",
-            json!({ "tab": a.0, "level": "act" }),
+            json!({ "id": a.0, "level": "act" }),
             session(8, AgentMode::Observe),
         )
         .expect_err("observe can't be granted act");
@@ -5360,7 +5362,7 @@ fn modes_and_levels_hold_with_grants() -> Res<()> {
     let err = w
         .exec(
             "agent.requestOrigin",
-            json!({ "tab": a.0, "level": "dev" }),
+            json!({ "id": a.0, "level": "dev" }),
             session(7, AgentMode::Act),
         )
         .expect_err("dev needs a dev session");
@@ -5391,7 +5393,7 @@ fn modes_and_levels_hold_with_grants() -> Res<()> {
     act(&mut w, local, d())?;
     let granted = w.exec(
         "agent.requestOrigin",
-        json!({ "tab": local.0, "level": "dev" }),
+        json!({ "id": local.0, "level": "dev" }),
         d(),
     )?;
     assert_eq!(granted["origin"], "http://localhost:3000");
@@ -5415,7 +5417,7 @@ fn a_denied_or_unanswered_origin_ask_grants_nothing() -> Res<()> {
 
     let reply = w.pending(
         "agent.requestOrigin",
-        json!({ "tab": b.0, "level": "act" }),
+        json!({ "id": b.0, "level": "act" }),
         s(),
     )?;
     w.web_event(WebEvent::TimerFired { reply })?;
@@ -5451,13 +5453,13 @@ fn grants_end_with_their_session() -> Res<()> {
     act(&mut w, a, s())?;
     let waiting = w.pending(
         "agent.requestOrigin",
-        json!({ "tab": b.0, "level": "act" }),
+        json!({ "id": b.0, "level": "act" }),
         s(),
     )?;
     // Another session's ask is left alone.
     let other = w.pending(
         "agent.requestOrigin",
-        json!({ "tab": b.0, "level": "act" }),
+        json!({ "id": b.0, "level": "act" }),
         session(21, AgentMode::Act),
     )?;
     w.engine.end_agent_session(20, &mut w.host);
@@ -5531,7 +5533,7 @@ fn a_session_never_reaches_a_private_tab_or_an_internal_page() -> Res<()> {
         for (cmd, params) in [
             (
                 "agent.requestOrigin",
-                json!({ "tab": private.0, "level": "act" }),
+                json!({ "id": private.0, "level": "act" }),
             ),
             (
                 "agent.act",
@@ -5551,7 +5553,7 @@ fn a_session_never_reaches_a_private_tab_or_an_internal_page() -> Res<()> {
         for (cmd, params) in [
             (
                 "agent.requestOrigin",
-                json!({ "tab": settings.0, "level": "act" }),
+                json!({ "id": settings.0, "level": "act" }),
             ),
             (
                 "agent.act",
@@ -5577,7 +5579,7 @@ fn a_session_never_reaches_a_private_tab_or_an_internal_page() -> Res<()> {
         let err = w
             .exec(
                 "agent.requestOrigin",
-                json!({ "tab": blank.0, "level": "act" }),
+                json!({ "id": blank.0, "level": "act" }),
                 d(),
             )
             .expect_err("blank");
@@ -5604,7 +5606,7 @@ fn a_test_world_holds_approved_sessions_to_origins_and_leaves_plain_calls_alone(
     let err = t
         .exec(
             "agent.requestOrigin",
-            json!({ "tab": a.0, "level": "act" }),
+            json!({ "id": a.0, "level": "act" }),
             Call::script(),
         )
         .expect_err("no session");
@@ -5644,7 +5646,7 @@ fn an_origin_ask_needs_a_session_on_the_real_profile() -> Res<()> {
     let err = w
         .exec(
             "agent.requestOrigin",
-            json!({ "tab": a.0, "level": "act" }),
+            json!({ "id": a.0, "level": "act" }),
             Call::script(),
         )
         .expect_err("no session");

@@ -11,7 +11,7 @@ It opens the world's script socket and, on one connection:
 2. takes `agent.snapshot` of the selected tab, to find a ref to act on;
 3. tries `agent.act` (a hover on that ref): refused, "needs an act grant: call agent.requestOrigin";
    with `--level dev` it also tries `agent.consoleMessages`: refused, "needs a dev grant";
-4. calls `agent.requestOrigin {tab, level}`: the grant prompt shows in Emblem's window
+4. calls `agent.requestOrigin {id, level}`: the grant prompt shows in Emblem's window
    ("try-agent wants to act on <origin>"); answer it (Allow for this session, Deny, or Esc);
 5. tries the same calls again: with Allow they go through; with Deny they are still refused.
 Then it stays connected until Ctrl-C (Enter: try the calls again; `ask` + Enter: ask again, which
@@ -114,7 +114,7 @@ def try_calls(conn, tab, ref, level):
 
 def ask_origin(conn, tab, level):
     print("asking for %s on tab %s's site: answer the prompt in Emblem's window ..." % (level, tab), flush=True)
-    got = conn.call("agent.requestOrigin", {"tab": tab, "level": level}, timeout=ASK_WAIT_S)
+    got = conn.call("agent.requestOrigin", {"id": tab, "level": level}, timeout=ASK_WAIT_S)
     show("agent.requestOrigin", got)
 
 
