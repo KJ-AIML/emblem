@@ -41,6 +41,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(any(target_os = "macos", windows))]
+mod agent_session;
+#[cfg(any(target_os = "macos", windows))]
 mod app;
 #[cfg(any(target_os = "macos", windows))]
 mod links;
@@ -538,6 +540,7 @@ fn start(
     app::install_keys_and_menus(&browser, cx);
     app::with_browser(&browser, cx, |b, cx| {
         b.watch_memory_pressure(cx);
+        b.watch_away(cx);
         timers::start_tick(cx);
     });
 

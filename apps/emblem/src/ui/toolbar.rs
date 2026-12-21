@@ -259,6 +259,9 @@ pub struct Bar {
 pub struct Slots {
     pub leading: Option<AnyElement>,
     pub field: Option<AnyElement>,
+    /// The live agent sessions' indicator with **Stop** (ADR-010, `agent_sheet::indicator`), at the
+    /// right end before the split buttons.
+    pub trailing: Option<AnyElement>,
 }
 
 /// The toolbar element: `slots.field` is the address pill's field box (the window's, with its
@@ -282,7 +285,12 @@ pub fn toolbar(
         drags,
         maximized,
     } = bar;
-    let Slots { leading, field } = slots;
+    let Slots {
+        leading,
+        field,
+        trailing,
+    } = slots;
+    let trailing = trailing.map(|t| div().flex_none().overflow_hidden().child(t));
     let leading_w = if leading.is_some() {
         BUTTON + BUTTON_GAP
     } else {
@@ -403,10 +411,12 @@ pub fn toolbar(
                     .child(field),
             )
             .child(grab(div()).flex_1().h_full())
+            .children(trailing)
             .children(split_buttons)
             .children(captions),
         _ => row
             .child(grab(div()).flex_1().h_full())
+            .children(trailing)
             .children(split_buttons)
             .children(captions),
     }

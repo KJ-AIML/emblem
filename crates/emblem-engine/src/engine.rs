@@ -286,7 +286,16 @@ impl Engine {
             }
             // ADR-010: an approved agent session on the real profile calls only what its mode
             // allows (an allow-list), checked here so no command can forget it. A test world is
-            // ADR-009's and untouched.
+            // ADR-009's and untouched, but for a session the person approved there (`agent.
+            // requestSession {approval: true}`, the hand test of 3c-ii): it is held to its mode as
+            // on the real profile, so a lowered mode shows.
+            if self.state.world_is_test
+                && call.surface() == Surface::Script
+                && let Some(grant) = call.agent()
+            {
+                crate::agent_access::permits(grant, id)
+                    .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+            }
             if !self.state.world_is_test && call.surface() == Surface::Script {
                 match call.agent() {
                     // Agent access turned off ends what a session may do at once, whatever the app
@@ -1896,7 +1905,11 @@ impl Engine {
                     self.deliver(host, *reply, answer);
                 }
             }
-            WebEvent::AgentSessionDecided { reply, approved } => {
+            WebEvent::AgentSessionDecided {
+                reply,
+                approved,
+                once,
+            } => {
                 if let Some(Wait::AgentSession { mode: asked }) =
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentSession { .. }))
                 {
@@ -1906,6 +1919,7 @@ impl Engine {
                             let answer = crate::cmds::AgentSessionAnswer {
                                 session: self.last_agent_session,
                                 mode: (*chosen).min(asked).as_str().to_owned(),
+                                once: *once,
                             };
                             serde_json::to_value(answer).map_err(|e| {
                                 EngineError::new(ErrorCode::Internal, format!("session: {e}"))

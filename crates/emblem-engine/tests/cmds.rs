@@ -4665,16 +4665,25 @@ fn an_agent_sessions_mode_gates_its_calls_on_the_real_profile() -> Res<()> {
         cmds::AGENT_NEEDS_SESSION
     );
 
-    // A test world: the grant changes nothing (no mode refusal).
+    // A test world: a plain script call is untouched (no mode refusal). A grant there only comes
+    // from a session the person approved (`approval: true`, 3c-ii) and is held to its mode.
     let mut t = World::test_world()?;
     let got = t.exec(
         "agent.act",
         json!({ "id": 1, "ref_id": "e1", "action": "click" }),
-        observe(),
+        Call::script(),
     );
     if let Err(e) = got {
         assert!(!e.message.contains("agent session"), "{}", e.message);
     }
+    let err = t
+        .exec(
+            "agent.act",
+            json!({ "id": 1, "ref_id": "e1", "action": "click" }),
+            observe(),
+        )
+        .expect_err("observe cannot act");
+    assert!(err.message.contains("act mode"), "{}", err.message);
     Ok(())
 }
 
@@ -4809,6 +4818,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
     w.web_event(WebEvent::AgentSessionDecided {
         reply: first,
         approved: Some(emblem_engine::agent_access::AgentMode::Observe),
+        once: false,
     })?;
     let got = w.answers(first);
     assert_eq!(got.len(), 1);
@@ -4821,6 +4831,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
     w.web_event(WebEvent::AgentSessionDecided {
         reply: first,
         approved: None,
+        once: false,
     })?;
     assert_eq!(w.answers(first).len(), 1);
 
@@ -4829,6 +4840,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
     w.web_event(WebEvent::AgentSessionDecided {
         reply: second,
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
+        once: false,
     })?;
     let two = w.answers(second)[0]
         .as_ref()
@@ -4843,6 +4855,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
     w.web_event(WebEvent::AgentSessionDecided {
         reply: third,
         approved: None,
+        once: false,
     })?;
     let err = w.answers(third)[0].clone().expect_err("denied");
     assert_eq!(err.code, ErrorCode::Unavailable);
@@ -4857,6 +4870,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
     w.web_event(WebEvent::AgentSessionDecided {
         reply: fourth,
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
+        once: false,
     })?;
     assert_eq!(w.answers(fourth).len(), 1);
 
@@ -4865,6 +4879,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
     w.web_event(WebEvent::AgentSessionDecided {
         reply: ReplyId(9_999),
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
+        once: false,
     })?;
     assert_eq!(w.host.replies.len(), replies);
 
@@ -4877,6 +4892,155 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
     let last = agent_asks(&w).pop().ok_or("no ask")?;
     assert_eq!(last.0, fifth);
     assert_eq!(last.4, None);
+    Ok(())
+}
+
+/// 3c-ii: **Allow once** is said in the answer (`once: true`), so the app's router can end the
+/// session after its first completed call; a session for the whole time says nothing of it.
+#[test]
+fn allow_once_is_said_in_the_answer() -> Res<()> {
+    let mut w = agent_access_on()?;
+    let ask = json!({ "client": "claude-code", "mode": "act" });
+    let reply = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(emblem_engine::agent_access::AgentMode::Act),
+        once: true,
+    })?;
+    let got = w.answers(reply)[0]
+        .as_ref()
+        .map_err(|e| e.message.clone())?
+        .clone();
+    assert_eq!(got["once"], true);
+    assert_eq!(got["mode"], "act");
+    let reply = w.pending("agent.requestSession", ask, Call::script())?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(emblem_engine::agent_access::AgentMode::Act),
+        once: false,
+    })?;
+    let got = w.answers(reply)[0]
+        .as_ref()
+        .map_err(|e| e.message.clone())?
+        .clone();
+    assert!(got.get("once").is_none(), "{got}");
+    Ok(())
+}
+
+/// 3c-ii's hand test: in a test world, `approval: true` asks the person through the same path as
+/// the real profile (the ask, the 120 s timer, a real session id), and the session it gives is held
+/// to its mode. On the real profile `approval` is refused: the person is always asked there.
+#[test]
+fn approval_in_a_test_world_asks_the_person() -> Res<()> {
+    let mut t = World::test_world()?;
+    let reply = t.pending(
+        "agent.requestSession",
+        json!({ "client": "try-agent", "version": "0.1", "mode": "act", "approval": true }),
+        Call::script(),
+    )?;
+    let asks = agent_asks(&t);
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].0, reply);
+    assert_eq!(asks[0].1, "try-agent");
+    assert!(t.web.applied.contains(&Effect::Timer {
+        after_ms: cmds::AGENT_SESSION_ASK_MS,
+        reply,
+    }));
+    t.web_event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(emblem_engine::agent_access::AgentMode::Observe),
+        once: false,
+    })?;
+    let got = t.answers(reply)[0]
+        .as_ref()
+        .map_err(|e| e.message.clone())?
+        .clone();
+    assert_eq!(got["mode"], "observe");
+    let session = got["session"].as_u64().ok_or("no session")?;
+    assert!(session > 0);
+    // The approved session is held to its mode in the test world too.
+    let observe = || {
+        Call::script_for_agent(emblem_engine::agent_access::AgentGrant::approved(
+            session,
+            emblem_engine::agent_access::AgentMode::Observe,
+        ))
+    };
+    let err = t
+        .exec("tab.new", json!({}), observe())
+        .expect_err("observe cannot open a tab");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert!(t.exec("window.probe", json!({}), observe()).is_ok());
+    // Without `approval` the test world is as before.
+    assert_eq!(
+        t.script(
+            "agent.requestSession",
+            json!({ "client": "x", "mode": "act", "approval": false }),
+        )?,
+        json!({ "session": 0, "mode": "test" })
+    );
+
+    let mut w = agent_access_on()?;
+    let err = w
+        .exec(
+            "agent.requestSession",
+            json!({ "client": "x", "mode": "act", "approval": true }),
+            Call::script(),
+        )
+        .expect_err("refused on the real profile");
+    assert_eq!(err.code, ErrorCode::BadParams);
+    assert_eq!(err.message, cmds::AGENT_APPROVAL_TEST_ONLY);
+    assert!(agent_asks(&w).is_empty());
+    Ok(())
+}
+
+/// ADR-010 decision 3 ("agent input never reaches Emblem's own UI"), the engine's half: no
+/// command approves an agent session. With an ask waiting, every command of the registry is run on
+/// every surface (script, script with a dev grant, internal, UI, UI with a gesture), with nothing
+/// and with params that look like a decision (`reply`, `approved`, a whole `agentSessionDecided`
+/// event for `tab.webEvent`): none of them answers the ask with a session. Only the app's own
+/// `Engine::on_web_event(AgentSessionDecided)` does, which only the approval sheet's button
+/// handler sends (the app's half of this test is in `apps/emblem`).
+#[test]
+fn no_command_approves_an_agent_session() -> Res<()> {
+    use emblem_engine::agent_access::{AgentGrant, AgentMode};
+    let ids: Vec<&'static str> = cmds::all().iter().flatten().map(|s| s.id()).collect();
+    assert!(ids.len() > 100, "the whole registry: {}", ids.len());
+    for id in ids {
+        let mut w = agent_access_on()?;
+        let reply = w.pending(
+            "agent.requestSession",
+            json!({ "client": "claude-code", "mode": "dev" }),
+            Call::script(),
+        )?;
+        let decision = json!({
+            "type": "agentSessionDecided",
+            "reply": reply.0,
+            "approved": "dev",
+            "once": false,
+        });
+        let candidates = [
+            json!({}),
+            json!({ "reply": reply.0, "approved": "dev", "id": reply.0 }),
+            json!({ "event": decision }),
+        ];
+        for params in candidates {
+            let calls = [
+                Call::script(),
+                Call::script_for_agent(AgentGrant::approved(1, AgentMode::Dev)),
+                Call::internal(),
+                Call::ui(),
+                Call::ui_with_gesture(),
+            ];
+            for call in calls {
+                // Whatever the command does with it (refused, run, pending) is not the point.
+                let _ = w
+                    .engine
+                    .execute(id, params.clone(), call, &mut w.web, &mut w.host);
+            }
+        }
+        let approved = w.answers(reply).into_iter().any(Result::is_ok);
+        assert!(!approved, "`{id}` approved an agent session");
+    }
     Ok(())
 }
 

@@ -1,0 +1,559 @@
+//! Agent sessions as the window shows them (ADR-010 decision 3, MCP Phase 3c-ii): a pure model, no
+//! GPUI, no socket, no clock of its own (every `now` is given, so the tests inject the time).
+//!
+//! - **The approval sheet's queue.** Each `Effect::AskAgentSession` the engine owes the app is one
+//!   ask (`ask`). The sheet shows one at a time, the oldest first (`shown`); the others wait. The
+//!   person may lower the mode of the shown one (`lower`, never above what the agent asked) and
+//!   answers it (`decide`): **Allow for this session**, **Allow once** or **Deny**. An ask goes
+//!   without an answer when the engine's 120 s timer denies it, when the agent's connection closes,
+//!   or when the profile changes (`forget_ask`, `forget_asks`).
+//! - **The live sessions.** An approval becomes a live session when the script router binds it
+//!   (`began`, with the engine's session id). Each call of the session restarts its idle clock and
+//!   adds the tab it read or acted on to the session's touched tabs (`called`): the tab's banner
+//!   ("Controlled by <client> (<mode>)" + Stop) shows on those tabs only (`banner_for`). The
+//!   toolbar's indicator lists every live session (`live`).
+//! - **Lifetime.** A session ends when its connection closes, when the person presses **Stop**,
+//!   when its one call is done (**Allow once**), after `IDLE` without a call (`idle_expired`),
+//!   and when the Mac sleeps or locks, the profile changes, or Emblem quits (`end_all`). "Allow for
+//!   this session" never outlives these.
+//!
+//! The router's news reaches `began` and `called` only through the script socket, which exists only
+//! on unix (`G-05`), so those two are `cfg(any(unix, test))`; everything else is used on both
+//! platforms.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use emblem_engine::agent_access::AgentMode;
+use emblem_primitives::{ReplyId, TabId};
+use serde_json::Value;
+
+use crate::wiring::AgentAsk;
+
+/// A session with no call for this long ends (ADR-010 decision 3).
+pub const IDLE: Duration = Duration::from_secs(30 * 60);
+
+/// The three buttons of the approval sheet (Esc is `Deny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// **Allow for this session**: until the connection closes, Stop, or the lifetime rules.
+    AllowSession,
+    /// **Allow once**: the session ends after its first completed tool call (the router).
+    AllowOnce,
+    /// **Deny** (or Esc).
+    Deny,
+}
+
+/// What the person decided for one ask: the engine's decision event is made of
+/// it (`app::Browser::agent_decided`, and nowhere else).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    pub reply: ReplyId,
+    /// `Some(mode)`: approved in that mode (never above what was asked); `None`: denied.
+    pub approved: Option<AgentMode>,
+    pub once: bool,
+}
+
+/// One ask waiting in the sheet's queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub ask: AgentAsk,
+    /// The mode the person picked in the sheet: the asked one, or lower.
+    pub chosen: AgentMode,
+}
+
+/// A live (approved and bound) agent session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    pub client: String,
+    pub mode: AgentMode,
+    pub once: bool,
+    /// When its last call started (or when it began).
+    last_call: Instant,
+    /// The tabs its calls read or acted on: where its banner shows.
+    touched: BTreeSet<TabId>,
+}
+
+impl Live {
+    /// How the indicator and the banner name the session: "act", or "act, once".
+    pub fn mode_words(&self) -> String {
+        if self.once {
+            format!("{}, once", self.mode.as_str())
+        } else {
+            self.mode.as_str().to_owned()
+        }
+    }
+}
+
+/// The sheet's queue and the live sessions (see the module docs).
+#[derive(Debug, Default)]
+pub struct AgentBoard {
+    asks: VecDeque<Ask>,
+    /// Approvals the router has not bound yet, by the ask's reply: what the person saw.
+    approved: HashMap<ReplyId, Live>,
+    live: BTreeMap<u64, Live>,
+}
+
+impl AgentBoard {
+    /// An agent asks to use this profile: it waits behind any ask already in the sheet.
+    pub fn ask(&mut self, ask: AgentAsk) {
+        let chosen = ask.mode;
+        self.asks.push_back(Ask { ask, chosen });
+    }
+
+    /// The ask the sheet shows: the oldest.
+    pub fn shown(&self) -> Option<&Ask> {
+        self.asks.front()
+    }
+
+    /// How many asks wait behind the shown one.
+    pub fn waiting(&self) -> usize {
+        self.asks.len().saturating_sub(1)
+    }
+
+    /// The person picked `mode` in the shown ask (`reply`): never above what the agent asked. An
+    /// ask that is not the shown one is left alone.
+    pub fn lower(&mut self, reply: ReplyId, mode: AgentMode) {
+        if let Some(front) = self.asks.front_mut()
+            && front.ask.reply == reply
+        {
+            front.chosen = mode.min(front.ask.mode);
+        }
+    }
+
+    /// The person answered the shown ask (`reply`) with `choice` at `now`: it leaves the queue and
+    /// the next one is shown. `None` when `reply` is not the shown ask (it timed out, or a click
+    /// that was meant for another one).
+    pub fn decide(&mut self, reply: ReplyId, choice: Choice, now: Instant) -> Option<Decision> {
+        if self.asks.front().map(|a| a.ask.reply) != Some(reply) {
+            return None;
+        }
+        let Ask { ask, chosen } = self.asks.pop_front()?;
+        let once = choice == Choice::AllowOnce;
+        let approved = (choice != Choice::Deny).then_some(chosen);
+        if approved.is_some() {
+            self.approved.insert(
+                reply,
+                Live {
+                    client: ask.client,
+                    mode: chosen,
+                    once,
+                    last_call: now,
+                    touched: BTreeSet::new(),
+                },
+            );
+        }
+        Some(Decision {
+            reply,
+            approved,
+            once,
+        })
+    }
+
+    /// The ask `reply` is over without the person (the engine's timer denied it, its connection
+    /// closed): it leaves the sheet. Says whether it was there.
+    pub fn forget_ask(&mut self, reply: ReplyId) -> bool {
+        self.approved.remove(&reply);
+        let before = self.asks.len();
+        self.asks.retain(|a| a.ask.reply != reply);
+        self.asks.len() != before
+    }
+
+    /// Every ask is over (the profile changed: the engine failed them).
+    pub fn forget_asks(&mut self) {
+        self.asks.clear();
+        self.approved.clear();
+    }
+
+    /// The router bound session `session` (the answer to ask `reply`): it is live from `now`, in
+    /// the mode the engine granted. What the person approved names it; an approval the board did
+    /// not see (none in practice) is named by the router's word.
+    #[cfg(any(unix, test))]
+    pub fn began(
+        &mut self,
+        session: u64,
+        reply: Option<ReplyId>,
+        client: String,
+        mode: AgentMode,
+        once: bool,
+        now: Instant,
+    ) {
+        let seen = reply.and_then(|r| self.approved.remove(&r));
+        let mut live = seen.unwrap_or(Live {
+            client,
+            mode,
+            once,
+            last_call: now,
+            touched: BTreeSet::new(),
+        });
+        live.mode = mode;
+        live.once = once;
+        live.last_call = now;
+        self.live.insert(session, live);
+    }
+
+    /// A call of `session` at `now`: its idle clock starts again, and `tab` (the tab it read or
+    /// acted on, if any) gets its banner.
+    #[cfg(any(unix, test))]
+    pub fn called(&mut self, session: u64, tab: Option<TabId>, now: Instant) {
+        if let Some(live) = self.live.get_mut(&session) {
+            live.last_call = now;
+            live.touched.extend(tab);
+        }
+    }
+
+    /// Session `session` is over. Says whether it was live.
+    pub fn ended(&mut self, session: u64) -> bool {
+        self.live.remove(&session).is_some()
+    }
+
+    /// Every session is over (sleep, lock, a profile switch, quit): the ids that were live.
+    pub fn end_all(&mut self) -> Vec<u64> {
+        let all = self.live.keys().copied().collect();
+        self.live.clear();
+        all
+    }
+
+    /// The live sessions, oldest id first: the toolbar's indicator.
+    pub fn live(&self) -> impl Iterator<Item = (u64, &Live)> {
+        self.live.iter().map(|(id, live)| (*id, live))
+    }
+
+    /// The session whose banner `tab` shows: the oldest live one that read or acted on it.
+    pub fn banner_for(&self, tab: TabId) -> Option<(u64, &Live)> {
+        self.live().find(|(_, live)| live.touched.contains(&tab))
+    }
+
+    /// The sessions with no call for `IDLE` at `now`.
+    pub fn idle_expired(&self, now: Instant) -> Vec<u64> {
+        self.live
+            .iter()
+            .filter(|(_, live)| now.saturating_duration_since(live.last_call) >= IDLE)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// When the next session would go idle: the one timer the app keeps while any is live.
+    pub fn next_idle(&self) -> Option<Instant> {
+        self.live
+            .values()
+            .map(|live| live.last_call.checked_add(IDLE).unwrap_or(live.last_call))
+            .min()
+    }
+}
+
+/// What the sheet says about the process on the other end of the socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerLook {
+    /// "pid 123, /usr/local/bin/agent".
+    pub process: String,
+    /// The signature in words: "Signed com.example.agent (team ABCD1234)", "Unsigned binary", ...
+    pub signing: String,
+    /// Unsigned, an invalid signature, or one that could not be read: drawn as a warning.
+    pub warning: bool,
+}
+
+/// `peer` (the router's `{pid, path, signing}`, `platform::peer_label`) in the sheet's words. No
+/// peer at all (a platform that cannot tell) is a warning too.
+pub fn peer_look(peer: Option<&Value>) -> PeerLook {
+    let Some(peer) = peer else {
+        return PeerLook {
+            process: "Process unknown".to_owned(),
+            signing: "Unknown signature".to_owned(),
+            warning: true,
+        };
+    };
+    let pid = peer.get("pid").and_then(Value::as_u64);
+    let path = peer.get("path").and_then(Value::as_str);
+    let process = match (pid, path) {
+        (Some(pid), Some(path)) => format!("pid {pid}, {path}"),
+        (Some(pid), None) => format!("pid {pid}, path unknown"),
+        (None, Some(path)) => path.to_owned(),
+        (None, None) => "Process unknown".to_owned(),
+    };
+    let said = peer.get("signing").and_then(Value::as_str).unwrap_or("");
+    let (signing, warning) = if let Some(rest) = said.strip_prefix("signed ") {
+        match rest.split_once(" team ") {
+            Some((id, team)) => (format!("Signed {id} (team {team})"), false),
+            None => (format!("Signed {rest}"), false),
+        }
+    } else if let Some(id) = said.strip_prefix("ad-hoc signed ") {
+        // A valid signature with no team: ad hoc, or one of the system's own (3c-i cannot tell).
+        (format!("Signed {id}, no team"), false)
+    } else {
+        match said {
+            "unsigned" => ("Unsigned binary".to_owned(), true),
+            "invalid signature" => ("Invalid signature".to_owned(), true),
+            _ => ("Unknown signature".to_owned(), true),
+        }
+    };
+    PeerLook {
+        process,
+        signing,
+        warning,
+    }
+}
+
+/// One plain sentence of what `mode` allows, for the sheet.
+pub fn mode_sentence(mode: AgentMode) -> &'static str {
+    match mode {
+        AgentMode::Observe => "Read your tabs and pages, but not click, type or open anything.",
+        AgentMode::Act => {
+            "Read, click, type, open and close tabs on the sites you are signed in to."
+        }
+        AgentMode::Dev => {
+            "Everything Act allows, plus console messages, request bodies and hooks in the page."
+        }
+    }
+}
+
+/// The modes the person may pick for an ask of `asked`: the asked one and every weaker one.
+pub fn modes_up_to(asked: AgentMode) -> Vec<AgentMode> {
+    [AgentMode::Observe, AgentMode::Act, AgentMode::Dev]
+        .into_iter()
+        .filter(|m| *m <= asked)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ask(reply: u64, client: &str, mode: AgentMode) -> AgentAsk {
+        AgentAsk {
+            reply: ReplyId(reply),
+            client: client.to_owned(),
+            version: "1.0".to_owned(),
+            mode,
+            peer: None,
+        }
+    }
+
+    /// One sheet at a time, the oldest first; the next shows when it is answered; an answer for
+    /// an ask that is not the shown one does nothing.
+    #[test]
+    fn the_sheet_shows_one_ask_at_a_time_and_queues_the_rest() {
+        let now = Instant::now();
+        let mut board = AgentBoard::default();
+        assert!(board.shown().is_none());
+        board.ask(ask(1, "first", AgentMode::Act));
+        board.ask(ask(2, "second", AgentMode::Dev));
+        board.ask(ask(3, "third", AgentMode::Observe));
+        assert_eq!(board.shown().map(|a| a.ask.client.as_str()), Some("first"));
+        assert_eq!(board.waiting(), 2);
+        // A click meant for another ask (a stale sheet) does nothing.
+        assert_eq!(board.decide(ReplyId(2), Choice::AllowSession, now), None);
+        assert_eq!(
+            board.decide(ReplyId(1), Choice::Deny, now),
+            Some(Decision {
+                reply: ReplyId(1),
+                approved: None,
+                once: false,
+            })
+        );
+        assert_eq!(board.shown().map(|a| a.ask.reply), Some(ReplyId(2)));
+        assert_eq!(
+            board.decide(ReplyId(2), Choice::AllowOnce, now),
+            Some(Decision {
+                reply: ReplyId(2),
+                approved: Some(AgentMode::Dev),
+                once: true,
+            })
+        );
+        assert_eq!(
+            board.decide(ReplyId(3), Choice::AllowSession, now),
+            Some(Decision {
+                reply: ReplyId(3),
+                approved: Some(AgentMode::Observe),
+                once: false,
+            })
+        );
+        assert!(board.shown().is_none());
+        assert_eq!(board.waiting(), 0);
+    }
+
+    /// The engine's timer denied an ask (or its connection closed): the sheet closes, or the ask
+    /// leaves the queue; an answer after that does nothing.
+    #[test]
+    fn a_timed_out_ask_closes_its_sheet() {
+        let now = Instant::now();
+        let mut board = AgentBoard::default();
+        board.ask(ask(1, "a", AgentMode::Act));
+        board.ask(ask(2, "b", AgentMode::Act));
+        assert!(
+            board.forget_ask(ReplyId(2)),
+            "a waiting one leaves the queue"
+        );
+        assert_eq!(board.waiting(), 0);
+        assert!(board.forget_ask(ReplyId(1)), "the shown one closes");
+        assert!(board.shown().is_none());
+        assert!(!board.forget_ask(ReplyId(1)));
+        assert_eq!(board.decide(ReplyId(1), Choice::AllowSession, now), None);
+        // A profile switch: every ask goes.
+        board.ask(ask(3, "c", AgentMode::Act));
+        board.ask(ask(4, "d", AgentMode::Act));
+        board.forget_asks();
+        assert!(board.shown().is_none());
+    }
+
+    /// The person may lower the mode, never raise it above what the agent asked; the lowered mode
+    /// is what the approval carries. Only the shown ask can be lowered.
+    #[test]
+    fn the_person_may_lower_the_mode() {
+        let now = Instant::now();
+        let mut board = AgentBoard::default();
+        board.ask(ask(1, "a", AgentMode::Act));
+        board.ask(ask(2, "b", AgentMode::Dev));
+        board.lower(ReplyId(1), AgentMode::Dev);
+        assert_eq!(board.shown().map(|a| a.chosen), Some(AgentMode::Act));
+        board.lower(ReplyId(2), AgentMode::Observe);
+        board.lower(ReplyId(1), AgentMode::Observe);
+        assert_eq!(board.shown().map(|a| a.chosen), Some(AgentMode::Observe));
+        let decided = board.decide(ReplyId(1), Choice::AllowSession, now);
+        assert_eq!(decided.and_then(|d| d.approved), Some(AgentMode::Observe));
+        assert_eq!(board.shown().map(|a| a.chosen), Some(AgentMode::Dev));
+        assert_eq!(
+            modes_up_to(AgentMode::Act),
+            [AgentMode::Observe, AgentMode::Act]
+        );
+        assert_eq!(modes_up_to(AgentMode::Observe), [AgentMode::Observe]);
+        assert_eq!(modes_up_to(AgentMode::Dev).len(), 3);
+    }
+
+    fn live_board(now: Instant) -> AgentBoard {
+        let mut board = AgentBoard::default();
+        board.ask(ask(1, "claude-code", AgentMode::Act));
+        board.decide(ReplyId(1), Choice::AllowSession, now);
+        board.began(
+            7,
+            Some(ReplyId(1)),
+            "router-word".to_owned(),
+            AgentMode::Act,
+            false,
+            now,
+        );
+        board
+    }
+
+    /// The tabs a session read or acted on get its banner; others do not. The banner names the
+    /// client the person approved and the mode the engine granted.
+    #[test]
+    fn the_banner_shows_on_the_tabs_a_session_touched() {
+        let now = Instant::now();
+        let mut board = live_board(now);
+        let (id, live) = board.live().next().unwrap();
+        assert_eq!((id, live.client.as_str()), (7, "claude-code"));
+        assert!(board.banner_for(TabId(3)).is_none(), "nothing touched yet");
+        board.called(7, Some(TabId(3)), now);
+        board.called(7, None, now);
+        board.called(7, Some(TabId(5)), now);
+        board.called(99, Some(TabId(9)), now);
+        assert_eq!(board.banner_for(TabId(3)).map(|(id, _)| id), Some(7));
+        assert_eq!(board.banner_for(TabId(5)).map(|(id, _)| id), Some(7));
+        assert!(board.banner_for(TabId(4)).is_none());
+        assert!(board.banner_for(TabId(9)).is_none(), "an unknown session");
+        assert_eq!(board.banner_for(TabId(3)).unwrap().1.mode_words(), "act");
+        assert!(board.ended(7));
+        assert!(
+            board.banner_for(TabId(3)).is_none(),
+            "gone with its session"
+        );
+        assert!(!board.ended(7));
+        // Allow once says so.
+        board.began(8, None, "x".to_owned(), AgentMode::Observe, true, now);
+        assert_eq!(board.live().next().unwrap().1.mode_words(), "observe, once");
+        assert_eq!(board.live().next().unwrap().1.client, "x");
+    }
+
+    /// Idle for 30 minutes (an injected clock): the session ends; a call restarts the clock. The
+    /// next check is due when the oldest idle clock runs out.
+    #[test]
+    fn a_session_ends_after_thirty_idle_minutes() {
+        let t0 = Instant::now();
+        let mut board = live_board(t0);
+        board.began(8, None, "other".to_owned(), AgentMode::Observe, false, t0);
+        assert_eq!(board.next_idle(), Some(t0 + IDLE));
+        let minute = Duration::from_secs(60);
+        assert!(board.idle_expired(t0 + 29 * minute).is_empty());
+        board.called(8, None, t0 + 20 * minute);
+        assert_eq!(board.idle_expired(t0 + IDLE), [7]);
+        assert_eq!(board.next_idle(), Some(t0 + IDLE));
+        board.ended(7);
+        assert_eq!(board.next_idle(), Some(t0 + 20 * minute + IDLE));
+        assert!(board.idle_expired(t0 + 49 * minute).is_empty());
+        assert_eq!(board.idle_expired(t0 + 50 * minute), [8]);
+        board.ended(8);
+        assert_eq!(board.next_idle(), None, "no session, no timer");
+    }
+
+    /// Sleep, a locked screen, a profile switch, quit: every live session ends at once.
+    #[test]
+    fn sleep_and_a_profile_switch_end_every_session() {
+        let now = Instant::now();
+        let mut board = live_board(now);
+        board.began(9, None, "b".to_owned(), AgentMode::Dev, false, now);
+        board.called(9, Some(TabId(1)), now);
+        assert_eq!(board.end_all(), [7, 9]);
+        assert_eq!(board.live().count(), 0);
+        assert!(board.banner_for(TabId(1)).is_none());
+        assert!(board.end_all().is_empty());
+    }
+
+    /// An approval the router never binds (the connection closed) is forgotten with its ask.
+    #[test]
+    fn an_approval_that_never_binds_is_forgotten() {
+        let now = Instant::now();
+        let mut board = AgentBoard::default();
+        board.ask(ask(1, "a", AgentMode::Act));
+        board.decide(ReplyId(1), Choice::AllowSession, now);
+        board.forget_ask(ReplyId(1));
+        board.began(
+            3,
+            Some(ReplyId(1)),
+            "router".to_owned(),
+            AgentMode::Act,
+            false,
+            now,
+        );
+        assert_eq!(board.live().next().unwrap().1.client, "router");
+    }
+
+    #[test]
+    fn the_peer_in_words_warns_of_an_unsigned_or_unknown_binary() {
+        let signed = json!({ "pid": 42, "path": "/usr/local/bin/agent", "signing": "signed com.example.agent team ABCD1234" });
+        assert_eq!(
+            peer_look(Some(&signed)),
+            PeerLook {
+                process: "pid 42, /usr/local/bin/agent".to_owned(),
+                signing: "Signed com.example.agent (team ABCD1234)".to_owned(),
+                warning: false,
+            }
+        );
+        let adhoc = json!({ "pid": 1, "path": "/a", "signing": "ad-hoc signed a.out" });
+        assert_eq!(peer_look(Some(&adhoc)).signing, "Signed a.out, no team");
+        let unsigned = json!({ "pid": 1, "path": null, "signing": "unsigned" });
+        let look = peer_look(Some(&unsigned));
+        assert_eq!(look.signing, "Unsigned binary");
+        assert_eq!(look.process, "pid 1, path unknown");
+        assert!(look.warning);
+        for said in ["invalid signature", "unknown", ""] {
+            assert!(
+                peer_look(Some(&json!({ "signing": said }))).warning,
+                "{said}"
+            );
+        }
+        let none = peer_look(None);
+        assert!(none.warning);
+        assert_eq!(none.signing, "Unknown signature");
+    }
+
+    #[test]
+    fn each_mode_has_one_plain_sentence() {
+        for mode in [AgentMode::Observe, AgentMode::Act, AgentMode::Dev] {
+            let s = mode_sentence(mode);
+            assert!(s.ends_with('.') && !s.contains(". "), "{s}");
+        }
+        assert!(mode_sentence(AgentMode::Observe).contains("not click"));
+    }
+}
