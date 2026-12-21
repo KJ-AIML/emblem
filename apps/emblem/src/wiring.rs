@@ -668,6 +668,21 @@ pub struct Owed {
     /// `Effect::AskAgentSession` (ADR-010 decision 3): agents asking to use this profile, for the
     /// person to approve or deny in the approval sheet (`agent_session::AgentBoard`).
     pub agent_asks: Vec<AgentAsk>,
+    /// `Effect::AskAgentOrigin` (ADR-010 decision 4): agent sessions asking for an origin grant,
+    /// for the person to allow or deny in the same bar (`agent_session::AgentBoard`).
+    pub origin_asks: Vec<OriginAsk>,
+}
+
+/// An agent session asking to act on, or use developer tools on, the origin of a tab's page
+/// (`Effect::AskAgentOrigin`): the session, the tab and its title, the origin and the level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginAsk {
+    pub reply: ReplyId,
+    pub session: u64,
+    pub tab: TabId,
+    pub origin: String,
+    pub level: emblem_engine::agent_access::OriginLevel,
+    pub title: String,
 }
 
 /// An agent asking to use this profile (`Effect::AskAgentSession`): what it said (`client`,
@@ -693,7 +708,7 @@ pub enum ProfileOp {
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
 /// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed`,
 /// `Effect::UpdateStage`, `Effect::SwitchProfile`, `Effect::DeleteProfile`, `Effect::ChooseSavePath`,
-/// `Effect::Share` and `Effect::AskAgentSession` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
+/// `Effect::Share`, `Effect::AskAgentSession` and `Effect::AskAgentOrigin` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
 /// once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
@@ -819,6 +834,25 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                     version: version.clone(),
                     mode: *mode,
                     peer: peer.clone(),
+                });
+                Ok(None)
+            }
+            // ADR-010: the person answers an origin ask in the same bar.
+            Effect::AskAgentOrigin {
+                reply,
+                session,
+                tab,
+                origin,
+                level,
+                title,
+            } => {
+                self.owed.origin_asks.push(OriginAsk {
+                    reply: *reply,
+                    session: *session,
+                    tab: *tab,
+                    origin: origin.to_string(),
+                    level: *level,
+                    title: title.clone(),
                 });
                 Ok(None)
             }
@@ -2128,6 +2162,7 @@ mod tests {
                 shares: vec![page],
                 vault: vec![load, reveal],
                 agent_asks: vec![],
+                origin_asks: vec![],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());
