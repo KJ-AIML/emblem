@@ -140,9 +140,11 @@ as_conversions = "deny"
 debug = "line-tables-only"
 
 # The release build is what `cargo xtask bundle` ships (the 20 MB app budget, `Budgets::DEFAULT.app_size_mb`) and
-# what the bench measures. Thin LTO and one codegen unit trade build time for a smaller, faster
-# binary; stripped symbols leave the code alone. No `panic` key: a panic unwinds (R5).
+# what the bench measures. Full ("fat") LTO and one codegen unit trade build time for a smaller,
+# faster binary: on 2026-12-21 fat over thin took the bundle from 20.7 MB to 18.8 MB (#121), for a
+# release build of about 165 s instead of 125 s. Stripped symbols leave the code alone. No `panic`
+# key: a panic unwinds (R5).
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
