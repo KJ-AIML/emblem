@@ -2002,7 +2002,9 @@ mod tests {
     /// 3c-ii: **Stop**. The session's grant goes at once, every request its connection still waits
     /// on is answered "the person stopped this agent session" (the last one closes the connection
     /// once it is written), and with nothing waiting the connection is closed at once. Another
-    /// session is untouched; an unknown one changes nothing.
+    /// session is untouched; an unknown one changes nothing. Unix only: closing after the last
+    /// line is the socket writer's (`Queued::then_close`), and Windows has no script socket yet.
+    #[cfg(unix)]
     #[test]
     fn stop_revokes_answers_in_flight_requests_and_closes_the_connection() {
         let mut fake = Fake::default();
