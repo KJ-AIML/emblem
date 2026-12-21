@@ -1123,14 +1123,37 @@ impl Browser {
                 (None, _) => "by the person".to_owned(),
             }
         ));
+        if !decision.spaces.is_empty() {
+            log(&format!(
+                "agent session: {} of the person's spaces turned on",
+                decision.spaces.len()
+            ));
+        }
         self.web_event(
             WebEvent::AgentSessionDecided {
                 reply: decision.reply,
                 approved: decision.approved,
                 once: decision.once,
+                spaces: decision.spaces,
             },
             cx,
         );
+    }
+
+    /// The person clicked the chip of their space `space` in the approval sheet's "Spaces:" row
+    /// for the ask `reply` (MCP 3d-ii): it turns on or off for that session. **The only place a
+    /// session's scope is widened**, and only before the session begins: `click` can only be
+    /// built by the sheet's own GPUI handlers (`ui::agent_sheet`), as for `agent_decided`.
+    pub fn toggle_agent_space(
+        &mut self,
+        click: crate::ui::agent_sheet::PersonsClick,
+        reply: ReplyId,
+        space: emblem_primitives::SpaceId,
+        cx: &mut Context<Browser>,
+    ) {
+        let _spent = click;
+        self.agents.toggle_space(reply, space);
+        cx.notify();
     }
 
     /// The person answered the origin ask `reply` in the grant prompt: **Allow for this session**

@@ -6,6 +6,11 @@
 //!   warning colour), the mode asked with one sentence of what it allows, and a picker to lower it.
 //!   Three buttons: **Deny**, **Allow once**, **Allow for this session**. Esc is Deny. Further asks
 //!   wait ("2 more waiting"); the sheet closes when its ask times out.
+//!   Under the mode chips, **the "Spaces:" row** (ADR-010 decision 4, MCP 3d-ii): the Agent Space
+//!   as a fixed chip ("🤖 Agent (signed out)", always in the session's scope), then one toggle
+//!   chip per other space of the profile (icon and name), all off. Turning one on shows "The agent
+//!   can use your sign-ins in <name>." under it. The chips take the same `PersonsClick` and click
+//!   guard as the buttons: only the person widens a session's scope, and only before it begins.
 //! - **The grant prompt** (the same `AgentSheet`, ADR-010 decision 4, MCP 3d-i): when the oldest
 //!   waiting ask is a session's ask for an origin (`agent_session::AgentBoard::shown_origin`),
 //!   "“<client>” wants to act on <origin>" (or "…use developer tools on <origin>"), the tab's
@@ -30,8 +35,10 @@
 
 use std::time::Instant;
 
+use emblem_domain::Spaces;
+use emblem_domain::spaces::{AGENT_SPACE_ICON, AGENT_SPACE_NAME};
 use emblem_engine::agent_access::AgentMode;
-use emblem_primitives::{ReplyId, TabId};
+use emblem_primitives::{ReplyId, SpaceId, TabId};
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton,
     Subscription, Window, div, prelude::*, px,
@@ -127,6 +134,18 @@ pub fn origin_look(board: &AgentBoard) -> Option<OriginLook> {
     })
 }
 
+/// One chip of the sheet's "Spaces:" row (MCP 3d-ii).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceChip {
+    /// The space a click turns on or off; `None` for the Agent Space's fixed chip, which takes no
+    /// click (it is always in).
+    pub space: Option<SpaceId>,
+    /// "🤖 Agent (signed out)", "💼 Work".
+    pub label: String,
+    /// In the session's scope: the Agent Space always, another space once the person turned it on.
+    pub on: bool,
+}
+
 /// What the sheet says for the ask shown (pure: tested without a window).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
@@ -142,10 +161,23 @@ pub struct Look {
     pub asked: Option<String>,
     /// "2 more waiting".
     pub waiting: Option<String>,
+    /// The "Spaces:" row: the Agent Space's fixed chip first, then the profile's other spaces in
+    /// its order.
+    pub spaces: Vec<SpaceChip>,
+    /// "The agent can use your sign-ins in Work." for each space turned on.
+    pub space_warnings: Vec<String>,
+    /// While the `spaces` flag is off the window shows no spaces, so the Agent Space's tabs can't
+    /// be seen there: the sheet says so.
+    pub spaces_hint: Option<&'static str>,
 }
 
-/// The sheet's words for the board's shown ask, if any.
-pub fn look(board: &AgentBoard) -> Option<Look> {
+/// What the sheet says while the `spaces` flag is off.
+pub const SPACES_OFF_HINT: &str =
+    "Spaces are off: turn them on in Settings to see the Agent Space\u{2019}s tabs.";
+
+/// The sheet's words for the board's shown ask, if any. `spaces` is the profile's list, and
+/// `spaces_on` the `spaces` flag.
+pub fn look(board: &AgentBoard, spaces: &Spaces, spaces_on: bool) -> Option<Look> {
     let shown = board.shown()?;
     let ask = &shown.ask;
     let peer = agent_session::peer_look(ask.peer.as_ref());
@@ -173,7 +205,42 @@ pub fn look(board: &AgentBoard) -> Option<Look> {
         allows: agent_session::mode_sentence(shown.chosen),
         asked: (shown.chosen != ask.mode).then(|| format!("Asked for {}.", ask.mode.as_str())),
         waiting,
+        spaces: space_chips(&shown.spaces, spaces),
+        space_warnings: spaces
+            .list()
+            .iter()
+            .filter(|s| !s.agent && shown.spaces.contains(&s.id))
+            .map(|s| format!("The agent can use your sign-ins in {}.", s.name))
+            .collect(),
+        spaces_hint: (!spaces_on).then_some(SPACES_OFF_HINT),
     })
+}
+
+/// The "Spaces:" row for an ask whose person turned `on` on: the Agent Space's fixed chip (its
+/// icon and name, or 🤖 Agent before Emblem made it), then every other space of the profile.
+fn space_chips(on: &std::collections::BTreeSet<SpaceId>, spaces: &Spaces) -> Vec<SpaceChip> {
+    let (icon, name) = spaces
+        .agent_space()
+        .map_or((AGENT_SPACE_ICON, AGENT_SPACE_NAME), |s| {
+            (s.icon.as_str(), s.name.as_str())
+        });
+    std::iter::once(SpaceChip {
+        space: None,
+        label: format!("{icon} {name} (signed out)"),
+        on: true,
+    })
+    .chain(
+        spaces
+            .list()
+            .iter()
+            .filter(|s| !s.agent)
+            .map(|s| SpaceChip {
+                space: Some(s.id),
+                label: format!("{} {}", s.icon, s.name),
+                on: on.contains(&s.id),
+            }),
+    )
+    .collect()
 }
 
 /// "Controlled by claude-code (act)" for the tab `tab`, with the session to stop, if any session
@@ -248,6 +315,17 @@ impl AgentSheet {
         cx.emit(SheetEvent::Answered);
     }
 
+    /// The person clicked the chip of `space` in the shown session ask (MCP 3d-ii). Called only
+    /// from the chip's own GPUI listener.
+    fn space_clicked(&mut self, space: SpaceId, click: PersonsClick, cx: &mut Context<Self>) {
+        let Some(reply) = self.shown else {
+            return;
+        };
+        with_browser(&self.browser, cx, |b, cx| {
+            b.toggle_agent_space(click, reply, space, cx);
+        });
+    }
+
     /// What Esc answers for the ask shown: Deny, of its kind.
     fn deny(&self) -> Answer {
         if self.shown_origin {
@@ -287,6 +365,45 @@ impl AgentSheet {
                 }),
             )
             .child(label)
+            .into_any_element()
+    }
+
+    /// One chip of the "Spaces:" row (MCP 3d-ii): the Agent Space's takes no click; another
+    /// space's turns it on or off for the session, with the buttons' click guard.
+    fn space_chip(
+        &self,
+        n: usize,
+        chip: &SpaceChip,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = chip.on;
+        let chip_div = div()
+            .id(("agent-sheet-space", n))
+            .flex_none()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if on { theme.accent } else { theme.rule })
+            .text_color(if on { theme.accent } else { theme.ink_dim })
+            .when(on, |d| d.bg(theme.panel_chosen))
+            .child(chip.label.clone());
+        let Some(space) = chip.space else {
+            return chip_div.into_any_element();
+        };
+        chip_div
+            .hover(|s| s.bg(theme.tab_hover))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    trampoline::guard(|| {
+                        if click_counts(this.shown_at, Instant::now()) {
+                            this.space_clicked(space, PersonsClick::new(), cx);
+                        }
+                    });
+                }),
+            )
             .into_any_element()
     }
 
@@ -333,10 +450,12 @@ fn mode_index(mode: AgentMode) -> usize {
 impl Render for AgentSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let board = self.browser.read(cx).agents();
+        let browser = self.browser.read(cx);
+        let board = browser.agents();
         let now = board.front().map(Waiting::reply);
         let origin = origin_look(board);
-        let look = look(board);
+        let state = browser.state();
+        let look = look(board, &state.spaces, state.settings.flags.spaces);
         if now != self.shown {
             self.shown = now;
             self.shown_at = Instant::now();
@@ -406,6 +525,22 @@ impl AgentSheet {
         if let Some(asked) = look.asked.clone() {
             allows = allows.child(asked);
         }
+        let mut space_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .child(div().text_color(theme.ink_dim).child("Spaces:"));
+        for (n, chip) in look.spaces.iter().enumerate() {
+            space_row = space_row.child(self.space_chip(n, chip, theme, cx));
+        }
+        let mut space_notes = div().flex().flex_col().gap(px(2.));
+        for warning in &look.space_warnings {
+            space_notes = space_notes.child(div().text_color(theme.warn).child(warning.clone()));
+        }
+        if let Some(hint) = look.spaces_hint {
+            space_notes = space_notes.child(div().text_color(theme.ink_dim).child(hint));
+        }
         let text = div()
             .flex()
             .flex_col()
@@ -435,7 +570,9 @@ impl AgentSheet {
                     ),
             )
             .child(picker)
-            .child(allows);
+            .child(allows)
+            .child(space_row)
+            .child(space_notes);
         let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
         if let Some(waiting) = look.waiting.clone() {
             buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
@@ -594,11 +731,15 @@ mod tests {
     #[test]
     fn the_sheet_names_the_client_the_process_and_the_mode() {
         let mut board = AgentBoard::default();
-        assert_eq!(look(&board), None, "no ask, no sheet");
+        assert_eq!(
+            look(&board, &Spaces::default(), true),
+            None,
+            "no ask, no sheet"
+        );
         let peer = json!({ "pid": 42, "path": "/opt/agent", "signing": "unsigned" });
         board.ask(ask(1, AgentMode::Act, Some(peer)));
         board.ask(ask(2, AgentMode::Dev, None));
-        let l = look(&board).unwrap();
+        let l = look(&board, &Spaces::default(), true).unwrap();
         assert_eq!(
             l.title,
             "\u{201c}claude-code\u{201d} 2.1 wants to use Emblem"
@@ -615,7 +756,7 @@ mod tests {
         assert_eq!(l.waiting.as_deref(), Some("1 more waiting"));
         // Lowered: the picker and the sentence follow, and it says what was asked.
         board.lower(ReplyId(1), AgentMode::Observe);
-        let l = look(&board).unwrap();
+        let l = look(&board, &Spaces::default(), true).unwrap();
         assert_eq!(
             l.modes,
             [(AgentMode::Observe, true), (AgentMode::Act, false)]
@@ -626,6 +767,76 @@ mod tests {
             BUTTONS.map(|(label, _)| label),
             ["Deny", "Allow once", "Allow for this session"]
         );
+    }
+
+    /// MCP 3d-ii: the "Spaces:" row. The Agent Space is a fixed chip, always on (named 🤖 Agent
+    /// before Emblem made it, then as the space is called); every other space of the profile is a
+    /// chip, off until the person turns it on, and each one on says what it allows. While the
+    /// `spaces` flag is off the sheet says the window can't show the Agent Space's tabs.
+    #[test]
+    fn the_spaces_row_has_the_agent_space_fixed_and_the_others_off() {
+        use emblem_domain::Space;
+        let space = |id: u64, name: &str, icon: &str, agent: bool| Space {
+            id: SpaceId::from_raw(id),
+            name: name.to_owned(),
+            icon: icon.to_owned(),
+            shares_sign_ins: !agent,
+            accent: 0,
+            agent,
+        };
+        let no_agent = Spaces::from_parts(
+            vec![
+                space(1, "Personal", "\u{1F3E0}", false),
+                space(2, "Work", "\u{1F4BC}", false),
+            ],
+            SpaceId::FIRST,
+        );
+        let mut board = AgentBoard::default();
+        board.ask(ask(1, AgentMode::Act, None));
+        let l = look(&board, &no_agent, true).unwrap();
+        assert_eq!(
+            l.spaces,
+            [
+                SpaceChip {
+                    space: None,
+                    label: "\u{1F916} Agent (signed out)".to_owned(),
+                    on: true,
+                },
+                SpaceChip {
+                    space: Some(SpaceId::FIRST),
+                    label: "\u{1F3E0} Personal".to_owned(),
+                    on: false,
+                },
+                SpaceChip {
+                    space: Some(SpaceId::from_raw(2)),
+                    label: "\u{1F4BC} Work".to_owned(),
+                    on: false,
+                },
+            ]
+        );
+        assert!(l.space_warnings.is_empty());
+        assert_eq!(l.spaces_hint, None);
+        board.toggle_space(ReplyId(1), SpaceId::from_raw(2));
+        let l = look(&board, &no_agent, true).unwrap();
+        assert!(l.spaces[2].on && !l.spaces[1].on);
+        assert_eq!(
+            l.space_warnings,
+            ["The agent can use your sign-ins in Work.".to_owned()]
+        );
+        // Once made (and renamed by the person), the Agent Space is the fixed chip, never a toggle.
+        let with_agent = Spaces::from_parts(
+            vec![
+                space(1, "Personal", "\u{1F3E0}", false),
+                space(3, "Bots", "\u{1F916}", true),
+            ],
+            SpaceId::FIRST,
+        );
+        let l = look(&board, &with_agent, false).unwrap();
+        assert_eq!(l.spaces.len(), 2);
+        assert_eq!(l.spaces[0].label, "\u{1F916} Bots (signed out)");
+        assert_eq!(l.spaces[0].space, None);
+        assert_eq!(l.spaces[1].space, Some(SpaceId::FIRST));
+        assert_eq!(l.spaces_hint, Some(SPACES_OFF_HINT));
     }
 
     /// MCP 3d-i: the grant prompt names the client, what it wants (act, or developer tools), the
@@ -656,9 +867,9 @@ mod tests {
         board.ask_origin(origin_ask(2, OriginLevel::Act, "Inbox"));
         board.ask_origin(origin_ask(4, OriginLevel::Dev, " "));
         assert_eq!(origin_look(&board), None, "behind the session ask");
-        assert!(look(&board).is_some());
+        assert!(look(&board, &Spaces::default(), true).is_some());
         board.decide(ReplyId(1), Choice::Deny, now);
-        assert_eq!(look(&board), None);
+        assert_eq!(look(&board, &Spaces::default(), true), None);
         let l = origin_look(&board).unwrap();
         assert_eq!(
             l.title,
@@ -750,6 +961,7 @@ mod tests {
         let mut decisions = Vec::new();
         let mut grants = Vec::new();
         let mut clicks = Vec::new();
+        let mut toggles = Vec::new();
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
             // Only the code that ships: a file's `#[cfg(test)]` module is at its end.
@@ -768,6 +980,9 @@ mod tests {
                 if line.contains("PersonsClick::new()") {
                     clicks.push(format!("{name}:{}", n + 1));
                 }
+                if line.contains(".toggle_space(") && name != "agent_session.rs" {
+                    toggles.push(format!("{name}:{}", n + 1));
+                }
             }
         }
         assert_eq!(decisions.len(), 1, "{decisions:?}");
@@ -785,8 +1000,17 @@ mod tests {
         let granted = &granted[..granted.find("\n    }\n").unwrap()];
         assert!(granted.contains("click: crate::ui::agent_sheet::PersonsClick"));
         assert!(granted.contains("WebEvent::AgentOriginDecided"));
-        // Two buttons' listener (one per button, built by `button`) and Esc's.
-        assert_eq!(clicks.len(), 2, "{clicks:?}");
+        // MCP 3d-ii: a session's spaces are chosen the same way, in `toggle_agent_space`, which
+        // takes the same click; the board's `toggle_space` is called nowhere else.
+        let toggled = &app[app.find("    pub fn toggle_agent_space(").unwrap()..];
+        let toggled = &toggled[..toggled.find("\n    }\n").unwrap()];
+        assert!(toggled.contains("click: crate::ui::agent_sheet::PersonsClick"));
+        assert!(toggled.contains(".toggle_space("));
+        assert_eq!(toggles.len(), 1, "{toggles:?}");
+        assert!(toggles[0].starts_with("app.rs:"), "{toggles:?}");
+        // The buttons' listener (one per button, built by `button`), Esc's, and the space chips'
+        // (one per chip, built by `space_chip`).
+        assert_eq!(clicks.len(), 3, "{clicks:?}");
         assert!(clicks.iter().all(|c| c.starts_with("agent_sheet.rs:")));
         let me = include_str!("agent_sheet.rs");
         for listener in [".on_mouse_up(", ".on_key_down("] {
@@ -796,5 +1020,10 @@ mod tests {
                 "{listener}"
             );
         }
+        let chip = &me[me.find("    fn space_chip(").unwrap()..];
+        let chip = &chip[..chip.find("\n    }\n").unwrap()];
+        let at = chip.find(".on_mouse_up(").unwrap();
+        assert!(chip[at..].contains("click_counts(this.shown_at"));
+        assert!(chip[at..].contains("PersonsClick::new()"));
     }
 }

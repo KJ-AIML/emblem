@@ -13,7 +13,7 @@ use emblem_blueprint::{
 };
 use emblem_domain::vault::PageRect;
 use emblem_domain::{BrowserState, Event, IconKey, Life};
-use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, TabId};
+use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -250,6 +250,10 @@ pub(crate) struct ProbeTab {
     /// `"prompt"`, `"basicAuth"`, `"certError"`, `"external"`): not their text. Only the selected
     /// tab's first one is on screen.
     pub dialogs: Vec<&'static str>,
+    /// The space the tab is in: told to an approved agent session only (MCP 3d-ii), which may see
+    /// the tabs of spaces that are not on screen. Absent for every other caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
 }
 
 /// One download as a script sees it: not where it came from, nor where it is.
@@ -298,6 +302,10 @@ pub(crate) struct ProbeVault {
 /// `window.probe {}`, SCRIPT, a query: the tabs, in order, which one is selected, the
 /// downloads (`{id, name, state}`), and the split-view pair on screen (`split`, when there is one). R4: a private tab is left out (and is not named as the
 /// selection), and so is its download, unless the world is a test world.
+///
+/// An approved agent session (MCP 3d-ii) sees the tabs of the spaces of its scope only, wherever
+/// they are (each with its `space`), the selection and the pair only when the space on screen is
+/// one of them, and no download (a download belongs to no space).
 pub(crate) struct WindowProbe;
 
 impl Command for WindowProbe {
@@ -317,12 +325,29 @@ impl Command for WindowProbe {
         // R4: a script on a real world, or an approved agent session anywhere, sees no private tab.
         let hide_private = super::script_on_real_world(ctx);
         let shown = |private: bool| !private || !hide_private;
-        let tabs = st
-            .strip
-            .tabs
-            .iter()
-            .filter(|t| shown(t.private))
-            .map(|t| ProbeTab {
+        // MCP 3d-ii: an agent session sees the tabs of the spaces of its scope, wherever they are:
+        // the space on screen first (if it may use it), then the others in the profile's order.
+        let agent = ctx.agent().is_some();
+        let current = st.spaces.current();
+        let on_screen = ctx.may_use_space(current);
+        let strips: Vec<(SpaceId, &emblem_domain::Strip)> = if agent {
+            on_screen
+                .then_some((current, &st.strip))
+                .into_iter()
+                .chain(st.spaces.list().iter().filter_map(|space| {
+                    (space.id != current && ctx.may_use_space(space.id))
+                        .then(|| st.parked.get(&space.id).map(|strip| (space.id, strip)))
+                        .flatten()
+                }))
+                .collect()
+        } else {
+            vec![(current, &st.strip)]
+        };
+        let tabs = strips
+            .into_iter()
+            .flat_map(|(space, strip)| strip.tabs.iter().map(move |t| (space, t)))
+            .filter(|(_, t)| shown(t.private))
+            .map(|(space, t)| ProbeTab {
                 id: t.id,
                 title: t.title.clone(),
                 url: t.url.as_ref().map(|u| u.display_without_credentials()),
@@ -337,18 +362,21 @@ impl Command for WindowProbe {
                 pip: t.pip,
                 blocked: t.blocked.len(),
                 dialogs: t.dialogs.iter().map(|d| d.kind.name()).collect(),
+                space: agent.then_some(space),
             })
             .collect();
         let selected = st
             .strip
             .selected_tab()
-            .filter(|t| shown(t.private))
+            .filter(|t| on_screen && shown(t.private))
             .map(|t| t.id);
         let downloads = st
             .downloads
             .newest_first()
             .into_iter()
-            .filter(|(_, d)| shown(d.private))
+            // MCP 3d-ii: a download belongs to no space, so an agent session, which sees only the
+            // spaces of its scope, sees none.
+            .filter(|(_, d)| !agent && shown(d.private))
             .map(|(id, d)| ProbeDownload {
                 id,
                 name: d.name.clone(),
@@ -367,7 +395,7 @@ impl Command for WindowProbe {
         let split = st
             .shown_pair()
             .zip(st.strip.selected_tab())
-            .filter(|(_, focused)| shown(focused.private))
+            .filter(|(_, focused)| on_screen && shown(focused.private))
             .map(|(pair, focused)| super::SplitShown::of(pair, focused.id));
         Ok(Outcome::Ready(Probe {
             tabs,

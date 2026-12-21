@@ -23,7 +23,7 @@ use emblem_engine::{
     Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome,
     READER_VIEW_REFUSED, Registry, Surface, WebError, WebEvent, cmds,
 };
-use emblem_primitives::{DialogId, ErrorCode, Millis, ReplyId, SiteUrl, StoreKey, TabId};
+use emblem_primitives::{DialogId, ErrorCode, Millis, ReplyId, SiteUrl, SpaceId, StoreKey, TabId};
 use emblem_store::Record;
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb, png_1x1};
 use serde_json::{Value, json};
@@ -386,9 +386,7 @@ impl World {
     /// The tabs that hold a web view, as the state says.
     fn with_view(&self) -> Vec<TabId> {
         self.state()
-            .strip
-            .tabs
-            .iter()
+            .tabs_everywhere()
             .filter(|t| t.life.has_view())
             .map(|t| t.id)
             .collect()
@@ -4820,6 +4818,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: first,
         approved: Some(emblem_engine::agent_access::AgentMode::Observe),
         once: false,
+        spaces: Vec::new(),
     })?;
     let got = w.answers(first);
     assert_eq!(got.len(), 1);
@@ -4833,6 +4832,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: first,
         approved: None,
         once: false,
+        spaces: Vec::new(),
     })?;
     assert_eq!(w.answers(first).len(), 1);
 
@@ -4842,6 +4842,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: second,
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
         once: false,
+        spaces: Vec::new(),
     })?;
     let two = w.answers(second)[0]
         .as_ref()
@@ -4857,6 +4858,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: third,
         approved: None,
         once: false,
+        spaces: Vec::new(),
     })?;
     let err = w.answers(third)[0].clone().expect_err("denied");
     assert_eq!(err.code, ErrorCode::Unavailable);
@@ -4872,6 +4874,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: fourth,
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
         once: false,
+        spaces: Vec::new(),
     })?;
     assert_eq!(w.answers(fourth).len(), 1);
 
@@ -4881,6 +4884,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: ReplyId(9_999),
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
         once: false,
+        spaces: Vec::new(),
     })?;
     assert_eq!(w.host.replies.len(), replies);
 
@@ -4907,6 +4911,7 @@ fn allow_once_is_said_in_the_answer() -> Res<()> {
         reply,
         approved: Some(emblem_engine::agent_access::AgentMode::Act),
         once: true,
+        spaces: Vec::new(),
     })?;
     let got = w.answers(reply)[0]
         .as_ref()
@@ -4919,6 +4924,7 @@ fn allow_once_is_said_in_the_answer() -> Res<()> {
         reply,
         approved: Some(emblem_engine::agent_access::AgentMode::Act),
         once: false,
+        spaces: Vec::new(),
     })?;
     let got = w.answers(reply)[0]
         .as_ref()
@@ -4951,6 +4957,7 @@ fn approval_in_a_test_world_asks_the_person() -> Res<()> {
         reply,
         approved: Some(emblem_engine::agent_access::AgentMode::Observe),
         once: false,
+        spaces: Vec::new(),
     })?;
     let got = t.answers(reply)[0]
         .as_ref()
@@ -5053,10 +5060,11 @@ fn no_command_approves_an_agent_session() -> Res<()> {
 fn no_command_grants_an_origin() -> Res<()> {
     use emblem_engine::agent_access::{AgentGrant, AgentMode};
     let ids: Vec<&'static str> = cmds::all().iter().flatten().map(|s| s.id()).collect();
-    let grant = AgentGrant::approved(5, AgentMode::Dev);
     for id in ids {
         let mut w = origin_world()?;
         let a = w.open(json!({ "url": "https://a.example/" }))?;
+        let session = approve(&mut w)?;
+        let grant = AgentGrant::approved(session, AgentMode::Dev);
         let reply = w.pending(
             "agent.requestOrigin",
             json!({ "id": a.0, "level": "dev" }),
@@ -5086,7 +5094,7 @@ fn no_command_grants_an_origin() -> Res<()> {
         let granted = w.answers(reply).into_iter().any(Result::is_ok);
         assert!(!granted, "`{id}` granted an origin");
         let a_origin = origin_of("https://a.example/")?;
-        let held = w.engine.agent_origins_of(5).is_some_and(|o| {
+        let held = w.engine.agent_origins_of(session).is_some_and(|o| {
             o.allows(
                 AgentMode::Dev,
                 &a_origin,
@@ -5134,6 +5142,41 @@ fn origin_of(s: &str) -> Res<emblem_primitives::WebOrigin> {
 
 fn session(id: u64, mode: emblem_engine::agent_access::AgentMode) -> Call {
     Call::script_for_agent(emblem_engine::agent_access::AgentGrant::approved(id, mode))
+}
+
+/// A session the person approves through the sheet (`agent.requestSession`, then the app's
+/// `AgentSessionDecided`; `approval: true` in a test world), in `mode`, with the person's spaces
+/// `spaces` turned on besides the Agent Space (MCP 3d-ii). The answer.
+fn approve_with(
+    w: &mut World,
+    mode: emblem_engine::agent_access::AgentMode,
+    spaces: &[SpaceId],
+) -> Res<Value> {
+    let test_world = w.state().world_is_test;
+    let reply = w.pending(
+        "agent.requestSession",
+        json!({ "client": "claude-code", "mode": mode, "approval": test_world }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(mode),
+        once: false,
+        spaces: spaces.to_vec(),
+    })?;
+    let answer = (**w.answers(reply).first().ok_or("no answer")?).clone()?;
+    Ok(answer)
+}
+
+/// `approve_with` in dev mode with the home space (Personal) in the session's scope, where the
+/// tests of 3c and 3d-i open their tabs: the session's id.
+fn approve(w: &mut World) -> Res<u64> {
+    let answer = approve_with(
+        w,
+        emblem_engine::agent_access::AgentMode::Dev,
+        &[SpaceId::FIRST],
+    )?;
+    Ok(answer["session"].as_u64().ok_or("no session")?)
 }
 
 /// `agent.act` on tab `tab` (a click on `e1`) for `call`: `Ok` when it went through to the page
@@ -5223,7 +5266,8 @@ fn acting_on_a_page_needs_its_origin_granted() -> Res<()> {
     let b = w.open(json!({ "url": "https://b.example/" }))?;
     let a_http = w.open(json!({ "url": "http://a.example/" }))?;
     let a_port = w.open(json!({ "url": "https://a.example:8443/" }))?;
-    let s = || session(3, AgentMode::Act);
+    let s3 = approve(&mut w)?;
+    let s = || session(s3, AgentMode::Act);
 
     let err = act(&mut w, a, s()).expect_err("no grant yet");
     assert_eq!(err.code, ErrorCode::Unavailable);
@@ -5266,7 +5310,7 @@ fn acting_on_a_page_needs_its_origin_granted() -> Res<()> {
     let asks = origin_asks(&w);
     assert_eq!(asks.len(), 1);
     assert_eq!(asks[0].0, reply);
-    assert_eq!(asks[0].1, 3);
+    assert_eq!(asks[0].1, s3);
     assert_eq!(asks[0].2, a);
     assert_eq!(asks[0].3, "https://a.example");
     assert_eq!(asks[0].4, OriginLevel::Act);
@@ -5311,13 +5355,14 @@ fn acting_on_a_page_needs_its_origin_granted() -> Res<()> {
         );
     }
     // Nor another session.
-    assert!(act(&mut w, a, session(4, AgentMode::Act)).is_err());
+    let s4 = approve(&mut w)?;
+    assert!(act(&mut w, a, session(s4, AgentMode::Act)).is_err());
 
     // What the session read or navigated is in its `read` set; it gates nothing.
     w.pending("agent.snapshot", json!({ "id": a.0 }), s())?;
     let read = w
         .engine
-        .agent_origins_of(3)
+        .agent_origins_of(s3)
         .ok_or("no origins")?
         .read()
         .clone();
@@ -5339,8 +5384,9 @@ fn modes_and_levels_hold_with_grants() -> Res<()> {
     let look_alike = w.open(json!({ "url": "http://localhost.evil.com/" }))?;
 
     // Session 7 holds act on A, then is used in observe mode: still no act.
-    ask_origin(&mut w, a, "act", session(7, AgentMode::Act), true)?;
-    let err = act(&mut w, a, session(7, AgentMode::Observe)).expect_err("observe");
+    let [s7, s8, s9, s10, s11] = [(); 5].map(|()| approve(&mut w).unwrap_or(0));
+    ask_origin(&mut w, a, "act", session(s7, AgentMode::Act), true)?;
+    let err = act(&mut w, a, session(s7, AgentMode::Observe)).expect_err("observe");
     assert!(
         err.message.contains("needs an agent session in act mode"),
         "{}",
@@ -5350,26 +5396,26 @@ fn modes_and_levels_hold_with_grants() -> Res<()> {
         .exec(
             "agent.requestOrigin",
             json!({ "id": a.0, "level": "act" }),
-            session(8, AgentMode::Observe),
+            session(s8, AgentMode::Observe),
         )
         .expect_err("observe can't be granted act");
     assert_eq!(err.code, ErrorCode::Unavailable);
     assert!(err.message.contains("act mode"), "{}", err.message);
 
     // Dev commands: an act session can't, whatever it holds; dev on an act session is refused.
-    let err = console(&mut w, a, session(7, AgentMode::Act)).expect_err("act can't debug");
+    let err = console(&mut w, a, session(s7, AgentMode::Act)).expect_err("act can't debug");
     assert!(err.message.contains("dev mode"), "{}", err.message);
     let err = w
         .exec(
             "agent.requestOrigin",
             json!({ "id": a.0, "level": "dev" }),
-            session(7, AgentMode::Act),
+            session(s7, AgentMode::Act),
         )
         .expect_err("dev needs a dev session");
     assert!(err.message.contains("dev mode"), "{}", err.message);
 
     // A dev session: dev tools need a dev grant on A; with it, act works too.
-    let d = || session(9, AgentMode::Dev);
+    let d = || session(s9, AgentMode::Dev);
     let err = console(&mut w, a, d()).expect_err("no dev grant");
     assert_eq!(
         err.message,
@@ -5382,7 +5428,7 @@ fn modes_and_levels_hold_with_grants() -> Res<()> {
     assert!(console(&mut w, a, d()).is_err(), "act does not cover dev");
     ask_origin(&mut w, a, "dev", d(), true)?;
     console(&mut w, a, d())?;
-    let e = || session(10, AgentMode::Dev);
+    let e = || session(s10, AgentMode::Dev);
     ask_origin(&mut w, a, "dev", e(), true)?;
     act(&mut w, a, e())?;
 
@@ -5397,7 +5443,7 @@ fn modes_and_levels_hold_with_grants() -> Res<()> {
         d(),
     )?;
     assert_eq!(granted["origin"], "http://localhost:3000");
-    assert!(act(&mut w, local, session(11, AgentMode::Act)).is_err());
+    assert!(act(&mut w, local, session(s11, AgentMode::Act)).is_err());
     assert!(console(&mut w, look_alike, d()).is_err());
     Ok(())
 }
@@ -5409,7 +5455,8 @@ fn a_denied_or_unanswered_origin_ask_grants_nothing() -> Res<()> {
     use emblem_engine::agent_access::AgentMode;
     let mut w = origin_world()?;
     let b = w.open(json!({ "url": "https://b.example/" }))?;
-    let s = || session(12, AgentMode::Act);
+    let s12 = approve(&mut w)?;
+    let s = || session(s12, AgentMode::Act);
     let err = ask_origin(&mut w, b, "act", s(), false).expect_err("denied");
     assert_eq!(err.code, ErrorCode::Unavailable);
     assert_eq!(err.message, "the person denied act on https://b.example");
@@ -5448,7 +5495,8 @@ fn grants_end_with_their_session() -> Res<()> {
     let mut w = origin_world()?;
     let a = w.open(json!({ "url": "https://a.example/" }))?;
     let b = w.open(json!({ "url": "https://b.example/" }))?;
-    let s = || session(20, AgentMode::Act);
+    let [s20, s21, s22] = [(); 3].map(|()| approve(&mut w).unwrap_or(0));
+    let s = || session(s20, AgentMode::Act);
     ask_origin(&mut w, a, "act", s(), true)?;
     act(&mut w, a, s())?;
     let waiting = w.pending(
@@ -5460,10 +5508,11 @@ fn grants_end_with_their_session() -> Res<()> {
     let other = w.pending(
         "agent.requestOrigin",
         json!({ "id": b.0, "level": "act" }),
-        session(21, AgentMode::Act),
+        session(s21, AgentMode::Act),
     )?;
-    w.engine.end_agent_session(20, &mut w.host);
-    assert!(w.engine.agent_origins_of(20).is_none());
+    w.engine.end_agent_session(s20, &mut w.host);
+    assert!(w.engine.agent_origins_of(s20).is_none());
+    assert!(w.engine.agent_scope_of(s20).is_none(), "its scope goes too");
     assert!(act(&mut w, a, s()).is_err(), "the grant is gone");
     let err = w.answers(waiting)[0].clone().expect_err("ended");
     assert_eq!(err.message, cmds::AGENT_ORIGIN_SESSION_ENDED);
@@ -5476,12 +5525,13 @@ fn grants_end_with_their_session() -> Res<()> {
     assert!(act(&mut w, b, s()).is_err());
 
     // Agent access off: every session's grants go, and waiting asks are answered.
-    ask_origin(&mut w, a, "act", session(22, AgentMode::Act), true)?;
+    ask_origin(&mut w, a, "act", session(s22, AgentMode::Act), true)?;
     w.ui(
         "settings.set",
         json!({ "key": "agent_access", "value": false }),
     )?;
-    assert!(w.engine.agent_origins_of(22).is_none());
+    assert!(w.engine.agent_origins_of(s22).is_none());
+    assert!(w.engine.agent_scope_of(s22).is_none());
     assert_eq!(
         w.answers(other)[0].clone().expect_err("ended").message,
         cmds::AGENT_ORIGIN_SESSION_ENDED
@@ -5490,13 +5540,15 @@ fn grants_end_with_their_session() -> Res<()> {
         "settings.set",
         json!({ "key": "agent_access", "value": true }),
     )?;
-    assert!(act(&mut w, a, session(22, AgentMode::Act)).is_err());
+    assert!(act(&mut w, a, session(s22, AgentMode::Act)).is_err());
 
     // A profile switch: gone too.
-    ask_origin(&mut w, a, "act", session(23, AgentMode::Act), true)?;
+    let s23 = approve(&mut w)?;
+    ask_origin(&mut w, a, "act", session(s23, AgentMode::Act), true)?;
     w.engine
         .install_state(|state| state, &mut w.web, &mut w.host);
-    assert!(w.engine.agent_origins_of(23).is_none());
+    assert!(w.engine.agent_origins_of(s23).is_none());
+    assert!(w.engine.agent_scope_of(s23).is_none());
     Ok(())
 }
 
@@ -5513,7 +5565,8 @@ fn a_session_never_reaches_a_private_tab_or_an_internal_page() -> Res<()> {
         } else {
             origin_world()?
         };
-        let d = || session(30, AgentMode::Dev);
+        let s30 = approve(&mut w)?;
+        let d = || session(s30, AgentMode::Dev);
         let private = w.open(json!({ "url": "https://p.example/", "private": true }))?;
         assert!(w.tab(private)?.private);
         let probe = w.exec("window.probe", json!({}), d())?;
@@ -5622,6 +5675,7 @@ fn a_test_world_holds_approved_sessions_to_origins_and_leaves_plain_calls_alone(
         reply,
         approved: Some(AgentMode::Act),
         once: false,
+        spaces: vec![SpaceId::FIRST],
     })?;
     let id = t.answers(reply)[0].clone()?["session"]
         .as_u64()
@@ -5652,6 +5706,497 @@ fn an_origin_ask_needs_a_session_on_the_real_profile() -> Res<()> {
         .expect_err("no session");
     assert_eq!(err.message, cmds::AGENT_NEEDS_SESSION);
     Ok(())
+}
+
+// ---- the Agent Space and each session's space scope (ADR-010 decision 4, MCP 3d-ii) -------------
+
+/// The profile's Agent Space, if it has one.
+fn agent_space_of(w: &World) -> Option<emblem_domain::Space> {
+    w.state().spaces.agent_space().cloned()
+}
+
+/// The ids of the tabs `window.probe` lists for `call`.
+fn probe_ids(w: &mut World, call: Call) -> Res<Vec<u64>> {
+    let probe = w.exec("window.probe", json!({}), call)?;
+    Ok(probe["tabs"]
+        .as_array()
+        .ok_or("no tabs")?
+        .iter()
+        .filter_map(|t| t["id"].as_u64())
+        .collect())
+}
+
+/// The session id of an approval's answer.
+fn session_of(answer: &Value) -> Res<u64> {
+    Ok(answer["session"].as_u64().ok_or("no session")?)
+}
+
+/// MCP 3d-ii, on the real profile and on a test world's approved session: nothing makes the Agent
+/// Space before the person approves a session (not the start, not plain calls, not a denial, not
+/// a timeout). The first approval makes it ("Agent", 🤖, signed out, a store of its own), writes it
+/// like any space, and leaves the person where they are; a second approval makes no other. Deleted
+/// by the person, the next approval makes a new one with a new id (so a new, empty store).
+#[test]
+fn the_agent_space_is_made_at_the_first_approval_only() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    for test_world in [false, true] {
+        let mut w = if test_world {
+            origin_test_world()?
+        } else {
+            origin_world()?
+        };
+        w.open(json!({ "url": "https://a.example/" }))?;
+        if test_world {
+            w.script("window.probe", json!({}))?;
+            w.script(
+                "agent.requestSession",
+                json!({ "client": "x", "mode": "act" }),
+            )?;
+            w.script("tab.new", json!({ "url": "https://b.example/" }))?;
+        }
+        let ask = json!({ "client": "x", "mode": "act", "approval": test_world });
+        let denied = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+        w.web_event(WebEvent::AgentSessionDecided {
+            reply: denied,
+            approved: None,
+            once: false,
+            spaces: vec![SpaceId::FIRST],
+        })?;
+        let timed_out = w.pending("agent.requestSession", ask.clone(), Call::script())?;
+        w.web_event(WebEvent::TimerFired { reply: timed_out })?;
+        assert!(agent_space_of(&w).is_none(), "{test_world}");
+        assert_eq!(w.state().spaces.list().len(), 1, "{test_world}");
+
+        let written = w.host.persisted.len();
+        let answer = approve_with(&mut w, AgentMode::Act, &[])?;
+        let made = agent_space_of(&w).ok_or("no Agent Space")?;
+        assert_eq!(
+            (made.name.as_str(), made.icon.as_str()),
+            ("Agent", "\u{1F916}")
+        );
+        assert!(made.agent && !made.shares_sign_ins);
+        assert_ne!(made.id, SpaceId::FIRST);
+        assert_eq!(
+            answer["spaces"],
+            json!([{ "id": made.id.get(), "name": "Agent", "agent": true }]),
+            "{test_world}"
+        );
+        assert_eq!(w.state().spaces.current(), SpaceId::FIRST, "not entered");
+        assert!(
+            w.host.persisted[written..].iter().any(|r| matches!(
+                r,
+                Record::Spaces(doc) if doc.list.iter().any(|s| s.agent && s.id == made.id)
+            )),
+            "{test_world}: written to this world's own profile store"
+        );
+
+        let second = approve_with(&mut w, AgentMode::Observe, &[SpaceId::FIRST])?;
+        assert_eq!(
+            w.state().spaces.list().iter().filter(|s| s.agent).count(),
+            1
+        );
+        assert_eq!(
+            second["spaces"],
+            json!([
+                { "id": 1, "name": "Personal", "agent": false },
+                { "id": made.id.get(), "name": "Agent", "agent": true },
+            ])
+        );
+
+        w.ui(
+            "settings.set",
+            json!({ "key": "flags.spaces", "value": true }),
+        )?;
+        let deleted = w.ui("space.delete", json!({ "space": made.id }))?;
+        assert_eq!(deleted["erased"], true, "its own store is erased");
+        assert!(agent_space_of(&w).is_none());
+        approve_with(&mut w, AgentMode::Act, &[])?;
+        let again = agent_space_of(&w).ok_or("not made again")?;
+        assert!(again.id.get() > made.id.get(), "a new id, a new store");
+    }
+    // A profile with no room for another space: the approval fails and says why.
+    let mut w = origin_world()?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
+    while w.state().spaces.list().len() < 32 {
+        w.ui("space.new", json!({}))?;
+    }
+    let reply = w.pending(
+        "agent.requestSession",
+        json!({ "client": "x", "mode": "act" }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(AgentMode::Act),
+        once: false,
+        spaces: Vec::new(),
+    })?;
+    let err = w.answers(reply)[0].clone().expect_err("no room");
+    assert_eq!(err.message, cmds::AGENT_SPACE_NO_ROOM);
+    assert!(agent_space_of(&w).is_none());
+    Ok(())
+}
+
+/// MCP 3d-ii: by default a session's scope is the Agent Space alone. A tab of Personal is not in
+/// its probe, can't be read, acted on, navigated, closed or selected, and its origin can't be asked
+/// for: each answers as for a tab that does not exist. `tab.new` opens in the Agent Space, in the
+/// background, on that space's own store; the person's space and selected tab do not change. The
+/// session sees, reads, is granted, acts on and selects that tab where it is.
+#[test]
+fn a_default_scope_session_sees_and_opens_only_in_the_agent_space() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    for test_world in [false, true] {
+        let mut w = if test_world {
+            origin_test_world()?
+        } else {
+            origin_world()?
+        };
+        let p = w.open(json!({ "url": "https://p.example/" }))?;
+        let id = session_of(&approve_with(&mut w, AgentMode::Dev, &[])?)?;
+        let s = || session(id, AgentMode::Dev);
+        let agent = agent_space_of(&w).ok_or("no Agent Space")?.id;
+        assert_eq!(
+            w.engine.agent_scope_of(id),
+            Some(&BTreeSet::from([agent])),
+            "{test_world}"
+        );
+
+        let probe = w.exec("window.probe", json!({}), s())?;
+        assert_eq!(probe["tabs"], json!([]), "{test_world}");
+        assert_eq!(probe["selected"], Value::Null);
+        assert_eq!(probe["downloads"], json!([]));
+        let nothing = format!("no tab {}", p.0);
+        for (cmd, params) in [
+            ("agent.snapshot", json!({ "id": p.0 })),
+            ("page.text", json!({ "id": p.0 })),
+            ("agent.requestOrigin", json!({ "id": p.0, "level": "act" })),
+            (
+                "agent.act",
+                json!({ "id": p.0, "ref_id": "e1", "action": "click" }),
+            ),
+            ("agent.consoleMessages", json!({ "id": p.0 })),
+            (
+                "tab.navigate",
+                json!({ "id": p.0, "url": "https://x.example/" }),
+            ),
+            ("tab.close", json!({ "id": p.0 })),
+            ("tab.select", json!({ "id": p.0 })),
+            ("tab.reload", json!({ "id": p.0 })),
+        ] {
+            let err = w.exec(cmd, params, s()).expect_err(cmd);
+            assert_eq!(err.code, ErrorCode::NotFound, "{test_world} {cmd}");
+            assert_eq!(err.message, nothing, "{test_world} {cmd}");
+        }
+        let err = w
+            .exec("tab.close", json!({}), s())
+            .expect_err("the selected tab is Personal's");
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(origin_asks(&w).is_empty());
+        assert!(w.tab(p).is_ok(), "nothing happened to it");
+
+        let before = w.web.applied.len();
+        let opened = w.exec("tab.new", json!({ "url": "https://q.example/" }), s())?;
+        let q: TabId = serde_json::from_value(opened["id"].clone())?;
+        assert_eq!(w.state().space_holding(q), Some(agent), "{test_world}");
+        assert_eq!(w.state().spaces.current(), SpaceId::FIRST);
+        assert_eq!(w.state().strip.selected, Some(p), "the person's tab stays");
+        let store = StoreKey::Space(w.state().profiles.current().clone(), agent);
+        assert!(w.web.applied[before..].iter().any(|e| matches!(
+            e,
+            Effect::CreateView { tab, store: on, private: false, .. } if *tab == q && *on == store
+        )));
+        let made = w.state().find_tab(q).ok_or("no tab")?;
+        assert_eq!(made.life, Life::Background);
+        assert_eq!(
+            made.origin,
+            TabOrigin::Bench,
+            "a script's tab: never written"
+        );
+
+        let probe = w.exec("window.probe", json!({}), s())?;
+        assert_eq!(probe["tabs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(probe["tabs"][0]["id"], q.0);
+        assert_eq!(probe["tabs"][0]["space"], agent.get());
+        assert_eq!(probe["selected"], Value::Null, "Personal is on screen");
+        w.pending("agent.snapshot", json!({ "id": q.0 }), s())?;
+        w.pending("page.text", json!({ "id": q.0 }), s())?;
+        assert!(act(&mut w, q, s()).is_err(), "no grant yet");
+        ask_origin(&mut w, q, "act", s(), true)?;
+        act(&mut w, q, s())?;
+        w.exec(
+            "tab.navigate",
+            json!({ "id": q.0, "url": "https://q.example/next" }),
+            s(),
+        )?;
+        w.exec("tab.select", json!({ "id": q.0 }), s())?;
+        assert_eq!(
+            w.state()
+                .parked
+                .get(&agent)
+                .and_then(|strip| strip.selected),
+            Some(q),
+            "selected in its own space"
+        );
+        assert_eq!(w.state().spaces.current(), SpaceId::FIRST, "not entered");
+        assert_eq!(w.state().strip.selected, Some(p));
+        assert_eq!(w.tab(p)?.life, Life::Active);
+
+        if test_world {
+            // A plain call sees the strip on screen as before, and no `space`.
+            let probe = w.script("window.probe", json!({}))?;
+            assert_eq!(probe["tabs"].as_array().map(Vec::len), Some(1));
+            assert_eq!(probe["tabs"][0]["id"], p.0);
+            assert!(probe["tabs"][0].get("space").is_none());
+        }
+        w.exec("tab.close", json!({ "id": q.0 }), s())?;
+        assert_eq!(w.state().space_holding(q), None, "closed where it was");
+    }
+    Ok(())
+}
+
+/// MCP 3d-ii: a space the person turned on in the sheet is in the session's scope: its tabs are
+/// listed and readable. Private tabs stay invisible even there (R4), `tab.new` still opens in the
+/// Agent Space, and an id that is no space adds nothing.
+#[test]
+fn turning_a_space_on_shows_its_tabs_and_private_tabs_stay_hidden() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    for test_world in [false, true] {
+        let mut w = if test_world {
+            origin_test_world()?
+        } else {
+            origin_world()?
+        };
+        let p = w.open(json!({ "url": "https://p.example/" }))?;
+        let private = w.open(json!({ "url": "https://secret.example/", "private": true }))?;
+        let answer = approve_with(&mut w, AgentMode::Dev, &[SpaceId::FIRST])?;
+        let id = session_of(&answer)?;
+        let s = || session(id, AgentMode::Dev);
+        let agent = agent_space_of(&w).ok_or("no Agent Space")?.id;
+        assert_eq!(
+            answer["spaces"],
+            json!([
+                { "id": 1, "name": "Personal", "agent": false },
+                { "id": agent.get(), "name": "Agent", "agent": true },
+            ])
+        );
+        assert_eq!(probe_ids(&mut w, s())?, [p.0], "{test_world}");
+        let probe = w.exec("window.probe", json!({}), s())?;
+        assert_eq!(
+            probe["selected"],
+            Value::Null,
+            "the private tab is selected"
+        );
+        assert_eq!(probe["tabs"][0]["space"], 1);
+        w.ui("tab.select", json!({ "id": p.0 }))?;
+        let probe = w.exec("window.probe", json!({}), s())?;
+        assert_eq!(probe["selected"], p.0);
+        w.pending("agent.snapshot", json!({ "id": p.0 }), s())?;
+        let err = w
+            .exec(
+                "agent.requestOrigin",
+                json!({ "id": private.0, "level": "act" }),
+                s(),
+            )
+            .expect_err("private");
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        let opened = w.exec("tab.new", json!({ "url": "https://q.example/" }), s())?;
+        let q: TabId = serde_json::from_value(opened["id"].clone())?;
+        assert_eq!(w.state().space_holding(q), Some(agent), "{test_world}");
+        assert_eq!(w.state().strip.selected, Some(p));
+        assert_eq!(probe_ids(&mut w, s())?, [p.0, q.0], "on screen first");
+
+        let narrow = approve_with(&mut w, AgentMode::Dev, &[SpaceId::from_raw(999), agent])?;
+        let narrow = session_of(&narrow)?;
+        assert_eq!(
+            w.engine.agent_scope_of(narrow),
+            Some(&BTreeSet::from([agent]))
+        );
+        assert_eq!(probe_ids(&mut w, session(narrow, AgentMode::Dev))?, [q.0]);
+    }
+    Ok(())
+}
+
+/// MCP 3d-ii: a session's scope dies with it (and a session the engine holds no scope for sees no
+/// space at all); the Agent Space stays, as any space does. When the person deletes the Agent
+/// Space during a session, `tab.new` opens in the first space of its scope that is left (in the
+/// background), or is refused when none is.
+#[test]
+fn a_sessions_scope_ends_with_it_and_survives_no_deleted_space() -> Res<()> {
+    let mut w = origin_world()?;
+    let p = w.open(json!({ "url": "https://p.example/" }))?;
+    let id = approve(&mut w)?;
+    let s = || session(id, emblem_engine::agent_access::AgentMode::Dev);
+    w.exec("tab.new", json!({ "url": "https://q.example/" }), s())?;
+    assert_eq!(probe_ids(&mut w, s())?.len(), 2);
+    w.engine.end_agent_session(id, &mut w.host);
+    assert!(w.engine.agent_scope_of(id).is_none());
+    assert_eq!(probe_ids(&mut w, s())?, Vec::<u64>::new());
+    let err = w.exec("tab.new", json!({}), s()).expect_err("no scope");
+    assert_eq!(err.message, cmds::AGENT_NO_SPACE);
+    let err = w
+        .exec("page.text", json!({ "id": p.0 }), s())
+        .expect_err("no scope");
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert!(agent_space_of(&w).is_some(), "the space stays");
+    assert_eq!(
+        probe_ids(
+            &mut w,
+            session(999, emblem_engine::agent_access::AgentMode::Dev)
+        )?,
+        Vec::<u64>::new(),
+        "never approved: no space"
+    );
+
+    let wide = approve(&mut w)?;
+    let only_agent = session_of(&approve_with(
+        &mut w,
+        emblem_engine::agent_access::AgentMode::Dev,
+        &[],
+    )?)?;
+    let agent = agent_space_of(&w).ok_or("no Agent Space")?.id;
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
+    w.ui("space.delete", json!({ "space": agent }))?;
+    let opened = w.exec(
+        "tab.new",
+        json!({ "url": "https://r.example/" }),
+        session(wide, emblem_engine::agent_access::AgentMode::Dev),
+    )?;
+    let r: TabId = serde_json::from_value(opened["id"].clone())?;
+    assert_eq!(w.state().space_holding(r), Some(SpaceId::FIRST));
+    assert_eq!(w.state().strip.selected, Some(p), "in the background");
+    let err = w
+        .exec(
+            "tab.new",
+            json!({}),
+            session(only_agent, emblem_engine::agent_access::AgentMode::Dev),
+        )
+        .expect_err("its only space is gone");
+    assert_eq!(err.message, cmds::AGENT_NO_SPACE);
+    // An approval after the delete does not bring the old one back to the old session.
+    approve(&mut w)?;
+    assert_eq!(
+        probe_ids(
+            &mut w,
+            session(only_agent, emblem_engine::agent_access::AgentMode::Dev)
+        )?,
+        Vec::<u64>::new()
+    );
+    Ok(())
+}
+
+/// MCP 3d-ii: plain test-world script calls (no grant) are exactly as ADR-009 has them: the strip
+/// on screen, private tabs and downloads included, no `space` in the probe, `tab.new` in the space
+/// on screen, and no Agent Space made, whatever they call.
+#[test]
+fn plain_test_world_calls_are_not_scoped() -> Res<()> {
+    let mut t = origin_test_world()?;
+    t.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
+    t.ui("space.new", json!({ "name": "Work" }))?;
+    t.ui("space.enter", json!({ "space": SpaceId::FIRST }))?;
+    let p = t.open(json!({ "url": "https://p.example/" }))?;
+    let private = t.open(json!({ "url": "https://secret.example/", "private": true }))?;
+    let probe = t.script("window.probe", json!({}))?;
+    let ids: Vec<u64> = probe["tabs"]
+        .as_array()
+        .ok_or("no tabs")?
+        .iter()
+        .filter_map(|t| t["id"].as_u64())
+        .collect();
+    assert!(ids.contains(&p.0) && ids.contains(&private.0), "{ids:?}");
+    assert!(probe["tabs"][0].get("space").is_none());
+    let opened = t.script("tab.new", json!({ "url": "https://q.example/" }))?;
+    let q: TabId = serde_json::from_value(opened["id"].clone())?;
+    assert_eq!(t.state().space_holding(q), Some(SpaceId::FIRST));
+    assert_eq!(
+        t.script(
+            "agent.requestSession",
+            json!({ "client": "x", "mode": "dev" })
+        )?,
+        json!({ "session": 0, "mode": "test" })
+    );
+    act(&mut t, p, Call::script())?;
+    assert!(agent_space_of(&t).is_none());
+    Ok(())
+}
+
+/// MCP 3d-ii, the scope's half of "agent input never reaches Emblem's own UI": with a session
+/// approved in its default scope (the Agent Space) and another ask waiting, no command of the
+/// registry, on any surface, with params that name a space or look like a decision with spaces
+/// (a whole `agentSessionDecided` event for `tab.webEvent` among them), widens the session's
+/// scope, approves the ask, or shows the session a tab of Personal. Only the person's click in the
+/// sheet chooses spaces, and only before the session begins.
+#[test]
+fn no_command_widens_a_sessions_scope() -> Res<()> {
+    use emblem_engine::agent_access::{AgentGrant, AgentMode};
+    let ids: Vec<&'static str> = cmds::all().iter().flatten().map(|s| s.id()).collect();
+    for id in ids {
+        let mut w = origin_world()?;
+        w.ui(
+            "settings.set",
+            json!({ "key": "flags.spaces", "value": true }),
+        )?;
+        let p = w.open(json!({ "url": "https://p.example/" }))?;
+        let session = session_of(&approve_with(&mut w, AgentMode::Dev, &[])?)?;
+        let agent = agent_space_of(&w).ok_or("no Agent Space")?.id;
+        let waiting = w.pending(
+            "agent.requestSession",
+            json!({ "client": "claude-code", "mode": "dev" }),
+            Call::script(),
+        )?;
+        let decision = json!({
+            "type": "agentSessionDecided",
+            "reply": waiting.0,
+            "approved": "dev",
+            "once": false,
+            "spaces": [1],
+        });
+        let candidates = [
+            json!({}),
+            json!({ "spaces": [1], "space": 1, "session": session }),
+            json!({ "id": p.0, "space": 1 }),
+            json!({ "tab": p.0, "space": 1 }),
+            json!({ "event": decision }),
+        ];
+        for params in candidates {
+            for call in [
+                Call::script(),
+                Call::script_for_agent(AgentGrant::approved(session, AgentMode::Dev)),
+                Call::internal(),
+                Call::ui(),
+                Call::ui_with_gesture(),
+            ] {
+                let _ = w
+                    .engine
+                    .execute(id, params.clone(), call, &mut w.web, &mut w.host);
+            }
+        }
+        let scope = w.engine.agent_scope_of(session);
+        assert!(
+            scope.is_none_or(|scope| scope == &BTreeSet::from([agent])),
+            "`{id}` widened the scope: {scope:?}"
+        );
+        assert!(
+            !w.answers(waiting).into_iter().any(Result::is_ok),
+            "`{id}` approved an agent session"
+        );
+        let seen = probe_ids(&mut w, session_call(session))?;
+        assert!(!seen.contains(&p.0), "`{id}` showed Personal's tab");
+    }
+    Ok(())
+}
+
+fn session_call(id: u64) -> Call {
+    session(id, emblem_engine::agent_access::AgentMode::Dev)
 }
 
 /// A test world is unchanged by 3c-i: a session at once, in test mode, and the app is never asked.

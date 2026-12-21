@@ -2023,6 +2023,7 @@ mod tests {
             reply: d.reply,
             approved: d.approved,
             once: d.once,
+            spaces: d.spaces,
         };
         engine
             .on_web_event(event(decided), &mut web, &mut host)

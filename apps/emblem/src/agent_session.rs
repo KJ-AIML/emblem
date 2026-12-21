@@ -4,7 +4,9 @@
 //! - **The approval sheet's queue.** Each `Effect::AskAgentSession` the engine owes the app is one
 //!   ask (`ask`). The sheet shows one at a time, the oldest first (`shown`); the others wait. The
 //!   person may lower the mode of the shown one (`lower`, never above what the agent asked) and
-//!   answers it (`decide`): **Allow for this session**, **Allow once** or **Deny**. An ask goes
+//!   answers it (`decide`): **Allow for this session**, **Allow once** or **Deny**. The person may
+//!   also turn on their own spaces for the session (`toggle_space`, MCP 3d-ii; off by default, the
+//!   Agent Space is always in): both approvals carry them (`Decision::spaces`). An ask goes
 //!   without an answer when the engine's 120 s timer denies it, when the agent's connection closes,
 //!   or when the profile changes (`forget_ask`, `forget_asks`).
 //! - **The live sessions.** An approval becomes a live session when the script router binds it
@@ -31,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use emblem_engine::agent_access::AgentMode;
-use emblem_primitives::{ReplyId, TabId};
+use emblem_primitives::{ReplyId, SpaceId, TabId};
 use serde_json::Value;
 
 use crate::wiring::{AgentAsk, OriginAsk};
@@ -52,12 +54,15 @@ pub enum Choice {
 
 /// What the person decided for one ask: the engine's decision event is made of
 /// it (`app::Browser::agent_decided`, and nowhere else).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub reply: ReplyId,
     /// `Some(mode)`: approved in that mode (never above what was asked); `None`: denied.
     pub approved: Option<AgentMode>,
     pub once: bool,
+    /// The person's own spaces the person turned on for the session (MCP 3d-ii), besides the
+    /// Agent Space, which is always in its scope. None for a denial.
+    pub spaces: Vec<SpaceId>,
 }
 
 /// One ask waiting in the sheet's queue.
@@ -66,6 +71,9 @@ pub struct Ask {
     pub ask: AgentAsk,
     /// The mode the person picked in the sheet: the asked one, or lower.
     pub chosen: AgentMode,
+    /// The person's own spaces the person turned on in the sheet's "Spaces:" row (MCP 3d-ii):
+    /// none until they click one.
+    pub spaces: BTreeSet<SpaceId>,
 }
 
 /// What the person decided for one origin ask (the grant prompt): the engine's decision event is
@@ -130,7 +138,11 @@ impl AgentBoard {
     /// An agent asks to use this profile: it waits behind any ask already in the bar.
     pub fn ask(&mut self, ask: AgentAsk) {
         let chosen = ask.mode;
-        self.asks.push_back(Waiting::Session(Ask { ask, chosen }));
+        self.asks.push_back(Waiting::Session(Ask {
+            ask,
+            chosen,
+            spaces: BTreeSet::new(),
+        }));
     }
 
     /// A session asks for an origin grant: it waits behind any ask already in the bar (session
@@ -175,6 +187,24 @@ impl AgentBoard {
         }
     }
 
+    /// The person clicked the chip of their space `space` in the shown ask (`reply`): it turns on
+    /// for the session if it was off, off if it was on (MCP 3d-ii). Called only by
+    /// `app::Browser::toggle_agent_space`, which needs the sheet's `PersonsClick`. An ask that is
+    /// not the shown one is left alone. Whether the space is on now.
+    pub fn toggle_space(&mut self, reply: ReplyId, space: SpaceId) -> bool {
+        let Some(Waiting::Session(front)) = self.asks.front_mut() else {
+            return false;
+        };
+        if front.ask.reply != reply {
+            return false;
+        }
+        if front.spaces.remove(&space) {
+            false
+        } else {
+            front.spaces.insert(space)
+        }
+    }
+
     /// The person answered the shown ask (`reply`) with `choice` at `now`: it leaves the queue and
     /// the next one is shown. `None` when `reply` is not the shown ask (it timed out, or a click
     /// that was meant for another one).
@@ -182,7 +212,12 @@ impl AgentBoard {
         if self.shown().map(|a| a.ask.reply) != Some(reply) {
             return None;
         }
-        let Some(Waiting::Session(Ask { ask, chosen })) = self.asks.pop_front() else {
+        let Some(Waiting::Session(Ask {
+            ask,
+            chosen,
+            spaces,
+        })) = self.asks.pop_front()
+        else {
             return None;
         };
         let once = choice == Choice::AllowOnce;
@@ -199,10 +234,16 @@ impl AgentBoard {
                 },
             );
         }
+        let spaces = if approved.is_some() {
+            spaces.into_iter().collect()
+        } else {
+            Vec::new()
+        };
         Some(Decision {
             reply,
             approved,
             once,
+            spaces,
         })
     }
 
@@ -430,6 +471,7 @@ mod tests {
                 reply: ReplyId(1),
                 approved: None,
                 once: false,
+                spaces: Vec::new(),
             })
         );
         assert_eq!(board.shown().map(|a| a.ask.reply), Some(ReplyId(2)));
@@ -439,6 +481,7 @@ mod tests {
                 reply: ReplyId(2),
                 approved: Some(AgentMode::Dev),
                 once: true,
+                spaces: Vec::new(),
             })
         );
         assert_eq!(
@@ -447,6 +490,7 @@ mod tests {
                 reply: ReplyId(3),
                 approved: Some(AgentMode::Observe),
                 once: false,
+                spaces: Vec::new(),
             })
         );
         assert!(board.shown().is_none());
@@ -499,6 +543,46 @@ mod tests {
         );
         assert_eq!(modes_up_to(AgentMode::Observe), [AgentMode::Observe]);
         assert_eq!(modes_up_to(AgentMode::Dev).len(), 3);
+    }
+
+    /// MCP 3d-ii: the person's spaces are off for a new ask; a click turns one on, a second off;
+    /// only the shown ask's chips count. Allow once and Allow for this session both carry them;
+    /// a denial carries none; the next ask starts with none.
+    #[test]
+    fn the_person_turns_spaces_on_for_the_shown_ask_only() {
+        let now = Instant::now();
+        let mut board = AgentBoard::default();
+        let (work, play) = (SpaceId::from_raw(2), SpaceId::from_raw(3));
+        board.ask(ask(1, "a", AgentMode::Act));
+        board.ask(ask(2, "b", AgentMode::Act));
+        board.ask(ask(3, "c", AgentMode::Act));
+        assert!(board.shown().unwrap().spaces.is_empty(), "off by default");
+        assert!(!board.toggle_space(ReplyId(2), work), "not the shown ask");
+        assert!(board.toggle_space(ReplyId(1), work));
+        assert!(board.toggle_space(ReplyId(1), play));
+        assert!(
+            !board.toggle_space(ReplyId(1), play),
+            "a second click turns it off"
+        );
+        assert_eq!(
+            board.shown().unwrap().spaces,
+            BTreeSet::from([work]),
+            "{:?}",
+            board.shown()
+        );
+        let once = board.decide(ReplyId(1), Choice::AllowOnce, now).unwrap();
+        assert_eq!((once.once, once.spaces), (true, vec![work]));
+        assert!(
+            board.shown().unwrap().spaces.is_empty(),
+            "the next starts with none"
+        );
+        board.toggle_space(ReplyId(2), play);
+        let session = board.decide(ReplyId(2), Choice::AllowSession, now).unwrap();
+        assert_eq!(session.spaces, [play]);
+        board.toggle_space(ReplyId(3), work);
+        let denied = board.decide(ReplyId(3), Choice::Deny, now).unwrap();
+        assert_eq!((denied.approved, denied.spaces), (None, Vec::new()));
+        assert!(!board.toggle_space(ReplyId(3), work), "answered");
     }
 
     fn live_board(now: Instant) -> AgentBoard {

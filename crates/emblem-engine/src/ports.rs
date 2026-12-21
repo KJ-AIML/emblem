@@ -364,11 +364,18 @@ pub enum WebEvent {
     /// that is not waiting (unknown, answered, timed out) does nothing. `once`: the person chose
     /// **Allow once** (the answer says so; the app's script router ends the session after its first
     /// completed tool call).
+    ///
+    /// `spaces` (MCP 3d-ii): the person's own spaces the person turned on in the sheet's
+    /// "Spaces:" row, which the session may use besides the profile's Agent Space (always in its
+    /// scope; the engine makes it at the first approval). None by default. An id that is no space
+    /// of the profile, or is the Agent Space, adds nothing.
     AgentSessionDecided {
         reply: ReplyId,
         approved: Option<crate::agent_access::AgentMode>,
         #[serde(default)]
         once: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spaces: Vec<emblem_primitives::SpaceId>,
     },
     /// The person's answer to an `Effect::AskAgentOrigin` (ADR-010 decision 4), from the app's
     /// grant prompt: `allowed` grants the origin and level asked to the session that asked, for as
@@ -600,11 +607,13 @@ mod tests {
                 reply: ReplyId(6),
                 approved: Some(crate::agent_access::AgentMode::Observe),
                 once: true,
+                spaces: vec![emblem_primitives::SpaceId::FIRST],
             },
             WebEvent::AgentSessionDecided {
                 reply: ReplyId(6),
                 approved: None,
                 once: false,
+                spaces: Vec::new(),
             },
             WebEvent::AgentOriginDecided {
                 reply: ReplyId(6),

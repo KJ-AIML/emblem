@@ -1017,6 +1017,7 @@ impl Router {
             session,
             mode,
             once,
+            ..
         }) = serde_json::from_value::<AgentSessionAnswer>(value.clone())
         else {
             return;
@@ -4260,6 +4261,7 @@ mod tests {
                         reply,
                         approved: Some(AgentMode::Observe),
                         once: false,
+                        spaces: Vec::new(),
                     },
                     web,
                     host,
@@ -4391,6 +4393,8 @@ mod tests {
                 reply,
                 approved: Some(AgentMode::Act),
                 once: false,
+                // Tab `a` is in Personal: the person turned it on (MCP 3d-ii).
+                spaces: vec![emblem_primitives::SpaceId::FIRST],
             },
         );
         let (id, answer) = inbox.try_recv().unwrap();
