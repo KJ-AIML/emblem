@@ -428,6 +428,23 @@ pub fn mode_sentence(mode: AgentMode) -> &'static str {
     }
 }
 
+/// The grant prompt's tab line: "Tab: Example Domain · 🤖 Agent" (MCP 3d-ii). Sessions act in
+/// spaces the person may not be looking at, and two tabs may share a title, so the line names the
+/// tab's space (its icon and name) for every space: the person always sees whether the agent works
+/// where their sign-ins are. A blank title is "Untitled"; a tab no space holds (closed meanwhile)
+/// has no space part.
+pub fn tab_line(title: &str, space: Option<&emblem_domain::Space>) -> String {
+    let title = if title.trim().is_empty() {
+        "Untitled"
+    } else {
+        title
+    };
+    match space {
+        Some(space) => format!("Tab: {title} \u{00b7} {} {}", space.icon, space.name),
+        None => format!("Tab: {title}"),
+    }
+}
+
 /// The modes the person may pick for an ask of `asked`: the asked one and every weaker one.
 pub fn modes_up_to(asked: AgentMode) -> Vec<AgentMode> {
     [AgentMode::Observe, AgentMode::Act, AgentMode::Dev]
@@ -789,6 +806,44 @@ mod tests {
         let none = peer_look(None);
         assert!(none.warning);
         assert_eq!(none.signing, "Unknown signature");
+    }
+
+    /// MCP 3d-ii: the grant prompt's tab line names the tab's space, whichever it is, so two tabs
+    /// with one title in Personal and in Agent can't be mistaken for each other.
+    #[test]
+    fn the_tab_line_names_the_tabs_space() {
+        let space = |id: u64, name: &str, icon: &str, agent: bool| emblem_domain::Space {
+            id: SpaceId::from_raw(id),
+            name: name.to_owned(),
+            icon: icon.to_owned(),
+            shares_sign_ins: !agent,
+            accent: 0,
+            agent,
+        };
+        let agent = space(3, "Agent", "\u{1F916}", true);
+        let personal = space(1, "Personal", "\u{1F3E0}", false);
+        let work = space(2, "Work", "\u{1F4BC}", false);
+        assert_eq!(
+            tab_line("Example Domain", Some(&agent)),
+            "Tab: Example Domain \u{00b7} \u{1F916} Agent"
+        );
+        assert_eq!(
+            tab_line("Example Domain", Some(&personal)),
+            "Tab: Example Domain \u{00b7} \u{1F3E0} Personal"
+        );
+        assert_eq!(
+            tab_line("Inbox", Some(&work)),
+            "Tab: Inbox \u{00b7} \u{1F4BC} Work"
+        );
+        assert_ne!(
+            tab_line("Example Domain", Some(&agent)),
+            tab_line("Example Domain", Some(&personal))
+        );
+        assert_eq!(
+            tab_line(" ", Some(&agent)),
+            "Tab: Untitled \u{00b7} \u{1F916} Agent"
+        );
+        assert_eq!(tab_line("Inbox", None), "Tab: Inbox");
     }
 
     #[test]

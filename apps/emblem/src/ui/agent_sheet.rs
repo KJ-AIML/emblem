@@ -95,7 +95,7 @@ pub const ORIGIN_BUTTONS: [(&str, bool); 2] = [("Deny", false), ("Allow for this
 pub struct OriginLook {
     /// "“claude-code” wants to act on https://a.example" (or "…use developer tools on …").
     pub title: String,
-    /// "Tab: Inbox".
+    /// "Tab: Inbox · 🏠 Personal" (`agent_session::tab_line`).
     pub tab: String,
     /// One sentence of what the grant allows, and for how long.
     pub allows: &'static str,
@@ -104,7 +104,8 @@ pub struct OriginLook {
 }
 
 /// The grant prompt's words for the board's shown origin ask, if the shown ask is one.
-pub fn origin_look(board: &AgentBoard) -> Option<OriginLook> {
+/// `state` says which space the tab is in (MCP 3d-ii).
+pub fn origin_look(board: &AgentBoard, state: &emblem_domain::BrowserState) -> Option<OriginLook> {
     use emblem_engine::agent_access::OriginLevel;
     let ask = board.shown_origin()?;
     let client = board.client_of(ask.session).unwrap_or("An agent");
@@ -118,11 +119,10 @@ pub fn origin_look(board: &AgentBoard) -> Option<OriginLook> {
             "It may read console messages and request bodies, hook into pages and act on this site until the session ends.",
         ),
     };
-    let tab = if ask.title.trim().is_empty() {
-        "Tab: Untitled".to_owned()
-    } else {
-        format!("Tab: {}", ask.title)
-    };
+    let space = state
+        .space_holding(ask.tab)
+        .and_then(|id| state.spaces.get(id));
+    let tab = agent_session::tab_line(&ask.title, space);
     Some(OriginLook {
         title: format!("\u{201c}{client}\u{201d} wants to {what} {}", ask.origin),
         tab,
@@ -453,8 +453,8 @@ impl Render for AgentSheet {
         let browser = self.browser.read(cx);
         let board = browser.agents();
         let now = board.front().map(Waiting::reply);
-        let origin = origin_look(board);
         let state = browser.state();
+        let origin = origin_look(board, state);
         let look = look(board, &state.spaces, state.settings.flags.spaces);
         if now != self.shown {
             self.shown = now;
@@ -866,16 +866,28 @@ mod tests {
         board.ask(ask(1, AgentMode::Act, None));
         board.ask_origin(origin_ask(2, OriginLevel::Act, "Inbox"));
         board.ask_origin(origin_ask(4, OriginLevel::Dev, " "));
-        assert_eq!(origin_look(&board), None, "behind the session ask");
+        assert_eq!(
+            origin_look(&board, &emblem_domain::BrowserState::default()),
+            None,
+            "behind the session ask"
+        );
         assert!(look(&board, &Spaces::default(), true).is_some());
         board.decide(ReplyId(1), Choice::Deny, now);
         assert_eq!(look(&board, &Spaces::default(), true), None);
-        let l = origin_look(&board).unwrap();
+        let l = origin_look(&board, &emblem_domain::BrowserState::default()).unwrap();
         assert_eq!(
             l.title,
             "\u{201c}claude-code\u{201d} wants to act on https://mail.example.com"
         );
-        assert_eq!(l.tab, "Tab: Inbox");
+        assert_eq!(l.tab, "Tab: Inbox", "a tab no space holds");
+        // MCP 3d-ii: a tab in a space is named with it (the home space here).
+        let mut state = emblem_domain::BrowserState::default();
+        state.strip.tabs.push(emblem_domain::Tab::new(
+            TabId(8),
+            emblem_primitives::Millis(0),
+        ));
+        let l = origin_look(&board, &state).unwrap();
+        assert_eq!(l.tab, "Tab: Inbox \u{00b7} \u{1F3E0} Personal");
         assert!(
             l.allows.ends_with("until the session ends."),
             "{}",
@@ -883,7 +895,7 @@ mod tests {
         );
         assert_eq!(l.waiting.as_deref(), Some("1 more waiting"));
         board.decide_origin(ReplyId(2), false);
-        let l = origin_look(&board).unwrap();
+        let l = origin_look(&board, &emblem_domain::BrowserState::default()).unwrap();
         assert_eq!(
             l.title,
             "\u{201c}claude-code\u{201d} wants to use developer tools on https://mail.example.com"
@@ -902,7 +914,7 @@ mod tests {
             ..origin_ask(5, OriginLevel::Act, "x")
         });
         assert!(
-            origin_look(&board)
+            origin_look(&board, &emblem_domain::BrowserState::default())
                 .unwrap()
                 .title
                 .starts_with("\u{201c}An agent\u{201d}")
