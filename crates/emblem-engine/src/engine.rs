@@ -56,7 +56,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -64,7 +64,7 @@ use emblem_domain::curtain::MAX_SELECTOR_CHARS;
 use emblem_domain::tabs::lifecycle;
 use emblem_domain::update::{UpdateFailure, UpdateStep};
 use emblem_domain::{BrowserState, Event, Life, Pressure};
-use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, TabId};
+use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, SpaceId, TabId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
@@ -214,6 +214,12 @@ pub struct Engine {
     /// never stored (R4). Dropped when the app says the session ended (`end_agent_session`), on a
     /// profile switch, and when Agent access goes off on the real profile.
     agent_origins: BTreeMap<u64, crate::agent_access::SessionOrigins>,
+    /// The spaces each live agent session may use (ADR-010 decision 4, MCP 3d-ii), by session id:
+    /// the profile's Agent Space, and the person's spaces the person turned on in the approval
+    /// sheet. Memory only, set once when the person approves (`AgentSessionDecided`) and never
+    /// widened after; dropped with the session's origins. A session the engine holds no scope for
+    /// may use no space.
+    agent_scopes: BTreeMap<u64, BTreeSet<SpaceId>>,
     /// What each waiting `agent.requestOrigin` asked (`Wait::AgentOrigin`): the session, the
     /// origin and the level the person is shown. Read from the command's `Effect::AskAgentOrigin`
     /// when it commits, and gone with its wait.
@@ -244,6 +250,7 @@ impl Engine {
             next_agent_snapshot_seq: 0,
             last_agent_session: 0,
             agent_origins: BTreeMap::new(),
+            agent_scopes: BTreeMap::new(),
             origin_asks: BTreeMap::new(),
             effect_errors: Vec::new(),
             watching_downloads: false,
@@ -397,6 +404,8 @@ impl Engine {
                         call.agent().copied(),
                         call.agent()
                             .and_then(|g| self.agent_origins.get(&g.session())),
+                        call.agent()
+                            .and_then(|g| self.agent_scopes.get(&g.session())),
                     );
                 let outcome = (spec.run)(&mut ctx, params)?;
                 Ok((outcome, ctx.finish()))
@@ -478,11 +487,9 @@ impl Engine {
                     format!("`{id}` needs `id`, the tab it works on"),
                 )
             })?;
+        // A tab of a space outside the session's scope is no tab either (MCP 3d-ii), wherever it is.
         let tab = self
-            .state
-            .strip
-            .get(tab_id)
-            .filter(|t| !t.private)
+            .session_tab(grant, tab_id)
             .ok_or_else(|| EngineError::new(ErrorCode::NotFound, format!("no tab {}", tab_id.0)))?;
         let url = tab.url.as_ref();
         if url.is_some_and(SiteUrl::is_internal) {
@@ -510,6 +517,20 @@ impl Engine {
         }
     }
 
+    /// The tab `id` as the agent session `grant` may see it (ADR-010 decision 4, MCP 3d-ii): open, not
+    /// private, and in a strip of a space of the session's scope (the one on screen or another).
+    fn session_tab(&self, grant: &AgentGrant, id: TabId) -> Option<&emblem_domain::Tab> {
+        let scope = self.agent_scopes.get(&grant.session())?;
+        let space = self.state.space_holding(id)?;
+        if !scope.contains(&space) {
+            return None;
+        }
+        self.state
+            .strip_holding(id)
+            .and_then(|strip| strip.get(id))
+            .filter(|t| !t.private)
+    }
+
     /// ADR-010 decision 4: the session `grant` read or navigated: the origin of the tab its call
     /// named (`id`; the selected tab when it names none), or opened (`tab.new`'s answer), goes in
     /// its `read` set. Asking for an origin is not reading it. Recorded after the
@@ -534,8 +555,12 @@ impl Engine {
         let tab = match named {
             Some(v) => serde_json::from_value::<TabId>(v.clone())
                 .ok()
-                .and_then(|t| self.state.strip.get(t)),
-            None => self.state.strip.selected_tab(),
+                .and_then(|t| self.session_tab(grant, t)),
+            None => self
+                .state
+                .strip
+                .selected
+                .and_then(|t| self.session_tab(grant, t)),
         };
         let Some(origin) = tab
             .filter(|t| !t.private)
@@ -558,6 +583,7 @@ impl Engine {
     /// again. An unknown session does nothing.
     pub fn end_agent_session(&mut self, session: u64, host: &mut dyn Host) {
         self.agent_origins.remove(&session);
+        self.agent_scopes.remove(&session);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -583,12 +609,70 @@ impl Engine {
         let sessions: Vec<u64> = self
             .agent_origins
             .keys()
+            .chain(self.agent_scopes.keys())
             .copied()
             .chain(self.origin_asks.values().map(|a| a.session))
             .collect();
         for session in sessions {
             self.end_agent_session(session, host);
         }
+    }
+
+    /// The spaces the agent session `session` may use (MCP 3d-ii), if the engine holds a scope for
+    /// it (tests, and 3f's audit later).
+    pub fn agent_scope_of(&self, session: u64) -> Option<&BTreeSet<SpaceId>> {
+        self.agent_scopes.get(&session)
+    }
+
+    /// The person approved an agent session (`AgentSessionDecided`, MCP 3d-ii): the profile's
+    /// Agent Space is made if it has none (`Event::SpaceAdded`, written to this profile's own store
+    /// like any space; in a test world, the test world's), and the session's scope is set: the
+    /// Agent Space, and of `chosen` the person's spaces that exist. `Err` when the profile has no
+    /// Agent Space and no room for one (`AGENT_SPACE_NO_ROOM`): the approval then fails. The
+    /// spaces of the scope, in the profile's order, for the answer.
+    fn scope_new_session(
+        &mut self,
+        session: u64,
+        chosen: &[SpaceId],
+        host: &mut dyn Host,
+    ) -> Result<Vec<crate::cmds::AgentSessionSpace>, EngineError> {
+        let agent = match self.state.spaces.agent_space() {
+            Some(space) => space.id,
+            None => {
+                if self.state.spaces.list().len() >= crate::cmds::MAX_SPACES {
+                    return Err(EngineError::new(
+                        ErrorCode::Unavailable,
+                        crate::cmds::AGENT_SPACE_NO_ROOM,
+                    ));
+                }
+                let space = self.state.spaces.new_agent_space();
+                let id = space.id;
+                self.apply_event(&Event::SpaceAdded { space }, host);
+                id
+            }
+        };
+        let scope: BTreeSet<SpaceId> = std::iter::once(agent)
+            .chain(
+                chosen
+                    .iter()
+                    .copied()
+                    .filter(|id| self.state.spaces.get(*id).is_some()),
+            )
+            .collect();
+        let named = self
+            .state
+            .spaces
+            .list()
+            .iter()
+            .filter(|s| scope.contains(&s.id))
+            .map(|s| crate::cmds::AgentSessionSpace {
+                id: s.id,
+                name: s.name.clone(),
+                agent: s.agent,
+            })
+            .collect();
+        self.agent_scopes.insert(session, scope);
+        Ok(named)
     }
 
     /// The origins the agent session `session` holds, if any (tests, and 3e/3f later).
@@ -840,6 +924,7 @@ impl Engine {
         }
         // ADR-010: no agent session outlives its profile, nor what it was granted there.
         self.agent_origins.clear();
+        self.agent_scopes.clear();
         self.origin_asks.clear();
         let old = std::mem::take(&mut self.state);
         self.state = next(old);
@@ -2126,21 +2211,30 @@ impl Engine {
                 reply,
                 approved,
                 once,
+                spaces,
             } => {
                 if let Some(Wait::AgentSession { mode: asked }) =
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentSession { .. }))
                 {
                     let answer = match approved {
                         Some(chosen) => {
-                            self.last_agent_session = self.last_agent_session.saturating_add(1);
-                            let answer = crate::cmds::AgentSessionAnswer {
-                                session: self.last_agent_session,
-                                mode: (*chosen).min(asked).as_str().to_owned(),
-                                once: *once,
-                            };
-                            serde_json::to_value(answer).map_err(|e| {
-                                EngineError::new(ErrorCode::Internal, format!("session: {e}"))
-                            })
+                            let session = self.last_agent_session.saturating_add(1);
+                            self.last_agent_session = session;
+                            self.scope_new_session(session, spaces, host)
+                                .and_then(|scope| {
+                                    let answer = crate::cmds::AgentSessionAnswer {
+                                        session,
+                                        mode: (*chosen).min(asked).as_str().to_owned(),
+                                        once: *once,
+                                        spaces: scope,
+                                    };
+                                    serde_json::to_value(answer).map_err(|e| {
+                                        EngineError::new(
+                                            ErrorCode::Internal,
+                                            format!("session: {e}"),
+                                        )
+                                    })
+                                })
                         }
                         None => Err(agent_session_denied()),
                     };

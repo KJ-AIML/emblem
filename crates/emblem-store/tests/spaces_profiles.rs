@@ -48,6 +48,7 @@ fn space(id: u64, name: &str, icon: &str) -> Space {
         name: name.to_owned(),
         icon: icon.to_owned(),
         shares_sign_ins: id % 2 == 1,
+        agent: false,
         // A different accent for each, so a round trip that drops it shows.
         accent: u8::try_from(id % 8).unwrap_or(0),
     }

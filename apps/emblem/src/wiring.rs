@@ -2023,6 +2023,7 @@ mod tests {
             reply: d.reply,
             approved: d.approved,
             once: d.once,
+            spaces: d.spaces,
         };
         engine
             .on_web_event(event(decided), &mut web, &mut host)
@@ -3185,6 +3186,7 @@ mod tests {
                     name: "Work".to_owned(),
                     icon: "🏠".to_owned(),
                     shares_sign_ins: true,
+                    agent: false,
                     accent: 0,
                 },
                 emblem_domain::Space {
@@ -3192,6 +3194,7 @@ mod tests {
                     name: "Isolated".to_owned(),
                     icon: "💼".to_owned(),
                     shares_sign_ins: false,
+                    agent: false,
                     accent: 0,
                 },
             ],

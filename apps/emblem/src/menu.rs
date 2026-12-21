@@ -1046,6 +1046,7 @@ mod tests {
                 name: (*name).to_owned(),
                 icon: "\u{1f3e0}".to_owned(),
                 shares_sign_ins: true,
+                agent: false,
                 accent: 0,
             })
             .collect();

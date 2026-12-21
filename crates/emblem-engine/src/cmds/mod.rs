@@ -113,25 +113,25 @@ mod zoom;
 
 pub use agent::{
     ACT_TIMEOUT_MS, AGENT_APPROVAL_TEST_ONLY, AGENT_INTERNAL_PAGE, AGENT_NEEDS_SESSION,
-    AGENT_NO_WEB_ORIGIN, AGENT_ORIGIN_ASK_MS, AGENT_ORIGIN_DENIED, AGENT_ORIGIN_SESSION_ENDED,
-    AGENT_SESSION_ASK_MS, AGENT_SESSION_DENIED, AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction,
-    AgentCapabilitiesAnswer, AgentCapabilityFlags, AgentConsoleMessagesOutput,
-    AgentEnableShimOutput, AgentFillFormOutput, AgentFindRefsOutput, AgentFormField,
-    AgentHandleDialogOutput, AgentNetworkBodyKind, AgentNetworkRequestOutput,
-    AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput, AgentRefMatch,
-    AgentRequestOriginParams, AgentSessionAnswer, AgentSnapshotOutput, AgentStorageKind,
-    AgentStorageOutput, AgentWaitCondition, AgentWaitForOutput, DEFAULT_DIAG_LIMIT,
-    DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS, DEFAULT_WAIT_FOR_TIMEOUT_MS, DetectedFramework,
-    FRAME_NOT_FOUND_MESSAGE, FillFieldResult, FrameSummary, LocateOutcome, MAX_ACT_KEYS_CHARS,
-    MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT, MAX_FILL_FORM_FIELDS, MAX_FIND_REFS_QUERY_CHARS,
-    MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS, MAX_WAIT_FOR_TIMEOUT_MS,
-    MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET, PageFrameInfo, PageScriptInfo, PageSourceMapsInfo,
-    SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, STALE_SNAPSHOT_MESSAGE, SnapshotMode, StorageEntry,
-    WebVitalsInfo, agent_act_locate_script, agent_act_script, agent_fill_form_script,
-    agent_find_refs_script, agent_snapshot_script, agent_snapshot_script_for_frame,
-    agent_wait_for_body, build_agent_shim_script, build_agent_storage_script,
-    format_agent_act_result, is_valid_frame_id, is_valid_ref, parse_agent_act_locate,
-    parse_snapshot_id, redact_page_info_output, redact_storage_output,
+    AGENT_NO_SPACE, AGENT_NO_WEB_ORIGIN, AGENT_ORIGIN_ASK_MS, AGENT_ORIGIN_DENIED,
+    AGENT_ORIGIN_SESSION_ENDED, AGENT_SESSION_ASK_MS, AGENT_SESSION_DENIED, AGENT_SPACE_NO_ROOM,
+    AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction, AgentCapabilitiesAnswer,
+    AgentCapabilityFlags, AgentConsoleMessagesOutput, AgentEnableShimOutput, AgentFillFormOutput,
+    AgentFindRefsOutput, AgentFormField, AgentHandleDialogOutput, AgentNetworkBodyKind,
+    AgentNetworkRequestOutput, AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput,
+    AgentRefMatch, AgentRequestOriginParams, AgentSessionAnswer, AgentSessionSpace,
+    AgentSnapshotOutput, AgentStorageKind, AgentStorageOutput, AgentWaitCondition,
+    AgentWaitForOutput, DEFAULT_DIAG_LIMIT, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS, DetectedFramework, FRAME_NOT_FOUND_MESSAGE, FillFieldResult,
+    FrameSummary, LocateOutcome, MAX_ACT_KEYS_CHARS, MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT,
+    MAX_FILL_FORM_FIELDS, MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS,
+    MAX_SNAPSHOT_EVAL_UNITS, MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET,
+    PageFrameInfo, PageScriptInfo, PageSourceMapsInfo, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE,
+    STALE_SNAPSHOT_MESSAGE, SnapshotMode, StorageEntry, WebVitalsInfo, agent_act_locate_script,
+    agent_act_script, agent_fill_form_script, agent_find_refs_script, agent_snapshot_script,
+    agent_snapshot_script_for_frame, agent_wait_for_body, build_agent_shim_script,
+    build_agent_storage_script, format_agent_act_result, is_valid_frame_id, is_valid_ref,
+    parse_agent_act_locate, parse_snapshot_id, redact_page_info_output, redact_storage_output,
 };
 pub(crate) use agent::{
     parse_agent_act_payload, parse_agent_fill_form_payload, parse_agent_find_refs_payload,
@@ -160,6 +160,7 @@ pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
 pub use reader::{NO_READER_MESSAGE, page_script as reader_page_script};
+pub(crate) use spaces::MAX_SPACES;
 pub use split::{CANT_SPLIT_MESSAGE, NO_SPLIT_MESSAGE, SplitShown};
 pub use tab_menu::markdown_link;
 pub use update::{
@@ -237,8 +238,33 @@ pub(crate) struct OneTab {
 /// (or by being selected) says `NotFound`, and the selection steps go over it
 /// (`tab.selectIndex`, `selectNext`, `selectPrev`). A test world shows it (R9), and the window
 /// always does.
+///
+/// **Space scope (ADR-010 decision 4, MCP 3d-ii).** For an approved agent session, a tab of a space
+/// outside the session's scope is hidden exactly as a private tab is (`Ctx::may_use_space`), and so
+/// is a tab no strip holds.
 pub(crate) fn hidden_from_script(ctx: &Ctx<'_>, tab: &Tab) -> bool {
-    tab.private && script_on_real_world(ctx)
+    (tab.private && script_on_real_world(ctx)) || !in_scope(ctx, tab.id)
+}
+
+/// Is the tab `id` in a space the call may use? Always, but for an agent session (MCP 3d-ii):
+/// then the tab must be in a strip of a space of its scope.
+fn in_scope(ctx: &Ctx<'_>, id: TabId) -> bool {
+    ctx.agent().is_none()
+        || ctx
+            .state()
+            .space_holding(id)
+            .is_some_and(|space| ctx.may_use_space(space))
+}
+
+/// Where an agent session's `tab.new` opens (MCP 3d-ii): the Agent Space when it is in the
+/// session's scope, else the first space of its scope in the profile's order; `None` when no space
+/// of its scope is left (the person deleted them during the session).
+pub(crate) fn agent_home_space<'a>(ctx: &Ctx<'a>) -> Option<&'a Space> {
+    let spaces = &ctx.state().spaces;
+    spaces
+        .agent_space()
+        .filter(|s| ctx.may_use_space(s.id))
+        .or_else(|| spaces.list().iter().find(|s| ctx.may_use_space(s.id)))
 }
 
 /// Is the call a script's, in a world that is not a test world? There private tabs are out of
@@ -268,13 +294,21 @@ pub(crate) fn refuse_private_for_script(ctx: &Ctx<'_>) -> Result<(), CmdError> {
 /// The tab `id` names, or the selected one; `NotFound` when there is none. For a script on a real
 /// world a private tab is none, named by `id` or selected (`hidden_from_script`): the error is
 /// the one for a tab that was never there, so a script cannot tell a private tab from no tab.
+///
+/// An agent session (MCP 3d-ii) may also name a tab of a space that is not on screen, if that space
+/// is in its scope: it works on the tab where it is, and the person's space does not change. A tab
+/// of a space outside its scope is none, as a private tab is.
 pub(crate) fn target<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, CmdError> {
-    let strip = &ctx.state().strip;
+    let state = ctx.state();
+    let strip = &state.strip;
     match id {
-        Some(id) => strip
-            .get(id)
-            .filter(|t| !hidden_from_script(ctx, t))
-            .ok_or_else(|| CmdError::not_found(format!("no tab {}", id.0))),
+        Some(id) => if ctx.agent().is_some() {
+            state.strip_holding(id).and_then(|s| s.get(id))
+        } else {
+            strip.get(id)
+        }
+        .filter(|t| !hidden_from_script(ctx, t))
+        .ok_or_else(|| CmdError::not_found(format!("no tab {}", id.0))),
         None => strip
             .selected_tab()
             .filter(|t| !hidden_from_script(ctx, t))
@@ -292,9 +326,19 @@ pub(crate) fn visible_strip<'a>(ctx: &Ctx<'a>) -> Cow<'a, Strip> {
     if !script_on_real_world(ctx) {
         return Cow::Borrowed(strip);
     }
+    // An agent session sees no tab of the space on screen when that space is not in its scope.
+    let in_scope = ctx.may_use_space(ctx.state().spaces.current());
     Cow::Owned(Strip {
-        tabs: strip.tabs.iter().filter(|t| !t.private).cloned().collect(),
-        selected: strip.selected_tab().filter(|t| !t.private).map(|t| t.id),
+        tabs: strip
+            .tabs
+            .iter()
+            .filter(|t| in_scope && !t.private)
+            .cloned()
+            .collect(),
+        selected: strip
+            .selected_tab()
+            .filter(|t| in_scope && !t.private)
+            .map(|t| t.id),
         closed: Vec::new(),
         splits: Vec::new(),
     })
@@ -596,6 +640,7 @@ mod tests {
             name: format!("Space {id}"),
             icon: "💼".to_owned(),
             shares_sign_ins: shares,
+            agent: false,
             accent: 0,
         }
     }
@@ -683,6 +728,34 @@ mod tests {
         );
         let school = state_of(p2());
         assert_eq!(key(&school, 2), StoreKey::Space(p2(), SpaceId::from_raw(2)));
+    }
+
+    /// MCP 3d-ii: a tab of the Agent Space is always on that space's own store, on any profile:
+    /// never the world's or the profile's (where the person's sign-ins are), even when a stored
+    /// file said the Agent Space shares sign-ins (`Spaces::from_parts` mends that).
+    #[test]
+    fn a_tab_of_the_agent_space_is_on_its_own_store_on_every_profile() {
+        for profile in [ProfileId::personal(), p2()] {
+            let mut st = state_of(profile.clone());
+            let mut list = st.spaces.list().to_vec();
+            list.push(Space {
+                agent: true,
+                ..space_with(4, true)
+            });
+            st.spaces = Spaces::from_parts(list, SpaceId::FIRST);
+            st.parked.insert(
+                SpaceId::from_raw(4),
+                emblem_domain::Strip {
+                    tabs: vec![Tab::new(TabId(6), emblem_primitives::Millis(0))],
+                    ..emblem_domain::Strip::default()
+                },
+            );
+            let got = key(&st, 6);
+            assert_eq!(got, StoreKey::Space(profile.clone(), SpaceId::from_raw(4)));
+            assert!(!matches!(got, StoreKey::World | StoreKey::Profile(_)));
+            let made = st.spaces.new_agent_space();
+            assert!(!made.shares_sign_ins, "{profile:?}");
+        }
     }
 
     #[test]

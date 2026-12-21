@@ -11,7 +11,7 @@
 
 use emblem_domain::dialogs::MAX_ANSWER;
 use emblem_domain::{BrowserState, DialogAnswer, DialogKind, Event};
-use emblem_primitives::{DisabledReason, ErrorCode, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -203,13 +203,36 @@ pub const AGENT_APPROVAL_TEST_ONLY: &str =
 /// What `agent.requestSession` answers: the session's mode (`test` in a test world, where no
 /// approval is needed, ADR-009) and its id. `once`: the person chose **Allow once**, so the
 /// session ends after its first completed tool call.
+///
+/// `spaces` (MCP 3d-ii): the spaces an approved session may use, in the profile's order, by id
+/// and name, the Agent Space marked `agent: true`. Never a tab or an address. A test world's
+/// session granted at once (session 0, ADR-009) has none, and is not scoped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentSessionAnswer {
     pub session: u64,
     pub mode: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<AgentSessionSpace>,
 }
+
+/// One space of an approved session's scope, as its answer names it (MCP 3d-ii).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSessionSpace {
+    pub id: SpaceId,
+    pub name: String,
+    /// The profile's Agent Space: signed out of everything, the session's by default.
+    pub agent: bool,
+}
+
+/// What an approval answers when the profile has no Agent Space and no room for one (MCP 3d-ii).
+pub const AGENT_SPACE_NO_ROOM: &str = "Emblem could not make the Agent Space: this profile has the most spaces it may have; delete one, then ask again";
+
+/// What `tab.new` from an agent session answers when no space of its scope is left (the person
+/// deleted its Agent Space during the session, MCP 3d-ii).
+pub const AGENT_NO_SPACE: &str =
+    "this agent session has no space left to open a tab in: ask for a new session";
 
 /// `agent.requestSession {client, version, mode}`, SCRIPT: an agent asks to use this profile.
 /// In a test world it is granted at once (`mode: "test"`, session 0). On the real profile (with
@@ -269,6 +292,7 @@ impl Command for AgentRequestSession {
                 session: 0,
                 mode: "test".to_owned(),
                 once: false,
+                spaces: Vec::new(),
             }));
         }
         let reply = ctx.pending(Wait::AgentSession { mode: p.mode });

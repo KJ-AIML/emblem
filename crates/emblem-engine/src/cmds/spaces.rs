@@ -370,6 +370,7 @@ impl Command for SpaceNew {
             name,
             icon,
             shares_sign_ins: p.shares_sign_ins.unwrap_or(true),
+            agent: false,
             accent,
         };
         ctx.emit(Event::SpaceAdded {

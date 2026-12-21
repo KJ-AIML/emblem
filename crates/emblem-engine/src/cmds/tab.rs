@@ -40,8 +40,9 @@ use super::internal::{open_page, page_of, tab_of};
 use super::popup;
 use super::window::give_field_the_keyboard;
 use super::{
-    MaybeTab, NoParams, OneTab, refuse_private_for_script, script_on_real_world, select_and_wake,
-    store_key_for, target, test_world_only, visible_strip, wake, wake_effect,
+    MaybeTab, NoParams, OneTab, agent_home_space, refuse_private_for_script, script_on_real_world,
+    select_and_wake, store_key_for, store_key_in, target, test_world_only, visible_strip, wake,
+    wake_effect,
 };
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
@@ -266,11 +267,59 @@ impl Command for TabNew {
             refuse_private_for_script(ctx)?;
         }
         let url = p.url.as_deref().map(clean_url).transpose()?;
+        if ctx.agent().is_some() {
+            return open_for_agent(ctx, url).map(Outcome::Ready);
+        }
         let blank = url.is_none();
         let opened = open_tab(ctx, url, p.private, p.background)?;
         blank_tab_takes_the_field(ctx, blank, p.background);
         Ok(Outcome::Ready(opened))
     }
+}
+
+/// `tab.new` from an approved agent session (ADR-010 decision 4, MCP 3d-ii): a bench tab in the
+/// background, in the session's home space (`agent_home_space`: the Agent Space, or the first space
+/// of its scope when the Agent Space is not in it), on that space's store. **It never changes the
+/// person's space or selection**: in a space that is not on screen the tab is opened and moved there
+/// in one call (`TabOpened`, then `TabMovedToSpace`), and its view is made on that space's store at
+/// once. An internal page is never opened for a session (`AGENT_INTERNAL_PAGE`); with no space of
+/// its scope left, `AGENT_NO_SPACE`.
+fn open_for_agent(ctx: &mut Ctx<'_>, url: Option<SiteUrl>) -> Result<Opened, CmdError> {
+    let space = agent_home_space(ctx)
+        .ok_or_else(|| CmdError::new(ErrorCode::Unavailable, super::AGENT_NO_SPACE))?;
+    if let Some(url) = &url {
+        check_address_len(url.as_str().len())?;
+        if page_of(url)?.is_some() {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                super::AGENT_INTERNAL_PAGE,
+            ));
+        }
+    }
+    if space.id == ctx.state().spaces.current() {
+        return open_tab(ctx, url, false, true);
+    }
+    script_tab_room(ctx)?;
+    let id = ctx.next_tab_id();
+    let mut tab = Tab::new(id, ctx.now());
+    tab.url = url.clone();
+    tab.origin = TabOrigin::Bench;
+    let store = store_key_in(ctx.state(), &tab, space);
+    ctx.emit(Event::TabOpened(tab));
+    ctx.emit(Event::TabMovedToSpace {
+        tab: id,
+        space: space.id,
+    });
+    if url.is_some() {
+        ctx.effect(Effect::CreateView {
+            tab: id,
+            url,
+            private: false,
+            share_store_with: None,
+            store,
+        });
+    }
+    Ok(Opened { id })
 }
 
 /// `tab.newPrivate {}`: `tab.new {private: true}` (and refused to a script on a real world, as it
@@ -483,7 +532,8 @@ const NO_CLOSED_TAB: DisabledReason = DisabledReason {
 // ---- selection --------------------------------------------------------------------------------
 
 /// `tab.select {id}`: selects the tab and wakes it if it has no view (a record or a crashed page
-/// gets a new view, a sleeping one is restored).
+/// gets a new view, a sleeping one is restored). An agent session may select a tab of a space of
+/// its scope that is not on screen: it is selected in its space, which is not entered (MCP 3d-ii).
 pub(crate) struct TabSelect;
 
 impl Command for TabSelect {
@@ -503,6 +553,17 @@ impl Command for TabSelect {
 
     fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<()>, CmdError> {
         let tab = target(ctx, Some(p.id))?;
+        if ctx.state().strip.get(tab.id).is_none() {
+            // A tab of a space that is not on screen, which only an agent session can name (MCP
+            // 3d-ii): it becomes that space's selected tab, for when the person goes there. The
+            // window's space and selection stay, and the tab is not woken (only what is on screen
+            // and `Background` tabs hold a view, R1).
+            ctx.emit(Event::TabSelected {
+                id: tab.id,
+                at: ctx.now(),
+            });
+            return Ok(Outcome::Ready(()));
+        }
         select_and_wake(ctx, tab);
         Ok(Outcome::Ready(()))
     }

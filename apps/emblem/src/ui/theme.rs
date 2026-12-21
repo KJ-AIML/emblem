@@ -831,6 +831,7 @@ mod tests {
             name: format!("S{id}"),
             icon: "💼".to_owned(),
             shares_sign_ins: true,
+            agent: false,
             accent,
         };
         BrowserState {

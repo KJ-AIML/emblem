@@ -4,11 +4,12 @@
 //! `talvyn-mesh`'s `mesh-engine/src/ctx.rs`, which held a database transaction; this holds a
 //! read-only borrow of `BrowserState` instead.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use emblem_domain::reader::{Budget, Unlimited};
 use emblem_domain::{BrowserState, Event};
-use emblem_primitives::{DialogId, IdGen, Millis, PopupId, ReplyId, TabId};
+use emblem_primitives::{DialogId, IdGen, Millis, PopupId, ReplyId, SpaceId, TabId};
 
 use crate::command::Surface;
 use crate::effects::Effect;
@@ -31,6 +32,9 @@ pub struct Ctx<'a> {
     /// The approved agent session the call comes from, and the origins it holds (ADR-010).
     agent: Option<crate::agent_access::AgentGrant>,
     agent_origins: Option<&'a crate::agent_access::SessionOrigins>,
+    /// The spaces the call's agent session may use (ADR-010 decision 4, MCP 3d-ii): `None` when
+    /// the engine holds no scope for it, which is no space at all.
+    agent_scope: Option<&'a BTreeSet<SpaceId>>,
 }
 
 /// Everything a command collected, in order, for the engine to apply: events first (to the state,
@@ -68,19 +72,37 @@ impl<'a> Ctx<'a> {
             agent_diag: None,
             agent: None,
             agent_origins: None,
+            agent_scope: None,
         }
     }
 
     /// The call comes from the approved agent session `grant`, which holds `origins` (ADR-010
-    /// decision 4; `None` before the person granted it any).
+    /// decision 4; `None` before the person granted it any) and may use the spaces of `scope`
+    /// (MCP 3d-ii; `None` when the engine holds no scope for it: no space).
     pub(crate) fn with_agent(
         mut self,
         grant: Option<crate::agent_access::AgentGrant>,
         origins: Option<&'a crate::agent_access::SessionOrigins>,
+        scope: Option<&'a BTreeSet<SpaceId>>,
     ) -> Self {
         self.agent = grant;
         self.agent_origins = origins;
+        self.agent_scope = scope;
         self
+    }
+
+    /// May the call see and use the tabs of `space`? Always, but for an agent session (MCP
+    /// 3d-ii): then only a space of its scope.
+    pub fn may_use_space(&self, space: SpaceId) -> bool {
+        match self.agent {
+            None => true,
+            Some(_) => self.agent_scope.is_some_and(|scope| scope.contains(&space)),
+        }
+    }
+
+    /// The spaces the call's agent session may use, if the engine holds a scope for it.
+    pub fn agent_scope(&self) -> Option<&'a BTreeSet<SpaceId>> {
+        self.agent_scope
     }
 
     /// The approved agent session the call comes from (only the app's `Call::script_for_agent`

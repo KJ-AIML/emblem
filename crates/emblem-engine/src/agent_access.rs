@@ -18,6 +18,14 @@
 //! (`BROWSER_COMMANDS`) need none. The person grants an origin through the prompt that
 //! `agent.requestOrigin` asks for; the engine keeps each session's `SessionOrigins` in memory and
 //! checks them next to `permits`, in the same place.
+//!
+//! **Space scope** (ADR-010 decision 4, MCP 3d-ii). Each approved session may use a set of spaces,
+//! fixed when the person approves it: the profile's Agent Space (made then if there is none, signed
+//! out of everything) and the person's spaces the person turned on in the sheet. The engine keeps
+//! it beside the session's origins (`Engine::agent_scope_of`) and drops it with them. A tab of any
+//! other space is to the session what a private tab is: not listed, not targetable, not grantable
+//! (`cmds::hidden_from_script`, `cmds::target`, `Engine::check_origin`). A session the engine holds
+//! no scope for may use no space.
 
 use std::collections::BTreeSet;
 
