@@ -1608,6 +1608,7 @@ impl WebEngine for WvEngine {
             | Effect::ChooseSavePath { .. }
             | Effect::Share { .. }
             | Effect::AskAgentSession { .. }
+            | Effect::AskAgentOrigin { .. }
             | Effect::VaultLoadIndex
             | Effect::VaultFill { .. }
             | Effect::VaultCompare { .. }

@@ -93,6 +93,11 @@ pub enum Wait {
     AgentSession {
         mode: crate::agent_access::AgentMode,
     },
+    /// `agent.requestOrigin` (ADR-010 decision 4): the person's answer to the grant prompt,
+    /// `WebEvent::AgentOriginDecided` carrying the reply's id, or the timer, which denies it. The
+    /// origin and level asked are the engine's, kept beside the wait (`Engine::origin_asks`).
+    /// `session` is the agent session that asked: its end denies the ask.
+    AgentOrigin { session: u64 },
     /// `agent.snapshot` (ADR-009): `Effect::AgentSnapshot` running the isolated-world ARIA
     /// snapshot script on `tab` (main frame + tracked child frames, or a single `frame`).
     /// Resolved by `WebEvent::EvalResult` (parsed, stitched, cached, and optionally diffed

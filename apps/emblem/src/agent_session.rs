@@ -17,6 +17,12 @@
 //!   and when the Mac sleeps or locks, the profile changes, or Emblem quits (`end_all`). "Allow for
 //!   this session" never outlives these.
 //!
+//! - **The grant prompt's asks** (ADR-010 decision 4, MCP 3d-i). Each `Effect::AskAgentOrigin` is
+//!   one origin ask (`ask_origin`): a live session wants to act on, or use developer tools on, an
+//!   origin. It waits in the same queue as the session asks (`front`), and the person answers it
+//!   with **Allow for this session** or **Deny** (`decide_origin`). It goes without an answer on
+//!   the engine's 120 s timer, and when its session ends (`ended`, `end_all`).
+//!
 //! The router's news reaches `began` and `called` only through the script socket, which exists only
 //! on unix (`G-05`), so those two are `cfg(any(unix, test))`; everything else is used on both
 //! platforms.
@@ -28,7 +34,7 @@ use emblem_engine::agent_access::AgentMode;
 use emblem_primitives::{ReplyId, TabId};
 use serde_json::Value;
 
-use crate::wiring::AgentAsk;
+use crate::wiring::{AgentAsk, OriginAsk};
 
 /// A session with no call for this long ends (ADR-010 decision 3).
 pub const IDLE: Duration = Duration::from_secs(30 * 60);
@@ -62,6 +68,32 @@ pub struct Ask {
     pub chosen: AgentMode,
 }
 
+/// What the person decided for one origin ask (the grant prompt): the engine's decision event is
+/// made of it (`app::Browser::origin_decided`, and nowhere else).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OriginDecision {
+    pub reply: ReplyId,
+    pub allowed: bool,
+}
+
+/// One ask in the bar's queue: an agent asking for a session (the approval sheet), or a session
+/// asking for an origin grant (the grant prompt). Both kinds wait in one queue, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waiting {
+    Session(Ask),
+    Origin(OriginAsk),
+}
+
+impl Waiting {
+    /// The engine's reply the ask waits on.
+    pub fn reply(&self) -> ReplyId {
+        match self {
+            Waiting::Session(a) => a.ask.reply,
+            Waiting::Origin(a) => a.reply,
+        }
+    }
+}
+
 /// A live (approved and bound) agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
@@ -88,22 +120,44 @@ impl Live {
 /// The sheet's queue and the live sessions (see the module docs).
 #[derive(Debug, Default)]
 pub struct AgentBoard {
-    asks: VecDeque<Ask>,
+    asks: VecDeque<Waiting>,
     /// Approvals the router has not bound yet, by the ask's reply: what the person saw.
     approved: HashMap<ReplyId, Live>,
     live: BTreeMap<u64, Live>,
 }
 
 impl AgentBoard {
-    /// An agent asks to use this profile: it waits behind any ask already in the sheet.
+    /// An agent asks to use this profile: it waits behind any ask already in the bar.
     pub fn ask(&mut self, ask: AgentAsk) {
         let chosen = ask.mode;
-        self.asks.push_back(Ask { ask, chosen });
+        self.asks.push_back(Waiting::Session(Ask { ask, chosen }));
     }
 
-    /// The ask the sheet shows: the oldest.
-    pub fn shown(&self) -> Option<&Ask> {
+    /// A session asks for an origin grant: it waits behind any ask already in the bar (session
+    /// asks and origin asks share the queue).
+    pub fn ask_origin(&mut self, ask: OriginAsk) {
+        self.asks.push_back(Waiting::Origin(ask));
+    }
+
+    /// The ask the bar shows: the oldest, of either kind.
+    pub fn front(&self) -> Option<&Waiting> {
         self.asks.front()
+    }
+
+    /// The session ask the bar shows, when the oldest ask is one (the approval sheet).
+    pub fn shown(&self) -> Option<&Ask> {
+        match self.asks.front()? {
+            Waiting::Session(a) => Some(a),
+            Waiting::Origin(_) => None,
+        }
+    }
+
+    /// The origin ask the bar shows, when the oldest ask is one (the grant prompt).
+    pub fn shown_origin(&self) -> Option<&OriginAsk> {
+        match self.asks.front()? {
+            Waiting::Origin(a) => Some(a),
+            Waiting::Session(_) => None,
+        }
     }
 
     /// How many asks wait behind the shown one.
@@ -114,7 +168,7 @@ impl AgentBoard {
     /// The person picked `mode` in the shown ask (`reply`): never above what the agent asked. An
     /// ask that is not the shown one is left alone.
     pub fn lower(&mut self, reply: ReplyId, mode: AgentMode) {
-        if let Some(front) = self.asks.front_mut()
+        if let Some(Waiting::Session(front)) = self.asks.front_mut()
             && front.ask.reply == reply
         {
             front.chosen = mode.min(front.ask.mode);
@@ -125,10 +179,12 @@ impl AgentBoard {
     /// the next one is shown. `None` when `reply` is not the shown ask (it timed out, or a click
     /// that was meant for another one).
     pub fn decide(&mut self, reply: ReplyId, choice: Choice, now: Instant) -> Option<Decision> {
-        if self.asks.front().map(|a| a.ask.reply) != Some(reply) {
+        if self.shown().map(|a| a.ask.reply) != Some(reply) {
             return None;
         }
-        let Ask { ask, chosen } = self.asks.pop_front()?;
+        let Some(Waiting::Session(Ask { ask, chosen })) = self.asks.pop_front() else {
+            return None;
+        };
         let once = choice == Choice::AllowOnce;
         let approved = (choice != Choice::Deny).then_some(chosen);
         if approved.is_some() {
@@ -150,12 +206,31 @@ impl AgentBoard {
         })
     }
 
+    /// The person answered the shown origin ask (`reply`): **Allow for this session** (`allow`) or
+    /// **Deny** (or Esc). It leaves the queue and the next ask is shown. `None` when `reply` is not
+    /// the shown origin ask.
+    pub fn decide_origin(&mut self, reply: ReplyId, allow: bool) -> Option<OriginDecision> {
+        if self.shown_origin().map(|a| a.reply) != Some(reply) {
+            return None;
+        }
+        self.asks.pop_front();
+        Some(OriginDecision {
+            reply,
+            allowed: allow,
+        })
+    }
+
+    /// The client of the live session `session`, as the person approved it.
+    pub fn client_of(&self, session: u64) -> Option<&str> {
+        self.live.get(&session).map(|l| l.client.as_str())
+    }
+
     /// The ask `reply` is over without the person (the engine's timer denied it, its connection
     /// closed): it leaves the sheet. Says whether it was there.
     pub fn forget_ask(&mut self, reply: ReplyId) -> bool {
         self.approved.remove(&reply);
         let before = self.asks.len();
-        self.asks.retain(|a| a.ask.reply != reply);
+        self.asks.retain(|a| a.reply() != reply);
         self.asks.len() != before
     }
 
@@ -202,13 +277,18 @@ impl AgentBoard {
         }
     }
 
-    /// Session `session` is over. Says whether it was live.
+    /// Session `session` is over: its origin asks leave the bar (the engine denies them). Says
+    /// whether it was live.
     pub fn ended(&mut self, session: u64) -> bool {
+        self.asks
+            .retain(|a| !matches!(a, Waiting::Origin(o) if o.session == session));
         self.live.remove(&session).is_some()
     }
 
-    /// Every session is over (sleep, lock, a profile switch, quit): the ids that were live.
+    /// Every session is over (sleep, lock, a profile switch, quit): the ids that were live. Every
+    /// origin ask leaves the bar; session asks wait for the person or their timer.
     pub fn end_all(&mut self) -> Vec<u64> {
+        self.asks.retain(|a| matches!(a, Waiting::Session(_)));
         let all = self.live.keys().copied().collect();
         self.live.clear();
         all
@@ -517,6 +597,85 @@ mod tests {
             now,
         );
         assert_eq!(board.live().next().unwrap().1.client, "router");
+    }
+
+    fn origin_ask(reply: u64, session: u64, origin: &str) -> OriginAsk {
+        OriginAsk {
+            reply: ReplyId(reply),
+            session,
+            tab: TabId(2),
+            origin: origin.to_owned(),
+            level: emblem_engine::agent_access::OriginLevel::Act,
+            title: "Inbox".to_owned(),
+        }
+    }
+
+    /// MCP 3d-i: an origin ask waits in the same queue as the session asks, behind one already
+    /// shown; each kind is answered only with its own buttons; a stale answer does nothing.
+    #[test]
+    fn an_origin_ask_queues_behind_an_approval_ask() {
+        let now = Instant::now();
+        let mut board = live_board(now);
+        board.ask(ask(2, "cursor", AgentMode::Act));
+        board.ask_origin(origin_ask(3, 7, "https://a.example"));
+        assert_eq!(board.shown().map(|a| a.ask.reply), Some(ReplyId(2)));
+        assert!(board.shown_origin().is_none());
+        assert_eq!(board.waiting(), 1);
+        // The prompt's answer can't answer the sheet's ask, nor an ask that is not shown.
+        assert_eq!(board.decide_origin(ReplyId(2), true), None);
+        assert_eq!(board.decide_origin(ReplyId(3), true), None);
+        board.decide(ReplyId(2), Choice::Deny, now);
+        let shown = board.shown_origin().unwrap();
+        assert_eq!(
+            (shown.reply, shown.origin.as_str()),
+            (ReplyId(3), "https://a.example")
+        );
+        assert_eq!(board.front().map(Waiting::reply), Some(ReplyId(3)));
+        assert!(board.shown().is_none());
+        assert_eq!(board.client_of(7), Some("claude-code"));
+        assert_eq!(board.client_of(99), None);
+        // The sheet's answer can't answer the prompt's ask.
+        assert_eq!(board.decide(ReplyId(3), Choice::AllowSession, now), None);
+        assert_eq!(
+            board.decide_origin(ReplyId(3), true),
+            Some(OriginDecision {
+                reply: ReplyId(3),
+                allowed: true
+            })
+        );
+        assert!(board.front().is_none());
+        assert_eq!(
+            board.decide_origin(ReplyId(3), false),
+            None,
+            "answered once"
+        );
+        // The engine's timer: the prompt closes.
+        board.ask_origin(origin_ask(4, 7, "https://b.example"));
+        assert!(board.forget_ask(ReplyId(4)));
+        assert!(board.front().is_none());
+    }
+
+    /// A session that ends (Stop, idle, Allow once spent, its connection closed) takes its origin
+    /// asks out of the bar, and only its own; sleep, a profile switch or quit takes them all.
+    #[test]
+    fn a_sessions_end_closes_its_prompt() {
+        let now = Instant::now();
+        let mut board = live_board(now);
+        board.began(8, None, "other".to_owned(), AgentMode::Dev, false, now);
+        board.ask_origin(origin_ask(3, 7, "https://a.example"));
+        board.ask(ask(4, "cursor", AgentMode::Act));
+        board.ask_origin(origin_ask(5, 8, "https://b.example"));
+        board.ask_origin(origin_ask(6, 7, "https://c.example"));
+        assert!(board.ended(7));
+        let left: Vec<ReplyId> = board.asks.iter().map(Waiting::reply).collect();
+        assert_eq!(left, [ReplyId(4), ReplyId(5)]);
+        // An ask whose session the board never saw goes the same way when it ends.
+        board.ask_origin(origin_ask(9, 42, "https://d.example"));
+        assert!(!board.ended(42));
+        assert_eq!(board.waiting(), 1);
+        board.end_all();
+        let left: Vec<ReplyId> = board.asks.iter().map(Waiting::reply).collect();
+        assert_eq!(left, [ReplyId(4)], "a session ask waits for the person");
     }
 
     #[test]

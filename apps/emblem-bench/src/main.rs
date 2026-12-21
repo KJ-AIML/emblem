@@ -117,6 +117,7 @@ split.closeBoth
 split.resize
 agent.capabilities
 agent.requestSession
+agent.requestOrigin
 agent.snapshot
 agent.act
 agent.fillForm

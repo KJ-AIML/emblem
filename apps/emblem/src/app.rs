@@ -851,11 +851,12 @@ impl Browser {
 
     /// A web event (from WebKit, or a timer of ours) through `Engine::on_web_event`.
     pub fn web_event(&mut self, e: WebEvent, cx: &mut Context<Browser>) {
-        // An agent's ask whose 120 s ran out: the engine denies it, and its sheet closes.
+        // An agent's ask (a session, or an origin) whose 120 s ran out: the engine denies it, and
+        // its bar closes.
         if let WebEvent::TimerFired { reply } = &e
             && self.agents.forget_ask(*reply)
         {
-            log("agent session ask: nobody answered in time; denied");
+            log("agent ask: nobody answered in time; denied");
         }
         // A download that starts, finishes or fails says so in the notice bar (`notice::for_download`,
         // from its row before and after the engine took the event).
@@ -932,6 +933,17 @@ impl Browser {
                 ask.mode.as_str()
             ));
             self.agents.ask(ask);
+        }
+        // ADR-010 decision 4: a session asks for an origin grant: the same bar asks the person,
+        // in the same queue.
+        for ask in owed.origin_asks {
+            log(&format!(
+                "agent session {} asked for {} on {}: waiting for the person",
+                ask.session,
+                ask.level.as_str(),
+                ask.origin
+            ));
+            self.agents.ask_origin(ask);
         }
         // P4: the vault's effects (no secret in any), for its app half.
         if let Some(vault) = self.vault.as_mut() {
@@ -1121,6 +1133,38 @@ impl Browser {
         );
     }
 
+    /// The person answered the origin ask `reply` in the grant prompt: **Allow for this session**
+    /// (`allow`) or **Deny**. **The only place an origin grant is made:** `click` can only be
+    /// built by the bar's own GPUI handlers (`ui::agent_sheet`), as for `agent_decided`. The
+    /// engine keeps the grant with the session until it ends.
+    pub fn origin_decided(
+        &mut self,
+        click: crate::ui::agent_sheet::PersonsClick,
+        reply: ReplyId,
+        allow: bool,
+        cx: &mut Context<Browser>,
+    ) {
+        let _spent = click;
+        let Some(decision) = self.agents.decide_origin(reply, allow) else {
+            return;
+        };
+        log(&format!(
+            "agent origin ask: {}",
+            if decision.allowed {
+                "allowed for the session"
+            } else {
+                "denied by the person"
+            }
+        ));
+        self.web_event(
+            WebEvent::AgentOriginDecided {
+                reply: decision.reply,
+                allowed: decision.allowed,
+            },
+            cx,
+        );
+    }
+
     /// The person picked a lower mode for the ask `reply` in the sheet.
     pub fn lower_agent_mode(
         &mut self,
@@ -1239,6 +1283,10 @@ impl Browser {
                     if self.agents.ended(session) {
                         log(&format!("agent session {session} ended"));
                     }
+                    // ADR-010 decision 4: its origin grants die with it, and its origin asks still
+                    // waiting are answered. Every end reaches here: Stop, idle, Allow once spent,
+                    // sleep or lock, a profile switch, quit, its connection closed.
+                    self.engine.end_agent_session(session, &mut self.host);
                 }
                 script::AgentNews::AskGone { reply } => {
                     self.agents.forget_ask(reply);

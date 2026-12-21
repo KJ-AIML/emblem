@@ -112,24 +112,26 @@ mod window;
 mod zoom;
 
 pub use agent::{
-    ACT_TIMEOUT_MS, AGENT_APPROVAL_TEST_ONLY, AGENT_NEEDS_SESSION, AGENT_SESSION_ASK_MS,
-    AGENT_SESSION_DENIED, AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction,
+    ACT_TIMEOUT_MS, AGENT_APPROVAL_TEST_ONLY, AGENT_INTERNAL_PAGE, AGENT_NEEDS_SESSION,
+    AGENT_NO_WEB_ORIGIN, AGENT_ORIGIN_ASK_MS, AGENT_ORIGIN_DENIED, AGENT_ORIGIN_SESSION_ENDED,
+    AGENT_SESSION_ASK_MS, AGENT_SESSION_DENIED, AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction,
     AgentCapabilitiesAnswer, AgentCapabilityFlags, AgentConsoleMessagesOutput,
     AgentEnableShimOutput, AgentFillFormOutput, AgentFindRefsOutput, AgentFormField,
     AgentHandleDialogOutput, AgentNetworkBodyKind, AgentNetworkRequestOutput,
-    AgentNetworkRequestsOutput, AgentPageInfoOutput, AgentRefMatch, AgentSessionAnswer,
-    AgentSnapshotOutput, AgentStorageKind, AgentStorageOutput, AgentWaitCondition,
-    AgentWaitForOutput, DEFAULT_DIAG_LIMIT, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS,
-    DEFAULT_WAIT_FOR_TIMEOUT_MS, DetectedFramework, FRAME_NOT_FOUND_MESSAGE, FillFieldResult,
-    FrameSummary, LocateOutcome, MAX_ACT_KEYS_CHARS, MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT,
-    MAX_FILL_FORM_FIELDS, MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS,
-    MAX_SNAPSHOT_EVAL_UNITS, MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET,
-    PageFrameInfo, PageScriptInfo, PageSourceMapsInfo, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE,
-    STALE_SNAPSHOT_MESSAGE, SnapshotMode, StorageEntry, WebVitalsInfo, agent_act_locate_script,
-    agent_act_script, agent_fill_form_script, agent_find_refs_script, agent_snapshot_script,
-    agent_snapshot_script_for_frame, agent_wait_for_body, build_agent_shim_script,
-    build_agent_storage_script, format_agent_act_result, is_valid_frame_id, is_valid_ref,
-    parse_agent_act_locate, parse_snapshot_id, redact_page_info_output, redact_storage_output,
+    AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput, AgentRefMatch,
+    AgentRequestOriginParams, AgentSessionAnswer, AgentSnapshotOutput, AgentStorageKind,
+    AgentStorageOutput, AgentWaitCondition, AgentWaitForOutput, DEFAULT_DIAG_LIMIT,
+    DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS, DEFAULT_WAIT_FOR_TIMEOUT_MS, DetectedFramework,
+    FRAME_NOT_FOUND_MESSAGE, FillFieldResult, FrameSummary, LocateOutcome, MAX_ACT_KEYS_CHARS,
+    MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT, MAX_FILL_FORM_FIELDS, MAX_FIND_REFS_QUERY_CHARS,
+    MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS, MAX_WAIT_FOR_TIMEOUT_MS,
+    MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET, PageFrameInfo, PageScriptInfo, PageSourceMapsInfo,
+    SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, STALE_SNAPSHOT_MESSAGE, SnapshotMode, StorageEntry,
+    WebVitalsInfo, agent_act_locate_script, agent_act_script, agent_fill_form_script,
+    agent_find_refs_script, agent_snapshot_script, agent_snapshot_script_for_frame,
+    agent_wait_for_body, build_agent_shim_script, build_agent_storage_script,
+    format_agent_act_result, is_valid_frame_id, is_valid_ref, parse_agent_act_locate,
+    parse_snapshot_id, redact_page_info_output, redact_storage_output,
 };
 pub(crate) use agent::{
     parse_agent_act_payload, parse_agent_fill_form_payload, parse_agent_find_refs_payload,
@@ -240,9 +242,12 @@ pub(crate) fn hidden_from_script(ctx: &Ctx<'_>, tab: &Tab) -> bool {
 }
 
 /// Is the call a script's, in a world that is not a test world? There private tabs are out of
-/// its reach (`hidden_from_script`).
+/// its reach (`hidden_from_script`). An approved agent session counts as one in a test world too
+/// (ADR-010 decision 4, MCP 3d-i): the person approved it through the same sheet as on the real
+/// profile (`agent.requestSession {approval: true}`), so it is held to the real profile's rules
+/// and never sees a private tab.
 pub(crate) fn script_on_real_world(ctx: &Ctx<'_>) -> bool {
-    ctx.surface() == Surface::Script && !ctx.state().world_is_test
+    ctx.surface() == Surface::Script && (!ctx.state().world_is_test || ctx.agent().is_some())
 }
 
 /// A script on a real world cannot open a private tab (it could not name it afterwards, and it

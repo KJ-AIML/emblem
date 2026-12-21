@@ -164,6 +164,74 @@ impl SiteUrl {
     }
 }
 
+/// The longest host a `WebOrigin` keeps, in bytes: a DNS name is at most 253 characters, so a
+/// longer host names nothing a network can reach (the URL standard puts no length on a host, and
+/// `SiteUrl::parse` takes a 20 MiB one).
+pub const MAX_ORIGIN_HOST_BYTES: usize = 253;
+
+/// A web page's origin as a person reads it: scheme, host and port of an `http` or `https` URL
+/// (`https://mail.example.com`, `http://localhost:3000`). `https://a.com` and `https://a.com:443`
+/// are the same origin; `http://a.com` and `https://a.com` are two, and so are two ports of a
+/// host. It has no user, password, path, query or fragment, so it is safe to show and to log.
+///
+/// Only `SiteUrl::web_origin` makes one: `about:`, `file:` and `emblem:` URLs have none.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WebOrigin {
+    secure: bool,
+    host: String,
+    port: u16,
+}
+
+impl WebOrigin {
+    /// `https` or `http`.
+    pub fn scheme(&self) -> &'static str {
+        if self.secure { "https" } else { "http" }
+    }
+
+    /// The host, lower case as parsed (`[::1]` for an IPv6 address).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The port: the one written, else the scheme's own (443 or 80).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// `https://a.com`, `http://localhost:3000`: the port only when it is not the scheme's own.
+impl fmt::Display for WebOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let default = if self.secure { 443 } else { 80 };
+        if self.port == default {
+            write!(f, "{}://{}", self.scheme(), self.host)
+        } else {
+            write!(f, "{}://{}:{}", self.scheme(), self.host, self.port)
+        }
+    }
+}
+
+impl SiteUrl {
+    /// The URL's `WebOrigin`, for an `http` or `https` URL with a host of at most
+    /// `MAX_ORIGIN_HOST_BYTES`; `None` for every other URL (`about:blank`, `file:`, `emblem://`).
+    pub fn web_origin(&self) -> Option<WebOrigin> {
+        let secure = match self.0.scheme() {
+            "https" => true,
+            "http" => false,
+            _ => return None,
+        };
+        let host = self.0.host_str()?;
+        if host.is_empty() || host.len() > MAX_ORIGIN_HOST_BYTES {
+            return None;
+        }
+        Some(WebOrigin {
+            secure,
+            host: host.to_owned(),
+            port: self.0.port_or_known_default()?,
+        })
+    }
+}
+
 /// Checks the host of an `emblem:` URL (see `SiteUrl::parse`) and puts it in lower case. The
 /// URL parser keeps the case of a host for a scheme it does not know.
 fn internal_host(url: &mut ::url::Url) -> Result<(), UrlError> {
@@ -246,6 +314,54 @@ mod tests {
         // What it gives is a URL of the same kind: it parses back to itself.
         let again = SiteUrl::parse("https://u:p@a.com:8443/x").unwrap().origin();
         assert_eq!(SiteUrl::parse(again.as_str()).unwrap(), again);
+    }
+
+    /// MCP Phase 3d-i: an origin is scheme, host and port of an http(s) URL; nothing else has one.
+    #[test]
+    fn a_web_origin_is_scheme_host_and_port() {
+        let origin = |s: &str| {
+            SiteUrl::parse(s)
+                .unwrap()
+                .web_origin()
+                .map(|o| o.to_string())
+        };
+        assert_eq!(
+            origin("https://u:p@Mail.Example.com/inbox?x#y").as_deref(),
+            Some("https://mail.example.com")
+        );
+        assert_eq!(
+            origin("http://localhost:3000/app").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            origin("https://a.com:443/").as_deref(),
+            Some("https://a.com")
+        );
+        assert_eq!(origin("http://a.com:80/").as_deref(), Some("http://a.com"));
+        assert_eq!(
+            origin("http://[::1]:8080/").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(
+            origin("http://127.0.0.1/").as_deref(),
+            Some("http://127.0.0.1")
+        );
+        for none in ["about:blank", "file:///tmp/x", "emblem://settings"] {
+            assert_eq!(origin(none), None, "{none}");
+        }
+        let o = |s: &str| SiteUrl::parse(s).unwrap().web_origin().unwrap();
+        assert_eq!(o("https://a.com/x"), o("https://a.com:443/y"));
+        assert_ne!(o("https://a.com/"), o("http://a.com/"));
+        assert_ne!(o("https://a.com/"), o("https://a.com:8443/"));
+        assert_ne!(o("https://a.com/"), o("https://b.a.com/"));
+        let w = o("http://localhost:3000/");
+        assert_eq!(
+            (w.scheme(), w.host(), w.port()),
+            ("http", "localhost", 3000)
+        );
+        // A host no DNS name can be has no origin.
+        let long = format!("https://{}.com/", "a".repeat(MAX_ORIGIN_HOST_BYTES));
+        assert_eq!(origin(&long), None);
     }
 
     /// Whole-branch review WA-3, the probe: the URL standard puts no length on a host, and neither

@@ -6,6 +6,11 @@
 //!   warning colour), the mode asked with one sentence of what it allows, and a picker to lower it.
 //!   Three buttons: **Deny**, **Allow once**, **Allow for this session**. Esc is Deny. Further asks
 //!   wait ("2 more waiting"); the sheet closes when its ask times out.
+//! - **The grant prompt** (the same `AgentSheet`, ADR-010 decision 4, MCP 3d-i): when the oldest
+//!   waiting ask is a session's ask for an origin (`agent_session::AgentBoard::shown_origin`),
+//!   "“<client>” wants to act on <origin>" (or "…use developer tools on <origin>"), the tab's
+//!   title, and **Deny** / **Allow for this session**. Same place, same queue, same click token,
+//!   same click guard; Esc denies. It closes on the engine's timer and when its session ends.
 //! - **The tab's banner** (`banner`): on a tab an agent session read or acted on, "Controlled by
 //!   <client> (<mode>)" and **Stop**.
 //! - **The toolbar's indicator** (`indicator`): every live session's client and mode, and **Stop**.
@@ -32,7 +37,7 @@ use gpui::{
     Subscription, Window, div, prelude::*, px,
 };
 
-use crate::agent_session::{self, AgentBoard, Choice};
+use crate::agent_session::{self, AgentBoard, Choice, Waiting};
 use crate::app::{Browser, with_browser};
 use crate::platform::sys::trampoline;
 use crate::ui::dialog_banner::click_counts;
@@ -49,12 +54,78 @@ impl PersonsClick {
     }
 }
 
+/// What a button (or Esc) of the bar answers: the approval sheet's choice, or the grant prompt's
+/// (`true`: **Allow for this session**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Session(Choice),
+    Origin(bool),
+}
+
+impl Answer {
+    /// The strongest answer of its kind: drawn in the accent colour.
+    fn strong(self) -> bool {
+        matches!(
+            self,
+            Answer::Session(Choice::AllowSession) | Answer::Origin(true)
+        )
+    }
+}
+
 /// The three buttons, left to right; the last is the strongest.
 pub const BUTTONS: [(&str, Choice); 3] = [
     ("Deny", Choice::Deny),
     ("Allow once", Choice::AllowOnce),
     ("Allow for this session", Choice::AllowSession),
 ];
+
+/// The grant prompt's two buttons, left to right (ADR-010 decision 4): an origin grant lasts as
+/// long as its session, so there is no "once".
+pub const ORIGIN_BUTTONS: [(&str, bool); 2] = [("Deny", false), ("Allow for this session", true)];
+
+/// What the grant prompt says for the origin ask shown (pure: tested without a window).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginLook {
+    /// "“claude-code” wants to act on https://a.example" (or "…use developer tools on …").
+    pub title: String,
+    /// "Tab: Inbox".
+    pub tab: String,
+    /// One sentence of what the grant allows, and for how long.
+    pub allows: &'static str,
+    /// "2 more waiting".
+    pub waiting: Option<String>,
+}
+
+/// The grant prompt's words for the board's shown origin ask, if the shown ask is one.
+pub fn origin_look(board: &AgentBoard) -> Option<OriginLook> {
+    use emblem_engine::agent_access::OriginLevel;
+    let ask = board.shown_origin()?;
+    let client = board.client_of(ask.session).unwrap_or("An agent");
+    let (what, allows) = match ask.level {
+        OriginLevel::Act => (
+            "act on",
+            "It may click, type and answer dialogs on this site until the session ends.",
+        ),
+        OriginLevel::Dev => (
+            "use developer tools on",
+            "It may read console messages and request bodies, hook into pages and act on this site until the session ends.",
+        ),
+    };
+    let tab = if ask.title.trim().is_empty() {
+        "Tab: Untitled".to_owned()
+    } else {
+        format!("Tab: {}", ask.title)
+    };
+    Some(OriginLook {
+        title: format!("\u{201c}{client}\u{201d} wants to {what} {}", ask.origin),
+        tab,
+        allows,
+        waiting: match board.waiting() {
+            0 => None,
+            n => Some(format!("{n} more waiting")),
+        },
+    })
+}
 
 /// What the sheet says for the ask shown (pure: tested without a window).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +215,8 @@ pub struct AgentSheet {
     /// The ask shown, and when it appeared (`click_counts`).
     shown: Option<ReplyId>,
     shown_at: Instant,
+    /// The ask shown is an origin ask (the grant prompt): Esc answers it with `Origin(false)`.
+    shown_origin: bool,
     _browser: Subscription,
 }
 
@@ -157,31 +230,42 @@ impl AgentSheet {
             focus: cx.focus_handle(),
             shown: None,
             shown_at: Instant::now(),
+            shown_origin: false,
             _browser: observed,
         }
     }
 
-    /// The person chose `choice` for the shown ask (a button, or Esc). Called only from this
-    /// sheet's GPUI listeners.
-    fn answer(&mut self, choice: Choice, click: PersonsClick, cx: &mut Context<Self>) {
+    /// The person answered the shown ask (a button, or Esc). Called only from this sheet's GPUI
+    /// listeners.
+    fn answer(&mut self, answer: Answer, click: PersonsClick, cx: &mut Context<Self>) {
         let Some(reply) = self.shown else {
             return;
         };
-        with_browser(&self.browser, cx, |b, cx| {
-            b.agent_decided(click, reply, choice, cx);
+        with_browser(&self.browser, cx, |b, cx| match answer {
+            Answer::Session(choice) => b.agent_decided(click, reply, choice, cx),
+            Answer::Origin(allow) => b.origin_decided(click, reply, allow, cx),
         });
         cx.emit(SheetEvent::Answered);
+    }
+
+    /// What Esc answers for the ask shown: Deny, of its kind.
+    fn deny(&self) -> Answer {
+        if self.shown_origin {
+            Answer::Origin(false)
+        } else {
+            Answer::Session(Choice::Deny)
+        }
     }
 
     fn button(
         &self,
         n: usize,
         label: &'static str,
-        choice: Choice,
+        choice: Answer,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let strong = choice == Choice::AllowSession;
+        let strong = choice.strong();
         div()
             .id(("agent-sheet-button", n))
             .flex_none()
@@ -250,7 +334,8 @@ impl Render for AgentSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         let board = self.browser.read(cx).agents();
-        let now = board.shown().map(|a| a.ask.reply);
+        let now = board.front().map(Waiting::reply);
+        let origin = origin_look(board);
         let look = look(board);
         if now != self.shown {
             self.shown = now;
@@ -259,9 +344,51 @@ impl Render for AgentSheet {
                 cx.emit(SheetEvent::WantsKeyboard(self.focus.clone()));
             }
         }
-        let (Some(reply), Some(look)) = (self.shown, look) else {
+        self.shown_origin = origin.is_some();
+        let Some(reply) = self.shown else {
             return div().into_any_element();
         };
+        let (text, buttons, warning) = match (look, origin) {
+            (Some(look), _) => self.session_parts(reply, look, theme, cx),
+            (None, Some(origin)) => self.origin_parts(origin, theme, cx),
+            (None, None) => return div().into_any_element(),
+        };
+        div()
+            .id("agent-sheet")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                trampoline::guard(|| {
+                    if e.keystroke.key == "escape" {
+                        this.answer(this.deny(), PersonsClick::new(), cx);
+                    }
+                });
+            }))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(8.))
+            .bg(theme.panel)
+            .border_b_1()
+            .border_color(if warning { theme.warn } else { theme.accent })
+            .text_size(px(12.))
+            .child(text)
+            .child(buttons)
+            .into_any_element()
+    }
+}
+
+impl AgentSheet {
+    /// The approval sheet's text and buttons for the session ask `reply`, and whether the bar is
+    /// drawn as a warning (an unsigned or unknown peer).
+    fn session_parts(
+        &self,
+        reply: ReplyId,
+        look: Look,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement, bool) {
         let mut picker = div()
             .flex()
             .flex_none()
@@ -314,35 +441,40 @@ impl Render for AgentSheet {
             buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
         }
         for (n, (label, choice)) in BUTTONS.iter().enumerate() {
-            buttons = buttons.child(self.button(n, label, *choice, theme, cx));
+            buttons = buttons.child(self.button(n, label, Answer::Session(*choice), theme, cx));
         }
-        div()
-            .id("agent-sheet")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                trampoline::guard(|| {
-                    if e.keystroke.key == "escape" {
-                        this.answer(Choice::Deny, PersonsClick::new(), cx);
-                    }
-                });
-            }))
+        (
+            text.into_any_element(),
+            buttons.into_any_element(),
+            look.warning,
+        )
+    }
+
+    /// The grant prompt's text and buttons (ADR-010 decision 4): who wants what on which origin,
+    /// the tab, what the grant allows; **Deny** and **Allow for this session**.
+    fn origin_parts(
+        &self,
+        look: OriginLook,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement, bool) {
+        let text = div()
             .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(12.))
-            .px(px(12.))
-            .py(px(8.))
-            .bg(theme.panel)
-            .border_b_1()
-            .border_color(if look.warning {
-                theme.warn
-            } else {
-                theme.accent
-            })
-            .text_size(px(12.))
-            .child(text)
-            .child(buttons)
-            .into_any_element()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(3.))
+            .child(div().text_color(theme.ink).truncate().child(look.title))
+            .child(div().text_color(theme.ink_dim).truncate().child(look.tab))
+            .child(div().text_color(theme.ink_dim).child(look.allows));
+        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
+        if let Some(waiting) = look.waiting {
+            buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
+        }
+        for (n, (label, allow)) in ORIGIN_BUTTONS.iter().enumerate() {
+            buttons = buttons.child(self.button(n, label, Answer::Origin(*allow), theme, cx));
+        }
+        (text.into_any_element(), buttons.into_any_element(), false)
     }
 }
 
@@ -496,6 +628,76 @@ mod tests {
         );
     }
 
+    /// MCP 3d-i: the grant prompt names the client, what it wants (act, or developer tools), the
+    /// origin and the tab; two buttons; it waits behind a session ask and counts in "N more".
+    #[test]
+    fn the_grant_prompt_names_the_client_the_origin_and_the_tab() {
+        use crate::wiring::OriginAsk;
+        use emblem_engine::agent_access::OriginLevel;
+        let now = Instant::now();
+        let mut board = AgentBoard::default();
+        board.began(
+            3,
+            None,
+            "claude-code".to_owned(),
+            AgentMode::Dev,
+            false,
+            now,
+        );
+        let origin_ask = |reply: u64, level, title: &str| OriginAsk {
+            reply: ReplyId(reply),
+            session: 3,
+            tab: TabId(8),
+            origin: "https://mail.example.com".to_owned(),
+            level,
+            title: title.to_owned(),
+        };
+        board.ask(ask(1, AgentMode::Act, None));
+        board.ask_origin(origin_ask(2, OriginLevel::Act, "Inbox"));
+        board.ask_origin(origin_ask(4, OriginLevel::Dev, " "));
+        assert_eq!(origin_look(&board), None, "behind the session ask");
+        assert!(look(&board).is_some());
+        board.decide(ReplyId(1), Choice::Deny, now);
+        assert_eq!(look(&board), None);
+        let l = origin_look(&board).unwrap();
+        assert_eq!(
+            l.title,
+            "\u{201c}claude-code\u{201d} wants to act on https://mail.example.com"
+        );
+        assert_eq!(l.tab, "Tab: Inbox");
+        assert!(
+            l.allows.ends_with("until the session ends."),
+            "{}",
+            l.allows
+        );
+        assert_eq!(l.waiting.as_deref(), Some("1 more waiting"));
+        board.decide_origin(ReplyId(2), false);
+        let l = origin_look(&board).unwrap();
+        assert_eq!(
+            l.title,
+            "\u{201c}claude-code\u{201d} wants to use developer tools on https://mail.example.com"
+        );
+        assert_eq!(l.tab, "Tab: Untitled");
+        assert_eq!(l.waiting, None);
+        assert_eq!(
+            ORIGIN_BUTTONS.map(|(label, _)| label),
+            ["Deny", "Allow for this session"]
+        );
+        assert!(Answer::Origin(true).strong() && !Answer::Origin(false).strong());
+        // A session the board does not know (none in practice) is "An agent".
+        board.ended(3);
+        board.ask_origin(OriginAsk {
+            session: 9,
+            ..origin_ask(5, OriginLevel::Act, "x")
+        });
+        assert!(
+            origin_look(&board)
+                .unwrap()
+                .title
+                .starts_with("\u{201c}An agent\u{201d}")
+        );
+    }
+
     #[test]
     fn the_banner_and_the_indicator_name_the_session() {
         let now = Instant::now();
@@ -546,6 +748,7 @@ mod tests {
             }
         }
         let mut decisions = Vec::new();
+        let mut grants = Vec::new();
         let mut clicks = Vec::new();
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
@@ -559,6 +762,9 @@ mod tests {
                 if line.contains("WebEvent::AgentSessionDecided") {
                     decisions.push(format!("{name}:{}", n + 1));
                 }
+                if line.contains("WebEvent::AgentOriginDecided") {
+                    grants.push(format!("{name}:{}", n + 1));
+                }
                 if line.contains("PersonsClick::new()") {
                     clicks.push(format!("{name}:{}", n + 1));
                 }
@@ -571,6 +777,14 @@ mod tests {
         let decided = &decided[..decided.find("\n    }\n").unwrap()];
         assert!(decided.contains("click: crate::ui::agent_sheet::PersonsClick"));
         assert!(decided.contains("WebEvent::AgentSessionDecided"));
+        // MCP 3d-i: the grant prompt's decision is made the same way, in `origin_decided`, which
+        // takes the same click.
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert!(grants[0].starts_with("app.rs:"), "{grants:?}");
+        let granted = &app[app.find("    pub fn origin_decided(").unwrap()..];
+        let granted = &granted[..granted.find("\n    }\n").unwrap()];
+        assert!(granted.contains("click: crate::ui::agent_sheet::PersonsClick"));
+        assert!(granted.contains("WebEvent::AgentOriginDecided"));
         // Two buttons' listener (one per button, built by `button`) and Esc's.
         assert_eq!(clicks.len(), 2, "{clicks:?}");
         assert!(clicks.iter().all(|c| c.starts_with("agent_sheet.rs:")));

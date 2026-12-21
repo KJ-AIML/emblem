@@ -28,6 +28,9 @@ pub struct Ctx<'a> {
     stopwatch: Option<Arc<dyn Stopwatch>>,
     caps: Capabilities,
     agent_diag: Option<&'a crate::cmds::AgentDiagCache>,
+    /// The approved agent session the call comes from, and the origins it holds (ADR-010).
+    agent: Option<crate::agent_access::AgentGrant>,
+    agent_origins: Option<&'a crate::agent_access::SessionOrigins>,
 }
 
 /// Everything a command collected, in order, for the engine to apply: events first (to the state,
@@ -63,7 +66,32 @@ impl<'a> Ctx<'a> {
             stopwatch: None,
             caps: Capabilities::default(),
             agent_diag: None,
+            agent: None,
+            agent_origins: None,
         }
+    }
+
+    /// The call comes from the approved agent session `grant`, which holds `origins` (ADR-010
+    /// decision 4; `None` before the person granted it any).
+    pub(crate) fn with_agent(
+        mut self,
+        grant: Option<crate::agent_access::AgentGrant>,
+        origins: Option<&'a crate::agent_access::SessionOrigins>,
+    ) -> Self {
+        self.agent = grant;
+        self.agent_origins = origins;
+        self
+    }
+
+    /// The approved agent session the call comes from (only the app's `Call::script_for_agent`
+    /// carries one), or `None`.
+    pub fn agent(&self) -> Option<crate::agent_access::AgentGrant> {
+        self.agent
+    }
+
+    /// The origins the call's agent session holds, if it holds any.
+    pub fn agent_origins(&self) -> Option<&'a crate::agent_access::SessionOrigins> {
+        self.agent_origins
     }
 
     /// Diagnostic ring buffers (console + network) for `agent.consoleMessages`,

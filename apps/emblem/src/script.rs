@@ -653,7 +653,11 @@ pub enum Touch {
 /// selected one when a tab command names none. `tab.new`'s is its answer (`touch_of_answer`).
 pub fn touch_of(cmd: &str, params: &Value) -> Touch {
     match cmd {
-        REQUEST_SESSION | "agent.capabilities" | "window.probe" | "tab.new" => Touch::Nothing,
+        REQUEST_SESSION
+        | "agent.requestOrigin"
+        | "agent.capabilities"
+        | "window.probe"
+        | "tab.new" => Touch::Nothing,
         _ => match params.get("id").and_then(Value::as_u64) {
             Some(id) => Touch::Tab(TabId(id)),
             None => Touch::Selected,
@@ -4295,6 +4299,188 @@ mod tests {
         let (req, rx) = request_from(a, 5, "window.probe", json!({}), None);
         router.handle(req, &mut target);
         assert_eq!(line(&rx)["err"]["message"], cmds::AGENT_NEEDS_SESSION);
+    }
+
+    /// ADR-010 decision 4 through the app's glue (MCP 3d-i): an approved act session's `agent.act`
+    /// is refused until the person grants the page's origin; `agent.requestOrigin` parks until
+    /// the decision (`AgentOriginDecided`, which only the prompt's click sends) reaches the engine;
+    /// then the act goes through. When the session ends (the router's `Ended` news, which the app
+    /// hands to `Engine::end_agent_session`), its grant is gone and its waiting ask is answered.
+    #[test]
+    fn an_origin_grant_opens_acting_until_the_session_ends() {
+        use emblem_engine::{Effect, WebEvent};
+        let profile = tempfile::tempdir().unwrap();
+        let store = emblem_store::Store::open(profile.path()).unwrap();
+        let mut host = crate::wiring::AppHost::new(
+            crate::wiring::spawn_writer(store),
+            None,
+            std::collections::BTreeSet::new(),
+        );
+        let (sink, mut inbox) = futures::channel::mpsc::unbounded();
+        host.deliver_claimed_replies(sink);
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState::default(), // the real profile
+            StdArc::new(FakeClock::new(1_000)),
+        );
+        let mut web = FakeWeb::with_caps(emblem_engine::Capabilities {
+            agent_js_input: true,
+            isolated_world: true,
+            ..Default::default()
+        });
+        engine
+            .execute(
+                "settings.set",
+                json!({ "key": "agent_access", "value": true }),
+                Call::ui(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let mut open = |url: &str| -> u64 {
+            let out = engine
+                .execute(
+                    "tab.new",
+                    json!({ "url": url }),
+                    Call::ui(),
+                    &mut web,
+                    &mut host,
+                )
+                .unwrap();
+            let Outcome::Ready(v) = out else {
+                panic!("tab.new: {out:?}")
+            };
+            v["id"].as_u64().unwrap()
+        };
+        let (a, b) = (open("https://a.example/"), open("https://b.example/"));
+        let mut target = Hosted(EngineRuns {
+            engine,
+            web,
+            host,
+            _profile: profile,
+        });
+        let mut router = Router::default();
+        let conn = ConnId(1);
+        let (req, rx) = request_from(
+            conn,
+            1,
+            REQUEST_SESSION,
+            json!({ "client": "agent", "mode": "act" }),
+            None,
+        );
+        router.handle(req, &mut target);
+        let reply = target
+            .0
+            .web
+            .applied
+            .iter()
+            .find_map(|e| match e {
+                Effect::AskAgentSession { reply, .. } => Some(*reply),
+                _ => None,
+            })
+            .unwrap();
+        let decide = |target: &mut Hosted<EngineRuns>, e: WebEvent| {
+            let EngineRuns {
+                engine, web, host, ..
+            } = &mut target.0;
+            engine.on_web_event(e, web, host).unwrap();
+        };
+        decide(
+            &mut target,
+            WebEvent::AgentSessionDecided {
+                reply,
+                approved: Some(AgentMode::Act),
+                once: false,
+            },
+        );
+        let (id, answer) = inbox.try_recv().unwrap();
+        router.deliver(id, answer);
+        let session = line(&rx)["ok"]["session"].as_u64().unwrap();
+        let _ = router.take_news();
+
+        let act = |n: u64, tab: u64| {
+            request_from(
+                conn,
+                n,
+                "agent.act",
+                json!({ "id": tab, "ref_id": "e1", "action": "click" }),
+                None,
+            )
+        };
+        let (req, rx) = act(2, a);
+        router.handle(req, &mut target);
+        assert_eq!(
+            line(&rx)["err"]["message"],
+            "`agent.act` on https://a.example needs an act grant: call agent.requestOrigin"
+        );
+        // The ask parks; the person allows it.
+        let (req, rx) = request_from(
+            conn,
+            3,
+            "agent.requestOrigin",
+            json!({ "id": a, "level": "act" }),
+            None,
+        );
+        router.handle(req, &mut target);
+        assert_eq!(router.parked(), 1);
+        let asked = |target: &Hosted<EngineRuns>| -> Vec<ReplyId> {
+            target
+                .0
+                .web
+                .applied
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::AskAgentOrigin { reply, .. } => Some(*reply),
+                    _ => None,
+                })
+                .collect()
+        };
+        let origin_reply = asked(&target)[0];
+        decide(
+            &mut target,
+            WebEvent::AgentOriginDecided {
+                reply: origin_reply,
+                allowed: true,
+            },
+        );
+        let (id, answer) = inbox.try_recv().unwrap();
+        router.deliver(id, answer);
+        assert_eq!(
+            line(&rx)["ok"],
+            json!({ "origin": "https://a.example", "level": "act", "granted": true })
+        );
+        // Now the act goes to the page (it waits for the page's answer).
+        let (req, _rx) = act(4, a);
+        router.handle(req, &mut target);
+        assert_eq!(router.parked(), 1);
+        // An ask for B waits; the session ends (Stop).
+        let (req, _rx) = request_from(
+            conn,
+            5,
+            "agent.requestOrigin",
+            json!({ "id": b, "level": "act" }),
+            None,
+        );
+        router.handle(req, &mut target);
+        let b_reply = asked(&target)[1];
+        router.stop(session);
+        // The app hands every `Ended` to the engine (`Browser::agent_news`).
+        for news in router.take_news() {
+            if let AgentNews::Ended { session } = news {
+                let EngineRuns { engine, host, .. } = &mut target.0;
+                engine.end_agent_session(session, host);
+            }
+        }
+        assert!(target.0.engine.agent_origins_of(session).is_none());
+        let mut ended = Vec::new();
+        while let Ok((id, answer)) = inbox.try_recv() {
+            ended.push((id, answer));
+        }
+        let b_answer = ended.iter().find(|(id, _)| *id == b_reply).unwrap();
+        assert_eq!(
+            b_answer.1.clone().unwrap_err().message,
+            cmds::AGENT_ORIGIN_SESSION_ENDED
+        );
     }
 
     // ---- bench tabs, at the engine ----------------------------------------------------------
