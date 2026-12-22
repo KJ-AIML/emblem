@@ -39,6 +39,11 @@ pub const AGENT_NEEDS_SESSION: &str =
 /// not answer within `AGENT_SESSION_ASK_MS` (ADR-010 decision 3).
 pub const AGENT_SESSION_DENIED: &str = "the person denied this agent session";
 
+/// What an agent's request still waiting is answered when Settings › Agent access goes from on to
+/// off (ADR-010 decision 3): an approval the sheet still shows (`Engine::deny_agent_session_asks`),
+/// and, in the app, every request of a live session (the script router).
+pub const AGENT_ACCESS_OFF: &str = emblem_domain::agent_activity::SessionEnd::AccessOff.words();
+
 /// How long `agent.requestSession` waits for the person on the real profile before it is denied.
 pub const AGENT_SESSION_ASK_MS: u64 = 120_000;
 

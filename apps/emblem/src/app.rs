@@ -1014,6 +1014,13 @@ impl Browser {
             }
             self.run_profile_ops(owed.profile_ops, cx);
         }
+        // ADR-010 decision 3: Agent access turned off ends every agent session at once, as Stop
+        // does for each (after a profile switch, which ended them already, this finds none).
+        if let Some(ended) =
+            wiring::agent_access_now(&mut self.agents, &mut self.engine, &mut self.host)
+        {
+            self.agent_sessions_ended(ended, SessionEnd::AccessOff, cx);
+        }
         // F-G: the web engine mirrors the sites allowed to open pop-ups (**Always allow**, a
         // profile switch, settings), so such a page's `window.open` gets a live window, not nil.
         // A copy only when the list changed (`PageEngine::set_popup_sites`).
@@ -1352,6 +1359,17 @@ impl Browser {
     /// Every agent session ends (`why`: the Mac sleeps or locks, the profile changed, Emblem quits).
     pub fn end_agent_sessions(&mut self, why: SessionEnd, cx: &mut Context<Browser>) {
         let ended = self.agents.end_all();
+        self.agent_sessions_ended(ended, why, cx);
+    }
+
+    /// The sessions `ended` are over in the window (`why`): the script socket's task stops every
+    /// session (`Router::stop_all`: their waiting requests answered, their connections closed).
+    fn agent_sessions_ended(
+        &mut self,
+        ended: Vec<u64>,
+        why: SessionEnd,
+        cx: &mut Context<Browser>,
+    ) {
         if !ended.is_empty() {
             log(&format!("agent sessions {ended:?} ended: {}", why.words()));
         }

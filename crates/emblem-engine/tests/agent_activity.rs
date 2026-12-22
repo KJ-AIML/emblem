@@ -774,3 +774,98 @@ fn no_secret_and_no_private_tab_reaches_the_log() -> Res<()> {
     }
     Ok(())
 }
+
+/// Agent access going off ends each session in the log once (ADR-010 decision 3), whichever side
+/// sees it first: on the real profile the engine writes the `ended` record when the setting goes
+/// off, and the app's Stop path for the same session (the router's news, handed to
+/// `end_agent_session`) writes nothing more. An approval the sheet still shows is answered
+/// `AGENT_ACCESS_OFF`, as a denial: no session, no record.
+#[test]
+fn agent_access_off_ends_each_session_once_and_answers_the_sheets_ask() -> Res<()> {
+    let mut w = World::new(false)?;
+    let (a, b) = (w.approve(AgentMode::Act)?, w.approve(AgentMode::Observe)?);
+    let waiting = w.pending(
+        "agent.requestSession",
+        json!({ "client": "late-agent", "version": "1", "mode": "act" }),
+        Call::script(),
+    )?;
+    w.take();
+    w.exec(
+        "settings.set",
+        json!({ "key": "agent_access", "value": false }),
+        Call::ui(),
+    )?;
+    let denied = w.answer(waiting).ok_or("the ask was not answered")?;
+    let err = denied.err().ok_or("the ask was approved")?;
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.message, cmds::AGENT_ACCESS_OFF);
+    // The app's Stop path for both sessions, as `Browser::agent_news` hands it over.
+    for s in [a, b] {
+        w.engine
+            .end_agent_session(s, SessionEnd::AccessOff, &mut w.host);
+    }
+    let ended: Vec<(u64, Option<String>)> = w
+        .take()
+        .into_iter()
+        .map(|r| {
+            assert_eq!(r.event, ActivityKind::Ended);
+            (r.session, r.outcome)
+        })
+        .collect();
+    let off = Some("agent-access-off".to_owned());
+    assert_eq!(ended, [(a, off.clone()), (b, off)]);
+    // A person's Allow that comes too late finds nothing to approve.
+    w.event(WebEvent::AgentSessionDecided {
+        reply: waiting,
+        approved: Some(AgentMode::Act),
+        once: false,
+        spaces: Vec::new(),
+    })?;
+    assert!(w.take().is_empty());
+    Ok(())
+}
+
+/// In a test world the setting does not tie a session the person approved through the sheet, so
+/// the engine ends nothing by itself; the app, seeing the setting go from on to off, ends each
+/// session (`end_agent_session`, one `ended` record each) and denies the sheet's asks
+/// (`deny_agent_session_asks`).
+#[test]
+fn in_a_test_world_the_apps_access_off_path_writes_the_one_ended_record() -> Res<()> {
+    let mut w = World::new(true)?;
+    let s = w.approve(AgentMode::Act)?;
+    let waiting = w.pending(
+        "agent.requestSession",
+        json!({ "client": "late-agent", "version": "1", "mode": "act", "approval": true }),
+        Call::script(),
+    )?;
+    w.take();
+    for on in [true, false] {
+        w.exec(
+            "settings.setForTest",
+            json!({ "key": "agent_access", "value": on }),
+            Call::script(),
+        )?;
+    }
+    assert!(
+        w.take().is_empty(),
+        "the engine ends nothing in a test world"
+    );
+    assert!(w.answer(waiting).is_none());
+    w.engine.deny_agent_session_asks(&mut w.host);
+    w.engine
+        .end_agent_session(s, SessionEnd::AccessOff, &mut w.host);
+    let err = w
+        .answer(waiting)
+        .ok_or("not answered")?
+        .err()
+        .ok_or("approved")?;
+    assert_eq!(err.message, cmds::AGENT_ACCESS_OFF);
+    assert_eq!(
+        w.take()
+            .iter()
+            .map(|r| (r.session, r.event, r.outcome.clone()))
+            .collect::<Vec<_>>(),
+        [(s, ActivityKind::Ended, Some("agent-access-off".to_owned()))]
+    );
+    Ok(())
+}

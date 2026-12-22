@@ -16,8 +16,9 @@
 //!   toolbar's indicator lists every live session (`live`).
 //! - **Lifetime.** A session ends when its connection closes, when the person presses **Stop**,
 //!   when its one call is done (**Allow once**), after `IDLE` without a call (`idle_expired`),
-//!   and when the Mac sleeps or locks, the profile changes, or Emblem quits (`end_all`). "Allow for
-//!   this session" never outlives these.
+//!   and when the Mac sleeps or locks, the profile changes, or Emblem quits (`end_all`), and when
+//!   Settings › Agent access goes from on to off (`access`, which clears the whole bar too). "Allow
+//!   for this session" never outlives these.
 //!
 //! - **The grant prompt's asks** (ADR-010 decision 4, MCP 3d-i). Each `Effect::AskAgentOrigin` is
 //!   one origin ask (`ask_origin`): a live session wants to act on, or use developer tools on, an
@@ -157,6 +158,8 @@ pub struct AgentBoard {
     /// Approvals the router has not bound yet, by the ask's reply: what the person saw.
     approved: HashMap<ReplyId, Live>,
     live: BTreeMap<u64, Live>,
+    /// Settings › Agent access as the window last saw it (`access`).
+    access_on: bool,
 }
 
 impl AgentBoard {
@@ -384,6 +387,21 @@ impl AgentBoard {
         let all = self.live.keys().copied().collect();
         self.live.clear();
         all
+    }
+
+    /// Settings › Agent access is `on` now (the app says so after every call and event). From on
+    /// to off ends every session at once, as **Stop** does for each (ADR-010 decision 3): the ids
+    /// that were live, and every ask leaves the bar, the approval sheet's too (the engine answers
+    /// them: `Engine::deny_agent_session_asks`, and `Engine::end_agent_session` for a session's).
+    /// `None` for anything else: off to off (a test world, whose sheet approvals the setting does
+    /// not tie, keeps them), on to on, off to on.
+    pub fn access(&mut self, on: bool) -> Option<Vec<u64>> {
+        let was = std::mem::replace(&mut self.access_on, on);
+        if !was || on {
+            return None;
+        }
+        self.forget_asks();
+        Some(self.end_all())
     }
 
     /// The live sessions, oldest id first: the toolbar's indicator.
@@ -730,6 +748,36 @@ mod tests {
         assert_eq!(board.live().count(), 0);
         assert!(board.banner_for(TabId(1)).is_none());
         assert!(board.end_all().is_empty());
+    }
+
+    /// Agent access from on to off: every live session ends (no indicator, no banner) and every
+    /// ask leaves the bar, the approval sheet's, the grant prompt's and the confirmation bar's.
+    /// Off to off (a test world's sheet sessions), off to on and on to on change nothing.
+    #[test]
+    fn agent_access_turned_off_ends_every_session_and_clears_the_bar() {
+        let now = Instant::now();
+        let mut board = live_board(now);
+        board.began(9, None, "b".to_owned(), AgentMode::Dev, false, now);
+        board.called(9, Some(TabId(1)), now);
+        board.ask_origin(origin_ask(3, 7, "https://a.example"));
+        board.ask_confirm(held_ask(4, 9));
+        board.ask(ask(5, "late", AgentMode::Act));
+        // Off to off: a test world's sessions stay, and so does the bar.
+        assert_eq!(board.access(false), None);
+        assert_eq!(board.live().count(), 2);
+        assert_eq!(board.waiting(), 2);
+        // Off to on, then on to on: nothing ends.
+        assert_eq!(board.access(true), None);
+        assert_eq!(board.access(true), None);
+        assert_eq!(board.live().count(), 2);
+        // On to off: everything goes.
+        assert_eq!(board.access(false), Some(vec![7, 9]));
+        assert_eq!(board.live().count(), 0);
+        assert!(board.banner_for(TabId(1)).is_none());
+        assert!(board.front().is_none());
+        assert_eq!(board.waiting(), 0);
+        // Once: off again is off to off.
+        assert_eq!(board.access(false), None);
     }
 
     /// An approval the router never binds (the connection closed) is forgotten with its ask.
