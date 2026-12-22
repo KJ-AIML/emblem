@@ -674,6 +674,18 @@ pub struct Owed {
     /// `Effect::AskAgentConfirm` (ADR-010 decision 5, MCP 3e-i): agent calls held until the person
     /// allows or denies them in the same bar (`agent_session::AgentBoard`).
     pub confirm_asks: Vec<HeldAsk>,
+    /// `Effect::ProveAgentConfirm` (MCP 3e-ii): held calls on high-risk sites the person allowed,
+    /// for the vault's authenticator (Touch ID or the Mac's password) to ask about.
+    pub proofs: Vec<ProveAsk>,
+}
+
+/// A held call on a high-risk site the person allowed (`Effect::ProveAgentConfirm`): the
+/// authenticator is asked with `ask.auth_reason(<client>)`, and its answer goes back with `reply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProveAsk {
+    pub reply: ReplyId,
+    pub session: u64,
+    pub ask: emblem_domain::consequence::ConfirmAsk,
 }
 
 /// An agent session's consequential call, held for the person (`Effect::AskAgentConfirm`): the
@@ -723,7 +735,7 @@ pub enum ProfileOp {
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
 /// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed`,
 /// `Effect::UpdateStage`, `Effect::SwitchProfile`, `Effect::DeleteProfile`, `Effect::ChooseSavePath`,
-/// `Effect::Share`, `Effect::AskAgentSession`, `Effect::AskAgentOrigin` and `Effect::AskAgentConfirm` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
+/// `Effect::Share`, `Effect::AskAgentSession`, `Effect::AskAgentOrigin`, `Effect::AskAgentConfirm` and `Effect::ProveAgentConfirm` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
 /// once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
@@ -884,6 +896,19 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                     session: *session,
                     tab: *tab,
                     title: title.clone(),
+                    ask: ask.clone(),
+                });
+                Ok(None)
+            }
+            // MCP 3e-ii: Touch ID or the Mac's password for a high-risk held call allowed.
+            Effect::ProveAgentConfirm {
+                reply,
+                session,
+                ask,
+            } => {
+                self.owed.proofs.push(ProveAsk {
+                    reply: *reply,
+                    session: *session,
                     ask: ask.clone(),
                 });
                 Ok(None)
@@ -2161,6 +2186,18 @@ mod tests {
             login: emblem_primitives::LoginId(2),
         };
         assert_eq!(web.apply(&reveal), Ok(None));
+        // MCP 3e-ii: Touch ID for a high-risk held call is the app's, never the page side's.
+        let held = emblem_domain::consequence::ConfirmAsk::new(
+            emblem_domain::consequence::Consequence::Submit,
+            page.web_origin(),
+            None,
+        );
+        let prove = Effect::ProveAgentConfirm {
+            reply: ReplyId(9),
+            session: 4,
+            ask: held.clone(),
+        };
+        assert_eq!(web.apply(&prove), Ok(None));
         let forms = Effect::SetFormsEnabled { on: true };
         assert_eq!(web.apply(&forms), Ok(Some(SurfaceId(7))));
         let reload = Effect::Reload { tab: TabId(1) };
@@ -2197,6 +2234,11 @@ mod tests {
                 agent_asks: vec![],
                 origin_asks: vec![],
                 confirm_asks: vec![],
+                proofs: vec![ProveAsk {
+                    reply: ReplyId(9),
+                    session: 4,
+                    ask: held,
+                }],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

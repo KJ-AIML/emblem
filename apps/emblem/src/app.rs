@@ -73,7 +73,7 @@ use std::time::Instant;
 
 use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
-use emblem_engine::{Call, Engine, EngineError, Outcome, SaveKind, WebEvent};
+use emblem_engine::{Call, Engine, EngineError, Outcome, Proof, SaveKind, WebEvent};
 use emblem_primitives::{Clock, DownloadId, ReplyId, TabId};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -959,6 +959,11 @@ impl Browser {
             ));
             self.agents.ask_confirm(ask);
         }
+        // MCP 3e-ii: the person allowed a held call on a high-risk site: Touch ID or the Mac's
+        // password, through the vault's authenticator, before it goes on.
+        for ask in owed.proofs {
+            self.prove_agent_confirm(ask, cx);
+        }
         // P4: the vault's effects (no secret in any), for its app half.
         if let Some(vault) = self.vault.as_mut() {
             for effect in &owed.vault {
@@ -1233,6 +1238,61 @@ impl Browser {
             },
             cx,
         );
+    }
+
+    /// A held call on a high-risk site the person allowed (MCP 3e-ii, `Effect::ProveAgentConfirm`):
+    /// the vault's authenticator asks (Touch ID or the Mac's password; a test world's
+    /// `EMBLEM_TEST_AUTH`), saying "allow “<client>” to <action> on <origin>". No vault, or an
+    /// authenticator that never answers, is a Mac that can't ask: never a run.
+    fn prove_agent_confirm(&mut self, ask: crate::wiring::ProveAsk, cx: &mut Context<Browser>) {
+        let client = self
+            .agents
+            .client_of(ask.session)
+            .unwrap_or("an agent")
+            .to_owned();
+        let reason = ask.ask.auth_reason(&client);
+        log(&format!(
+            "agent session {} on a high-risk site: asking for Touch ID or the password",
+            ask.session
+        ));
+        let auth = self
+            .vault
+            .as_ref()
+            .and_then(|v| v.with(|k| Arc::clone(&k.backend.auth)));
+        let (tx, rx) = futures::channel::oneshot::channel();
+        match auth {
+            Some(auth) => auth.authenticate(
+                &reason,
+                Box::new(move |proof| {
+                    let _gone = tx.send(proof);
+                }),
+            ),
+            None => {
+                let _gone = tx.send(Proof::NotPossible);
+            }
+        }
+        let reply = ask.reply;
+        cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
+            let proof = rx.await.unwrap_or(Proof::NotPossible);
+            with_weak_browser(&this, cx, |b, cx| b.agent_proved(reply, proof, cx));
+        })
+        .detach();
+    }
+
+    /// The authenticator answered for the high-risk held call `reply`. **The only place a proof
+    /// is made:** only `prove_agent_confirm`'s callback calls it, with what the authenticator said.
+    /// The engine lets the call go on only for `Proof::Allowed` (then checks the page as after
+    /// **Allow once**).
+    fn agent_proved(&mut self, reply: ReplyId, proof: Proof, cx: &mut Context<Browser>) {
+        log(&format!(
+            "agent held call on a high-risk site: {}",
+            match proof {
+                Proof::Allowed => "proved",
+                Proof::Denied => "declined at Touch ID",
+                Proof::NotPossible => "this Mac can't ask for Touch ID or the password",
+            }
+        ));
+        self.web_event(WebEvent::AgentConfirmProved { reply, proof }, cx);
     }
 
     /// The person picked a lower mode for the ask `reply` in the sheet.
