@@ -203,6 +203,18 @@ pub fn reload_button(states: ButtonStates) -> (&'static str, Icon, Option<&'stat
     }
 }
 
+/// The params a click on the button for `command` runs with: a Shift- or Option/Alt-click on
+/// reload reloads past the caches (`{"fromOrigin": true}`, Reload Page From Origin, as Chrome's
+/// Shift-click does), for a person who changed the page they are building; any other click runs
+/// the command plain.
+pub fn click_params(command: &str, shift: bool, alt: bool) -> serde_json::Value {
+    if command == "tab.reload" && (shift || alt) {
+        json!({ "fromOrigin": true })
+    } else {
+        json!({})
+    }
+}
+
 /// The weak ink of an icon that has nothing to do.
 fn dimmed(ink: Rgba) -> Hsla {
     Hsla::from(ink).opacity(0.4)
@@ -235,8 +247,9 @@ fn button(
         .rounded(px(6.))
         .when_some(command, |d, command| {
             d.hover(|s| s.bg(tints(Look::Side, theme).hover))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    run(&browser, &root, command, json!({}), window, cx);
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    let params = click_params(command, ev.modifiers.shift, ev.modifiers.alt);
+                    run(&browser, &root, command, params, window, cx);
                 })
         })
         .child(icon(glyph, px(ICON_SIZE), colour))
@@ -638,6 +651,17 @@ mod tests {
 
     /// P3e: while the selected page loads, the slot is Stop and a click runs `tab.stop`; once the
     /// load ends it is reload again.
+    #[test]
+    fn a_shift_or_option_click_on_reload_reloads_past_the_caches() {
+        let hard = json!({ "fromOrigin": true });
+        assert_eq!(click_params("tab.reload", true, false), hard);
+        assert_eq!(click_params("tab.reload", false, true), hard);
+        assert_eq!(click_params("tab.reload", false, false), json!({}));
+        // Only reload: a Shift-click on back or stop is a plain click.
+        assert_eq!(click_params("tab.back", true, true), json!({}));
+        assert_eq!(click_params("tab.stop", true, false), json!({}));
+    }
+
     #[test]
     fn the_stop_button_runs_tab_stop_while_the_page_loads() {
         let mut t = tab(Life::Active, Some("https://a.example/"));

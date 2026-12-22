@@ -2027,8 +2027,9 @@ pub(super) fn nav_button(
         .rounded(px(6.))
         .text_color(theme.ink_dim)
         .hover(|s| s.bg(hover))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            with_browser(&browser, cx, |b, cx| b.ui(id, json!({}), cx));
+        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            let params = crate::ui::toolbar::click_params(id, ev.modifiers.shift, ev.modifiers.alt);
+            with_browser(&browser, cx, |b, cx| b.ui(id, params, cx));
         })
         .child(label)
 }
