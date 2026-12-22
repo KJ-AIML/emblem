@@ -639,6 +639,10 @@ pub const REQUEST_SESSION: &str = "agent.requestSession";
 /// session's lifetime ended: idle, sleep, a profile switch, quit; ADR-010 decision 3).
 pub const AGENT_SESSION_STOPPED: &str = "the person stopped this agent session";
 
+/// What an agent session's stopped requests are answered when Settings › Agent access was turned
+/// off (ADR-010 decision 3): the cause, not "the person stopped it".
+pub const AGENT_ACCESS_OFF: &str = emblem_engine::cmds::AGENT_ACCESS_OFF;
+
 /// Which tab a call of an agent session read or acted on, for its banner (ADR-010 decision 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Touch {
@@ -1066,7 +1070,7 @@ impl Router {
 
     /// The person stopped the agent session `session` (**Stop**), or its lifetime ended (ADR-010
     /// decision 3): its grant goes, every request of its connection still waiting is answered
-    /// `AGENT_SESSION_STOPPED` (their commands still run out in the engine; their late answers find
+    /// `AGENT_SESSION_STOPPED` (`AGENT_ACCESS_OFF` when Agent access was turned off; their commands still run out in the engine; their late answers find
     /// nothing, as for a closed connection), and the connection is closed. An unknown session does
     /// nothing.
     pub fn stop(&mut self, session: u64, why: SessionEnd) {
@@ -1092,13 +1096,13 @@ impl Router {
                 if let Some(parked) = self.parked.remove(&id) {
                     // The last one closes the connection after it is written; the others go first.
                     if let Some(before) = last.replace(parked.reply) {
-                        stopped(before, false);
+                        stopped(before, why, false);
                     }
                     self.orphans.insert(id, now);
                 }
             }
             match last {
-                Some(reply) => stopped(reply, true),
+                Some(reply) => stopped(reply, why, true),
                 None => {
                     held.conn.close();
                 }
@@ -1107,8 +1111,8 @@ impl Router {
         }
     }
 
-    /// Stops every agent session (`stop`): the Mac sleeps or locks, the profile changes, Emblem
-    /// quits.
+    /// Stops every agent session (`stop`): the Mac sleeps or locks, the profile changes, Agent
+    /// access is turned off, Emblem quits.
     pub fn stop_all(&mut self, why: SessionEnd) {
         let mut all: Vec<u64> = self.sessions.values().map(|s| s.grant.session()).collect();
         all.sort_unstable();
@@ -1210,13 +1214,14 @@ impl Router {
     }
 }
 
-/// Answers a request of a stopped agent session `AGENT_SESSION_STOPPED`; `last` closes the
-/// connection after it.
-fn stopped(reply: Responder, last: bool) {
-    let why = Err(EngineError::new(
-        ErrorCode::Unavailable,
-        AGENT_SESSION_STOPPED,
-    ));
+/// Answers a request of an agent session stopped for `why`: `AGENT_ACCESS_OFF` when Agent access
+/// was turned off, `AGENT_SESSION_STOPPED` otherwise; `last` closes the connection after it.
+fn stopped(reply: Responder, why: SessionEnd, last: bool) {
+    let message = match why {
+        SessionEnd::AccessOff => AGENT_ACCESS_OFF,
+        _ => AGENT_SESSION_STOPPED,
+    };
+    let why = Err(EngineError::new(ErrorCode::Unavailable, message));
     if last {
         reply.answer_then_close(why);
     } else {
@@ -2130,6 +2135,55 @@ mod tests {
                 AgentNews::Ended {
                     session: 11,
                     why: SessionEnd::Away
+                }
+            ]
+        );
+    }
+
+    /// Agent access turned off stops every session as Stop does, but its waiting requests are
+    /// answered with the cause (`AGENT_ACCESS_OFF`), and the news says why (`AccessOff`).
+    #[test]
+    fn agent_access_off_stops_every_session_with_its_own_answer() {
+        let mut fake = Fake::default();
+        let mut router = Router::default();
+        let (a, b) = (ConnId(1), ConnId(2));
+        let (sa, sb) = (ConnState::detached(), ConnState::detached());
+        approve(
+            &mut router,
+            &mut fake,
+            a,
+            &sa,
+            json!({ "session": 7, "mode": "act" }),
+        );
+        approve(
+            &mut router,
+            &mut fake,
+            b,
+            &sb,
+            json!({ "session": 8, "mode": "observe" }),
+        );
+        let (req, rx) = request_with(a, &sa, 1, "later", json!({ "id": 1 }));
+        router.handle(req, &mut fake);
+        router.take_news();
+        router.stop_all(SessionEnd::AccessOff);
+        let queued = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let got: Value = serde_json::from_str(&queued.line).unwrap();
+        assert_eq!(got["err"]["message"], AGENT_ACCESS_OFF);
+        assert_eq!(got["err"]["code"], "unavailable");
+        assert_eq!(closes_after(&queued), cfg!(unix));
+        assert!(sb.is_closed(), "nothing waited: closed at once");
+        assert_eq!((router.session_of(a), router.session_of(b)), (None, None));
+        assert_eq!(router.parked(), 0);
+        assert_eq!(
+            router.take_news(),
+            [
+                AgentNews::Ended {
+                    session: 7,
+                    why: SessionEnd::AccessOff
+                },
+                AgentNews::Ended {
+                    session: 8,
+                    why: SessionEnd::AccessOff
                 }
             ]
         );
@@ -4511,6 +4565,237 @@ mod tests {
         assert_eq!(
             b_answer.1.clone().unwrap_err().message,
             cmds::AGENT_ORIGIN_SESSION_ENDED
+        );
+    }
+
+    /// ADR-010 decision 3 through the app's glue, in a test world (where the hand test runs): two
+    /// sessions the person approved through the sheet, one with a request waiting on its origin
+    /// ask, and a third agent's ask still in the sheet. Agent access set off while it stays off
+    /// changes nothing; on and then off ends it all as Stop would: the window's board is empty, the
+    /// router answers the waiting request `AGENT_ACCESS_OFF` and closes both connections, the
+    /// sheet's ask is answered `AGENT_ACCESS_OFF` (denied: no session), and the log has one `ended`
+    /// record per session, `agent-access-off`.
+    #[test]
+    fn agent_access_turned_off_ends_every_session_through_the_apps_glue() {
+        use crate::agent_session::AgentBoard;
+        use crate::wiring::{AgentAsk, OriginAsk, agent_access_now};
+        use emblem_domain::agent_activity::{ActivityKind, ActivityRecord};
+        use emblem_engine::{Effect, WebEvent};
+        let profile = tempfile::tempdir().unwrap();
+        let store = emblem_store::Store::open(profile.path()).unwrap();
+        let mut host = crate::wiring::AppHost::new(
+            crate::wiring::spawn_writer(store),
+            None,
+            std::collections::BTreeSet::new(),
+        )
+        .with_world_dir(profile.path().to_path_buf());
+        let (sink, mut inbox) = futures::channel::mpsc::unbounded();
+        host.deliver_claimed_replies(sink);
+        let mut engine = Engine::new(
+            Registry::build(cmds::all()).unwrap(),
+            BrowserState {
+                world_is_test: true,
+                ..BrowserState::default()
+            },
+            StdArc::new(FakeClock::new(1_000)),
+        );
+        let mut web = FakeWeb::with_caps(emblem_engine::Capabilities {
+            agent_js_input: true,
+            isolated_world: true,
+            ..Default::default()
+        });
+        let out = engine
+            .execute(
+                "tab.new",
+                json!({ "url": "https://a.example/" }),
+                Call::ui(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let Outcome::Ready(v) = out else {
+            panic!("tab.new: {out:?}")
+        };
+        let tab = v["id"].as_u64().unwrap();
+        let folder = host.profile_dir().unwrap();
+        let mut target = Hosted(EngineRuns {
+            engine,
+            web,
+            host,
+            _profile: profile,
+        });
+        let mut router = Router::default();
+        let mut board = AgentBoard::default();
+        let now = Instant::now();
+        let asked = |target: &Hosted<EngineRuns>| -> Option<ReplyId> {
+            target.0.web.applied.iter().rev().find_map(|e| match e {
+                Effect::AskAgentSession { reply, .. } => Some(*reply),
+                _ => None,
+            })
+        };
+        let start = json!({ "client": "agent", "mode": "act", "approval": true });
+        // Two sessions, approved in the sheet, each bound to its connection.
+        let (a, b, c) = (ConnId(1), ConnId(2), ConnId(3));
+        let (sa, sb, sc) = (
+            ConnState::detached(),
+            ConnState::detached(),
+            ConnState::detached(),
+        );
+        let mut sessions = Vec::new();
+        for (conn, state) in [(a, &sa), (b, &sb)] {
+            let (req, rx) = request_with(conn, state, 1, REQUEST_SESSION, start.clone());
+            router.handle(req, &mut target);
+            let reply = asked(&target).unwrap();
+            let EngineRuns {
+                engine, web, host, ..
+            } = &mut target.0;
+            engine
+                .on_web_event(
+                    WebEvent::AgentSessionDecided {
+                        reply,
+                        approved: Some(AgentMode::Act),
+                        once: false,
+                        spaces: vec![emblem_primitives::SpaceId::FIRST],
+                    },
+                    web,
+                    host,
+                )
+                .unwrap();
+            let (id, answer) = inbox.try_recv().unwrap();
+            router.deliver(id, answer);
+            sessions.push(line(&rx)["ok"]["session"].as_u64().unwrap());
+        }
+        for news in router.take_news() {
+            if let AgentNews::Began {
+                session,
+                reply,
+                client,
+                mode,
+                once,
+            } = news
+            {
+                board.began(session, reply, client, mode, once, now);
+            }
+        }
+        // Session A's origin ask waits (its request parked), and so does a third agent's ask.
+        let (req, waiting) = request_with(
+            a,
+            &sa,
+            2,
+            "agent.requestOrigin",
+            json!({ "id": tab, "level": "act" }),
+        );
+        router.handle(req, &mut target);
+        let origin_reply = target
+            .0
+            .web
+            .applied
+            .iter()
+            .find_map(|e| match e {
+                Effect::AskAgentOrigin { reply, .. } => Some(*reply),
+                _ => None,
+            })
+            .unwrap();
+        board.ask_origin(OriginAsk {
+            reply: origin_reply,
+            session: sessions[0],
+            tab: TabId(tab),
+            origin: "https://a.example".to_owned(),
+            level: emblem_engine::agent_access::OriginLevel::Act,
+            title: String::new(),
+        });
+        let (req, sheet) = request_with(c, &sc, 3, REQUEST_SESSION, start.clone());
+        router.handle(req, &mut target);
+        let sheet_reply = asked(&target).unwrap();
+        board.ask(AgentAsk {
+            reply: sheet_reply,
+            client: "agent".to_owned(),
+            version: String::new(),
+            mode: AgentMode::Act,
+            peer: None,
+        });
+        assert_eq!(router.parked(), 2);
+        // The app's look after every call: what `Browser::settle` does, and on to its router.
+        let look = |target: &mut Hosted<EngineRuns>,
+                    board: &mut AgentBoard,
+                    router: &mut Router,
+                    inbox: &mut futures::channel::mpsc::UnboundedReceiver<(
+            ReplyId,
+            Result<Value, EngineError>,
+        )>|
+         -> bool {
+            let EngineRuns { engine, host, .. } = &mut target.0;
+            let Some(_ended) = agent_access_now(board, engine, host) else {
+                return false;
+            };
+            router.stop_all(SessionEnd::AccessOff);
+            // `Browser::agent_news`: every `Ended` to the engine.
+            for news in router.take_news() {
+                if let AgentNews::Ended { session, why } = news {
+                    assert!(!board.ended(session), "the board still held {session}");
+                    let EngineRuns { engine, host, .. } = &mut target.0;
+                    engine.end_agent_session(session, why, host);
+                }
+            }
+            // The answers the engine gave (the sheet's ask, the origin ask) go to the router.
+            while let Ok((id, answer)) = inbox.try_recv() {
+                router.deliver(id, answer);
+            }
+            true
+        };
+        // Off, and set off again: nothing ends (a test world's sheet sessions are not tied to it).
+        let set = |target: &mut Hosted<EngineRuns>, router: &mut Router, n: u64, on: bool| {
+            let (req, rx) = request_from(
+                ConnId(9),
+                n,
+                "settings.setForTest",
+                json!({ "key": "agent_access", "value": on }),
+                None,
+            );
+            router.handle(req, target);
+            let got = line(&rx);
+            assert!(got.get("ok").is_some(), "set {on}: {got}");
+        };
+        assert!(!look(&mut target, &mut board, &mut router, &mut inbox));
+        set(&mut target, &mut router, 10, false);
+        assert!(!look(&mut target, &mut board, &mut router, &mut inbox));
+        assert_eq!(board.live().count(), 2);
+        set(&mut target, &mut router, 11, true);
+        assert!(!look(&mut target, &mut board, &mut router, &mut inbox));
+        assert_eq!(board.live().count(), 2);
+        // On to off: every session ends as Stop would.
+        set(&mut target, &mut router, 12, false);
+        assert!(look(&mut target, &mut board, &mut router, &mut inbox));
+        assert_eq!(board.live().count(), 0, "no indicator, no banner");
+        assert!(board.front().is_none(), "no sheet, no prompt");
+        // A's waiting request is its last line, which closes it (the unix writer, `closes_after`);
+        // B had nothing waiting and is closed at once.
+        let queued = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let got: Value = serde_json::from_str(&queued.line).unwrap();
+        assert_eq!(got["err"]["message"], AGENT_ACCESS_OFF, "{got}");
+        assert_eq!(closes_after(&queued), cfg!(unix));
+        assert!(sb.is_closed());
+        assert!(
+            !sc.is_closed(),
+            "the asking agent's connection had no session"
+        );
+        let got = line(&sheet);
+        assert_eq!(got["err"]["message"], AGENT_ACCESS_OFF, "{got}");
+        assert_eq!(router.session_of(c), None, "denied: no session");
+        assert_eq!(router.parked(), 0);
+        // The log: one `ended` per session, `agent-access-off`; nothing after.
+        let _flushed = target.0.host.agent_activity();
+        let ended: Vec<(u64, Option<String>)> = emblem_store::activity::read_newest(&folder, 1_000)
+            .iter()
+            .filter_map(|l| ActivityRecord::from_line(l))
+            .filter(|r| r.event == ActivityKind::Ended)
+            .map(|r| (r.session, r.outcome))
+            .collect();
+        let off = Some("agent-access-off".to_owned());
+        assert_eq!(
+            ended,
+            [(sessions[0], off.clone()), (sessions[1], off)],
+            "one each"
         );
     }
 

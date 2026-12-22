@@ -714,6 +714,30 @@ impl Engine {
         }
         // A session that held nothing yet ends in the log too.
         self.audit_end_all(emblem_domain::agent_activity::SessionEnd::AccessOff, host);
+        self.deny_agent_session_asks(host);
+    }
+
+    /// Settings › Agent access went off (ADR-010 decision 3): every `agent.requestSession` still
+    /// waiting for the person is answered `Unavailable` (`AGENT_ACCESS_OFF`), as a denial (no
+    /// session, no record), so the sheet's **Allow** can no longer make one. The engine calls it on
+    /// the real profile when the setting is off; the app calls it when it sees the setting go from on
+    /// to off, in any world (a test world's sheet approvals are not tied to the setting otherwise).
+    /// Nothing waiting does nothing.
+    pub fn deny_agent_session_asks(&mut self, host: &mut dyn Host) {
+        let doomed: Vec<ReplyId> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| matches!(w, Wait::AgentSession { .. }))
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in doomed {
+            self.audit_decided(reply, None, host);
+            self.fail_wait(
+                reply,
+                EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_ACCESS_OFF),
+                host,
+            );
+        }
     }
 
     /// The spaces the agent session `session` may use (MCP 3d-ii), if the engine holds a scope for

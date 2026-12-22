@@ -112,14 +112,14 @@ mod window;
 mod zoom;
 
 pub use agent::{
-    ACT_TIMEOUT_MS, AGENT_APPROVAL_TEST_ONLY, AGENT_CONFIRM_ASK_MS, AGENT_CONFIRM_CANT_PROVE,
-    AGENT_CONFIRM_DECLINED, AGENT_CONFIRM_PAGE_CHANGED, AGENT_CONFIRM_SESSION_ENDED,
-    AGENT_INTERNAL_PAGE, AGENT_NEEDS_SESSION, AGENT_NO_SPACE, AGENT_NO_WEB_ORIGIN,
-    AGENT_ORIGIN_ASK_MS, AGENT_ORIGIN_DENIED, AGENT_ORIGIN_SESSION_ENDED, AGENT_SESSION_ASK_MS,
-    AGENT_SESSION_DENIED, AGENT_SPACE_NO_ROOM, AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction,
-    AgentCapabilitiesAnswer, AgentCapabilityFlags, AgentConsoleMessagesOutput,
-    AgentEnableShimOutput, AgentFillFormOutput, AgentFindRefsOutput, AgentFormField,
-    AgentHandleDialogOutput, AgentNetworkBodyKind, AgentNetworkRequestOutput,
+    ACT_TIMEOUT_MS, AGENT_ACCESS_OFF, AGENT_APPROVAL_TEST_ONLY, AGENT_CONFIRM_ASK_MS,
+    AGENT_CONFIRM_CANT_PROVE, AGENT_CONFIRM_DECLINED, AGENT_CONFIRM_PAGE_CHANGED,
+    AGENT_CONFIRM_SESSION_ENDED, AGENT_INTERNAL_PAGE, AGENT_NEEDS_SESSION, AGENT_NO_SPACE,
+    AGENT_NO_WEB_ORIGIN, AGENT_ORIGIN_ASK_MS, AGENT_ORIGIN_DENIED, AGENT_ORIGIN_SESSION_ENDED,
+    AGENT_SESSION_ASK_MS, AGENT_SESSION_DENIED, AGENT_SPACE_NO_ROOM, AGENT_TEST_WORLD_ONLY,
+    AgentActOutput, AgentAction, AgentCapabilitiesAnswer, AgentCapabilityFlags,
+    AgentConsoleMessagesOutput, AgentEnableShimOutput, AgentFillFormOutput, AgentFindRefsOutput,
+    AgentFormField, AgentHandleDialogOutput, AgentNetworkBodyKind, AgentNetworkRequestOutput,
     AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput, AgentRefMatch,
     AgentRequestOriginParams, AgentSessionAnswer, AgentSessionSpace, AgentSnapshotOutput,
     AgentStorageKind, AgentStorageOutput, AgentWaitCondition, AgentWaitForOutput,

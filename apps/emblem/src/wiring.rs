@@ -758,6 +758,23 @@ pub struct AgentAsk {
     pub peer: Option<Value>,
 }
 
+/// The window's look at Settings › Agent access after a call or an event (ADR-010 decision 3): when
+/// it went from on to off, every session ends in the window (`AgentBoard::access`), every approval
+/// the sheet still showed is answered `AGENT_ACCESS_OFF` in the engine, and the ids of the sessions
+/// that were live are returned, for the script router to stop (`Router::stop_all` with
+/// `SessionEnd::AccessOff`: their waiting requests answered, their connections closed; its news
+/// hands each to `Engine::end_agent_session`, which answers the session's origin asks and held
+/// calls and writes its one `ended` record). `None` for anything else.
+pub fn agent_access_now(
+    board: &mut crate::agent_session::AgentBoard,
+    engine: &mut Engine,
+    host: &mut dyn Host,
+) -> Option<Vec<u64>> {
+    let ended = board.access(engine.snapshot().settings.agent_access)?;
+    engine.deny_agent_session_asks(host);
+    Some(ended)
+}
+
 /// What the engine asked of the app about profiles (P5): enter a profile (`Effect::SwitchProfile`),
 /// or take one away (`Effect::DeleteProfile`). Deleting the current profile arrives as a switch to
 /// Personal and then the delete.
