@@ -22,7 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use emblem_domain::{BrowserState, Strip};
+use emblem_domain::{BrowserState, Strip, Tab};
 use emblem_primitives::{SpaceId, TabId};
 use gpui::{
     AnyElement, App, Bounds, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
@@ -315,6 +315,57 @@ pub fn pin_row_to_scroll(last: Option<ScrollKey>, strip: &Strip) -> Option<usize
         .map(|n| n / PIN_COLUMNS)
 }
 
+/// Where the tabs shown aside go (`Aside`): after the current space's (the Agent Space's tabs,
+/// while the person is in their own space), or before them (the person's own, while they are in
+/// the Agent Space). The "🤖 Agent" heading is always just above the Agent Space's tabs, so the
+/// person's tabs come first and the agent's after, whichever is current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsidePlace {
+    After,
+    Before,
+}
+
+/// What the sidebar (and the top strip) draws of the space shown aside while the `spaces` flag is
+/// off (`BrowserState::agent_aside`, MCP 3e follow-up): the Agent Space's tabs under "🤖 Agent"
+/// after the person's, so an agent never works in a tab the person can't see and Stop (ADR-010
+/// decision 3). Only the Agent Space is ever shown this way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aside {
+    /// The space whose tabs these are (the Agent Space, or the first space while the person is in
+    /// the Agent Space).
+    pub space: SpaceId,
+    /// The heading over the Agent Space's tabs: its icon and name ("🤖 Agent"; the person may
+    /// have renamed it).
+    pub heading: String,
+    /// The tabs, in their strip's order (its pins first, drawn as rows here), one row each.
+    pub tabs: Vec<TabId>,
+    pub place: AsidePlace,
+}
+
+/// The aside part of the sidebar for `state`, if any (see `Aside`). With the flag on, with no Agent
+/// Space, or with an Agent Space holding no tab while the person is in their own space: none.
+pub fn aside(state: &BrowserState) -> Option<Aside> {
+    let at = state.agent_aside()?;
+    let agent = state.spaces.get(at.agent)?;
+    Some(Aside {
+        space: at.aside,
+        heading: format!("{} {}", agent.icon, agent.name),
+        tabs: state
+            .parked
+            .get(&at.aside)
+            .map(|strip| strip.tabs.iter().map(|t| t.id).collect())
+            .unwrap_or_default(),
+        place: if at.in_agent_space() {
+            AsidePlace::Before
+        } else {
+            AsidePlace::After
+        },
+    })
+}
+
+/// The rows of tabs shown aside the sidebar shows at once; more scroll inside their block.
+pub const ASIDE_ROWS_SHOWN: f32 = 6.;
+
 /// A width the layout can use.
 fn usable_width(width: f32) -> f32 {
     if width.is_finite() {
@@ -460,9 +511,18 @@ pub struct Parts {
     /// The sidebar changing Space (`space_motion`): the pose and the other Space's tabs. `None`
     /// at rest, and then the pins and the list are the sidebar's own children as ever.
     pub motion: Option<Layers>,
+    /// The tabs shown aside while the `spaces` flag is off (`aside`), with their heading.
+    pub aside: Option<AsidePart>,
     /// Browser and window handles used by sidebar-wide navigation buttons (Mouse 4 / Mouse 5).
     browser: Entity<Browser>,
     root: WeakEntity<WindowView>,
+}
+
+/// The elements of the tabs shown aside (`Aside`): the "🤖 Agent" heading and the block of rows.
+pub struct AsidePart {
+    pub place: AsidePlace,
+    pub heading: AnyElement,
+    pub rows: AnyElement,
 }
 
 /// What a sidebar draws while it changes Space.
@@ -505,6 +565,7 @@ pub fn parts(
                         selected: selected == Some(t.id),
                         look: Look::Pin,
                         split_drop: false,
+                        aside: false,
                     };
                     let icon = icons.borrow_mut().of(state, t);
                     Some(tab(t, at, theme, icon, browser, root))
@@ -529,8 +590,85 @@ pub fn parts(
         foot: None,
         pin_scroll: pin_scroll.clone(),
         motion: None,
+        aside: aside(state).map(|a| aside_part(state, &a, theme, browser, root, icons)),
         browser: browser.clone(),
         root: root.clone(),
+    }
+}
+
+/// The heading over the Agent Space's tabs ("🤖 Agent"), small and dim, where a row's title starts.
+pub fn aside_heading(text: &str, theme: Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .w_full()
+        .min_w(px(0.))
+        .px(px(LIST_INSET_X + SIDE_PAD_X + 1.))
+        .pt(px(8.))
+        .pb(px(2.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.ink_dim)
+        .child(div().min_w(px(0.)).truncate().child(text.to_owned()))
+}
+
+/// The heading and the rows of the tabs shown aside. Each is drawn as a list row (a pin too: the
+/// block is short), clicked and closed as any (`tab.select`, `tab.close`: from the window the
+/// engine enters its space with that tab on screen, or closes it there), never dragged
+/// (`Place::aside`). The block shows `ASIDE_ROWS_SHOWN` rows and scrolls inside itself.
+fn aside_part(
+    state: &BrowserState,
+    aside: &Aside,
+    theme: Theme,
+    browser: &Entity<Browser>,
+    root: &WeakEntity<WindowView>,
+    icons: &Rc<RefCell<IconImages>>,
+) -> AsidePart {
+    let strip = state.parked.get(&aside.space);
+    let rows: Vec<AnyElement> = aside
+        .tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, id)| {
+            let t = strip?.get(*id)?;
+            let row = Tab {
+                pinned: false,
+                ..t.clone()
+            };
+            let at = Place {
+                index,
+                selected: false,
+                look: Look::Side,
+                split_drop: false,
+                aside: true,
+            };
+            let icon = icons.borrow_mut().of(state, t);
+            Some(
+                div()
+                    .w_full()
+                    .h(px(ROW_PITCH))
+                    .pb(px(ROW_GAP))
+                    .child(tab(&row, at, theme, icon, browser, root))
+                    .into_any_element(),
+            )
+        })
+        .collect();
+    AsidePart {
+        place: aside.place,
+        heading: aside_heading(&aside.heading, theme).into_any_element(),
+        rows: div()
+            .id("aside-tabs")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .max_h(px(ASIDE_ROWS_SHOWN * ROW_PITCH + LIST_PAD_T))
+            .overflow_y_scroll()
+            .px(px(LIST_INSET_X))
+            .pt(px(LIST_PAD_T))
+            .children(rows)
+            .into_any_element(),
     }
 }
 
@@ -568,6 +706,7 @@ pub fn other_layer(
                         selected: selected == Some(t.id),
                         look: Look::Pin,
                         split_drop: false,
+                        aside: false,
                     };
                     let icon = icons.borrow_mut().of(state, t);
                     Some(tab(t, at, theme, icon, browser, root))
@@ -657,6 +796,7 @@ fn list_row(
                 selected: selected == Some(t.id),
                 look: Look::Side,
                 split_drop: state.settings.flags.split_view && !t.pinned && dragging,
+                aside: false,
             };
             let icon = icons.borrow_mut().of(state, t);
             Some(tab(t, at, theme, icon, browser, root))
@@ -798,6 +938,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         foot,
         pin_scroll,
         motion,
+        aside,
         browser,
         root,
     } = parts;
@@ -966,12 +1107,28 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .children(top)
         .child(new_tab)
         .children(match motion {
-            // At rest the pins and the list are the sidebar's own children.
-            None => pins
-                .map(IntoElement::into_any_element)
-                .into_iter()
-                .chain(std::iter::once(list))
-                .collect::<Vec<AnyElement>>(),
+            // At rest the pins and the list are the sidebar's own children, with the tabs shown
+            // aside (the `spaces` flag is off, so nothing changes Space then): the person's first,
+            // the "🤖 Agent" heading, then the Agent Space's.
+            None => {
+                let live = pins
+                    .map(IntoElement::into_any_element)
+                    .into_iter()
+                    .chain(std::iter::once(list));
+                match aside {
+                    None => live.collect::<Vec<AnyElement>>(),
+                    Some(AsidePart {
+                        place: AsidePlace::After,
+                        heading,
+                        rows,
+                    }) => live.chain([heading, rows]).collect(),
+                    Some(AsidePart {
+                        place: AsidePlace::Before,
+                        heading,
+                        rows,
+                    }) => [rows, heading].into_iter().chain(live).collect(),
+                }
+            }
             Some(layers) => vec![changing(layers, pins, list, usable_width(width))],
         })
         .children(foot)
@@ -1036,7 +1193,6 @@ fn changing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emblem_domain::Tab;
     use emblem_primitives::Millis;
 
     /// The cover over the other Space's layer (`changing`) blocks presses on its tabs but lets
@@ -1439,6 +1595,189 @@ mod tests {
         );
     }
 
+    /// A profile with the flag off: Personal (current) with a pin and two tabs, Work with one tab,
+    /// and the Agent Space ("🤖 Agent", space 3) with a pin and two tabs. Run through the real engine,
+    /// so the click below is what the window's click does.
+    fn agent_aside_engine() -> (
+        emblem_engine::Engine,
+        emblem_testkit::FakeWeb,
+        emblem_testkit::FakeHost,
+    ) {
+        use emblem_domain::{Space, Spaces};
+        use emblem_primitives::SpaceId;
+        let space = |id: u64, name: &str, icon: &str, agent: bool| Space {
+            id: SpaceId::from_raw(id),
+            name: name.to_owned(),
+            icon: icon.to_owned(),
+            shares_sign_ins: !agent,
+            agent,
+            accent: 0,
+        };
+        let state = BrowserState {
+            spaces: Spaces::from_parts(
+                vec![
+                    space(1, "Personal", "\u{1F3E0}", false),
+                    space(2, "Work", "\u{1F4BC}", false),
+                    space(3, "Agent", "\u{1F916}", true),
+                ],
+                SpaceId::FIRST,
+            ),
+            ..BrowserState::default()
+        };
+        let mut engine = emblem_engine::Engine::new(
+            emblem_engine::Registry::build(emblem_engine::cmds::all()).unwrap(),
+            state,
+            std::sync::Arc::new(emblem_testkit::FakeClock::new(0)),
+        );
+        let (mut web, mut host) = (
+            emblem_testkit::FakeWeb::new(),
+            emblem_testkit::FakeHost::new(),
+        );
+        let tabs = |urls: &[(&str, bool)]| -> Vec<serde_json::Value> {
+            urls.iter()
+                .map(|(u, pinned)| json!({ "url": format!("https://{u}/"), "title": u, "pinned": pinned }))
+                .collect()
+        };
+        let doc = json!({
+            "version": 1,
+            "tabs": tabs(&[("p.test", true), ("a.test", false), ("b.test", false)]),
+            "selected": 1,
+            "current_space": 1,
+            "spaces": [
+                { "id": 2, "tabs": tabs(&[("w.test", false)]), "selected": 0 },
+                { "id": 3, "tabs": tabs(&[("agpin.test", true), ("ag1.test", false), ("ag2.test", false)]), "selected": 2 },
+            ],
+        });
+        engine
+            .execute(
+                "session.restore",
+                json!({ "doc": doc }),
+                emblem_engine::Call::internal(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        (engine, web, host)
+    }
+
+    fn hosts_of(state: &BrowserState, ids: &[TabId]) -> Vec<String> {
+        ids.iter()
+            .filter_map(|id| state.find_tab(*id))
+            .map(|t| t.host().unwrap_or("blank").to_owned())
+            .collect()
+    }
+
+    /// MCP 3e follow-up: with the `spaces` flag off the sidebar shows the Agent Space's tabs after
+    /// the person's, under "🤖 Agent" (its icon and name), in their strip's order (its pin too).
+    /// A click on one shows it (the engine enters the Agent Space with that tab on screen); the
+    /// person's tabs are then the ones aside, before the heading, and a click on one goes back.
+    /// Never another space; nothing aside with the flag on, nor with an Agent Space with no tab.
+    #[test]
+    fn with_spaces_off_the_agent_spaces_tabs_show_after_the_persons() {
+        use emblem_primitives::SpaceId;
+        let (mut engine, mut web, mut host) = agent_aside_engine();
+        let st = engine.snapshot();
+        assert!(!st.settings.flags.spaces);
+        let a = aside(st).expect("the Agent Space's tabs are shown");
+        assert_eq!(a.space, SpaceId::from_raw(3));
+        assert_eq!(a.heading, "\u{1F916} Agent");
+        assert_eq!(a.place, AsidePlace::After);
+        assert_eq!(
+            hosts_of(st, &a.tabs),
+            ["agpin.test", "ag1.test", "ag2.test"]
+        );
+        // The person's own rows are the current strip's, as ever: Work's tab is nowhere.
+        assert!(!hosts_of(st, &a.tabs).contains(&"w.test".to_owned()));
+
+        // The click on ag1 (what the row's left click runs: `tab.select` from the window).
+        let ag1 = a.tabs[1];
+        engine
+            .execute(
+                "tab.select",
+                json!({ "id": ag1.0 }),
+                emblem_engine::Call::ui(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let st = engine.snapshot();
+        assert_eq!(st.spaces.current(), SpaceId::from_raw(3));
+        assert_eq!(st.strip.selected, Some(ag1));
+        assert!(!st.settings.flags.spaces, "Spaces stays off");
+        let a = aside(st).expect("the person's tabs are shown");
+        assert_eq!(a.space, SpaceId::FIRST);
+        assert_eq!(a.place, AsidePlace::Before);
+        assert_eq!(
+            a.heading, "\u{1F916} Agent",
+            "the heading stays over the agent's tabs"
+        );
+        assert_eq!(hosts_of(st, &a.tabs), ["p.test", "a.test", "b.test"]);
+
+        // Back to the person's tab.
+        let b = a.tabs[2];
+        engine
+            .execute(
+                "tab.select",
+                json!({ "id": b.0 }),
+                emblem_engine::Call::ui(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap();
+        let st = engine.snapshot();
+        assert_eq!(st.spaces.current(), SpaceId::FIRST);
+        assert_eq!(st.strip.selected, Some(b));
+        assert_eq!(aside(st).map(|a| a.place), Some(AsidePlace::After));
+
+        // The flag on: the Agent Space is a space with its dot, nothing aside.
+        let mut on = st.clone();
+        on.settings.flags.spaces = true;
+        assert_eq!(aside(&on), None);
+        // The agent's tabs all closed (the × on each row): nothing aside.
+        for id in aside(st).unwrap().tabs {
+            engine
+                .execute(
+                    "tab.close",
+                    json!({ "id": id.0 }),
+                    emblem_engine::Call::ui(),
+                    &mut web,
+                    &mut host,
+                )
+                .unwrap();
+        }
+        let st = engine.snapshot();
+        assert_eq!(st.spaces.current(), SpaceId::FIRST);
+        assert_eq!(aside(st), None);
+    }
+
+    /// The tabs shown aside are drawn below the list (the agent's) or above it (the person's,
+    /// with the heading between), never inside the live list's maths; their rows are never dragged
+    /// nor dropped on (`Place::aside`: `index` is a position in their own strip), in the sidebar
+    /// and in the top strip.
+    #[test]
+    fn aside_rows_sit_around_the_list_and_never_drag() {
+        let source = include_str!("sidebar.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(production.contains("}) => live.chain([heading, rows]).collect(),"));
+        assert!(production.contains("}) => [rows, heading].into_iter().chain(live).collect(),"));
+        let part = &production[production.find("fn aside_part(").unwrap()..];
+        let part = &part[..part.find("\n}\n").unwrap()];
+        assert!(part.contains("aside: true,"), "{part}");
+        assert!(!part.contains("aside: false"), "{part}");
+        let row = include_str!("tab_row.rs");
+        let row = &row[..row.find("#[cfg(test)]").unwrap()];
+        // The drag, the drop and the drop zones are all behind `!aside`.
+        assert!(row.contains(".when(!aside, |d| {\n            d.drag_over::<DraggedTab>("));
+        assert!(row.contains(".when(!aside, |d| {\n            // The drag's closure"));
+        assert!(row.contains("let split_drop = split_drop && !aside;"));
+        let strip = &row[row.find("pub fn tab_row(").unwrap()..];
+        let strip = &strip[..strip.find("\n}\n").unwrap()];
+        assert!(strip.contains("aside: true,"), "the top strip's aside tabs");
+        assert!(
+            strip.contains(".children(before)\n        .children(tabs)\n        .children(after)")
+        );
+    }
+
     /// The top row shows the current space's name with the `spaces` flag on, and nothing with it
     /// off (and nothing for a name that is empty).
     #[test]
@@ -1521,8 +1860,9 @@ mod tests {
         assert!(row.contains(".size(px(16.))"), "{row}");
         // The rows, the pins and the new-tab row share the one inset.
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
-        // (Two more are the other Space's layer, which is drawn to match: `other_layer`.)
-        assert_eq!(production.matches(".px(px(LIST_INSET_X))").count(), 5);
+        // (Two more are the other Space's layer, which is drawn to match: `other_layer`; one more
+        // the block of tabs shown aside with the flag off: `aside_part`.)
+        assert_eq!(production.matches(".px(px(LIST_INSET_X))").count(), 6);
     }
 
     #[test]

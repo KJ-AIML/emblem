@@ -218,14 +218,26 @@ pub struct Look {
     pub spaces: Vec<SpaceChip>,
     /// "The agent can use your sign-ins in Work." for each space turned on.
     pub space_warnings: Vec<String>,
-    /// While the `spaces` flag is off the window shows no spaces, so the Agent Space's tabs can't
-    /// be seen there: the sheet says so.
-    pub spaces_hint: Option<&'static str>,
+    /// While the `spaces` flag is off the window shows no spaces, but it shows the Agent Space's
+    /// tabs after the person's, under "🤖 Agent" (`sidebar::aside`): the sheet says where.
+    pub spaces_hint: Option<String>,
 }
 
-/// What the sheet says while the `spaces` flag is off.
-pub const SPACES_OFF_HINT: &str =
-    "Spaces are off: turn them on in Settings to see the Agent Space\u{2019}s tabs.";
+/// What the sheet says while the `spaces` flag is off, with the Agent Space's icon and name (or
+/// 🤖 Agent before Emblem made it): where its tabs show.
+pub fn spaces_off_hint(spaces: &Spaces) -> String {
+    let (icon, name) = agent_icon_and_name(spaces);
+    format!("The agent\u{2019}s tabs show after yours, under \u{201c}{icon} {name}\u{201d}.")
+}
+
+/// The Agent Space's icon and name, or 🤖 Agent before Emblem made it.
+fn agent_icon_and_name(spaces: &Spaces) -> (&str, &str) {
+    spaces
+        .agent_space()
+        .map_or((AGENT_SPACE_ICON, AGENT_SPACE_NAME), |s| {
+            (s.icon.as_str(), s.name.as_str())
+        })
+}
 
 /// The sheet's words for the board's shown ask, if any. `spaces` is the profile's list, and
 /// `spaces_on` the `spaces` flag.
@@ -264,18 +276,14 @@ pub fn look(board: &AgentBoard, spaces: &Spaces, spaces_on: bool) -> Option<Look
             .filter(|s| !s.agent && shown.spaces.contains(&s.id))
             .map(|s| format!("The agent can use your sign-ins in {}.", s.name))
             .collect(),
-        spaces_hint: (!spaces_on).then_some(SPACES_OFF_HINT),
+        spaces_hint: (!spaces_on).then(|| spaces_off_hint(spaces)),
     })
 }
 
 /// The "Spaces:" row for an ask whose person turned `on` on: the Agent Space's fixed chip (its
 /// icon and name, or 🤖 Agent before Emblem made it), then every other space of the profile.
 fn space_chips(on: &std::collections::BTreeSet<SpaceId>, spaces: &Spaces) -> Vec<SpaceChip> {
-    let (icon, name) = spaces
-        .agent_space()
-        .map_or((AGENT_SPACE_ICON, AGENT_SPACE_NAME), |s| {
-            (s.icon.as_str(), s.name.as_str())
-        });
+    let (icon, name) = agent_icon_and_name(spaces);
     std::iter::once(SpaceChip {
         space: None,
         label: format!("{icon} {name} (signed out)"),
@@ -607,8 +615,8 @@ impl AgentSheet {
         for warning in &look.space_warnings {
             space_notes = space_notes.child(div().text_color(theme.warn).child(warning.clone()));
         }
-        if let Some(hint) = look.spaces_hint {
-            space_notes = space_notes.child(div().text_color(theme.ink_dim).child(hint));
+        if let Some(hint) = &look.spaces_hint {
+            space_notes = space_notes.child(div().text_color(theme.ink_dim).child(hint.clone()));
         }
         let text = div()
             .flex()
@@ -944,7 +952,15 @@ mod tests {
         assert_eq!(l.spaces[0].label, "\u{1F916} Bots (signed out)");
         assert_eq!(l.spaces[0].space, None);
         assert_eq!(l.spaces[1].space, Some(SpaceId::FIRST));
-        assert_eq!(l.spaces_hint, Some(SPACES_OFF_HINT));
+        // With Spaces off the sheet says where the agent's tabs show, under the space's own name.
+        assert_eq!(
+            l.spaces_hint.as_deref(),
+            Some("The agent\u{2019}s tabs show after yours, under \u{201c}\u{1F916} Bots\u{201d}.")
+        );
+        assert_eq!(
+            spaces_off_hint(&no_agent),
+            "The agent\u{2019}s tabs show after yours, under \u{201c}\u{1F916} Agent\u{201d}."
+        );
     }
 
     /// MCP 3d-i: the grant prompt names the client, what it wants (act, or developer tools), the
