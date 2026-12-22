@@ -7089,6 +7089,175 @@ fn agent_slice_1e_caps_fill_form_wait_for_handle_dialog_and_find_refs() -> Res<(
     Ok(())
 }
 
+/// `agent.waitFor {condition: load}` right after `tab.navigate`: the old document is still there
+/// and already complete, so asking the page would answer at once (`elapsed_ms: 0`) and the next
+/// snapshot would name elements of the document that goes. While a navigation is under way
+/// (`Tab::loading`, what `tab.wait` reads) the engine waits for the new document's load itself.
+#[test]
+fn wait_for_load_after_a_navigation_waits_for_the_new_document() -> Res<()> {
+    let mut w = World::test_world()?;
+    w.web = FakeWeb::with_caps(agent_caps());
+    let opened = w.script("tab.new", json!({ "url": "https://shop.test/" }))?;
+    let tab = TabId(opened["id"].as_u64().ok_or("tab id")?);
+    w.web_event(WebEvent::LoadFinished { tab })?;
+    let asked_page = |w: &World| {
+        w.web
+            .applied
+            .iter()
+            .filter(|e| matches!(e, Effect::AgentWaitFor { .. }))
+            .count()
+    };
+    let load_out = |w: &World, reply: ReplyId| -> Res<cmds::AgentWaitForOutput> {
+        let [Ok(v)] = w.answers(reply)[..] else {
+            return Err(format!("expected one answer, got {:?}", w.answers(reply)).into());
+        };
+        Ok(serde_json::from_value(v.clone())?)
+    };
+
+    // A loaded tab: the page is asked, as before.
+    let reply = w.pending(
+        "agent.waitFor",
+        json!({ "id": tab.0, "condition": "load" }),
+        Call::script(),
+    )?;
+    assert_eq!(asked_page(&w), 1);
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(json!({ "met": true, "timed_out": false, "elapsed_ms": 0 }).to_string()),
+    })?;
+    assert!(load_out(&w, reply)?.met);
+
+    // Navigate, then wait: not answered from the old document, nor at the commit.
+    w.script(
+        "tab.navigate",
+        json!({ "id": tab.0, "url": "https://shop.test/next" }),
+    )?;
+    let reply = w.pending(
+        "agent.waitFor",
+        json!({ "id": tab.0, "condition": "load", "timeout_ms": 5_000 }),
+        Call::script(),
+    )?;
+    assert_eq!(asked_page(&w), 1, "the old document is not asked");
+    assert_eq!(
+        w.web.applied.last(),
+        Some(&Effect::Timer {
+            after_ms: 5_000,
+            reply
+        })
+    );
+    assert!(w.answers(reply).is_empty());
+    w.clock.advance(300);
+    w.web_event(WebEvent::Committed {
+        tab,
+        url: url("https://shop.test/next")?,
+    })?;
+    assert!(
+        w.answers(reply).is_empty(),
+        "not before the commit, nor at it"
+    );
+    // Another tab's load is not this one's.
+    let other = w.script(
+        "tab.new",
+        json!({ "url": "https://other.test/", "background": true }),
+    )?;
+    w.web_event(WebEvent::LoadFinished {
+        tab: TabId(other["id"].as_u64().ok_or("other id")?),
+    })?;
+    assert!(w.answers(reply).is_empty());
+    w.clock.advance(400);
+    w.web_event(WebEvent::LoadFinished { tab })?;
+    assert_eq!(
+        load_out(&w, reply)?,
+        cmds::AgentWaitForOutput {
+            condition: cmds::AgentWaitCondition::Load,
+            met: true,
+            timed_out: false,
+            elapsed_ms: 700,
+        }
+    );
+    // Its timer fires later: nothing more is said.
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(w.answers(reply).len(), 1);
+    // Loaded now: the next wait asks the page again.
+    let reply = w.pending(
+        "agent.waitFor",
+        json!({ "id": tab.0, "condition": "load" }),
+        Call::script(),
+    )?;
+    assert_eq!(asked_page(&w), 2);
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(json!({ "met": true, "timed_out": false, "elapsed_ms": 0 }).to_string()),
+    })?;
+
+    // Other conditions still ask the page while it loads.
+    w.script(
+        "tab.navigate",
+        json!({ "id": tab.0, "url": "https://shop.test/a" }),
+    )?;
+    let reply = w.pending(
+        "agent.waitFor",
+        json!({ "id": tab.0, "condition": "text", "value": "Order" }),
+        Call::script(),
+    )?;
+    assert_eq!(asked_page(&w), 3);
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(json!({ "met": true, "timed_out": false, "elapsed_ms": 5 }).to_string()),
+    })?;
+
+    // The load does not end in time: the page wait's own timeout answer.
+    let reply = w.pending(
+        "agent.waitFor",
+        json!({ "id": tab.0, "condition": "load", "timeout_ms": 1_500 }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(
+        load_out(&w, reply)?,
+        cmds::AgentWaitForOutput {
+            condition: cmds::AgentWaitCondition::Load,
+            met: false,
+            timed_out: true,
+            elapsed_ms: 1_500,
+        }
+    );
+    w.web_event(WebEvent::LoadFinished { tab })?;
+    assert_eq!(w.answers(reply).len(), 1, "the late load says nothing more");
+
+    // A crash or a closed tab ends the wait, as for `tab.wait`.
+    w.script(
+        "tab.navigate",
+        json!({ "id": tab.0, "url": "https://shop.test/b" }),
+    )?;
+    let reply = w.pending(
+        "agent.waitFor",
+        json!({ "id": tab.0, "condition": "load" }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::ContentCrashed { tab })?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::WebEngine);
+    let c = w.script(
+        "tab.new",
+        json!({ "url": "https://c.test/", "background": true }),
+    )?;
+    let c = TabId(c["id"].as_u64().ok_or("c id")?);
+    let reply = w.pending(
+        "agent.waitFor",
+        json!({ "id": c.0, "condition": "load" }),
+        Call::script(),
+    )?;
+    w.ui("tab.close", json!({ "id": c.0 }))?;
+    let [Err(e)] = w.answers(reply)[..] else {
+        return Err("expected one error".into());
+    };
+    assert_eq!(e.code, ErrorCode::NotFound);
+    Ok(())
+}
+
 /// ADR-009 Slice 1f: `page.screenshot { marks, ref_id }` requires a test world and the
 /// `agent_screenshot_marks` capability, validates `ref_id`, and emits `Effect::AgentScreenshot`
 /// while plain `page.screenshot` keeps emitting `Effect::Screenshot`.
