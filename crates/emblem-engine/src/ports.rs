@@ -317,6 +317,12 @@ pub trait Host {
 
     /// Resolves a `Pending` reply: the script socket answers its caller, a wait ends.
     fn reply(&mut self, id: ReplyId, v: Result<serde_json::Value, EngineError>);
+
+    /// Hands a line of the agent activity log to the app, which appends it to the profile's
+    /// `agent-activity.jsonl` (ADR-010 decision 8). Only the engine's `audit` makes one: a record of
+    /// a session the person approved, with nothing private in it. A host that keeps no log drops
+    /// it.
+    fn activity(&mut self, _record: emblem_domain::agent_activity::ActivityRecord) {}
 }
 
 /// Something that happened outside the engine, sent to it by the web engine (and, for

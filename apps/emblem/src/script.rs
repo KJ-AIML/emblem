@@ -160,6 +160,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use emblem_domain::agent_activity::SessionEnd;
 use emblem_engine::agent_access::{AgentGrant, AgentMode};
 use emblem_engine::cmds::AgentSessionAnswer;
 use emblem_engine::{EngineError, Outcome};
@@ -696,9 +697,10 @@ pub enum AgentNews {
     /// A call of `session` started (`Touch::Nothing`: the idle clock starts again) or finished
     /// having read or acted on a tab.
     Called { session: u64, touch: Touch },
-    /// The session is over: its connection closed, the person stopped it, its one call is done
-    /// (**Allow once**), or a new approval on its connection replaced it.
-    Ended { session: u64 },
+    /// The session is over (`why`): its connection closed, the person stopped it, its lifetime
+    /// ended, its one call is done (**Allow once**), or a new approval on its connection replaced
+    /// it.
+    Ended { session: u64, why: SessionEnd },
     /// The connection that asked for a session (the ask `reply`) closed before the person
     /// answered: the sheet need not ask any more.
     AskGone { reply: ReplyId },
@@ -992,7 +994,7 @@ impl Router {
                 });
             }
             if call.last {
-                self.revoke(call.session);
+                self.revoke(call.session, SessionEnd::OnceSpent);
             }
         }
         reply.answer(answer);
@@ -1030,7 +1032,7 @@ impl Router {
         }
         // A connection holds one session: a new approval ends the one it held, everywhere.
         if let Some(old) = self.sessions.get(&conn).map(|s| s.grant.session()) {
-            self.revoke(old);
+            self.revoke(old, SessionEnd::Replaced);
         }
         self.sessions.insert(
             conn,
@@ -1054,11 +1056,11 @@ impl Router {
     /// next request on it runs as a plain script call (refused on the real profile without a
     /// session). Requests already running finish. Used when a new approval replaces a session and
     /// when an **Allow once** session's call is done; the person's **Stop** is `stop`.
-    pub fn revoke(&mut self, session: u64) {
+    pub fn revoke(&mut self, session: u64, why: SessionEnd) {
         let before = self.sessions.len();
         self.sessions.retain(|_, s| s.grant.session() != session);
         if self.sessions.len() != before {
-            self.news.push(AgentNews::Ended { session });
+            self.news.push(AgentNews::Ended { session, why });
         }
     }
 
@@ -1067,7 +1069,7 @@ impl Router {
     /// `AGENT_SESSION_STOPPED` (their commands still run out in the engine; their late answers find
     /// nothing, as for a closed connection), and the connection is closed. An unknown session does
     /// nothing.
-    pub fn stop(&mut self, session: u64) {
+    pub fn stop(&mut self, session: u64, why: SessionEnd) {
         let conns: Vec<ConnId> = self
             .sessions
             .iter()
@@ -1101,18 +1103,18 @@ impl Router {
                     held.conn.close();
                 }
             }
-            self.news.push(AgentNews::Ended { session });
+            self.news.push(AgentNews::Ended { session, why });
         }
     }
 
     /// Stops every agent session (`stop`): the Mac sleeps or locks, the profile changes, Emblem
     /// quits.
-    pub fn stop_all(&mut self) {
+    pub fn stop_all(&mut self, why: SessionEnd) {
         let mut all: Vec<u64> = self.sessions.values().map(|s| s.grant.session()).collect();
         all.sort_unstable();
         all.dedup();
         for session in all {
-            self.stop(session);
+            self.stop(session, why);
         }
     }
 
@@ -1154,6 +1156,7 @@ impl Router {
         if let Some(held) = self.sessions.remove(&conn) {
             self.news.push(AgentNews::Ended {
                 session: held.grant.session(),
+                why: SessionEnd::Closed,
             });
         }
         let gone: Vec<ReplyId> = self
@@ -1979,7 +1982,10 @@ mod tests {
                     session: 4,
                     touch: Touch::Tab(TabId(3)),
                 },
-                AgentNews::Ended { session: 4 },
+                AgentNews::Ended {
+                    session: 4,
+                    why: SessionEnd::OnceSpent
+                },
             ]
         );
         let (req, _rx) = request_with(CONN, &state, 4, "echo", json!({}));
@@ -2051,9 +2057,9 @@ mod tests {
         let (req, rx_b) = request_with(b, &sb, 3, "later", json!({}));
         router.handle(req, &mut fake);
         router.take_news();
-        router.stop(99);
+        router.stop(99, SessionEnd::Stop);
         assert!(router.take_news().is_empty());
-        router.stop(7);
+        router.stop(7, SessionEnd::Stop);
         let mut lines = Vec::new();
         for rx in [&rx1, &rx2] {
             let queued = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2068,7 +2074,13 @@ mod tests {
             "one line closes it (on unix)"
         );
         assert_eq!(router.session_of(a), None);
-        assert_eq!(router.take_news(), [AgentNews::Ended { session: 7 }]);
+        assert_eq!(
+            router.take_news(),
+            [AgentNews::Ended {
+                session: 7,
+                why: SessionEnd::Stop
+            }]
+        );
         // The engine's late answer finds nothing.
         router.deliver(first, Ok(json!("late")));
         assert!(rx1.try_recv().is_err());
@@ -2077,12 +2089,18 @@ mod tests {
         assert!(router.session_of(b).is_some());
         assert!(!sb.is_closed());
         // Its one waiting request is the last line, which closes the connection.
-        router.stop(8);
+        router.stop(8, SessionEnd::Idle);
         let queued = rx_b.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(closes_after(&queued), cfg!(unix));
         assert!(queued.line.contains(AGENT_SESSION_STOPPED));
         assert_eq!(router.session_of(b), None);
-        assert_eq!(router.take_news(), [AgentNews::Ended { session: 8 }]);
+        assert_eq!(
+            router.take_news(),
+            [AgentNews::Ended {
+                session: 8,
+                why: SessionEnd::Idle
+            }]
+        );
         // Stop all: every live session; with nothing waiting, each connection is closed at once.
         let (c, d) = (ConnId(3), ConnId(4));
         let (sc, sd) = (ConnState::detached(), ConnState::detached());
@@ -2100,13 +2118,19 @@ mod tests {
             &sd,
             json!({ "session": 11, "mode": "dev" }),
         );
-        router.stop_all();
+        router.stop_all(SessionEnd::Away);
         assert!(sc.is_closed() && sd.is_closed());
         assert_eq!(
             router.take_news(),
             [
-                AgentNews::Ended { session: 10 },
-                AgentNews::Ended { session: 11 }
+                AgentNews::Ended {
+                    session: 10,
+                    why: SessionEnd::Away
+                },
+                AgentNews::Ended {
+                    session: 11,
+                    why: SessionEnd::Away
+                }
             ]
         );
     }
@@ -2196,7 +2220,10 @@ mod tests {
         assert_eq!(
             router.take_news(),
             [
-                AgentNews::Ended { session: 6 },
+                AgentNews::Ended {
+                    session: 6,
+                    why: SessionEnd::Closed
+                },
                 AgentNews::AskGone { reply: asked },
             ]
         );
@@ -2269,7 +2296,7 @@ mod tests {
                 Ok(json!({ "session": session, "mode": "act" })),
             );
         }
-        router.revoke(7);
+        router.revoke(7, SessionEnd::Stop);
         assert_eq!(router.session_of(a), None);
         assert_eq!(
             router.session_of(b),
@@ -2279,7 +2306,7 @@ mod tests {
         router.handle(req, &mut fake);
         assert_eq!(last_grant(&fake), None, "a stopped session carries nothing");
         // An unknown session: nothing changes.
-        router.revoke(99);
+        router.revoke(99, SessionEnd::Stop);
         assert!(router.session_of(b).is_some());
         // A new approval on a connection ends the session it held.
         let (req, _rx) = request_from(b, 4, REQUEST_SESSION, ask("agent"), None);
@@ -4297,7 +4324,7 @@ mod tests {
         router.handle(req, &mut target);
         assert_eq!(line(&rx)["err"]["message"], cmds::AGENT_NEEDS_SESSION);
         // Stop: the connection's calls carry nothing again.
-        router.revoke(session);
+        router.revoke(session, SessionEnd::Stop);
         let (req, rx) = request_from(a, 5, "window.probe", json!({}), None);
         router.handle(req, &mut target);
         assert_eq!(line(&rx)["err"]["message"], cmds::AGENT_NEEDS_SESSION);
@@ -4467,12 +4494,12 @@ mod tests {
         );
         router.handle(req, &mut target);
         let b_reply = asked(&target)[1];
-        router.stop(session);
+        router.stop(session, SessionEnd::Stop);
         // The app hands every `Ended` to the engine (`Browser::agent_news`).
         for news in router.take_news() {
-            if let AgentNews::Ended { session } = news {
+            if let AgentNews::Ended { session, why } = news {
                 let EngineRuns { engine, host, .. } = &mut target.0;
-                engine.end_agent_session(session, host);
+                engine.end_agent_session(session, why, host);
             }
         }
         assert!(target.0.engine.agent_origins_of(session).is_none());

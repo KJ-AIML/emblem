@@ -760,7 +760,7 @@ fn stop_button(
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
             trampoline::guard(|| {
                 with_browser(&browser, cx, |b, cx| {
-                    b.stop_agent(session, "the person pressed Stop", cx);
+                    b.stop_agent(session, emblem_domain::agent_activity::SessionEnd::Stop, cx);
                 });
             });
         })

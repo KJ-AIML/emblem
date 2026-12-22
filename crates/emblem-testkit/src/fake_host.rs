@@ -1,5 +1,6 @@
 //! `FakeHost`: a `Host` that keeps what the engine handed it.
 
+use emblem_domain::agent_activity::ActivityRecord;
 use emblem_engine::{EngineError, Host};
 use emblem_primitives::ReplyId;
 use emblem_store::{Persisted, Record};
@@ -13,6 +14,8 @@ pub struct FakeHost {
     pub persisted: Vec<Record>,
     /// The `Pending` replies the engine resolved, with the answer.
     pub replies: Vec<(ReplyId, Result<Value, EngineError>)>,
+    /// The agent activity log's records the engine handed over (ADR-010 decision 8), in order.
+    pub activity: Vec<ActivityRecord>,
     /// While true, `persist` panics (nothing is kept), to show that the engine survives a host
     /// that crashes.
     pub panic_persist: bool,
@@ -40,6 +43,10 @@ impl Host for FakeHost {
             std::panic::resume_unwind(Box::new("FakeHost::panic_reply"));
         }
         self.replies.push((id, v));
+    }
+
+    fn activity(&mut self, record: ActivityRecord) {
+        self.activity.push(record);
     }
 }
 

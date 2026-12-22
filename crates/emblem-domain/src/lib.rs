@@ -22,6 +22,7 @@
 //! Pure crate: no IO, no wall clock, no threads, no tokio, no redb, no gpui, no objc2.
 
 pub mod address;
+pub mod agent_activity;
 pub mod bookmarks;
 pub mod clean_link;
 pub mod consequence;
