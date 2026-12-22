@@ -39,6 +39,11 @@ const fn key(id: &'static str, accel: &'static str) -> KeyBinding {
     }
 }
 
+/// The PC's hard reload: Ctrl+Shift+R reloads the page past the caches (Reload Page From Origin),
+/// as in Chrome, Edge and Firefox. `Keymap::for_pc` adds it; on the Mac ⇧⌘R stays the reader's
+/// (Safari's key) and the hard reload is ⌥⌘R.
+pub const PC_HARD_RELOAD: KeyBinding = with("tab.reload", "ctrl-shift-r", r#"{"fromOrigin":true}"#);
+
 /// A binding with params (JSON text).
 const fn with(id: &'static str, accel: &'static str, params: &'static str) -> KeyBinding {
     KeyBinding {
@@ -467,6 +472,11 @@ impl Keymap {
         for b in &self.bindings {
             let accel = if b.id == "space.enterIndex" {
                 pc_space_index_accel(b.accel).or_else(|| pc_accel(b.accel))
+            } else if b.id == "reader.toggle" && b.accel == "cmd-shift-r" {
+                // Ctrl+Shift+R is every Windows browser's hard reload (Chrome, Edge, Firefox), so
+                // the reader takes F9, Edge's key for its Immersive Reader, and Ctrl+Shift+R
+                // reloads past the caches (`PC_HARD_RELOAD`).
+                Some("f9")
             } else {
                 pc_accel(b.accel)
             };
@@ -476,6 +486,21 @@ impl Keymap {
             if claim_accel(&mut claimed, accel, b.flag, b.unless) {
                 bindings.push(KeyBinding { accel, ..*b });
             }
+        }
+        // A keymap with a hard reload (⌥⌘R) also gets the PC's own key for it.
+        let has_hard_reload = self
+            .bindings
+            .iter()
+            .any(|b| b.id == PC_HARD_RELOAD.id && b.params == PC_HARD_RELOAD.params);
+        if has_hard_reload
+            && claim_accel(
+                &mut claimed,
+                PC_HARD_RELOAD.accel,
+                PC_HARD_RELOAD.flag,
+                PC_HARD_RELOAD.unless,
+            )
+        {
+            bindings.push(PC_HARD_RELOAD);
         }
         if self.bindings.iter().any(|b| b.id == "space.enterIndex") {
             for extra in [
@@ -753,6 +778,39 @@ mod tests {
             ) || (b.id, b.accel) == ("tab.reload", "cmd-alt-r");
             assert_eq!(b.params.is_some(), takes, "{}", b.accel);
         }
+    }
+
+    #[test]
+    fn the_pc_hard_reload_is_ctrl_shift_r_and_the_reader_moves_to_f9() {
+        // Windows browsers' hard reload; the Mac keeps Safari's keys (⇧⌘R reader, ⌥⌘R hard reload).
+        let pc = Keymap::default().for_pc();
+        let on = |accel: &str| {
+            pc.bindings()
+                .iter()
+                .find(|b| b.accel == accel)
+                .map(|b| (b.id, b.params))
+        };
+        assert_eq!(
+            on("ctrl-shift-r"),
+            Some(("tab.reload", Some(r#"{"fromOrigin":true}"#)))
+        );
+        assert_eq!(on("f9"), Some(("reader.toggle", None)));
+        assert_eq!(
+            on("ctrl-alt-r"),
+            Some(("tab.reload", Some(r#"{"fromOrigin":true}"#)))
+        );
+        assert_eq!(on("ctrl-r"), Some(("tab.reload", None)));
+        assert_eq!(
+            pc.bindings()
+                .iter()
+                .filter(|b| b.accel == "ctrl-shift-r")
+                .count(),
+            1,
+            "nothing else on Ctrl+Shift+R"
+        );
+        let mac = Keymap::default();
+        assert_eq!(mac.command_for("cmd-shift-r"), Some("reader.toggle"));
+        assert!(mac.bindings().iter().all(|b| b.accel != "f9"));
     }
 
     #[test]
@@ -1425,8 +1483,9 @@ mod tests {
         // `ctrl-alt-right` for `space.prev` / `space.next`.
         let mac = Keymap::default();
         let pc = Keymap::for_pc(&mac);
-        // Plus `space.prev` / `space.next`, minus split view's two arrow chords (D-06).
-        assert_eq!(pc.bindings().len(), mac.bindings().len() + 2 - 2);
+        // Plus `space.prev` / `space.next` and the hard reload (`PC_HARD_RELOAD`), minus split
+        // view's two arrow chords (D-06).
+        assert_eq!(pc.bindings().len(), mac.bindings().len() + 2 + 1 - 2);
         for n in 1..=9 {
             assert_eq!(
                 pc.command_for(&format!("ctrl-{n}")),

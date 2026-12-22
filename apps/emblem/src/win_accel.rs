@@ -64,8 +64,9 @@ pub enum AccelAction {
 /// them untouched.
 pub fn vk_to_accel(vk: u32, ctrl: bool, alt: bool, shift: bool) -> Option<String> {
     let key = vk_name(vk, shift)?;
-    // Never intercept unmodified keys except `F5` (reload).
-    if !ctrl && !alt && key != "f5" {
+    // Never intercept unmodified keys except `F5` (reload) and `F9` (the reader on a PC, Edge's
+    // key: `Keymap::for_pc`).
+    if !ctrl && !alt && !matches!(key, "f5" | "f9") {
         return None;
     }
     let mut out = String::with_capacity(24);
@@ -126,6 +127,7 @@ fn vk_name(vk: u32, shift: bool) -> Option<&'static str> {
         0x59 => Some("y"),
         0x5A => Some("z"),
         0x74 => Some("f5"),
+        0x78 => Some("f9"),
         // `VK_OEM_PLUS` (`=` unshifted, `+` shifted)
         0xBB => Some(if shift { "+" } else { "=" }),
         // `VK_OEM_COMMA`, `VK_OEM_MINUS`, `VK_OEM_PERIOD`
@@ -265,6 +267,34 @@ mod tests {
             match_key(&km, &flags, 0x57, true, false, true),
             Some(AccelAction::Quit)
         );
+    }
+
+    #[test]
+    fn ctrl_shift_r_reloads_past_the_caches_and_f9_is_the_reader() {
+        // Every Windows browser's hard reload, and Edge's reader key (`Keymap::for_pc`), from the
+        // page as from the window: WebView2 hands both keys over.
+        let km = pc();
+        let flags = Flags::default();
+        assert_eq!(
+            match_key(&km, &flags, 0x52, true, false, true),
+            Some(AccelAction::Command {
+                id: "tab.reload",
+                params: Some(r#"{"fromOrigin":true}"#),
+            })
+        );
+        assert_eq!(
+            match_key(&km, &flags, 0x78, false, false, false),
+            Some(AccelAction::Command {
+                id: "reader.toggle",
+                params: None,
+            })
+        );
+        assert_eq!(
+            vk_to_accel(0x78, false, false, false).as_deref(),
+            Some("f9")
+        );
+        // Other bare keys still reach the page.
+        assert_eq!(vk_to_accel(0x52, false, false, false), None);
     }
 
     #[test]
