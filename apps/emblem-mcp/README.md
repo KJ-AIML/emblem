@@ -82,8 +82,14 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **Confirmations**: Emblem itself, not the agent, decides from the page when an action is
   consequential, and holds it until you choose **Allow once** or **Deny**: a form submit or a
   submit-like button (Pay, Send, Delete, Confirm, …), typing into a password, payment or one-time-code
-  field, a download, a link or address that carries more than 256 bytes of data to a site the session
-  has not read.
+  field, a download, and a link or address that carries data out (ADR-011): Emblem counts the data
+  bytes of every address the session opens (the path beyond 64 bytes, the query, the fragment, and
+  subdomains beyond 24 bytes) per site for the whole session. One address with more than 256 bytes, the
+  address that would take a site past 1 KiB, and, after 8 KiB across all sites, every address that
+  carries data, waits for you. **Allow once** starts that site again at 0. Only sites you granted are
+  exempt; a site the agent merely visited is not.
+- **Rate limits**: one ask at a time per session (a second ask while a bar waits is refused, not
+  queued), and at most 20 calls a second and 600 a minute.
 - **Touch ID** (or your Mac's password) on top of the confirmation on bank, email and health sites, and
   on any site you add in Settings › Advanced.
 - **The banner** on every tab the agent read or acted on, "Controlled by claude-code (act)", and the
@@ -108,12 +114,12 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **Prompt injection is not solved, only contained.** A page can still mislead the agent. What Emblem
   guarantees is that the agent stays inside its spaces, its mode and the sites you allowed, and that
   the actions above wait for you. Read each bar before you allow it.
-- **Data can leave in an address without a prompt.** The exfiltration check counts only the query and
-  the fragment of an address, and only to a site the session has not visited: under 256 bytes is not
-  asked; once the session has visited a site (even with a short address), longer addresses to it are
-  not asked either; and data in the path (`https://attacker.example/<data>`) or in a host name is never
-  counted. The red team shows all three (`docs/emblem/redteam/2026-12-22-mcp3g.md`). Keep the agent to
-  tasks where what it read is not secret, and watch Agent activity.
+- **Some data can still leave in addresses without a prompt.** Up to 1 KiB per site and 8 KiB in all
+  go out unasked before Emblem asks. Short pieces that fit the free allowances (64 bytes of path and 24
+  of subdomain on every address) are not counted at all, so data sent a little at a time is bounded only
+  by the call rate, and the user name and password part of an address (`https://<data>@site/`) is not
+  counted either. The red team shows both (`docs/emblem/redteam/2026-12-22-mcp3g.md`, A14c and A15c).
+  Keep the agent to tasks where what it read is not secret, and watch Agent activity.
 - **Don't also turn on Settings › Advanced › Script socket** while Agent access is on: that older
   switch (for `emblem-bench`) lets any program run by your user use the script commands (open, read
   and close your tabs, though never private ones) without a session, as it always has.
