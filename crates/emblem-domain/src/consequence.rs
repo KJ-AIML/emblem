@@ -19,6 +19,8 @@ use std::collections::BTreeSet;
 use emblem_primitives::{SiteUrl, WebOrigin};
 use serde::{Deserialize, Serialize};
 
+pub use crate::high_risk::Category;
+
 /// The longest accessible name or visible text kept for an element, in characters.
 pub const MAX_NAME_CHARS: usize = 80;
 
@@ -253,11 +255,34 @@ impl Consequence {
     }
 }
 
-/// How strongly the person must confirm. Always `Normal` in 3e-i; 3e-ii adds Touch ID for
-/// high-risk origins here.
+/// How strongly the person must confirm (MCP 3e-ii, `crate::high_risk::risk_of`): `Normal` is the
+/// bar alone; `High` is the bar, then Touch ID or the Mac's password after **Allow once**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Risk {
     Normal,
+    High(Category),
+}
+
+impl Risk {
+    /// The higher of the two: `self` when it is already high.
+    pub fn or(self, other: Risk) -> Risk {
+        match self {
+            Risk::High(_) => self,
+            Risk::Normal => other,
+        }
+    }
+
+    /// The bar's line for a high-risk site: "🔒 Banking or payments site: Touch ID or your
+    /// password is needed". `None` for a normal one.
+    pub fn line(self) -> Option<String> {
+        match self {
+            Risk::Normal => None,
+            Risk::High(c) => Some(format!(
+                "\u{1f512} {}: Touch ID or your password is needed",
+                c.site_words()
+            )),
+        }
+    }
 }
 
 /// One held call as the confirmation bar shows it: what it does, where, to what.
@@ -306,6 +331,18 @@ impl ConfirmAsk {
     /// "“claude-code” wants to submit a form on https://shop.example": the bar's first line.
     pub fn title(&self, client: &str) -> String {
         format!("\u{201c}{client}\u{201d} wants to {}", self.summary())
+    }
+
+    /// The same ask, as strongly confirmed as `risk` says.
+    pub fn with_risk(mut self, risk: Risk) -> ConfirmAsk {
+        self.risk = risk;
+        self
+    }
+
+    /// The reason the system's Touch ID sheet shows for a high-risk ask (macOS puts "Emblem is
+    /// trying to" before it): "allow “claude-code” to submit a form on https://bank.example".
+    pub fn auth_reason(&self, client: &str) -> String {
+        format!("allow \u{201c}{client}\u{201d} to {}", self.summary())
     }
 }
 
@@ -639,6 +676,42 @@ mod tests {
             classify_element(Gesture::Click, &link("mailto:a@b.example"), &r),
             None
         );
+    }
+
+    /// A high-risk ask (MCP 3e-ii): the bar's lock line per category, none for a normal one, and
+    /// the reason the Touch ID sheet shows.
+    #[test]
+    fn a_high_risk_ask_says_touch_id_is_needed() {
+        let bank = Some(origin("https://www.paypal.com/"));
+        let button = named(in_form(el("button", "")), "Send money");
+        let ask = ConfirmAsk::new(Consequence::Submit, bank, Some(&button));
+        assert_eq!(ask.risk.line(), None);
+        let ask = ask.with_risk(Risk::High(Category::Money));
+        assert_eq!(
+            ask.risk.line().as_deref(),
+            Some("\u{1f512} Banking or payments site: Touch ID or your password is needed")
+        );
+        assert_eq!(
+            ask.auth_reason("try-agent"),
+            "allow \u{201c}try-agent\u{201d} to submit a form on https://www.paypal.com"
+        );
+        for (c, words) in [
+            (Category::Email, "Email site"),
+            (Category::Health, "Health site"),
+            (Category::Listed, "Site on your Touch ID list"),
+        ] {
+            assert_eq!(
+                Risk::High(c).line(),
+                Some(format!(
+                    "\u{1f512} {words}: Touch ID or your password is needed"
+                ))
+            );
+        }
+        // The higher of two risks.
+        let high = Risk::High(Category::Email);
+        assert_eq!(Risk::Normal.or(high), high);
+        assert_eq!(high.or(Risk::High(Category::Money)), high);
+        assert_eq!(Risk::Normal.or(Risk::Normal), Risk::Normal);
     }
 
     /// The bar's words: each action, the element line, the byte count, and `•••` for a secret.
