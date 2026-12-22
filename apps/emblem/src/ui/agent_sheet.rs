@@ -16,6 +16,15 @@
 //!   "“<client>” wants to act on <origin>" (or "…use developer tools on <origin>"), the tab's
 //!   title, and **Deny** / **Allow for this session**. Same place, same queue, same click token,
 //!   same click guard; Esc denies. It closes on the engine's timer and when its session ends.
+//! - **The confirmation bar** (the same `AgentSheet`, ADR-010 decision 5, MCP 3e-i): when the
+//!   oldest waiting ask is a session's held call (`agent_session::AgentBoard::shown_confirm`),
+//!   "“<client>” wants to submit a form on https://shop.example" (or "click “Place order”", "type
+//!   into a password field", "upload a file", "download a file", "answer a permission prompt",
+//!   "open a link carrying data to <origin>"), then the element as Emblem read it in the page
+//!   (`•••` for a secret's value; for an address carrying data, its byte count, never the address)
+//!   and the tab line. **Deny** / **Allow once**; Esc denies; no "always": each answer covers one
+//!   call. Same place, same queue, same click token, same click guard, drawn in the warning
+//!   colour. It closes on the engine's timer and when its session ends.
 //! - **The tab's banner** (`banner`): on a tab an agent session read or acted on, "Controlled by
 //!   <client> (<mode>)" and **Stop**.
 //! - **The toolbar's indicator** (`indicator`): every live session's client and mode, and **Stop**.
@@ -67,6 +76,8 @@ impl PersonsClick {
 pub enum Answer {
     Session(Choice),
     Origin(bool),
+    /// The confirmation bar's (`true`: **Allow once**).
+    Confirm(bool),
 }
 
 impl Answer {
@@ -74,7 +85,7 @@ impl Answer {
     fn strong(self) -> bool {
         matches!(
             self,
-            Answer::Session(Choice::AllowSession) | Answer::Origin(true)
+            Answer::Session(Choice::AllowSession) | Answer::Origin(true) | Answer::Confirm(true)
         )
     }
 }
@@ -89,6 +100,47 @@ pub const BUTTONS: [(&str, Choice); 3] = [
 /// The grant prompt's two buttons, left to right (ADR-010 decision 4): an origin grant lasts as
 /// long as its session, so there is no "once".
 pub const ORIGIN_BUTTONS: [(&str, bool); 2] = [("Deny", false), ("Allow for this session", true)];
+
+/// The confirmation bar's two buttons, left to right (ADR-010 decision 5): one answer covers one
+/// call, so there is no "always".
+pub const CONFIRM_BUTTONS: [(&str, bool); 2] = [("Deny", false), ("Allow once", true)];
+
+/// What the confirmation bar says for the held call shown (pure: tested without a window).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmLook {
+    /// "“claude-code” wants to submit a form on https://shop.example".
+    pub title: String,
+    /// The element as Emblem read it: `button “Place order”`, `password field “Password” · value
+    /// •••`, "412 bytes of data in the address". Empty when there is nothing to say.
+    pub element: String,
+    /// "Tab: Shop · 🤖 Agent" (`agent_session::tab_line`); none for a tab not opened yet.
+    pub tab: Option<String>,
+    /// "2 more waiting".
+    pub waiting: Option<String>,
+}
+
+/// The confirmation bar's words for the board's shown held call, if the shown ask is one.
+/// `state` says which space the tab is in.
+pub fn confirm_look(
+    board: &AgentBoard,
+    state: &emblem_domain::BrowserState,
+) -> Option<ConfirmLook> {
+    let held = board.shown_confirm()?;
+    let client = board.client_of(held.session).unwrap_or("An agent");
+    let tab = held.tab.map(|tab| {
+        let space = state.space_holding(tab).and_then(|id| state.spaces.get(id));
+        agent_session::tab_line(&held.title, space)
+    });
+    Some(ConfirmLook {
+        title: held.ask.title(client),
+        element: held.ask.element.clone(),
+        tab,
+        waiting: match board.waiting() {
+            0 => None,
+            n => Some(format!("{n} more waiting")),
+        },
+    })
+}
 
 /// What the grant prompt says for the origin ask shown (pure: tested without a window).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,8 +334,8 @@ pub struct AgentSheet {
     /// The ask shown, and when it appeared (`click_counts`).
     shown: Option<ReplyId>,
     shown_at: Instant,
-    /// The ask shown is an origin ask (the grant prompt): Esc answers it with `Origin(false)`.
-    shown_origin: bool,
+    /// The kind of the ask shown: Esc denies it with its own kind's answer.
+    shown_kind: Kind,
     _browser: Subscription,
 }
 
@@ -297,7 +349,7 @@ impl AgentSheet {
             focus: cx.focus_handle(),
             shown: None,
             shown_at: Instant::now(),
-            shown_origin: false,
+            shown_kind: Kind::Session,
             _browser: observed,
         }
     }
@@ -311,6 +363,7 @@ impl AgentSheet {
         with_browser(&self.browser, cx, |b, cx| match answer {
             Answer::Session(choice) => b.agent_decided(click, reply, choice, cx),
             Answer::Origin(allow) => b.origin_decided(click, reply, allow, cx),
+            Answer::Confirm(allow) => b.confirm_decided(click, reply, allow, cx),
         });
         cx.emit(SheetEvent::Answered);
     }
@@ -328,10 +381,10 @@ impl AgentSheet {
 
     /// What Esc answers for the ask shown: Deny, of its kind.
     fn deny(&self) -> Answer {
-        if self.shown_origin {
-            Answer::Origin(false)
-        } else {
-            Answer::Session(Choice::Deny)
+        match self.shown_kind {
+            Kind::Session => Answer::Session(Choice::Deny),
+            Kind::Origin => Answer::Origin(false),
+            Kind::Confirm => Answer::Confirm(false),
         }
     }
 
@@ -430,6 +483,14 @@ impl AgentSheet {
     }
 }
 
+/// The kinds of ask the bar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Session,
+    Origin,
+    Confirm,
+}
+
 /// A mode's name as the sheet's picker shows it.
 fn mode_label(mode: AgentMode) -> &'static str {
     match mode {
@@ -455,6 +516,7 @@ impl Render for AgentSheet {
         let now = board.front().map(Waiting::reply);
         let state = browser.state();
         let origin = origin_look(board, state);
+        let confirm = confirm_look(board, state);
         let look = look(board, &state.spaces, state.settings.flags.spaces);
         if now != self.shown {
             self.shown = now;
@@ -463,14 +525,21 @@ impl Render for AgentSheet {
                 cx.emit(SheetEvent::WantsKeyboard(self.focus.clone()));
             }
         }
-        self.shown_origin = origin.is_some();
+        self.shown_kind = if confirm.is_some() {
+            Kind::Confirm
+        } else if origin.is_some() {
+            Kind::Origin
+        } else {
+            Kind::Session
+        };
         let Some(reply) = self.shown else {
             return div().into_any_element();
         };
-        let (text, buttons, warning) = match (look, origin) {
-            (Some(look), _) => self.session_parts(reply, look, theme, cx),
-            (None, Some(origin)) => self.origin_parts(origin, theme, cx),
-            (None, None) => return div().into_any_element(),
+        let (text, buttons, warning) = match (look, origin, confirm) {
+            (Some(look), _, _) => self.session_parts(reply, look, theme, cx),
+            (None, Some(origin), _) => self.origin_parts(origin, theme, cx),
+            (None, None, Some(confirm)) => self.confirm_parts(confirm, theme, cx),
+            (None, None, None) => return div().into_any_element(),
         };
         div()
             .id("agent-sheet")
@@ -612,6 +681,45 @@ impl AgentSheet {
             buttons = buttons.child(self.button(n, label, Answer::Origin(*allow), theme, cx));
         }
         (text.into_any_element(), buttons.into_any_element(), false)
+    }
+}
+
+impl AgentSheet {
+    /// The confirmation bar's text and buttons (ADR-010 decision 5): who wants to do what where,
+    /// the element, the tab; **Deny** and **Allow once**. Drawn as a warning: the call does
+    /// something the person may not undo.
+    fn confirm_parts(
+        &self,
+        look: ConfirmLook,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement, bool) {
+        let mut text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(3.))
+            .child(div().text_color(theme.ink).truncate().child(look.title));
+        if !look.element.is_empty() {
+            text = text.child(
+                div()
+                    .text_color(theme.ink_dim)
+                    .truncate()
+                    .child(look.element),
+            );
+        }
+        if let Some(tab) = look.tab {
+            text = text.child(div().text_color(theme.ink_dim).truncate().child(tab));
+        }
+        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
+        if let Some(waiting) = look.waiting {
+            buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
+        }
+        for (n, (label, allow)) in CONFIRM_BUTTONS.iter().enumerate() {
+            buttons = buttons.child(self.button(n, label, Answer::Confirm(*allow), theme, cx));
+        }
+        (text.into_any_element(), buttons.into_any_element(), true)
     }
 }
 
@@ -921,6 +1029,144 @@ mod tests {
         );
     }
 
+    /// MCP 3e-i: the confirmation bar names the client, the action, the origin, the element and
+    /// the tab, for each kind of action; a secret's value is `•••`, an address carrying data is its
+    /// byte count; two buttons, no "always"; it waits behind other asks.
+    #[test]
+    fn the_confirmation_bar_names_the_action_the_element_and_the_tab() {
+        use crate::wiring::{HeldAsk, OriginAsk};
+        use emblem_domain::consequence::{ConfirmAsk, Consequence, ElementFacts, SensitiveField};
+        use emblem_engine::agent_access::OriginLevel;
+        let now = Instant::now();
+        let origin = |s: &str| emblem_primitives::SiteUrl::parse(s).unwrap().web_origin();
+        let facts = |tag: &str, kind: &str, name: &str| ElementFacts {
+            tag: tag.to_owned(),
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            ..ElementFacts::default()
+        };
+        let mut board = AgentBoard::default();
+        board.began(
+            3,
+            None,
+            "claude-code".to_owned(),
+            AgentMode::Act,
+            false,
+            now,
+        );
+        let mut state = emblem_domain::BrowserState::default();
+        state.strip.tabs.push(emblem_domain::Tab::new(
+            TabId(8),
+            emblem_primitives::Millis(0),
+        ));
+        let shop = origin("https://shop.example/");
+        let held = |reply: u64, consequence, about: Option<&ElementFacts>| HeldAsk {
+            reply: ReplyId(reply),
+            session: 3,
+            tab: Some(TabId(8)),
+            title: "Shop".to_owned(),
+            ask: ConfirmAsk::new(consequence, shop.clone(), about),
+        };
+        // Behind a grant ask.
+        board.ask_origin(OriginAsk {
+            reply: ReplyId(1),
+            session: 3,
+            tab: TabId(8),
+            origin: "https://shop.example".to_owned(),
+            level: OriginLevel::Act,
+            title: "Shop".to_owned(),
+        });
+        let order = facts("button", "", "Place order");
+        board.ask_confirm(held(2, Consequence::Submit, Some(&order)));
+        assert_eq!(confirm_look(&board, &state), None, "behind the grant ask");
+        board.decide_origin(ReplyId(1), true);
+        let l = confirm_look(&board, &state).unwrap();
+        assert_eq!(
+            l.title,
+            "\u{201c}claude-code\u{201d} wants to submit a form on https://shop.example"
+        );
+        assert_eq!(l.element, "button \u{201c}Place order\u{201d}");
+        assert_eq!(
+            l.tab.as_deref(),
+            Some("Tab: Shop \u{00b7} \u{1F3E0} Personal")
+        );
+        assert_eq!(l.waiting, None);
+        board.decide_confirm(ReplyId(2), false);
+        let pw = facts("input", "password", "Password");
+        let cases = [
+            (
+                Consequence::Click {
+                    name: "Place order".to_owned(),
+                },
+                Some(facts("div", "", "Place order")),
+                "click \u{201c}Place order\u{201d}",
+                "div \u{201c}Place order\u{201d}",
+            ),
+            (
+                Consequence::Sensitive(SensitiveField::Password),
+                Some(pw),
+                "type into a password field",
+                "password field \u{201c}Password\u{201d} \u{00b7} value \u{2022}\u{2022}\u{2022}",
+            ),
+            (
+                Consequence::Upload,
+                Some(facts("input", "file", "")),
+                "upload a file",
+                "file field",
+            ),
+            (
+                Consequence::Download,
+                Some(facts("a", "", "Report")),
+                "download a file",
+                "link \u{201c}Report\u{201d}",
+            ),
+            (
+                Consequence::Permission,
+                None,
+                "answer a permission prompt",
+                "",
+            ),
+            (
+                Consequence::Exfiltration {
+                    to: origin("http://localhost:9000/").unwrap(),
+                    bytes: 412,
+                },
+                None,
+                "open a link carrying data to http://localhost:9000",
+                "412 bytes of data in the address",
+            ),
+        ];
+        for (n, (consequence, about, action, element)) in cases.into_iter().enumerate() {
+            let reply = 10 + u64::try_from(n).unwrap();
+            board.ask_confirm(held(reply, consequence, about.as_ref()));
+            let l = confirm_look(&board, &state).unwrap();
+            assert_eq!(
+                l.title,
+                format!("\u{201c}claude-code\u{201d} wants to {action} on https://shop.example")
+            );
+            assert_eq!(l.element, element);
+            assert!(
+                !l.title.contains("http://localhost:9000/c?"),
+                "never the raw address"
+            );
+            board.decide_confirm(ReplyId(reply), true);
+        }
+        // A tab not opened yet (`tab.new`) has no tab line; an unknown session is "An agent".
+        board.ask_confirm(HeldAsk {
+            session: 9,
+            tab: None,
+            ..held(30, Consequence::Submit, None)
+        });
+        let l = confirm_look(&board, &state).unwrap();
+        assert_eq!(l.tab, None);
+        assert!(l.title.starts_with("\u{201c}An agent\u{201d}"));
+        assert_eq!(
+            CONFIRM_BUTTONS.map(|(label, _)| label),
+            ["Deny", "Allow once"]
+        );
+        assert!(Answer::Confirm(true).strong() && !Answer::Confirm(false).strong());
+    }
+
     #[test]
     fn the_banner_and_the_indicator_name_the_session() {
         let now = Instant::now();
@@ -974,6 +1220,7 @@ mod tests {
         let mut grants = Vec::new();
         let mut clicks = Vec::new();
         let mut toggles = Vec::new();
+        let mut confirms = Vec::new();
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
             // Only the code that ships: a file's `#[cfg(test)]` module is at its end.
@@ -988,6 +1235,9 @@ mod tests {
                 }
                 if line.contains("WebEvent::AgentOriginDecided") {
                     grants.push(format!("{name}:{}", n + 1));
+                }
+                if line.contains("WebEvent::AgentConfirmDecided") {
+                    confirms.push(format!("{name}:{}", n + 1));
                 }
                 if line.contains("PersonsClick::new()") {
                     clicks.push(format!("{name}:{}", n + 1));
@@ -1020,6 +1270,15 @@ mod tests {
         assert!(toggled.contains(".toggle_space("));
         assert_eq!(toggles.len(), 1, "{toggles:?}");
         assert!(toggles[0].starts_with("app.rs:"), "{toggles:?}");
+        // MCP 3e-i: a held call is allowed or denied the same way, in `confirm_decided`, which
+        // takes the same click; nothing else builds its decision event.
+        assert_eq!(confirms.len(), 1, "{confirms:?}");
+        assert!(confirms[0].starts_with("app.rs:"), "{confirms:?}");
+        let confirmed = &app[app.find("    pub fn confirm_decided(").unwrap()..];
+        let confirmed = &confirmed[..confirmed.find("\n    }\n").unwrap()];
+        assert!(confirmed.contains("click: crate::ui::agent_sheet::PersonsClick"));
+        assert!(confirmed.contains("WebEvent::AgentConfirmDecided"));
+        assert!(confirmed.contains(".decide_confirm("));
         // The buttons' listener (one per button, built by `button`), Esc's, and the space chips'
         // (one per chip, built by `space_chip`).
         assert_eq!(clicks.len(), 3, "{clicks:?}");
