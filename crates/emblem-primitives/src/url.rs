@@ -155,6 +155,15 @@ impl SiteUrl {
         !self.0.username().is_empty() || self.0.password().is_some()
     }
 
+    /// How many bytes of data the address carries after its path: the query (after `?`) and the
+    /// fragment (after `#`), as parsed and percent-encoded, without the two marks. ADR-010 decision
+    /// 5's exfiltration rule counts these (`https://a.com/x?q=12#ab` carries 6).
+    pub fn data_bytes(&self) -> usize {
+        let query = self.0.query().map_or(0, str::len);
+        let fragment = self.0.fragment().map_or(0, str::len);
+        query.saturating_add(fragment)
+    }
+
     /// `reference` read against this URL, as a link on this page would be (`/favicon.ico` on
     /// `https://a.com/x/y` is `https://a.com/favicon.ico`); `None` when the result is not a
     /// `SiteUrl` (not a URL, or a scheme off the allow-list).
@@ -317,6 +326,18 @@ mod tests {
     }
 
     /// MCP Phase 3d-i: an origin is scheme, host and port of an http(s) URL; nothing else has one.
+    #[test]
+    fn the_data_an_address_carries_is_its_query_and_fragment() {
+        let bytes = |s: &str| SiteUrl::parse(s).unwrap().data_bytes();
+        assert_eq!(bytes("https://a.com/x"), 0);
+        assert_eq!(bytes("https://a.com/x?"), 0);
+        assert_eq!(bytes("https://a.com/x?q=12#ab"), 6);
+        assert_eq!(bytes("https://a.com/#abc"), 3);
+        // Percent-encoded as parsed: a space is three bytes.
+        assert_eq!(bytes("https://a.com/?a b"), 5);
+        assert_eq!(bytes("about:blank"), 0);
+    }
+
     #[test]
     fn a_web_origin_is_scheme_host_and_port() {
         let origin = |s: &str| {

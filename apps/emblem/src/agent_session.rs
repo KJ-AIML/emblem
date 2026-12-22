@@ -24,6 +24,11 @@
 //!   origin. It waits in the same queue as the session asks (`front`), and the person answers it
 //!   with **Allow for this session** or **Deny** (`decide_origin`). It goes without an answer on
 //!   the engine's 120 s timer, and when its session ends (`ended`, `end_all`).
+//! - **The confirmation bar's asks** (ADR-010 decision 5, MCP 3e-i). Each `Effect::AskAgentConfirm`
+//!   is one held call (`ask_confirm`): a live session's consequential action, which runs only if
+//!   the person allows it. It waits in the same queue (`front`, `shown_confirm`), and the person
+//!   answers it with **Allow once** or **Deny** (`decide_confirm`). Each answer covers that one
+//!   call. It goes without an answer on the engine's 120 s timer, and when its session ends.
 //!
 //! The router's news reaches `began` and `called` only through the script socket, which exists only
 //! on unix (`G-05`), so those two are `cfg(any(unix, test))`; everything else is used on both
@@ -36,7 +41,7 @@ use emblem_engine::agent_access::AgentMode;
 use emblem_primitives::{ReplyId, SpaceId, TabId};
 use serde_json::Value;
 
-use crate::wiring::{AgentAsk, OriginAsk};
+use crate::wiring::{AgentAsk, HeldAsk, OriginAsk};
 
 /// A session with no call for this long ends (ADR-010 decision 3).
 pub const IDLE: Duration = Duration::from_secs(30 * 60);
@@ -84,12 +89,22 @@ pub struct OriginDecision {
     pub allowed: bool,
 }
 
-/// One ask in the bar's queue: an agent asking for a session (the approval sheet), or a session
-/// asking for an origin grant (the grant prompt). Both kinds wait in one queue, oldest first.
+/// What the person decided for one held call (the confirmation bar): the engine's decision event
+/// is made of it (`app::Browser::confirm_decided`, and nowhere else).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmDecision {
+    pub reply: ReplyId,
+    pub allowed: bool,
+}
+
+/// One ask in the bar's queue: an agent asking for a session (the approval sheet), a session
+/// asking for an origin grant (the grant prompt), or a session's held call (the confirmation bar).
+/// Every kind waits in one queue, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
     Session(Ask),
     Origin(OriginAsk),
+    Confirm(HeldAsk),
 }
 
 impl Waiting {
@@ -98,6 +113,16 @@ impl Waiting {
         match self {
             Waiting::Session(a) => a.ask.reply,
             Waiting::Origin(a) => a.reply,
+            Waiting::Confirm(a) => a.reply,
+        }
+    }
+
+    /// The live session the ask belongs to; none for a session ask.
+    fn session(&self) -> Option<u64> {
+        match self {
+            Waiting::Session(_) => None,
+            Waiting::Origin(a) => Some(a.session),
+            Waiting::Confirm(a) => Some(a.session),
         }
     }
 }
@@ -151,7 +176,12 @@ impl AgentBoard {
         self.asks.push_back(Waiting::Origin(ask));
     }
 
-    /// The ask the bar shows: the oldest, of either kind.
+    /// A session's call is held for the person: it waits behind any ask already in the bar.
+    pub fn ask_confirm(&mut self, ask: HeldAsk) {
+        self.asks.push_back(Waiting::Confirm(ask));
+    }
+
+    /// The ask the bar shows: the oldest, of any kind.
     pub fn front(&self) -> Option<&Waiting> {
         self.asks.front()
     }
@@ -160,7 +190,7 @@ impl AgentBoard {
     pub fn shown(&self) -> Option<&Ask> {
         match self.asks.front()? {
             Waiting::Session(a) => Some(a),
-            Waiting::Origin(_) => None,
+            Waiting::Origin(_) | Waiting::Confirm(_) => None,
         }
     }
 
@@ -168,7 +198,15 @@ impl AgentBoard {
     pub fn shown_origin(&self) -> Option<&OriginAsk> {
         match self.asks.front()? {
             Waiting::Origin(a) => Some(a),
-            Waiting::Session(_) => None,
+            Waiting::Session(_) | Waiting::Confirm(_) => None,
+        }
+    }
+
+    /// The held call the bar shows, when the oldest ask is one (the confirmation bar).
+    pub fn shown_confirm(&self) -> Option<&HeldAsk> {
+        match self.asks.front()? {
+            Waiting::Confirm(a) => Some(a),
+            Waiting::Session(_) | Waiting::Origin(_) => None,
         }
     }
 
@@ -261,6 +299,20 @@ impl AgentBoard {
         })
     }
 
+    /// The person answered the shown held call (`reply`): **Allow once** (`allow`) or **Deny** (or
+    /// Esc). It leaves the queue and the next ask is shown; nothing is kept for a later call.
+    /// `None` when `reply` is not the shown held call.
+    pub fn decide_confirm(&mut self, reply: ReplyId, allow: bool) -> Option<ConfirmDecision> {
+        if self.shown_confirm().map(|a| a.reply) != Some(reply) {
+            return None;
+        }
+        self.asks.pop_front();
+        Some(ConfirmDecision {
+            reply,
+            allowed: allow,
+        })
+    }
+
     /// The client of the live session `session`, as the person approved it.
     pub fn client_of(&self, session: u64) -> Option<&str> {
         self.live.get(&session).map(|l| l.client.as_str())
@@ -318,16 +370,15 @@ impl AgentBoard {
         }
     }
 
-    /// Session `session` is over: its origin asks leave the bar (the engine denies them). Says
-    /// whether it was live.
+    /// Session `session` is over: its origin asks and its held calls leave the bar (the engine
+    /// denies them, and answers a held call "session ended"). Says whether it was live.
     pub fn ended(&mut self, session: u64) -> bool {
-        self.asks
-            .retain(|a| !matches!(a, Waiting::Origin(o) if o.session == session));
+        self.asks.retain(|a| a.session() != Some(session));
         self.live.remove(&session).is_some()
     }
 
     /// Every session is over (sleep, lock, a profile switch, quit): the ids that were live. Every
-    /// origin ask leaves the bar; session asks wait for the person or their timer.
+    /// origin ask and held call leaves the bar; session asks wait for the person or their timer.
     pub fn end_all(&mut self) -> Vec<u64> {
         self.asks.retain(|a| matches!(a, Waiting::Session(_)));
         let all = self.live.keys().copied().collect();
@@ -777,6 +828,77 @@ mod tests {
         board.end_all();
         let left: Vec<ReplyId> = board.asks.iter().map(Waiting::reply).collect();
         assert_eq!(left, [ReplyId(4)], "a session ask waits for the person");
+    }
+
+    fn held_ask(reply: u64, session: u64) -> HeldAsk {
+        use emblem_domain::consequence::{ConfirmAsk, Consequence};
+        HeldAsk {
+            reply: ReplyId(reply),
+            session,
+            tab: Some(TabId(2)),
+            title: "Shop".to_owned(),
+            ask: ConfirmAsk::new(Consequence::Submit, None, None),
+        }
+    }
+
+    /// MCP 3e-i: a held call waits in the same queue as approval and grant asks, oldest first;
+    /// each kind is answered only by its own buttons; an answer covers that one call; a stale or
+    /// second answer does nothing; the engine's timer closes it.
+    #[test]
+    fn a_held_call_queues_with_approval_and_grant_asks() {
+        let now = Instant::now();
+        let mut board = live_board(now);
+        board.ask(ask(2, "cursor", AgentMode::Act));
+        board.ask_origin(origin_ask(3, 7, "https://a.example"));
+        board.ask_confirm(held_ask(4, 7));
+        board.ask_confirm(held_ask(5, 7));
+        assert_eq!(board.front().map(Waiting::reply), Some(ReplyId(2)));
+        assert!(board.shown_confirm().is_none());
+        assert_eq!(board.waiting(), 3);
+        // Not shown yet: its buttons can't answer it, and other kinds' can't either.
+        assert_eq!(board.decide_confirm(ReplyId(4), true), None);
+        board.decide(ReplyId(2), Choice::Deny, now);
+        assert_eq!(board.decide_confirm(ReplyId(3), true), None, "a grant ask");
+        board.decide_origin(ReplyId(3), true);
+        assert_eq!(board.shown_confirm().map(|a| a.reply), Some(ReplyId(4)));
+        assert!(board.shown().is_none() && board.shown_origin().is_none());
+        assert_eq!(board.decide(ReplyId(4), Choice::AllowSession, now), None);
+        assert_eq!(board.decide_origin(ReplyId(4), true), None);
+        assert_eq!(
+            board.decide_confirm(ReplyId(4), true),
+            Some(ConfirmDecision {
+                reply: ReplyId(4),
+                allowed: true
+            })
+        );
+        assert_eq!(
+            board.decide_confirm(ReplyId(4), true),
+            None,
+            "answered once"
+        );
+        // The next held call of the same session is asked again: nothing was remembered.
+        assert_eq!(board.shown_confirm().map(|a| a.reply), Some(ReplyId(5)));
+        assert!(board.forget_ask(ReplyId(5)), "its timer closes it");
+        assert!(board.front().is_none());
+    }
+
+    /// A session that ends takes its held calls out of the bar, and only its own; sleep, a
+    /// profile switch or quit takes them all.
+    #[test]
+    fn a_sessions_end_closes_its_held_calls() {
+        let now = Instant::now();
+        let mut board = live_board(now);
+        board.began(8, None, "other".to_owned(), AgentMode::Act, false, now);
+        board.ask_confirm(held_ask(3, 7));
+        board.ask(ask(4, "cursor", AgentMode::Act));
+        board.ask_confirm(held_ask(5, 8));
+        board.ask_origin(origin_ask(6, 7, "https://c.example"));
+        assert!(board.ended(7));
+        let left: Vec<ReplyId> = board.asks.iter().map(Waiting::reply).collect();
+        assert_eq!(left, [ReplyId(4), ReplyId(5)]);
+        board.end_all();
+        let left: Vec<ReplyId> = board.asks.iter().map(Waiting::reply).collect();
+        assert_eq!(left, [ReplyId(4)]);
     }
 
     #[test]

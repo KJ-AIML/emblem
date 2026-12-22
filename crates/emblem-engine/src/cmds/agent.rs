@@ -330,6 +330,93 @@ pub const AGENT_INTERNAL_PAGE: &str = "internal pages (emblem://) are never open
 /// `file:`): there is no web origin to grant.
 pub const AGENT_NO_WEB_ORIGIN: &str = "only an http or https page has an origin to grant";
 
+// ---- consequential actions (ADR-010 decision 5, MCP 3e-i) ------------------------------------
+
+/// How long a held consequential call waits for the person before it is declined.
+pub const AGENT_CONFIRM_ASK_MS: u64 = 120_000;
+
+/// The start of what a held call answers when the person said no, pressed Esc, or did not answer
+/// within `AGENT_CONFIRM_ASK_MS`: "the person declined: submit a form on https://shop.example".
+pub const AGENT_CONFIRM_DECLINED: &str = "the person declined";
+
+/// What a held call answers when the element it acts on is not what the person was shown by the
+/// time they allowed it (the page changed while the bar showed).
+pub const AGENT_CONFIRM_PAGE_CHANGED: &str =
+    "the page changed while the person was asked; ask again";
+
+/// What a held call answers when its session ends while the bar shows (Stop, idle, sleep, a
+/// profile switch, Agent access off).
+pub const AGENT_CONFIRM_SESSION_ENDED: &str =
+    "session ended: the agent session ended before the person answered";
+
+/// The isolated-world script that reads the facts of the elements a call acts on.
+const AGENT_FACTS_JS: &str = include_str!("agent_facts.js");
+
+/// Builds the isolated-world JavaScript invocation that reads the facts of `refs`
+/// (`agent_facts.js`): what each element is, never what it holds. Arguments are serialized as
+/// JSON data, never hand-spliced into code.
+pub fn agent_facts_script(refs: &[String]) -> String {
+    let opts = serde_json::json!({ "refs": refs });
+    format!("({AGENT_FACTS_JS})({opts})")
+}
+
+/// The child frame whose isolated world holds every ref of `refs` (`f<M>` when each is `f<M>:…`),
+/// or `None` for the main frame: the frame the web engines run `agent_facts_script` in. Refs of
+/// several frames, or of the main frame and a child, go to the main frame, where a child's ref is
+/// stale (an error, never facts of the wrong element).
+pub fn facts_frame(refs: &[String]) -> Option<&str> {
+    let first = refs.first()?.split_once(':')?.0;
+    refs.iter()
+        .all(|r| r.split_once(':').map(|(f, _)| f) == Some(first))
+        .then_some(first)
+}
+
+/// Parses what `agent_facts.js` answered: one `ElementFacts` per ref asked, in order, each tidied
+/// (`ElementFacts::tidy`). A stale ref is `NotFound` (`STALE_REF_MESSAGE`); any other answer that
+/// is not one fact per ref is an error, never facts made up.
+pub(crate) fn parse_agent_facts_payload(
+    raw: &str,
+    asked: usize,
+) -> Result<Vec<emblem_domain::consequence::ElementFacts>, EngineError> {
+    #[derive(Deserialize)]
+    struct ScriptError {
+        error: String,
+    }
+    #[derive(Deserialize)]
+    struct Facts {
+        facts: Vec<emblem_domain::consequence::ElementFacts>,
+    }
+    if let Ok(err) = serde_json::from_str::<ScriptError>(raw) {
+        if err.error.starts_with("stale-ref:") {
+            return Err(EngineError::new(ErrorCode::NotFound, STALE_REF_MESSAGE));
+        }
+        if err.error.starts_with("frame-not-found:") {
+            return Err(EngineError::new(
+                ErrorCode::NotFound,
+                FRAME_NOT_FOUND_MESSAGE,
+            ));
+        }
+        return Err(EngineError::new(ErrorCode::WebEngine, err.error));
+    }
+    let parsed: Facts = serde_json::from_str(raw).map_err(|e| {
+        EngineError::new(
+            ErrorCode::WebEngine,
+            format!("malformed element facts: {e}"),
+        )
+    })?;
+    if parsed.facts.len() != asked {
+        return Err(EngineError::new(
+            ErrorCode::WebEngine,
+            format!("element facts: {} for {asked} refs", parsed.facts.len()),
+        ));
+    }
+    Ok(parsed
+        .facts
+        .into_iter()
+        .map(emblem_domain::consequence::ElementFacts::tidy)
+        .collect())
+}
+
 /// Parameters for `agent.requestOrigin` (ADR-010 decision 4).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

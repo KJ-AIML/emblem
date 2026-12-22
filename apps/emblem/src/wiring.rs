@@ -671,6 +671,21 @@ pub struct Owed {
     /// `Effect::AskAgentOrigin` (ADR-010 decision 4): agent sessions asking for an origin grant,
     /// for the person to allow or deny in the same bar (`agent_session::AgentBoard`).
     pub origin_asks: Vec<OriginAsk>,
+    /// `Effect::AskAgentConfirm` (ADR-010 decision 5, MCP 3e-i): agent calls held until the person
+    /// allows or denies them in the same bar (`agent_session::AgentBoard`).
+    pub confirm_asks: Vec<HeldAsk>,
+}
+
+/// An agent session's consequential call, held for the person (`Effect::AskAgentConfirm`): the
+/// session, the tab and its title, and what the call would do (`ask`: no typed value, no raw
+/// address).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldAsk {
+    pub reply: ReplyId,
+    pub session: u64,
+    pub tab: Option<TabId>,
+    pub title: String,
+    pub ask: emblem_domain::consequence::ConfirmAsk,
 }
 
 /// An agent session asking to act on, or use developer tools on, the origin of a tab's page
@@ -708,7 +723,7 @@ pub enum ProfileOp {
 /// The `WebEngine` the engine runs: `Effect::Timer`, `Effect::FocusField`, `Effect::FetchIcon`,
 /// `Effect::OpenExternal`, `Effect::RevealInFinder`, `Effect::CopyText`, `Effect::UpdateFetchFeed`,
 /// `Effect::UpdateStage`, `Effect::SwitchProfile`, `Effect::DeleteProfile`, `Effect::ChooseSavePath`,
-/// `Effect::Share`, `Effect::AskAgentSession` and `Effect::AskAgentOrigin` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
+/// `Effect::Share`, `Effect::AskAgentSession`, `Effect::AskAgentOrigin` and `Effect::AskAgentConfirm` are the app's, and so are the vault's (`Effect::Vault*`, P4) (they are kept for `app` to act on
 /// once `execute` returns), every other effect
 /// goes to the page side, `P` (WebKit in the app).
 pub struct AppWeb<P> {
@@ -853,6 +868,23 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
                     origin: origin.to_string(),
                     level: *level,
                     title: title.clone(),
+                });
+                Ok(None)
+            }
+            // ADR-010 decision 5: the person allows or denies a held call in the same bar.
+            Effect::AskAgentConfirm {
+                reply,
+                session,
+                tab,
+                title,
+                ask,
+            } => {
+                self.owed.confirm_asks.push(HeldAsk {
+                    reply: *reply,
+                    session: *session,
+                    tab: *tab,
+                    title: title.clone(),
+                    ask: ask.clone(),
                 });
                 Ok(None)
             }
@@ -2164,6 +2196,7 @@ mod tests {
                 vault: vec![load, reveal],
                 agent_asks: vec![],
                 origin_asks: vec![],
+                confirm_asks: vec![],
             }
         );
         assert_eq!(web.take_owed(), Owed::default());

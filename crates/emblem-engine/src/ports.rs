@@ -381,6 +381,11 @@ pub enum WebEvent {
     /// grant prompt: `allowed` grants the origin and level asked to the session that asked, for as
     /// long as it lives. An answer for a reply that is not waiting does nothing.
     AgentOriginDecided { reply: ReplyId, allowed: bool },
+    /// The person's answer to an `Effect::AskAgentConfirm` (ADR-010 decision 5, MCP 3e-i), from
+    /// the app's confirmation bar: `allowed` lets that one held call go on (after the engine
+    /// checked the page still shows what the person saw); otherwise it is declined. An answer for a
+    /// reply that is not waiting does nothing.
+    AgentConfirmDecided { reply: ReplyId, allowed: bool },
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
     /// but it comes the same way so the engine has one entry point for what happens outside.
     TimerFired { reply: ReplyId },
@@ -618,6 +623,10 @@ mod tests {
             WebEvent::AgentOriginDecided {
                 reply: ReplyId(6),
                 allowed: true,
+            },
+            WebEvent::AgentConfirmDecided {
+                reply: ReplyId(6),
+                allowed: false,
             },
             WebEvent::FindResult {
                 reply: ReplyId(7),

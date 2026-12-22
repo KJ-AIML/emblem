@@ -851,7 +851,7 @@ impl Browser {
 
     /// A web event (from WebKit, or a timer of ours) through `Engine::on_web_event`.
     pub fn web_event(&mut self, e: WebEvent, cx: &mut Context<Browser>) {
-        // An agent's ask (a session, or an origin) whose 120 s ran out: the engine denies it, and
+        // An agent's ask (a session, an origin, a held call) whose 120 s ran out: the engine denies it, and
         // its bar closes.
         if let WebEvent::TimerFired { reply } = &e
             && self.agents.forget_ask(*reply)
@@ -892,6 +892,10 @@ impl Browser {
     fn settle(&mut self, what: &str, cx: &mut Context<Browser>) {
         for e in self.engine.last_effect_errors() {
             log(&format!("{what}: {e}"));
+        }
+        // ADR-010 decision 5: what the check after Allow found (field names and codes only).
+        for note in self.engine.take_agent_notes() {
+            log(&note);
         }
         let owed = self.web.take_owed();
         timers::schedule(owed.timers, cx);
@@ -944,6 +948,16 @@ impl Browser {
                 ask.origin
             ));
             self.agents.ask_origin(ask);
+        }
+        // ADR-010 decision 5: a session's consequential call is held: the same bar asks the
+        // person, in the same queue.
+        for ask in owed.confirm_asks {
+            log(&format!(
+                "agent session {} wants to {}: waiting for the person",
+                ask.session,
+                ask.ask.summary()
+            ));
+            self.agents.ask_confirm(ask);
         }
         // P4: the vault's effects (no secret in any), for its app half.
         if let Some(vault) = self.vault.as_mut() {
@@ -1181,6 +1195,39 @@ impl Browser {
         ));
         self.web_event(
             WebEvent::AgentOriginDecided {
+                reply: decision.reply,
+                allowed: decision.allowed,
+            },
+            cx,
+        );
+    }
+
+    /// The person answered the held call `reply` in the confirmation bar: **Allow once** (`allow`)
+    /// or **Deny** (ADR-010 decision 5, MCP 3e-i). **The only place a held call is let go:**
+    /// `click` can only be built by the bar's own GPUI handlers (`ui::agent_sheet`), as for
+    /// `agent_decided`. The answer covers that one call; the engine checks the page still shows
+    /// what the person saw before it runs.
+    pub fn confirm_decided(
+        &mut self,
+        click: crate::ui::agent_sheet::PersonsClick,
+        reply: ReplyId,
+        allow: bool,
+        cx: &mut Context<Browser>,
+    ) {
+        let _spent = click;
+        let Some(decision) = self.agents.decide_confirm(reply, allow) else {
+            return;
+        };
+        log(&format!(
+            "agent held call: {}",
+            if decision.allowed {
+                "allowed once"
+            } else {
+                "declined by the person"
+            }
+        ));
+        self.web_event(
+            WebEvent::AgentConfirmDecided {
                 reply: decision.reply,
                 allowed: decision.allowed,
             },

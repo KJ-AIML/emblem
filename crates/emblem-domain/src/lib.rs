@@ -24,6 +24,7 @@
 pub mod address;
 pub mod bookmarks;
 pub mod clean_link;
+pub mod consequence;
 pub mod curtain;
 pub mod dialogs;
 pub mod downloads;

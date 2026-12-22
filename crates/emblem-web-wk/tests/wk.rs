@@ -195,6 +195,7 @@ const TESTS: &[&str] = &[
     "agent_trusted_input_offscreen_spike",
     "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs",
     "agent_screenshot_host_marks_pixel_test",
+    "agent_element_facts_read_twice_agree",
 ];
 
 const WORLD: &str = "wk-test";
@@ -320,6 +321,9 @@ fn answer(mut stream: TcpStream) {
             &mut stream,
             emblem_testkit::agent_fixtures::IFRAME_CHILD_CROSS_ORIGIN,
         );
+    }
+    if path.starts_with("/agent/confirm") {
+        return reply(&mut stream, emblem_testkit::agent_fixtures::CONFIRM_FIXTURE);
     }
     if path.starts_with("/agent/form") {
         return reply(&mut stream, emblem_testkit::agent_fixtures::FORM_FIXTURE);
@@ -5362,8 +5366,99 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_screenshot_host_marks_pixel_test" => {
             agent_screenshot_host_marks_pixel_test(mtm, port, r)
         }
+        "agent_element_facts_read_twice_agree" => {
+            agent_element_facts_read_twice_agree(mtm, port, r)
+        }
         _ => r.check(name, false, "unknown test"),
     }
+}
+
+/// MCP 3e-i: the element facts a held call is asked about, read twice in real WebKit through
+/// `Effect::AgentElementFacts` (the classifier's read, then the check after Allow, with the view
+/// taken out of the window and put back between), parse and agree, so a static page never answers
+/// "the page changed".
+fn agent_element_facts_read_twice_agree(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    use emblem_engine::cmds::{
+        AgentSnapshotOutput, DEFAULT_SNAPSHOT_CHARS, SnapshotMode, agent_snapshot_script,
+    };
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    let Some(surface) = h.open(T1, "/agent/confirm", false) else {
+        r.check("the shop loads", false, "no load");
+        return;
+    };
+    let snap = h
+        .eval(
+            T1,
+            &agent_snapshot_script(SnapshotMode::Interactive, None, DEFAULT_SNAPSHOT_CHARS),
+        )
+        .and_then(|s| {
+            serde_json::from_str::<AgentSnapshotOutput>(&s).map_err(|e| format!("{e}: {s}"))
+        });
+    let tree = match snap {
+        Ok(s) => s.tree,
+        Err(e) => {
+            r.check("snapshot of the shop", false, e);
+            return;
+        }
+    };
+    let ref_of = |name: &str| -> Option<String> {
+        let line = tree.lines().find(|l| l.contains(&format!("\"{name}\"")))?;
+        let at = line.find("[ref=")?;
+        Some(line[at + 5..].split(']').next()?.to_owned())
+    };
+    let refs: Vec<String> = [
+        "Place order",
+        "Password",
+        "Get report",
+        "Continue to partner",
+    ]
+    .iter()
+    .filter_map(|n| ref_of(n))
+    .collect();
+    r.check("four refs found", refs.len() == 4, &tree);
+    let read = |h: &mut H| -> Result<String, String> {
+        h.next_reply += 1;
+        let reply = ReplyId(h.next_reply);
+        h.apply(Effect::AgentElementFacts {
+            tab: T1,
+            refs: refs.clone(),
+            reply,
+            max_units: TEST_EVAL_UNITS,
+        })?;
+        match h.wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply: got, .. } if *got == reply),
+        ) {
+            Some(WebEvent::EvalResult { value, .. }) => value,
+            _ => Err("no EvalResult in 5 s".to_owned()),
+        }
+    };
+    let first = read(&mut h);
+    if let Some(view) = h.engine.native_view(surface) {
+        view.removeFromSuperview();
+    }
+    h.spin(1500);
+    let hidden = read(&mut h);
+    h.show(surface);
+    h.spin(500);
+    let shown = read(&mut h);
+    r.check(
+        "the first read answers",
+        first.is_ok(),
+        format!("{first:?}"),
+    );
+    r.check(
+        "a read of a hidden view agrees",
+        hidden == first,
+        format!("{hidden:?}"),
+    );
+    r.check(
+        "a read after showing agrees",
+        shown == first,
+        format!("{shown:?}"),
+    );
 }
 
 /// ADR-009 Slice 1a: live WebKit verification of `agent_snapshot_script` in `WKContentWorld`

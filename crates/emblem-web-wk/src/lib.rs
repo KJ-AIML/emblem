@@ -992,6 +992,26 @@ impl WebEngine for WkEngine {
                 );
                 Ok(None)
             }
+            Effect::AgentElementFacts {
+                tab,
+                refs,
+                reply,
+                max_units,
+            } => {
+                let view = self.view(*tab)?;
+                agent_frames::facts_on_tab(
+                    &view.web,
+                    &view.delegate,
+                    &self.content_world,
+                    agent_frames::FactsRequest {
+                        refs,
+                        reply: *reply,
+                        max_units: *max_units,
+                    },
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
             Effect::AgentFillForm {
                 tab,
                 fields,
@@ -1328,7 +1348,8 @@ impl WebEngine for WkEngine {
             Effect::ChooseSavePath { .. }
             | Effect::Share { .. }
             | Effect::AskAgentSession { .. }
-            | Effect::AskAgentOrigin { .. } => Ok(None),
+            | Effect::AskAgentOrigin { .. }
+            | Effect::AskAgentConfirm { .. } => Ok(None),
             // P4: the vault's effects are the app's (it calls `vault_fill`, `vault_with_hold` and
             // `vault_drop_hold` itself); the forms switch and the check after a sign-in are the web
             // engine's (`forms`).
