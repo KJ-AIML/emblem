@@ -72,6 +72,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use emblem_blueprint::{Flags, Keymap, WindowAction};
+use emblem_domain::agent_activity::SessionEnd;
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, Proof, SaveKind, WebEvent};
 use emblem_primitives::{Clock, DownloadId, ReplyId, TabId};
@@ -108,6 +109,12 @@ pub(crate) const PIP_TOGGLE: &str = "pip.toggle";
 /// The command "Check for Updates…" and the Settings button run: pending while the feed is fetched
 /// (`Browser::reap_update`).
 pub const UPDATE_CHECK_NOW: &str = "update.checkNow";
+
+/// What the notice bar says after **Clear activity** (Settings › Agent activity).
+pub const ACTIVITY_CLEARED: &str = "Agent activity cleared.";
+
+/// What it says when the log's files could not be deleted.
+pub const ACTIVITY_NOT_CLEARED: &str = "Agent activity couldn\u{2019}t be cleared.";
 
 /// The command the Install button runs: pending while the archive is downloaded and staged.
 pub const UPDATE_INSTALL: &str = "update.install";
@@ -193,7 +200,7 @@ pub struct Browser {
     agents: AgentBoard,
     /// Into the script socket's task: stop a session (`Some(id)`) or every one (`None`). Set by
     /// `serve_script`; `None` where there is no socket.
-    agent_stops: Option<futures::channel::mpsc::UnboundedSender<Option<u64>>>,
+    agent_stops: Option<futures::channel::mpsc::UnboundedSender<(Option<u64>, SessionEnd)>>,
     /// The one timer that ends an idle session: it exists only while a session is live.
     agent_idle: Option<Task<()>>,
     /// The sleep and screen-lock observers (`platform::watch_away`).
@@ -510,6 +517,28 @@ impl Browser {
     /// isolated per world under R9).
     pub fn world_dir(&self) -> Option<&std::path::Path> {
         self.host.world_dir()
+    }
+
+    /// Settings › Agent activity (ADR-010 decision 8): what the current profile's log shows, newest
+    /// first, grouped by session (read once, then kept: `activity`).
+    pub fn agent_activity(&self) -> Vec<emblem_domain::agent_activity::ViewGroup> {
+        self.host.agent_activity()
+    }
+
+    /// **Clear activity**, after the person confirmed it: deletes the current profile's log (both
+    /// files). The notice bar says how it went.
+    pub fn clear_agent_activity(&mut self, cx: &mut Context<Browser>) {
+        match self.host.clear_agent_activity() {
+            Ok(()) => {
+                log("agent activity cleared");
+                self.show_notice(Notice::info(ACTIVITY_CLEARED), cx);
+            }
+            Err(e) => {
+                log(&format!("agent activity was not cleared: {e}"));
+                self.show_notice(Notice::problem(ACTIVITY_NOT_CLEARED), cx);
+            }
+        }
+        cx.notify();
     }
 
     /// "Pin or Unpin Tab" (the Tabs menu): `tab.pin` for the selected tab, with the opposite of
@@ -981,7 +1010,7 @@ impl Browser {
                 .any(|op| matches!(op, ProfileOp::Switch(_)))
             {
                 self.agents.forget_asks();
-                self.end_agent_sessions("the profile changed", cx);
+                self.end_agent_sessions(SessionEnd::ProfileSwitch, cx);
             }
             self.run_profile_ops(owed.profile_ops, cx);
         }
@@ -1309,25 +1338,25 @@ impl Browser {
     /// **Stop** (the toolbar's indicator, a tab's banner) or an idle session: the session ends now
     /// in the window, and the script socket's task revokes it, answers its waiting requests
     /// (`script::AGENT_SESSION_STOPPED`) and closes its connection.
-    pub fn stop_agent(&mut self, session: u64, why: &str, cx: &mut Context<Browser>) {
+    pub fn stop_agent(&mut self, session: u64, why: SessionEnd, cx: &mut Context<Browser>) {
         if self.agents.ended(session) {
-            log(&format!("agent session {session} stopped: {why}"));
+            log(&format!("agent session {session} stopped: {}", why.words()));
         }
         if let Some(stops) = &self.agent_stops {
-            let _gone = stops.unbounded_send(Some(session));
+            let _gone = stops.unbounded_send((Some(session), why));
         }
         self.arm_agent_idle(cx);
         cx.notify();
     }
 
     /// Every agent session ends (`why`: the Mac sleeps or locks, the profile changed, Emblem quits).
-    pub fn end_agent_sessions(&mut self, why: &str, cx: &mut Context<Browser>) {
+    pub fn end_agent_sessions(&mut self, why: SessionEnd, cx: &mut Context<Browser>) {
         let ended = self.agents.end_all();
         if !ended.is_empty() {
-            log(&format!("agent sessions {ended:?} ended: {why}"));
+            log(&format!("agent sessions {ended:?} ended: {}", why.words()));
         }
         if let Some(stops) = &self.agent_stops {
-            let _gone = stops.unbounded_send(None);
+            let _gone = stops.unbounded_send((None, why));
         }
         self.arm_agent_idle(cx);
         cx.notify();
@@ -1356,7 +1385,7 @@ impl Browser {
             timer.detach();
         }
         for session in self.agents.idle_expired(Instant::now()) {
-            self.stop_agent(session, "30 minutes without a call", cx);
+            self.stop_agent(session, SessionEnd::Idle, cx);
         }
         self.arm_agent_idle(cx);
     }
@@ -1371,7 +1400,8 @@ impl Browser {
             async_cx
                 .spawn(async move |cx: &mut AsyncApp| {
                     with_weak_browser(&this, cx, |browser, cx| {
-                        browser.end_agent_sessions(why, cx);
+                        log(&format!("agent sessions end: {why}"));
+                        browser.end_agent_sessions(SessionEnd::Away, cx);
                     });
                 })
                 .detach();
@@ -1409,14 +1439,14 @@ impl Browser {
                     };
                     self.agents.called(session, tab, now);
                 }
-                script::AgentNews::Ended { session } => {
+                script::AgentNews::Ended { session, why } => {
                     if self.agents.ended(session) {
-                        log(&format!("agent session {session} ended"));
+                        log(&format!("agent session {session} ended: {}", why.words()));
                     }
                     // ADR-010 decision 4: its origin grants die with it, and its origin asks still
                     // waiting are answered. Every end reaches here: Stop, idle, Allow once spent,
                     // sleep or lock, a profile switch, quit, its connection closed.
-                    self.engine.end_agent_session(session, &mut self.host);
+                    self.engine.end_agent_session(session, why, &mut self.host);
                 }
                 script::AgentNews::AskGone { reply } => {
                     self.agents.forget_ask(reply);
@@ -1465,8 +1495,8 @@ impl Browser {
                         }
                         Wake::Answer(id, answer) => router.deliver(id, answer),
                         // ADR-010: Stop, an idle session, sleep, a profile switch, quit.
-                        Wake::Stop(Some(session)) => router.stop(session),
-                        Wake::Stop(None) => router.stop_all(),
+                        Wake::Stop((Some(session), why)) => router.stop(session, why),
+                        Wake::Stop((None, why)) => router.stop_all(why),
                     }
                     browser.agent_news(router.take_news(), cx);
                 });
@@ -1487,7 +1517,7 @@ impl Browser {
         self.agents.end_all();
         self.agents.forget_asks();
         if let Some(stops) = &self.agent_stops {
-            let _gone = stops.unbounded_send(None);
+            let _gone = stops.unbounded_send((None, SessionEnd::Quit));
         }
         #[cfg(unix)]
         if let Some(server) = self.script.take() {
@@ -1772,8 +1802,9 @@ enum Wake {
     Event(script::Event),
     /// The answer to a request the router parked (its id was claimed in the host).
     Answer(ReplyId, Result<Value, EngineError>),
-    /// Stop an agent session (`Some(id)`) or every one (`None`), from the window (ADR-010).
-    Stop(Option<u64>),
+    /// Stop an agent session (`Some(id)`) or every one (`None`), from the window (ADR-010), and
+    /// why.
+    Stop((Option<u64>, SessionEnd)),
 }
 
 /// The browser as the script router sees it (`script::Runs`): a command runs as `Browser::run` with

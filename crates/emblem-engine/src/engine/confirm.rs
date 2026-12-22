@@ -36,6 +36,7 @@
 
 use std::collections::BTreeSet;
 
+use emblem_domain::agent_activity::{ConfirmOutcome, Decision};
 use emblem_domain::consequence::{
     ConfirmAsk, Consequence, ElementFacts, Gesture, Risk, classify_element, classify_navigation,
 };
@@ -44,6 +45,7 @@ use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, TabId, WebOrigin};
 use serde_json::Value;
 
 use super::Engine;
+use super::audit::ConfirmStep;
 use crate::agent_access::AgentGrant;
 use crate::{Call, Effect, EngineError, Host, Outcome, Proof, Wait, WebEngine};
 
@@ -67,6 +69,17 @@ impl Held {
     pub(super) fn session(&self) -> u64 {
         self.grant.session()
     }
+
+    /// This call's step about `ask`, for the log.
+    fn step<'a>(&'a self, ask: &'a ConfirmAsk) -> ConfirmStep<'a> {
+        ConfirmStep {
+            outer: self.outer,
+            grant: self.grant,
+            tool: &self.id,
+            tab: self.tab,
+            ask,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,8 +96,12 @@ enum Stage {
         facts: Vec<ElementFacts>,
         ask: ConfirmAsk,
     },
-    /// The person allowed; the facts are read again and must equal `facts`.
-    Rechecking { facts: Vec<ElementFacts> },
+    /// The person allowed; the facts are read again and must equal `facts` (`ask`: what the
+    /// person was shown, for the log).
+    Rechecking {
+        facts: Vec<ElementFacts>,
+        ask: ConfirmAsk,
+    },
 }
 
 /// What a call would do, as far as consequences go.
@@ -366,19 +383,22 @@ impl Engine {
                     }
                 }
             }
-            Stage::Rechecking { facts: shown } => {
+            Stage::Rechecking { facts: shown, ask } => {
                 let note = recheck_note(&shown, &read);
                 self.note_agent(note);
                 match read {
                     Ok(now) if now == shown => self.run_held(held, web, host),
-                    _ => self.deliver(
-                        host,
-                        held.outer,
-                        Err(EngineError::new(
-                            ErrorCode::Unavailable,
-                            crate::cmds::AGENT_CONFIRM_PAGE_CHANGED,
-                        )),
-                    ),
+                    _ => {
+                        self.audit_confirm(held.step(&ask), ConfirmOutcome::PageChanged, host);
+                        self.deliver(
+                            host,
+                            held.outer,
+                            Err(EngineError::new(
+                                ErrorCode::Unavailable,
+                                crate::cmds::AGENT_CONFIRM_PAGE_CHANGED,
+                            )),
+                        );
+                    }
                 }
             }
             Stage::Asking { .. } | Stage::Proving { .. } => self.deliver(
@@ -416,12 +436,14 @@ impl Engine {
             );
         };
         if !allowed {
+            self.audit_confirm(held.step(&ask), ConfirmOutcome::Declined, host);
             return self.deliver(host, held.outer, Err(declined(&ask)));
         }
+        self.audit_confirm(held.step(&ask), ConfirmOutcome::Allowed, host);
         if matches!(ask.risk, Risk::High(_)) {
             return self.prove(held, facts, ask, web, host);
         }
-        self.go_on(held, facts, web, host);
+        self.go_on(held, facts, ask, web, host);
     }
 
     /// Allowed (and proved, on a high-risk site): a navigation runs; an element is read again
@@ -430,13 +452,14 @@ impl Engine {
         &mut self,
         mut held: Held,
         facts: Vec<ElementFacts>,
+        ask: ConfirmAsk,
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) {
         if held.gesture.is_none() {
             return self.run_held(held, web, host);
         }
-        held.stage = Stage::Rechecking { facts };
+        held.stage = Stage::Rechecking { facts, ask };
         self.read_facts(held, web, host);
     }
 
@@ -502,9 +525,36 @@ impl Engine {
             );
         };
         match proof {
-            Proof::Allowed => self.go_on(held, facts, web, host),
-            Proof::Denied => self.deliver(host, held.outer, Err(declined(&ask))),
-            Proof::NotPossible => self.deliver(host, held.outer, Err(cant_prove(&ask))),
+            Proof::Allowed => {
+                self.audit_confirm(held.step(&ask), ConfirmOutcome::TouchIdAllowed, host);
+                self.go_on(held, facts, ask, web, host);
+            }
+            Proof::Denied => {
+                self.audit_confirm(held.step(&ask), ConfirmOutcome::TouchIdDeclined, host);
+                self.deliver(host, held.outer, Err(declined(&ask)));
+            }
+            Proof::NotPossible => {
+                self.audit_confirm(held.step(&ask), ConfirmOutcome::CantAsk, host);
+                self.deliver(host, held.outer, Err(cant_prove(&ask)));
+            }
+        }
+    }
+
+    /// Nobody answered the bar (or the Touch ID sheet) of `reply` in time: the log says so.
+    pub(super) fn confirm_timed_out(&mut self, reply: ReplyId, host: &mut dyn Host) {
+        let Some(held) = self.held.get(&reply).cloned() else {
+            return;
+        };
+        if let Stage::Asking { ask, .. } | Stage::Proving { ask, .. } = &held.stage {
+            self.audit_confirm(held.step(ask), ConfirmOutcome::TimedOut, host);
+        }
+    }
+
+    /// Every call still held (a profile switch): `stopped` in the log.
+    pub(super) fn held_calls_stopped(&mut self) {
+        let outers: Vec<ReplyId> = self.held.values().map(|h| h.outer).collect();
+        for outer in outers {
+            self.audit_decision(outer, Decision::Stopped);
         }
     }
 
@@ -540,6 +590,9 @@ impl Engine {
             .collect();
         for reply in doomed {
             self.waits.remove(&reply);
+            if let Some(outer) = self.held.get(&reply).map(|h| h.outer) {
+                self.audit_decision(outer, Decision::Stopped);
+            }
             self.deliver(
                 host,
                 reply,

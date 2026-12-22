@@ -260,6 +260,9 @@ pub struct AppHost {
     /// The world's file has `Settings::welcome_shown` set: it was read so at launch, or the first
     /// settings record that set it was written at once (`persist`).
     marker_on_disk: bool,
+    /// The agent activity log (ADR-010 decision 8): its writer, each session's folder, the
+    /// viewer's records (`activity`).
+    activity: crate::activity::ActivityLog,
 }
 
 impl AppHost {
@@ -285,6 +288,7 @@ impl AppHost {
             pid_file,
             files_left: false,
             marker_on_disk: false,
+            activity: crate::activity::ActivityLog::default(),
         }
     }
 
@@ -319,6 +323,29 @@ impl AppHost {
     /// The world's folder on disk (`None` in unit-test hosts built without a world folder).
     pub fn world_dir(&self) -> Option<&Path> {
         self.world_dir.as_deref()
+    }
+
+    /// The current profile's folder, where its agent activity log is (`None` without a world
+    /// folder).
+    pub fn profile_dir(&self) -> Option<PathBuf> {
+        self.world_dir
+            .as_deref()
+            .map(|world| emblem_store::profile_folder(world, &self.current))
+    }
+
+    /// What Settings › Agent activity shows of the current profile's log (`activity`).
+    pub fn agent_activity(&self) -> Vec<emblem_domain::agent_activity::ViewGroup> {
+        self.profile_dir()
+            .map(|folder| self.activity.view(&folder))
+            .unwrap_or_default()
+    }
+
+    /// Deletes the current profile's agent activity log (both files).
+    pub fn clear_agent_activity(&mut self) -> Result<(), StoreError> {
+        let folder = self
+            .profile_dir()
+            .ok_or_else(|| StoreError::Io("no world folder".to_owned()))?;
+        self.activity.clear(&folder)
     }
 
     /// From now on the answers of the ids the script router claims (`claim_outcome`) go to `sink`.
@@ -560,6 +587,7 @@ impl AppHost {
         {
             log(&format!("the profile writer failed: {e}"));
         }
+        self.activity.shutdown();
     }
 }
 
@@ -600,6 +628,13 @@ impl Host for AppHost {
                 }
             }
         }
+    }
+
+    /// ADR-010 decision 8: a line of the agent activity log, for the folder of the profile its
+    /// session began in (`activity`).
+    fn activity(&mut self, record: emblem_domain::agent_activity::ActivityRecord) {
+        let current = self.profile_dir();
+        self.activity.record(current, record);
     }
 
     fn reply(&mut self, id: ReplyId, v: Result<Value, EngineError>) {

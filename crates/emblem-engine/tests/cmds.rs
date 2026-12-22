@@ -5510,7 +5510,11 @@ fn grants_end_with_their_session() -> Res<()> {
         json!({ "id": b.0, "level": "act" }),
         session(s21, AgentMode::Act),
     )?;
-    w.engine.end_agent_session(s20, &mut w.host);
+    w.engine.end_agent_session(
+        s20,
+        emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.host,
+    );
     assert!(w.engine.agent_origins_of(s20).is_none());
     assert!(w.engine.agent_scope_of(s20).is_none(), "its scope goes too");
     assert!(act(&mut w, a, s()).is_err(), "the grant is gone");
@@ -6032,7 +6036,11 @@ fn a_sessions_scope_ends_with_it_and_survives_no_deleted_space() -> Res<()> {
     let s = || session(id, emblem_engine::agent_access::AgentMode::Dev);
     w.exec("tab.new", json!({ "url": "https://q.example/" }), s())?;
     assert_eq!(probe_ids(&mut w, s())?.len(), 2);
-    w.engine.end_agent_session(id, &mut w.host);
+    w.engine.end_agent_session(
+        id,
+        emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.host,
+    );
     assert!(w.engine.agent_scope_of(id).is_none());
     assert_eq!(probe_ids(&mut w, s())?, Vec::<u64>::new());
     let err = w.exec("tab.new", json!({}), s()).expect_err("no scope");
@@ -13648,7 +13656,11 @@ fn the_sessions_end_answers_its_held_call() -> Res<()> {
     let reading = act(&mut w, shop, act_call(s))?;
     let others = act(&mut w, shop, act_call(other))?;
     answer_facts(&mut w, vec![place_order()])?;
-    w.engine.end_agent_session(s, &mut w.host);
+    w.engine.end_agent_session(
+        s,
+        emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.host,
+    );
     for reply in [held, reading] {
         let err = answer_of(&w, reply)?
             .ok_or("no answer")?
@@ -14399,7 +14411,11 @@ fn the_risk_follows_the_site_the_switch_and_the_persons_list() -> Res<()> {
 fn the_sessions_end_answers_a_call_waiting_for_touch_id() -> Res<()> {
     let (mut w, s, bank) = site_world(false, BANK)?;
     let (outer, _) = allow_held_click(&mut w, s, bank)?;
-    w.engine.end_agent_session(s, &mut w.host);
+    w.engine.end_agent_session(
+        s,
+        emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.host,
+    );
     let err = answer_of(&w, outer)?
         .ok_or("no answer")?
         .expect_err("ended");

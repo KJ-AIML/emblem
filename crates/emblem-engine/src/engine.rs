@@ -54,6 +54,7 @@
 //! refused, `ErrorCode::Internal` for a panic. (A record whose `persist` failed is not retried:
 //! the session and the settings are whole documents, and the next event writes them again.)
 
+mod audit;
 mod confirm;
 
 use std::any::Any;
@@ -245,6 +246,8 @@ pub struct Engine {
     /// Lines for the app's log about held agent calls (the recheck after **Allow**), no values:
     /// the app takes them after each call (`take_agent_notes`). At most `MAX_AGENT_NOTES`.
     agent_notes: Vec<String>,
+    /// The agent activity log's bookkeeping (ADR-010 decision 8, `audit`).
+    audit: audit::Audit,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
@@ -276,6 +279,7 @@ impl Engine {
             held: BTreeMap::new(),
             relay: BTreeMap::new(),
             agent_notes: Vec::new(),
+            audit: audit::Audit::default(),
             effect_errors: Vec::new(),
             watching_downloads: false,
             inspector_flag,
@@ -303,7 +307,15 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Result<Outcome<Value>, EngineError> {
         self.effect_errors.clear();
-        self.run_command(id, params, call, web, host)
+        // ADR-010 decision 8: a call of a session the person approved is recorded, with how it
+        // went (`audit`).
+        let Some(record) = self.audit_call_begins(id, &params, &call) else {
+            return self.run_command(id, params, call, web, host);
+        };
+        let grant = call.agent().copied();
+        let out = self.run_command(id, params, call, web, host);
+        self.audit_call_returned(record, grant, &out, host);
+        out
     }
 
     /// `execute` without clearing `effect_errors` first (`on_web_event` has already put the
@@ -331,71 +343,9 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Result<Outcome<Value>, EngineError> {
         let not_found = || EngineError::new(ErrorCode::NotFound, format!("no command `{id}`"));
-        {
-            let spec = self.registry.get(id).ok_or_else(not_found)?;
-            if !spec.surfaces().contains(call.surface()) {
-                return Err(EngineError::new(
-                    ErrorCode::SurfaceDenied,
-                    format!(
-                        "`{id}` is not available on the {} surface",
-                        surface_name(call.surface())
-                    ),
-                ));
-            }
-            if spec.access() == Access::Gesture && call.gesture().is_none() {
-                return Err(EngineError::new(
-                    ErrorCode::GestureRequired,
-                    format!("`{id}` needs a user gesture"),
-                ));
-            }
-            // ADR-010: an approved agent session on the real profile calls only what its mode
-            // allows (an allow-list), checked here so no command can forget it. A test world is
-            // ADR-009's and untouched, but for a session the person approved there (`agent.
-            // requestSession {approval: true}`, the hand test of 3c-ii): it is held to its mode as
-            // on the real profile, so a lowered mode shows.
-            if self.state.world_is_test
-                && call.surface() == Surface::Script
-                && let Some(grant) = call.agent()
-            {
-                crate::agent_access::permits(grant, id)
-                    .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
-                self.check_origin(grant, id, &params)?;
-            }
-            if !self.state.world_is_test && call.surface() == Surface::Script {
-                match call.agent() {
-                    // Agent access turned off ends what a session may do at once, whatever the app
-                    // still holds: the setting is the person's switch (ADR-010 decision 1).
-                    Some(_) if !self.state.settings.agent_access => {
-                        return Err(EngineError::new(
-                            ErrorCode::Unavailable,
-                            crate::cmds::AGENT_TEST_WORLD_ONLY,
-                        ));
-                    }
-                    Some(grant) => {
-                        crate::agent_access::permits(grant, id)
-                            .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
-                        // ADR-010 decision 4: changing a page, or developer tools on it, also
-                        // needs the page's origin granted to this session by the person.
-                        self.check_origin(grant, id, &params)?;
-                    }
-                    // With Agent access off, nothing here: the real profile is as before Phase
-                    // 3 (`agent.*` refused by its own `available`, the person's script socket
-                    // unchanged).
-                    None if self.state.settings.agent_access
-                        && crate::agent_access::needs_session(
-                            id,
-                            self.state.settings.agent_access,
-                            self.state.settings.script_socket,
-                        ) =>
-                    {
-                        return Err(EngineError::new(
-                            ErrorCode::Unavailable,
-                            crate::cmds::AGENT_NEEDS_SESSION,
-                        ));
-                    }
-                    None => {}
-                }
-            }
+        if let Err(refused) = self.gates(id, &params, &call) {
+            self.audit.refused = true;
+            return Err(refused);
         }
 
         // `available`, the params reader and `run` are the command's own code, each under the
@@ -480,24 +430,34 @@ impl Engine {
             ));
         }
 
-        // ADR-010 decision 4: what an origin ask asked stays with its wait.
+        // ADR-010 decision 4: what an origin ask asked stays with its wait; decision 8: what the
+        // approval sheet shows waits for the person's answer, for the log's `began` record.
         for effect in &out.effects {
-            if let Effect::AskAgentOrigin {
-                reply,
-                session,
-                origin,
-                level,
-                ..
-            } = effect
-            {
-                self.origin_asks.insert(
-                    *reply,
-                    OriginAsk {
-                        session: *session,
-                        origin: origin.clone(),
-                        level: *level,
-                    },
-                );
+            match effect {
+                Effect::AskAgentOrigin {
+                    reply,
+                    session,
+                    origin,
+                    level,
+                    ..
+                } => {
+                    self.origin_asks.insert(
+                        *reply,
+                        OriginAsk {
+                            session: *session,
+                            origin: origin.clone(),
+                            level: *level,
+                        },
+                    );
+                }
+                Effect::AskAgentSession {
+                    reply,
+                    client,
+                    version,
+                    peer,
+                    ..
+                } => self.audit_asked(*reply, client, version, peer.as_ref()),
+                _ => {}
             }
         }
         let before = self.state.strip.selected;
@@ -511,6 +471,78 @@ impl Engine {
             self.drop_agent_origins(host);
         }
         Ok(outcome)
+    }
+
+    /// The gates before a command's own code (the module docs' steps 1 to 3, and ADR-010's mode
+    /// and origin checks for an agent session): an error here is a refusal (`audit`).
+    fn gates(&self, id: &str, params: &Value, call: &Call) -> Result<(), EngineError> {
+        let not_found = || EngineError::new(ErrorCode::NotFound, format!("no command `{id}`"));
+        let spec = self.registry.get(id).ok_or_else(not_found)?;
+
+        if !spec.surfaces().contains(call.surface()) {
+            return Err(EngineError::new(
+                ErrorCode::SurfaceDenied,
+                format!(
+                    "`{id}` is not available on the {} surface",
+                    surface_name(call.surface())
+                ),
+            ));
+        }
+        if spec.access() == Access::Gesture && call.gesture().is_none() {
+            return Err(EngineError::new(
+                ErrorCode::GestureRequired,
+                format!("`{id}` needs a user gesture"),
+            ));
+        }
+        // ADR-010: an approved agent session on the real profile calls only what its mode
+        // allows (an allow-list), checked here so no command can forget it. A test world is
+        // ADR-009's and untouched, but for a session the person approved there (`agent.
+        // requestSession {approval: true}`, the hand test of 3c-ii): it is held to its mode as
+        // on the real profile, so a lowered mode shows.
+        if self.state.world_is_test
+            && call.surface() == Surface::Script
+            && let Some(grant) = call.agent()
+        {
+            crate::agent_access::permits(grant, id)
+                .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+            self.check_origin(grant, id, params)?;
+        }
+        if !self.state.world_is_test && call.surface() == Surface::Script {
+            match call.agent() {
+                // Agent access turned off ends what a session may do at once, whatever the app
+                // still holds: the setting is the person's switch (ADR-010 decision 1).
+                Some(_) if !self.state.settings.agent_access => {
+                    return Err(EngineError::new(
+                        ErrorCode::Unavailable,
+                        crate::cmds::AGENT_TEST_WORLD_ONLY,
+                    ));
+                }
+                Some(grant) => {
+                    crate::agent_access::permits(grant, id)
+                        .map_err(|why| EngineError::new(ErrorCode::Unavailable, why))?;
+                    // ADR-010 decision 4: changing a page, or developer tools on it, also
+                    // needs the page's origin granted to this session by the person.
+                    self.check_origin(grant, id, params)?;
+                }
+                // With Agent access off, nothing here: the real profile is as before Phase
+                // 3 (`agent.*` refused by its own `available`, the person's script socket
+                // unchanged).
+                None if self.state.settings.agent_access
+                    && crate::agent_access::needs_session(
+                        id,
+                        self.state.settings.agent_access,
+                        self.state.settings.script_socket,
+                    ) =>
+                {
+                    return Err(EngineError::new(
+                        ErrorCode::Unavailable,
+                        crate::cmds::AGENT_NEEDS_SESSION,
+                    ));
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     /// ADR-010 decision 4: may the approved session `grant` call `id` on its target tab's origin?
@@ -631,7 +663,12 @@ impl Engine {
     /// `agent.requestOrigin` of it still waiting is answered `Unavailable`
     /// (`AGENT_ORIGIN_SESSION_ENDED`). Session ids never repeat, so nothing it held can ever apply
     /// again. An unknown session does nothing.
-    pub fn end_agent_session(&mut self, session: u64, host: &mut dyn Host) {
+    pub fn end_agent_session(
+        &mut self,
+        session: u64,
+        why: emblem_domain::agent_activity::SessionEnd,
+        host: &mut dyn Host,
+    ) {
         self.agent_origins.remove(&session);
         self.agent_scopes.remove(&session);
         // ADR-010 decision 5: a call of it still held is answered "session ended".
@@ -653,6 +690,8 @@ impl Engine {
                 host,
             );
         }
+        // ADR-010 decision 8: its `ended` record, after what its end answered.
+        self.audit_ended(session, why, host);
     }
 
     /// Every session's origins go, and every origin ask still waiting is answered as for a session
@@ -667,8 +706,14 @@ impl Engine {
             .chain(self.held.values().map(confirm::Held::session))
             .collect();
         for session in sessions {
-            self.end_agent_session(session, host);
+            self.end_agent_session(
+                session,
+                emblem_domain::agent_activity::SessionEnd::AccessOff,
+                host,
+            );
         }
+        // A session that held nothing yet ends in the log too.
+        self.audit_end_all(emblem_domain::agent_activity::SessionEnd::AccessOff, host);
     }
 
     /// The spaces the agent session `session` may use (MCP 3d-ii), if the engine holds a scope for
@@ -748,10 +793,12 @@ impl Engine {
 
     /// The person's answer to the origin ask `reply` is a denial (or none came in time): the
     /// sentence names what was denied.
-    fn origin_denied(&mut self, reply: ReplyId) -> EngineError {
-        let what = self
-            .origin_asks
-            .remove(&reply)
+    fn origin_denied(&mut self, reply: ReplyId, host: &mut dyn Host) -> EngineError {
+        let asked = self.origin_asks.remove(&reply);
+        if let Some(a) = &asked {
+            self.audit_origin(a.session, &a.origin, a.level, false, host);
+        }
+        let what = asked
             .map(|a| format!(" {} on {}", a.level.as_str(), a.origin))
             .unwrap_or_default();
         EngineError::new(
@@ -958,6 +1005,8 @@ impl Engine {
         self.effect_errors.clear();
         self.agent_snapshots.clear();
         self.agent_diag.clear();
+        // ADR-010 decision 8: a call still held for the person is `stopped` in the log.
+        self.held_calls_stopped();
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -997,7 +1046,12 @@ impl Engine {
                 host,
             );
         }
-        // ADR-010: no agent session outlives its profile, nor what it was granted there.
+        // ADR-010: no agent session outlives its profile, nor what it was granted there; each
+        // ends in the log now, in the profile it was approved in.
+        self.audit_end_all(
+            emblem_domain::agent_activity::SessionEnd::ProfileSwitch,
+            host,
+        );
         self.agent_origins.clear();
         self.agent_scopes.clear();
         self.origin_asks.clear();
@@ -1494,6 +1548,7 @@ impl Engine {
             }
             None => reply,
         };
+        self.audit_answer(reply, &answer, host);
         if let Err(failed) = guarded("Host::reply", || host.reply(reply, answer)) {
             self.effect_errors.push(failed);
         }
@@ -2314,15 +2369,23 @@ impl Engine {
                 if let Some(Wait::AgentSession { mode: asked }) =
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentSession { .. }))
                 {
+                    let mut began = None;
                     let answer = match approved {
                         Some(chosen) => {
                             let session = self.last_agent_session.saturating_add(1);
                             self.last_agent_session = session;
+                            let mode = (*chosen).min(asked).as_str();
                             self.scope_new_session(session, spaces, host)
                                 .and_then(|scope| {
+                                    began = Some((
+                                        session,
+                                        mode,
+                                        *once,
+                                        scope.iter().map(|s| s.name.clone()).collect(),
+                                    ));
                                     let answer = crate::cmds::AgentSessionAnswer {
                                         session,
-                                        mode: (*chosen).min(asked).as_str().to_owned(),
+                                        mode: mode.to_owned(),
                                         once: *once,
                                         spaces: scope,
                                     };
@@ -2336,6 +2399,9 @@ impl Engine {
                         }
                         None => Err(agent_session_denied()),
                     };
+                    // ADR-010 decision 8: the log's `began`, before the answer goes.
+                    let began = began.filter(|_| answer.is_ok());
+                    self.audit_decided(*reply, began, host);
                     self.deliver(host, *reply, answer);
                 }
             }
@@ -2356,6 +2422,7 @@ impl Engine {
                                     level,
                                     granted: true,
                                 };
+                                self.audit_origin(session, &origin, level, true, host);
                                 self.agent_origins
                                     .entry(session)
                                     .or_default()
@@ -2365,10 +2432,10 @@ impl Engine {
                                 })
                             }
                             // An ask the engine kept no record of grants nothing.
-                            None => Err(self.origin_denied(*reply)),
+                            None => Err(self.origin_denied(*reply, host)),
                         }
                     } else {
-                        Err(self.origin_denied(*reply))
+                        Err(self.origin_denied(*reply, host))
                     };
                     self.deliver(host, *reply, answer);
                 }
@@ -2425,10 +2492,11 @@ impl Engine {
                         }
                         // Nobody answered the approval sheet in time: denied.
                         Wait::AgentSession { .. } => Err(agent_session_denied()),
-                        Wait::AgentOrigin { .. } => Err(self.origin_denied(*reply)),
+                        Wait::AgentOrigin { .. } => Err(self.origin_denied(*reply, host)),
                         // Nobody answered the confirmation bar in time: declined.
                         // Nor the Touch ID sheet: declined too.
                         Wait::AgentConfirm { .. } | Wait::AgentProve { .. } => {
+                            self.confirm_timed_out(*reply, host);
                             Err(self.confirm_declined(*reply))
                         }
                         // The new document did not finish loading in time: the page's own wait

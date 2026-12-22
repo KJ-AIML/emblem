@@ -33,6 +33,7 @@
 //!
 //! Layer rules: ADR-001 "Crate tree"; checked by `cargo xtask verify` (layers).
 
+pub mod activity;
 mod curtain;
 mod persisted;
 mod profile_files;

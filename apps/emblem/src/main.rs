@@ -41,6 +41,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(any(target_os = "macos", windows))]
+mod activity;
+#[cfg(any(target_os = "macos", windows))]
 mod agent_session;
 #[cfg(any(target_os = "macos", windows))]
 mod app;
