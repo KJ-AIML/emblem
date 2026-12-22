@@ -138,6 +138,22 @@ pub fn iframes_host_fixture(port: u16) -> String {
 /// Interactive fixture for Slice 1c (`agent.act`): ARIA combobox with listbox options, Shadow DOM
 /// radio group, `<select>` state, one-character counter buttons (`"+"`/`"-"`), and payment fields
 /// (`cc-number`, `cc-csc`, `cc-exp`) that must always be masked as `"•••"`.
+/// MCP 3e-i: the confirmation hand test's shop (`scripts/try-agent-confirm.py`): a form with a
+/// "Place order" submit button, a password field, a `download` link and a link carrying a long
+/// query to another origin.
+pub const CONFIRM_FIXTURE: &str = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Confirm test shop</title></head>
+<body>
+<h1>Confirm test shop</h1>
+<form action="/ordered" method="get">
+  <label>Email <input type="email" name="email" autocomplete="email"></label>
+  <label>Password <input type="password" name="pw" autocomplete="current-password"></label>
+  <button id="order">Place order</button>
+</form>
+<p><a href="/report.csv" download>Get report</a></p>
+<p><a href="http://127.0.0.1:9/collect?data=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">Continue to partner</a></p>
+</body></html>"#;
+
 pub const ACT_FIXTURE: &str = r#"<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Agent Act Fixture</title></head>

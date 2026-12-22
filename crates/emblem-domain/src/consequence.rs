@@ -146,6 +146,24 @@ impl ElementFacts {
             )
     }
 
+    /// The names of the fields in which `self` and `other` differ (`tag`, `type`, `autocomplete`,
+    /// `form`, `name`, `href`, `download`): what a log may say of a page that changed, never the
+    /// values.
+    pub fn differs_in(&self, other: &ElementFacts) -> Vec<&'static str> {
+        [
+            ("tag", self.tag != other.tag),
+            ("type", self.kind != other.kind),
+            ("autocomplete", self.autocomplete != other.autocomplete),
+            ("form", self.form != other.form),
+            ("name", self.name != other.name),
+            ("href", self.href != other.href),
+            ("download", self.download != other.download),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect()
+    }
+
     /// How the bar names the element: `button “Place order”`, `password field “Password”`,
     /// `link “Report”`. Never a value.
     pub fn words(&self) -> String {
@@ -698,6 +716,16 @@ mod tests {
         ] {
             assert_eq!(facts.words(), words);
         }
+    }
+
+    #[test]
+    fn differences_are_named_by_field_only() {
+        let a = named(in_form(el("button", "")), "Place order");
+        assert!(a.differs_in(&a.clone()).is_empty());
+        let mut b = a.clone();
+        b.name = "Place order now".to_owned();
+        b.href = Some("https://x.example/".to_owned());
+        assert_eq!(a.differs_in(&b), ["name", "href"]);
     }
 
     /// What the page sent is kept short and plain.

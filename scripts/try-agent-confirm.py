@@ -165,9 +165,14 @@ class Shop:
         self.conn, self.tab, self.url = conn, tab, url
 
     def fresh(self):
-        """The shop page, loaded again, and a new snapshot of it."""
+        """The shop page, loaded again, and a new snapshot of it.
+
+        `tab.wait` (the engine's own load wait), not `agent.waitFor {condition: load}`: right after
+        `tab.navigate` the old document is still there and already complete, so `waitFor` answers at
+        once and the snapshot would name the old document's elements, which go stale when the new
+        one commits (the check after Allow then answers "the page changed")."""
         self.conn.call("tab.navigate", {"id": self.tab, "url": self.url + "/"})
-        self.conn.call("agent.waitFor", {"id": self.tab, "condition": "load", "timeout_ms": 10000})
+        self.conn.call("tab.wait", {"id": self.tab, "timeout_ms": 10000})
         snap = self.conn.call("agent.snapshot", {"id": self.tab})
         if "ok" not in snap:
             show("agent.snapshot", snap)

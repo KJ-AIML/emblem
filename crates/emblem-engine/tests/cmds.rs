@@ -13394,6 +13394,10 @@ fn a_submit_click_is_held_then_runs_after_allow() -> Res<()> {
         answer_facts(&mut w, vec![place_order()])?;
         let sent = acts_sent(&w);
         assert_eq!(sent.len(), 1);
+        assert_eq!(
+            w.engine.take_agent_notes(),
+            ["agent held call recheck: the element is unchanged; the call runs"]
+        );
         assert_eq!(answer_of(&w, outer)?, None, "the page answers");
         w.web_event(WebEvent::EvalResult {
             reply: sent[0].0,
@@ -13711,6 +13715,7 @@ fn exfiltration_is_held_unless_the_origin_was_read() -> Res<()> {
 fn a_page_that_changed_after_allow_is_not_acted_on() -> Res<()> {
     let (mut w, s, shop) = shop_world(false)?;
     let renamed = fact("button", "", "Place order (2 items)", true);
+    let mut notes = Vec::new();
     for recheck in [
         json!({ "facts": [renamed] }).to_string(),
         json!({ "error": "stale-ref: take a new snapshot" }).to_string(),
@@ -13733,7 +13738,19 @@ fn a_page_that_changed_after_allow_is_not_acted_on() -> Res<()> {
         assert_eq!(err.code, ErrorCode::Unavailable);
         assert_eq!(err.message, cmds::AGENT_CONFIRM_PAGE_CHANGED);
         assert!(err.message.contains("ask again"));
+        // The app's log can tell the two apart, without a value.
+        notes.push(w.engine.take_agent_notes());
     }
+    assert_eq!(
+        notes,
+        [
+            vec!["agent held call recheck: the page changed: the element differs in name".to_owned()],
+            vec![
+                "agent held call recheck: the read failed: not-found: stale-ref: take a new snapshot"
+                    .to_owned()
+            ],
+        ]
+    );
     assert!(acts_sent(&w).is_empty());
     Ok(())
 }

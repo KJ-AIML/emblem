@@ -187,6 +187,9 @@ enum Answer {
     UpdateTick,
 }
 
+/// The most notes about held agent calls the engine keeps until the app takes them.
+const MAX_AGENT_NOTES: usize = 64;
+
 /// Is the selected tab the downloads page?
 fn downloads_page_shown(state: &BrowserState) -> bool {
     state.strip.selected_tab().is_some_and(|t| {
@@ -236,6 +239,9 @@ pub struct Engine {
     /// The reply a stage of a held call (or the held call, once it runs and waits on the page)
     /// answers through: the caller's own. `deliver` follows it.
     relay: BTreeMap<ReplyId, ReplyId>,
+    /// Lines for the app's log about held agent calls (the recheck after **Allow**), no values:
+    /// the app takes them after each call (`take_agent_notes`). At most `MAX_AGENT_NOTES`.
+    agent_notes: Vec<String>,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
@@ -266,6 +272,7 @@ impl Engine {
             origin_asks: BTreeMap::new(),
             held: BTreeMap::new(),
             relay: BTreeMap::new(),
+            agent_notes: Vec::new(),
             effect_errors: Vec::new(),
             watching_downloads: false,
             inspector_flag,
@@ -716,6 +723,19 @@ impl Engine {
             .collect();
         self.agent_scopes.insert(session, scope);
         Ok(named)
+    }
+
+    /// The lines about held agent calls since the last take, oldest first (the app logs them):
+    /// what the recheck after **Allow** found, by field names and error codes, never a value.
+    pub fn take_agent_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.agent_notes)
+    }
+
+    /// Keeps `note` for the app's log; past `MAX_AGENT_NOTES` untaken, the newest are dropped.
+    fn note_agent(&mut self, note: String) {
+        if self.agent_notes.len() < MAX_AGENT_NOTES {
+            self.agent_notes.push(note);
+        }
     }
 
     /// The origins the agent session `session` holds, if any (tests, and 3e/3f later).

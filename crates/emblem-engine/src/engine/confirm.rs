@@ -344,17 +344,21 @@ impl Engine {
                     }
                 }
             }
-            Stage::Rechecking { facts: shown } => match read {
-                Ok(now) if now == shown => self.run_held(held, web, host),
-                _ => self.deliver(
-                    host,
-                    held.outer,
-                    Err(EngineError::new(
-                        ErrorCode::Unavailable,
-                        crate::cmds::AGENT_CONFIRM_PAGE_CHANGED,
-                    )),
-                ),
-            },
+            Stage::Rechecking { facts: shown } => {
+                let note = recheck_note(&shown, &read);
+                self.note_agent(note);
+                match read {
+                    Ok(now) if now == shown => self.run_held(held, web, host),
+                    _ => self.deliver(
+                        host,
+                        held.outer,
+                        Err(EngineError::new(
+                            ErrorCode::Unavailable,
+                            crate::cmds::AGENT_CONFIRM_PAGE_CHANGED,
+                        )),
+                    ),
+                }
+            }
             Stage::Asking { .. } => self.deliver(
                 host,
                 held.outer,
@@ -443,6 +447,43 @@ impl Engine {
     }
 }
 
+/// The longest error text a recheck note keeps, in characters.
+const MAX_NOTE_ERROR_CHARS: usize = 160;
+
+/// What the app's log says of a recheck after **Allow** (ADR-010 decision 5): the element is
+/// unchanged and the call runs, the read failed (its code and the start of its message), or the
+/// element differs in which fields. Field names only, never a value; the facts never hold a typed
+/// value anyway.
+fn recheck_note(shown: &[ElementFacts], read: &Result<Vec<ElementFacts>, EngineError>) -> String {
+    let what = match read {
+        Ok(now) if now.as_slice() == shown => "the element is unchanged; the call runs".to_owned(),
+        Ok(now) if now.len() != shown.len() => format!(
+            "the page changed: {} elements read for {} shown",
+            now.len(),
+            shown.len()
+        ),
+        Ok(now) => {
+            let mut fields: Vec<&'static str> = Vec::new();
+            for (a, b) in shown.iter().zip(now) {
+                for field in a.differs_in(b) {
+                    if !fields.contains(&field) {
+                        fields.push(field);
+                    }
+                }
+            }
+            format!(
+                "the page changed: the element differs in {}",
+                fields.join(", ")
+            )
+        }
+        Err(e) => {
+            let message: String = e.message.chars().take(MAX_NOTE_ERROR_CHARS).collect();
+            format!("the read failed: {}: {message}", e.code.as_str())
+        }
+    };
+    format!("agent held call recheck: {what}")
+}
+
 /// "the person declined: submit a form on https://shop.example".
 fn declined(ask: &ConfirmAsk) -> EngineError {
     EngineError::new(
@@ -504,6 +545,39 @@ mod tests {
             ErrorCode::NotFound
         );
         assert!(crate::cmds::parse_agent_facts_payload("nonsense", 1).is_err());
+    }
+
+    /// The recheck's log line tells the cases apart, by field names and error codes only.
+    #[test]
+    fn the_recheck_note_names_the_outcome_without_values() {
+        let shown = vec![ElementFacts {
+            tag: "button".to_owned(),
+            name: "Place order".to_owned(),
+            ..ElementFacts::default()
+        }];
+        assert_eq!(
+            recheck_note(&shown, &Ok(shown.clone())),
+            "agent held call recheck: the element is unchanged; the call runs"
+        );
+        let mut renamed = shown.clone();
+        renamed[0].name = "Place order now".to_owned();
+        let note = recheck_note(&shown, &Ok(renamed));
+        assert_eq!(
+            note,
+            "agent held call recheck: the page changed: the element differs in name"
+        );
+        assert!(!note.contains("Place order now"));
+        assert_eq!(
+            recheck_note(&shown, &Ok(Vec::new())),
+            "agent held call recheck: the page changed: 0 elements read for 1 shown"
+        );
+        let stale = EngineError::new(ErrorCode::NotFound, crate::cmds::STALE_REF_MESSAGE);
+        assert_eq!(
+            recheck_note(&shown, &Err(stale)),
+            "agent held call recheck: the read failed: not-found: stale-ref: take a new snapshot"
+        );
+        let long = EngineError::new(ErrorCode::WebEngine, "x".repeat(1_000));
+        assert!(recheck_note(&shown, &Err(long)).len() < 260);
     }
 
     #[test]

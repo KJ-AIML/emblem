@@ -893,6 +893,10 @@ impl Browser {
         for e in self.engine.last_effect_errors() {
             log(&format!("{what}: {e}"));
         }
+        // ADR-010 decision 5: what the check after Allow found (field names and codes only).
+        for note in self.engine.take_agent_notes() {
+            log(&note);
+        }
         let owed = self.web.take_owed();
         timers::schedule(owed.timers, cx);
         for fetch in owed.fetches {
