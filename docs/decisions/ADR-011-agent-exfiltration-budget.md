@@ -1,6 +1,6 @@
 # ADR-011: agent exfiltration budget (amends ADR-010 decisions 5 and 9)
 
-- **Status:** Proposed 2026-12-22. The owner accepts or rejects it.
+- **Status:** **Accepted 2026-12-22 by the owner** ("a"; proposed the same day). Implementation: MCP 3g-ii.
 - **Date:** 2026-12-22
 - **Decided by:** the Mac controller agent, from the MCP Phase 3g red team (`docs/emblem/redteam/2026-12-22-mcp3g.md`) `[decided-by-agent]`.
 - **Changes:** replaces the exfiltration bullet of ADR-010 decision 5, and gives decision 9's "per-session rate limits" a concrete shape. Everything else in ADR-010 stands.
