@@ -363,6 +363,34 @@ pub fn aside(state: &BrowserState) -> Option<Aside> {
     })
 }
 
+/// How tall the live list is laid out (`rows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListFit {
+    /// It takes all the height left (the foot stays at the bottom), as it always did.
+    Fill,
+    /// As tall as its rows, and shorter (it scrolls) when they don't fit: the Agent Space's tabs
+    /// follow right under it (`AsidePlace::After`), and a spacer after them keeps the foot down.
+    /// Filling would push "🤖 Agent" to the bottom of the sidebar, far from the person's tabs,
+    /// while in the Agent Space it sits right under them.
+    Content,
+}
+
+/// How the live list is laid out with the tabs shown aside at `place`: as tall as its rows when
+/// the agent's tabs come after it, so "🤖 Agent" is directly under the person's tabs in both views.
+pub fn list_fit(place: Option<AsidePlace>) -> ListFit {
+    match place {
+        Some(AsidePlace::After) => ListFit::Content,
+        Some(AsidePlace::Before) | None => ListFit::Fill,
+    }
+}
+
+/// The height of a live list of `rows` rows laid out as `ListFit::Content`: its top padding and its
+/// rows, no bottom padding (the heading's own top padding is the gap).
+pub fn list_content_height(rows: usize) -> f32 {
+    let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+    LIST_PAD_T + f32::from(rows) * ROW_PITCH
+}
+
 /// The rows of tabs shown aside the sidebar shows at once; more scroll inside their block.
 pub const ASIDE_ROWS_SHOWN: f32 = 6.;
 
@@ -553,6 +581,8 @@ pub fn parts(
     icons.borrow_mut().prune(state);
     let Split { pin_rows, list } = split(&state.strip, state.settings.flags.split_view);
     let selected = state.strip.selected;
+    let shown_aside = aside(state);
+    let fit = list_fit(shown_aside.as_ref().map(|a| a.place));
     let pins = pin_rows
         .iter()
         .map(|row| {
@@ -585,12 +615,12 @@ pub fn parts(
     Parts {
         header: None,
         pins,
-        list: rows(list, theme, browser, root, icons, scroll),
+        list: rows(list, fit, theme, browser, root, icons, scroll),
         new_tab: new_tab_row(theme, browser, root),
         foot: None,
         pin_scroll: pin_scroll.clone(),
         motion: None,
-        aside: aside(state).map(|a| aside_part(state, &a, theme, browser, root, icons)),
+        aside: shown_aside.map(|a| aside_part(state, &a, theme, browser, root, icons)),
         browser: browser.clone(),
         root: root.clone(),
     }
@@ -826,6 +856,7 @@ fn list_row(
 /// holds then; `list` is the strip positions of the rows (`split`).
 fn rows(
     list: Vec<Row>,
+    fit: ListFit,
     theme: Theme,
     browser: &Entity<Browser>,
     root: &WeakEntity<WindowView>,
@@ -860,12 +891,18 @@ fn rows(
             .collect::<Vec<_>>()
     })
     .track_scroll(scroll)
-    .flex_1()
     .min_h(px(0.))
     .w_full()
     .px(px(LIST_INSET_X))
     .pt(px(LIST_PAD_T))
-    .pb(px(8.))
+    .map(|list| match fit {
+        ListFit::Fill => list.flex_1().pb(px(8.)),
+        // As tall as its rows, shrinking (and scrolling) when they don't fit.
+        ListFit::Content => list
+            .flex_none()
+            .flex_shrink(1.)
+            .h(px(list_content_height(count))),
+    })
     .into_any_element()
 }
 
@@ -1121,7 +1158,15 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
                         place: AsidePlace::After,
                         heading,
                         rows,
-                    }) => live.chain([heading, rows]).collect(),
+                    }) => live
+                        // The list is as tall as its rows (`ListFit::Content`): the heading is
+                        // right under the person's tabs, and the spacer keeps the foot down.
+                        .chain([
+                            heading,
+                            rows,
+                            div().flex_1().min_h(px(0.)).into_any_element(),
+                        ])
+                        .collect(),
                     Some(AsidePart {
                         place: AsidePlace::Before,
                         heading,
@@ -1750,6 +1795,48 @@ mod tests {
         assert_eq!(aside(st), None);
     }
 
+    /// Owner's hand test: "🤖 Agent" moved. In the person's space it sat at the bottom of the
+    /// sidebar (the list took all the height), in the Agent Space right under the person's tabs.
+    /// Now it is directly under the person's tabs in both views: with the agent's tabs after the
+    /// list, the list is as tall as its rows (shrinking and scrolling when they don't fit), and a
+    /// spacer after the agent's tabs keeps the foot at the bottom.
+    #[test]
+    fn the_agent_heading_is_right_under_the_persons_tabs_in_both_views() {
+        assert_eq!(list_fit(Some(AsidePlace::After)), ListFit::Content);
+        // Before: the person's tabs are the fixed block on top, the heading under them, and the
+        // live (Agent) list fills what is left; with nothing aside, the list fills as ever.
+        assert_eq!(list_fit(Some(AsidePlace::Before)), ListFit::Fill);
+        assert_eq!(list_fit(None), ListFit::Fill);
+        assert_eq!(list_content_height(0), LIST_PAD_T);
+        assert_eq!(list_content_height(3), LIST_PAD_T + 3. * ROW_PITCH);
+        assert_eq!(
+            list_content_height(usize::MAX),
+            LIST_PAD_T + f32::from(u16::MAX) * ROW_PITCH
+        );
+        let source = include_str!("sidebar.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        let rows_fn = &production[production.find("fn rows(").unwrap()..];
+        let rows_fn = &rows_fn[..rows_fn.find("\n}\n").unwrap()];
+        assert!(
+            rows_fn.contains("ListFit::Fill => list.flex_1()"),
+            "{rows_fn}"
+        );
+        let squashed: String = rows_fn.split_whitespace().collect();
+        assert!(
+            squashed.contains(
+                "ListFit::Content=>list.flex_none().flex_shrink(1.).h(px(list_content_height(count))),"
+            ),
+            "{rows_fn}"
+        );
+        assert!(
+            !rows_fn.contains("    .flex_1()\n"),
+            "the list fills only as `ListFit::Fill`"
+        );
+        // The parts lay the list out by where the aside tabs go.
+        assert!(production.contains("let fit = list_fit(shown_aside.as_ref().map(|a| a.place));"));
+        assert!(production.contains("list: rows(list, fit, theme"));
+    }
+
     /// The tabs shown aside are drawn below the list (the agent's) or above it (the person's,
     /// with the heading between), never inside the live list's maths; their rows are never dragged
     /// nor dropped on (`Place::aside`: `index` is a position in their own strip), in the sidebar
@@ -1758,7 +1845,13 @@ mod tests {
     fn aside_rows_sit_around_the_list_and_never_drag() {
         let source = include_str!("sidebar.rs");
         let production = &source[..source.find("#[cfg(test)]").unwrap()];
-        assert!(production.contains("}) => live.chain([heading, rows]).collect(),"));
+        let squashed: String = production.split_whitespace().collect();
+        // After the list: the heading, the agent's tabs, then the spacer that keeps the foot down.
+        assert!(
+            squashed.contains(
+                ".chain([heading,rows,div().flex_1().min_h(px(0.)).into_any_element(),])"
+            )
+        );
         assert!(production.contains("}) => [rows, heading].into_iter().chain(live).collect(),"));
         let part = &production[production.find("fn aside_part(").unwrap()..];
         let part = &part[..part.find("\n}\n").unwrap()];
