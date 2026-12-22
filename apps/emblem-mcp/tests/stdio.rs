@@ -52,6 +52,9 @@ fn fake_emblem(socket: &Path) -> Res<JoinHandle<Vec<Value>>> {
             };
             let ok = if request["cmd"] == "window.probe" {
                 json!({ "tabs": [{ "id": 1, "title": "Fixture", "url": "http://127.0.0.1:1/", "life": "active" }], "selected": 1 })
+            } else if request["cmd"] == "agent.requestSession" {
+                // The person approves, in the mode asked.
+                json!({ "session": 1, "mode": request["params"]["mode"] })
             } else {
                 Value::Null
             };
@@ -104,8 +107,12 @@ fn the_real_binary_refuses_a_real_world_before_touching_anything() -> Res<()> {
     )?;
     let listener = UnixListener::bind(&dev_socket)?;
     listener.set_nonblocking(true)?;
-    let cases: [&[&str]; 8] = [
+    let cases: [&[&str]; 12] = [
         &[],
+        &["--real"],
+        &["--mode", "act"],
+        &["--real-profile", "--world", "a"],
+        &["--real-profile", "--mode", "root"],
         &["--world"],
         &["--world", ""],
         &["--world", "dev"],
@@ -283,5 +290,62 @@ fn without_tmpdir_and_a_long_profile_path_it_says_what_to_set() -> Res<()> {
         .ok_or("no text")?;
     assert!(text.contains("Fixture"), "{}", lines[0]);
     assert_eq!(server.join().map_err(|_| "the fake panicked")?.len(), 1);
+    Ok(())
+}
+
+/// MCP 3g: the real profile only by `--real-profile`, in observe mode unless `--mode` says more.
+/// The real binary over stdio against a fake Emblem where the real profile's socket would be: the
+/// first tool asks for a session with the client's name and the mode (no `approval`: the real
+/// profile always asks), `tools/list` is observe's, and nothing is sent before the ask.
+#[test]
+fn the_real_profile_only_by_its_flag_and_through_a_session() -> Res<()> {
+    let home = tempfile::tempdir()?;
+    let tmp = tempfile::tempdir()?;
+    let socket = emblem_store::client_socket_path(
+        &emblem_store::profile_dir(home.path(), &World::Real),
+        &World::Real,
+        Some(tmp.path().as_os_str()),
+    )?;
+    if let Some(folder) = socket.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let server = fake_emblem(&socket)?;
+    let child = command(&["--real-profile"], home.path(), Some(tmp.path())).spawn()?;
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "claude-code", "version": "2.1" } } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "act", "arguments": { "tab": 1, "ref_id": "e1", "action": "click" } } }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "list_tabs", "arguments": {} } }),
+    ];
+    let input = messages
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let (lines, status, err) = session(child, &input)?;
+    assert!(status.success(), "{status:?} {err}");
+    assert_eq!(lines.len(), 4);
+    let tools: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .ok_or("no tools")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tools.contains(&"read_page") && tools.contains(&"request_session"));
+    for mutating in ["act", "open_tab", "navigate", "fill_form", "request_origin"] {
+        assert!(!tools.contains(&mutating), "observe lists {mutating}");
+    }
+    // `act` is no tool of an observe session: refused here, nothing sent.
+    assert_eq!(lines[2]["error"]["code"], -32602);
+    assert_eq!(lines[3]["result"]["isError"], json!(false), "{}", lines[3]);
+    let seen = server.join().map_err(|_| "the fake panicked")?;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0]["cmd"], "agent.requestSession");
+    assert_eq!(
+        seen[0]["params"],
+        json!({ "client": "claude-code", "version": "2.1", "mode": "observe" })
+    );
+    assert_eq!(seen[1]["cmd"], "window.probe");
     Ok(())
 }

@@ -13,6 +13,15 @@
 //! left of it, so a server that sends a byte at a time cannot stretch it. An answer line over
 //! `MAX_REPLY_LINE` is refused. After any failure the connection is dropped, and the next call
 //! connects again (a dead socket gives a clear error each time, and a restarted Emblem is found).
+//!
+//! **A connection that holds an agent session is never replaced** (MCP 3g). Emblem binds an
+//! approved session to the connection it was asked on, so once the tools `hold` it, a closed
+//! connection is the session's end (Stop, Agent access off, idle, sleep, quit): the link does not
+//! connect again, and every later call fails with `CallError::Closed` before anything is sent.
+//! Connecting again would be a new, plain connection: refused on the real profile, but a test
+//! world's plain script calls can do everything. A call that times out keeps a held connection
+//! open (its late answer is skipped by its id), so a slow page does not end the session. Only
+//! `release` (a new session is asked for, which the person approves again) lets it connect anew.
 
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
@@ -25,8 +34,9 @@ use serde_json::{Value, json};
 /// refused and the connection dropped.
 pub const MAX_REPLY_LINE: usize = 8 << 20;
 
-/// The longest engine message kept, in characters.
-const MAX_MESSAGE_CHARS: usize = 200;
+/// The longest engine message kept, in characters. Emblem's gate sentences are kept whole (the
+/// longest quotes an 80-character element name and an origin of up to 253 bytes).
+const MAX_MESSAGE_CHARS: usize = 600;
 
 /// How the server's uid is read: `getpeereid` for real, anything in a test.
 pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
@@ -55,6 +65,9 @@ pub enum CallError {
     /// The engine refused or failed the command: its code (one of the known ones, else `error`)
     /// and its message, shortened and cleaned.
     Engine { code: &'static str, message: String },
+    /// Never made by the link: the tools refuse to send anything once their agent session has
+    /// ended (MCP 3g), and say why.
+    SessionOver,
 }
 
 /// The error codes of the wire (`ErrorCode::as_str`): anything else is reported as `error`.
@@ -73,6 +86,17 @@ const CODES: [&str; 12] = [
     "busy",
 ];
 
+/// Whether the connection carries an agent session (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Plain: any failure drops the connection and the next call connects again.
+    Free,
+    /// The connection holds a session: it is never replaced.
+    Holding,
+    /// It held one and has closed: nothing is sent until `release`.
+    Lost,
+}
+
 /// A live connection and what was read from it past the last line.
 struct Conn {
     stream: UnixStream,
@@ -90,6 +114,7 @@ pub struct Link {
     next_id: u64,
     /// Whether the request of the latest `exchange` may have reached the server.
     sent: bool,
+    hold: Hold,
 }
 
 /// The peer's uid (`getpeereid`).
@@ -124,7 +149,33 @@ impl Link {
             conn: None,
             next_id: 1,
             sent: false,
+            hold: Hold::Free,
         }
+    }
+
+    /// The connection now holds an agent session: from here on it is never replaced. Nothing to
+    /// hold without a connection (the next call fails as a lost one).
+    pub fn hold(&mut self) {
+        self.hold = if self.conn.is_some() {
+            Hold::Holding
+        } else {
+            Hold::Lost
+        };
+    }
+
+    /// Is a held connection gone (the session with it)?
+    pub fn lost(&self) -> bool {
+        self.hold == Hold::Lost
+    }
+
+    /// A new session is about to be asked for: a lost connection may be replaced by a new one. A
+    /// connection still open is kept (Emblem replaces its old session when the new one is
+    /// approved).
+    pub fn release(&mut self) {
+        if self.hold == Hold::Lost {
+            self.conn = None;
+        }
+        self.hold = Hold::Free;
     }
 
     /// The socket this link connects to.
@@ -139,18 +190,35 @@ impl Link {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, CallError> {
+        match self.hold {
+            Hold::Lost => return Err(CallError::Closed),
+            Hold::Holding if self.conn.is_none() => {
+                self.hold = Hold::Lost;
+                return Err(CallError::Closed);
+            }
+            Hold::Free | Hold::Holding => {}
+        }
         let reused = self.conn.is_some();
         let mut out = self.exchange(cmd, &params, deadline);
         // A connection kept from the last call may have been closed by the server since (Emblem was
         // restarted; a server that closes after each answer). Found so before the request left, it is
-        // not a failure of this request: once, on a new connection.
-        if reused && out == Err(CallError::Closed) && !self.sent {
+        // not a failure of this request: once, on a new connection. Never for a held one: its
+        // session went with it.
+        if self.hold == Hold::Free && reused && out == Err(CallError::Closed) && !self.sent {
             self.conn = None;
             out = self.exchange(cmd, &params, deadline);
         }
         // A connection is kept only after an answer: after any failure the next call starts over.
-        if !matches!(out, Ok(_) | Err(CallError::Engine { .. })) {
+        // A held one is kept after a timeout too, and lost after anything else.
+        let keep = matches!(
+            (&out, self.hold),
+            (Ok(_) | Err(CallError::Engine { .. }), _) | (Err(CallError::TimedOut), Hold::Holding)
+        );
+        if !keep {
             self.conn = None;
+            if self.hold == Hold::Holding {
+                self.hold = Hold::Lost;
+            }
         }
         out
     }
@@ -610,6 +678,57 @@ mod tests {
             );
             closes.recv_timeout(Duration::from_secs(5)).unwrap();
         }
+    }
+
+    /// A held connection (an agent session's) is never replaced: once the server closes it, every
+    /// call fails as closed and nothing is sent, on no connection; a timeout keeps it. `release`
+    /// lets the next call connect anew.
+    #[test]
+    fn a_held_connection_is_never_replaced() {
+        let (_dir, socket, seen) = fake(|r| match r["cmd"].as_str().unwrap() {
+            "close" => Reply::Close,
+            "slow" => {
+                std::thread::sleep(Duration::from_millis(400));
+                ok(r, json!("late"))
+            }
+            _ => ok(r, json!("fine")),
+        });
+        let mut link = Link::new(socket);
+        // Nothing to hold before a connection: lost at once.
+        link.hold();
+        assert!(link.lost());
+        assert_eq!(link.call("x", json!({}), soon()), Err(CallError::Closed));
+        link.release();
+        assert_eq!(link.call("x", json!({}), soon()), Ok(json!("fine")));
+        link.hold();
+        assert!(!link.lost());
+        // A timeout keeps the held connection; the late answer is skipped by its id.
+        assert_eq!(
+            link.call(
+                "slow",
+                json!({}),
+                Instant::now() + Duration::from_millis(100)
+            ),
+            Err(CallError::TimedOut)
+        );
+        assert!(!link.lost());
+        assert_eq!(link.call("x", json!({}), soon()), Ok(json!("fine")));
+        // Closed: lost, and nothing more is sent.
+        assert_eq!(
+            link.call("close", json!({}), soon()),
+            Err(CallError::Closed)
+        );
+        assert!(link.lost());
+        while seen.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        for _ in 0..3 {
+            assert_eq!(link.call("x", json!({}), soon()), Err(CallError::Closed));
+        }
+        assert!(
+            seen.recv_timeout(Duration::from_millis(300)).is_err(),
+            "sent after the end"
+        );
+        link.release();
+        assert_eq!(link.call("x", json!({}), soon()), Ok(json!("fine")));
     }
 
     fn foreign(_: &UnixStream) -> io::Result<u32> {

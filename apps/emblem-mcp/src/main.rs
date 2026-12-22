@@ -2,14 +2,16 @@
 //! drive a running **test world** of Emblem through its script socket (ADR-001 F13, R9).
 //!
 //! ```text
-//! emblem-mcp --world NAME
+//! emblem-mcp --world NAME [--mode observe|act|dev]
+//! emblem-mcp --real-profile [--mode observe|act|dev]
 //! ```
 //!
-//! - It refuses the real profile, the `dev` world and every name that is not a test world, before
-//!   it touches any socket (`world`).
+//! - It refuses the `dev` world and every name that is not a test world, before it touches any
+//!   socket (`world`). The real profile only with `--real-profile` (MCP 3g, ADR-010), and then only
+//!   through an agent session the person approves in Emblem's window (`session`, `tools`).
 //! - It talks to the world's socket the way `emblem-bench` does (`emblem_store::client_socket_path`
 //!   over the world's profile folder), and only to a server run by the same user (`link`).
-//! - It exposes eight tools and no way to run a command by name (`tools`). Page text and tab
+//! - It exposes fixed tools and no way to run a command by name (`tools`). Page text and tab
 //!   titles come back marked as untrusted (`untrusted`).
 //! - It opens no network connection: a Unix socket, stdin and stdout.
 //! - stdout carries protocol lines only; diagnostics go to stderr.
@@ -29,10 +31,11 @@ mod rpc;
 #[cfg(unix)]
 mod server;
 #[cfg(unix)]
+mod session;
+#[cfg(unix)]
 mod tools;
 #[cfg(unix)]
 mod untrusted;
-#[cfg(unix)]
 mod world;
 
 #[cfg(unix)]
@@ -82,8 +85,8 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // First of all, before anything is looked for: which world, and refusing the ones it must not
     // drive.
-    let (name, world) = match world::choose(&args) {
-        Ok(world::Choice::Drive(name, world)) => (name, world),
+    let target = match world::choose(&args) {
+        Ok(world::Choice::Drive(target)) => target,
         Ok(world::Choice::Help) => {
             // On stderr: stdout is for protocol lines only, in every run of this program.
             let _ignored = writeln!(io::stderr(), "{}", world::USAGE);
@@ -94,17 +97,20 @@ fn main() -> ExitCode {
             return ExitCode::from(64);
         }
     };
-    let (socket, profile) = match locate(&world) {
+    let (socket, profile) = match locate(&target.world) {
         Ok(found) => found,
         Err(why) => {
             say(&why);
             return ExitCode::from(2);
         }
     };
-    let mut tools = tools::Tools::new(
+    let real = target.is_real();
+    let mut tools = tools::Tools::with_access(
         link::Link::new(socket),
         profile,
-        name,
+        target.name,
+        real,
+        target.access,
         tools::Limits::default(),
     );
     let stdin = io::stdin();
@@ -117,8 +123,35 @@ fn main() -> ExitCode {
     }
 }
 
+/// Windows has no script socket yet (parity `G-05`, #17): the command line is read and refused as
+/// on the Mac, and anything it accepts is answered that neither a test world nor the real profile
+/// can be driven here.
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    eprintln!("emblem-mcp: the Windows script pipe comes with P7 W1b");
-    std::process::ExitCode::from(2)
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match world::choose(&args) {
+        Ok(world::Choice::Help) => {
+            eprintln!("{}", world::USAGE);
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(world::Choice::Drive(target)) => {
+            let what = if target.is_real() {
+                "the real profile".to_owned()
+            } else {
+                format!("the test world `{}`", target.name)
+            };
+            let how = match target.access {
+                world::Access::Plain => String::new(),
+                world::Access::Session(mode) => format!(" in {} mode", mode.as_str()),
+            };
+            eprintln!(
+                "emblem-mcp: Emblem has no script socket on Windows yet (it comes with P7 W1b), so {what} cannot be driven{how} here"
+            );
+            std::process::ExitCode::from(2)
+        }
+        Err(refusal) => {
+            eprintln!("emblem-mcp: {refusal}");
+            std::process::ExitCode::from(64)
+        }
+    }
 }
