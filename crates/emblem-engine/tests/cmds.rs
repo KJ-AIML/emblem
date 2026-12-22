@@ -13896,5 +13896,49 @@ fn no_command_confirms_a_held_call() -> Res<()> {
             "`{id}` started the check that follows Allow"
         );
     }
+    // Nor does any other web event that names the bar's reply (or the caller's): only
+    // `AgentConfirmDecided` is a decision, and only the bar's click sends it.
+    let (mut w, s, shop) = shop_world(false)?;
+    let outer = act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+    for reply in [bar, outer] {
+        for event in [
+            WebEvent::EvalResult {
+                reply,
+                value: Ok(json!({ "facts": [place_order()] }).to_string()),
+            },
+            WebEvent::ScreenshotDone { reply, ok: true },
+            WebEvent::PageSaved {
+                reply,
+                value: Ok(1),
+            },
+            WebEvent::AgentSessionDecided {
+                reply,
+                approved: Some(emblem_engine::agent_access::AgentMode::Dev),
+                once: false,
+                spaces: Vec::new(),
+            },
+            WebEvent::AgentOriginDecided {
+                reply,
+                allowed: true,
+            },
+        ] {
+            w.web_event(event)?;
+        }
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: outer,
+            allowed: true,
+        })?;
+    }
+    assert!(!w.answers(outer).into_iter().any(Result::is_ok));
+    assert!(acts_sent(&w).is_empty());
+    assert_eq!(facts_asked(&w).len(), 1);
+    // The bar's own answer still works after all that.
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert_eq!(facts_asked(&w).len(), 2);
     Ok(())
 }
