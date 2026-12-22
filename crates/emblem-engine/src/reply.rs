@@ -108,6 +108,10 @@ pub enum Wait {
     /// it. `session` is the agent session that called: its end answers it. What was asked is the
     /// engine's, kept beside the wait (`Engine::held`).
     AgentConfirm { session: u64 },
+    /// A held call on a high-risk site the person allowed (MCP 3e-ii): the app's authenticator
+    /// answers `WebEvent::AgentConfirmProved` carrying the reply's id, or the timer declines it.
+    /// `session` is the agent session that called: its end answers it.
+    AgentProve { session: u64 },
     /// `agent.snapshot` (ADR-009): `Effect::AgentSnapshot` running the isolated-world ARIA
     /// snapshot script on `tab` (main frame + tracked child frames, or a single `frame`).
     /// Resolved by `WebEvent::EvalResult` (parsed, stitched, cached, and optionally diffed

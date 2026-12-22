@@ -179,6 +179,9 @@ enum Answer {
     Facts(ReplyId, Result<String, String>),
     /// The person answered a held agent call's confirmation bar: `Engine::confirm_decided`.
     Confirm(ReplyId, bool),
+    /// The app's authenticator answered for a held call on a high-risk site:
+    /// `Engine::confirm_proved`.
+    Proved(ReplyId, crate::Proof),
     Reader(ReaderAnswer),
     Pick(PickReply),
     Pip(PipReply),
@@ -904,6 +907,7 @@ impl Engine {
             Some(Answer::Confirm(reply, allowed)) => {
                 self.confirm_decided(reply, allowed, web, host);
             }
+            Some(Answer::Proved(reply, proof)) => self.confirm_proved(reply, proof, web, host),
             Some(Answer::Reader(answer)) => self.finish_reader(answer, web, host),
             Some(Answer::Pick(answer)) => self.finish_pick(answer, web, host),
             Some(Answer::Pip(answer)) => self.finish_pip(answer, web, host),
@@ -981,6 +985,7 @@ impl Engine {
                         | Wait::AgentOrigin { .. }
                         | Wait::AgentFacts { .. }
                         | Wait::AgentConfirm { .. }
+                        | Wait::AgentProve { .. }
                 )
             })
             .map(|(reply, _)| *reply)
@@ -2376,6 +2381,14 @@ impl Engine {
                     return Some(Answer::Confirm(*reply, *allowed));
                 }
             }
+            WebEvent::AgentConfirmProved { reply, proof } => {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::AgentProve { .. }))
+                    .is_some()
+                {
+                    return Some(Answer::Proved(*reply, *proof));
+                }
+            }
             WebEvent::TimerFired { reply } => {
                 // A timer is either what the reply waits for, or its timeout.
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
@@ -2414,7 +2427,10 @@ impl Engine {
                         Wait::AgentSession { .. } => Err(agent_session_denied()),
                         Wait::AgentOrigin { .. } => Err(self.origin_denied(*reply)),
                         // Nobody answered the confirmation bar in time: declined.
-                        Wait::AgentConfirm { .. } => Err(self.confirm_declined(*reply)),
+                        // Nor the Touch ID sheet: declined too.
+                        Wait::AgentConfirm { .. } | Wait::AgentProve { .. } => {
+                            Err(self.confirm_declined(*reply))
+                        }
                         // The new document did not finish loading in time: the page's own wait
                         // answers a timeout the same way.
                         Wait::AgentLoad { timeout_ms, .. } => agent_load_answer(false, timeout_ms),

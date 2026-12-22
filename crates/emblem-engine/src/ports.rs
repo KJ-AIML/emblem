@@ -145,9 +145,25 @@ pub trait VaultStore: Send + Sync {
     fn delete(&self, site: &Site, user: &Username) -> Result<(), VaultError>;
 }
 
-/// Touch ID or the Mac's password (P4). `done` gets whether the person proved it is them.
+/// What the authenticator answered (P4, MCP 3e-ii): the person proved it is them, did not
+/// (cancelled, or failed), or the Mac can't ask (no Touch ID and no login password,
+/// LocalAuthentication missing, Windows until Windows Hello).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Proof {
+    Allowed,
+    Denied,
+    NotPossible,
+}
+
+/// Touch ID or the Mac's password (P4). `authenticate`'s `done` gets the answer; `prove`'s gets
+/// whether the person proved it is them (the vault's question: anything but `Allowed` is no).
 pub trait Authenticator: Send + Sync {
-    fn prove(&self, reason: &str, done: Box<dyn FnOnce(bool) + Send>);
+    fn authenticate(&self, reason: &str, done: Box<dyn FnOnce(Proof) + Send>);
+
+    fn prove(&self, reason: &str, done: Box<dyn FnOnce(bool) + Send>) {
+        self.authenticate(reason, Box::new(move |p| done(p == Proof::Allowed)));
+    }
 }
 
 /// The clipboard a copied password goes to (P4).
@@ -386,6 +402,12 @@ pub enum WebEvent {
     /// checked the page still shows what the person saw); otherwise it is declined. An answer for a
     /// reply that is not waiting does nothing.
     AgentConfirmDecided { reply: ReplyId, allowed: bool },
+    /// The authenticator's answer to an `Effect::ProveAgentConfirm` (ADR-010 decision 5, MCP
+    /// 3e-ii), from the app's own callback of `Authenticator::authenticate`: only `Allowed` lets
+    /// the held call of a high-risk site go on (after the same check as **Allow once**); `Denied`
+    /// declines it and `NotPossible` declines it as "this Mac can't ask". An answer for a reply
+    /// that is not waiting for one does nothing.
+    AgentConfirmProved { reply: ReplyId, proof: Proof },
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,
     /// but it comes the same way so the engine has one entry point for what happens outside.
     TimerFired { reply: ReplyId },
@@ -627,6 +649,10 @@ mod tests {
             WebEvent::AgentConfirmDecided {
                 reply: ReplyId(6),
                 allowed: false,
+            },
+            WebEvent::AgentConfirmProved {
+                reply: ReplyId(6),
+                proof: Proof::NotPossible,
             },
             WebEvent::FindResult {
                 reply: ReplyId(7),

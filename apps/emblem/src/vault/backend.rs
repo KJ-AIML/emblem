@@ -7,8 +7,8 @@
 //!   own folder (`<folder>/vault/emblem-test.keychain-db`: making it leaves the user's keychain
 //!   search list as it was, measured by the live suite), read only quietly (a test world never
 //!   shows a prompt), under a label of the world's own (`Emblem (test <world>)`, `label_for`: never
-//!   the real `Emblem`); `EMBLEM_TEST_AUTH` read once at launch (`allow` allows, anything else
-//!   denies); and the named pasteboard `app.emblem.test.<world>`. A test world NEVER gets the login
+//!   the real `Emblem`); `EMBLEM_TEST_AUTH` read once at launch (`allow` allows, `unavailable` is
+//!   a Mac that can't ask, anything else denies); and the named pasteboard `app.emblem.test.<world>`. A test world NEVER gets the login
 //!   keychain (R9): if its file keychain cannot be opened, it keeps its passwords in memory.
 //!
 //! A keychain call may block (a real-world read can show the system's prompt), so the app makes
@@ -23,10 +23,13 @@ use crate::platform::sys::keychain::{self, Keychain, KeychainError, KeychainItem
 use crate::platform::sys::pasteboard::{self, Board};
 use crate::platform::sys::search_import;
 use emblem_domain::vault::Site;
-use emblem_engine::{Authenticator, KeptItem, SaveMode, SecretBoard, VaultError, VaultStore};
+use emblem_engine::{
+    Authenticator, KeptItem, Proof, SaveMode, SecretBoard, VaultError, VaultStore,
+};
 use emblem_primitives::{Secret, Username, World};
 
-/// The environment switch of a test world's authenticator: `allow`, or anything else (deny).
+/// The environment switch of a test world's authenticator: `allow`, `unavailable` (a Mac that
+/// can't ask), or anything else (deny).
 pub const TEST_AUTH_ENV: &str = "EMBLEM_TEST_AUTH";
 
 /// Another app's passwords, for the import (Search's items in the keychain).
@@ -93,9 +96,14 @@ pub fn board_for(world: &World) -> Board {
     }
 }
 
-/// Whether a test world's authenticator allows: only `EMBLEM_TEST_AUTH=allow`.
-pub fn test_auth_allows(value: Option<&str>) -> bool {
-    value == Some("allow")
+/// What a test world's authenticator answers: `Allowed` only for `EMBLEM_TEST_AUTH=allow`,
+/// `NotPossible` for `unavailable` (MCP 3e-ii: a Mac that can't ask), `Denied` for anything else.
+pub fn test_auth_answer(value: Option<&str>) -> Proof {
+    match value {
+        Some("allow") => Proof::Allowed,
+        Some("unavailable") => Proof::NotPossible,
+        _ => Proof::Denied,
+    }
 }
 
 /// Which authenticator a world gets.
@@ -104,7 +112,7 @@ pub enum AuthKind {
     /// Touch ID, the watch or the Mac's password (`auth::prove`): the real world, always.
     Mac,
     /// A test world's: `EMBLEM_TEST_AUTH`, nobody asked.
-    Test { allow: bool },
+    Test { answer: Proof },
 }
 
 /// The authenticator `world` gets. `env` reads `EMBLEM_TEST_AUTH`, and is called for a test world
@@ -113,7 +121,7 @@ pub fn auth_kind(world: &World, env: impl FnOnce() -> Option<String>) -> AuthKin
     match world {
         World::Real => AuthKind::Mac,
         World::Named(_) => AuthKind::Test {
-            allow: test_auth_allows(env().as_deref()),
+            answer: test_auth_answer(env().as_deref()),
         },
     }
 }
@@ -126,7 +134,7 @@ pub fn for_world(world: &World, folder: &Path) -> VaultBackend {
     let auth: Arc<dyn Authenticator> = match auth_kind(world, || std::env::var(TEST_AUTH_ENV).ok())
     {
         AuthKind::Mac => Arc::new(MacAuth),
-        AuthKind::Test { allow } => Arc::new(TestAuth { allow }),
+        AuthKind::Test { answer } => Arc::new(TestAuth { answer }),
     };
     let keychain = Arc::new(Lazy {
         location: location_for(world, folder),
@@ -291,19 +299,28 @@ impl ForeignVault for SearchItems {
 struct MacAuth;
 
 impl Authenticator for MacAuth {
-    fn prove(&self, reason: &str, done: Box<dyn FnOnce(bool) + Send>) {
-        auth::prove(reason, move |answer| done(answer == AuthResult::Allowed));
+    fn authenticate(&self, reason: &str, done: Box<dyn FnOnce(Proof) + Send>) {
+        auth::prove(reason, move |answer| done(proof_of(answer)));
+    }
+}
+
+/// The engine's word for what the system's sheet answered.
+fn proof_of(answer: AuthResult) -> Proof {
+    match answer {
+        AuthResult::Allowed => Proof::Allowed,
+        AuthResult::Denied => Proof::Denied,
+        AuthResult::NotPossible => Proof::NotPossible,
     }
 }
 
 /// A test world's authenticator: `EMBLEM_TEST_AUTH`, read at launch. Nobody is asked.
 struct TestAuth {
-    allow: bool,
+    answer: Proof,
 }
 
 impl Authenticator for TestAuth {
-    fn prove(&self, _reason: &str, done: Box<dyn FnOnce(bool) + Send>) {
-        done(self.allow);
+    fn authenticate(&self, _reason: &str, done: Box<dyn FnOnce(Proof) + Send>) {
+        done(self.answer);
     }
 }
 
@@ -495,20 +512,31 @@ mod tests {
         for world in worlds() {
             assert_eq!(
                 auth_kind(&world, || Some("allow".to_owned())),
-                AuthKind::Test { allow: true },
+                AuthKind::Test {
+                    answer: Proof::Allowed
+                },
                 "{world:?}"
             );
-            assert_eq!(auth_kind(&world, || None), AuthKind::Test { allow: false });
+            assert_eq!(
+                auth_kind(&world, || None),
+                AuthKind::Test {
+                    answer: Proof::Denied
+                }
+            );
             assert_eq!(
                 auth_kind(&world, || Some("yes".to_owned())),
-                AuthKind::Test { allow: false }
+                AuthKind::Test {
+                    answer: Proof::Denied
+                }
             );
         }
     }
 
     #[test]
     fn test_auth_allows_only_allow() {
-        assert!(test_auth_allows(Some("allow")));
+        assert_eq!(test_auth_answer(Some("allow")), Proof::Allowed);
+        // MCP 3e-ii: a test world can play a Mac that can't ask.
+        assert_eq!(test_auth_answer(Some("unavailable")), Proof::NotPossible);
         for no in [
             None,
             Some(""),
@@ -516,14 +544,29 @@ mod tests {
             Some("ALLOW"),
             Some("yes"),
             Some("allow "),
+            Some("Unavailable"),
         ] {
-            assert!(!test_auth_allows(no), "{no:?}");
+            assert_eq!(test_auth_answer(no), Proof::Denied, "{no:?}");
         }
         let said = Arc::new(Mutex::new(None));
         let into = Arc::clone(&said);
-        TestAuth { allow: false }
-            .prove("test", Box::new(move |ok| *into.lock().unwrap() = Some(ok)));
+        TestAuth {
+            answer: Proof::Denied,
+        }
+        .prove("test", Box::new(move |ok| *into.lock().unwrap() = Some(ok)));
         assert_eq!(*said.lock().unwrap(), Some(false));
+        // `unavailable` is a no to the vault, and the whole answer to `authenticate`.
+        let said = Arc::new(Mutex::new(None));
+        let into = Arc::clone(&said);
+        TestAuth {
+            answer: Proof::NotPossible,
+        }
+        .authenticate("test", Box::new(move |p| *into.lock().unwrap() = Some(p)));
+        assert_eq!(*said.lock().unwrap(), Some(Proof::NotPossible));
+        // The system sheet's three answers keep their meaning.
+        assert_eq!(proof_of(AuthResult::Allowed), Proof::Allowed);
+        assert_eq!(proof_of(AuthResult::Denied), Proof::Denied);
+        assert_eq!(proof_of(AuthResult::NotPossible), Proof::NotPossible);
     }
 
     #[test]

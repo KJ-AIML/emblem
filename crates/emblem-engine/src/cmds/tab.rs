@@ -1500,7 +1500,8 @@ impl Command for TabWebEvent {
             // Resolved by `Engine::on_web_event` (the agent session's pending reply).
             | WebEvent::AgentSessionDecided { .. }
             | WebEvent::AgentOriginDecided { .. }
-            | WebEvent::AgentConfirmDecided { .. } => {}
+            | WebEvent::AgentConfirmDecided { .. }
+            | WebEvent::AgentConfirmProved { .. } => {}
             WebEvent::TimerFired { reply } => super::vault::on_timer(ctx, reply),
             // Passwords (P4): the forms script's reports (`vault::on_web_event`).
             ev @ (WebEvent::SignInField { .. }
@@ -1635,6 +1636,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::AgentSessionDecided { .. }
         | WebEvent::AgentOriginDecided { .. }
         | WebEvent::AgentConfirmDecided { .. }
+        | WebEvent::AgentConfirmProved { .. }
         | WebEvent::IconFetched { .. }
         | WebEvent::AgentConsole { .. }
         | WebEvent::AgentNetwork { .. } => None,

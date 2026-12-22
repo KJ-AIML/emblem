@@ -20,7 +20,7 @@ use emblem_domain::{
     IconLink, Life, Tab, TabOrigin,
 };
 use emblem_engine::{
-    Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome,
+    Call, Effect, Engine, EngineError, Expect, INTERNAL_PAGE_REFUSED, Kind, Outcome, Proof,
     READER_VIEW_REFUSED, Registry, Surface, WebError, WebEvent, cmds,
 };
 use emblem_primitives::{DialogId, ErrorCode, Millis, ReplyId, SiteUrl, SpaceId, StoreKey, TabId};
@@ -14126,5 +14126,435 @@ fn no_command_confirms_a_held_call() -> Res<()> {
         allowed: true,
     })?;
     assert_eq!(facts_asked(&w).len(), 2);
+    Ok(())
+}
+
+// ---- Touch ID for high-risk sites (ADR-010 decision 5, MCP Phase 3e-ii) ------------------------
+
+/// `shop_world` on another site: an approved act session with an act grant on `url`'s origin, and
+/// `url` open with a view.
+fn site_world(test_world: bool, url: &str) -> Res<(World, u64, TabId)> {
+    let mut w = if test_world {
+        origin_test_world()?
+    } else {
+        origin_world()?
+    };
+    let tab = w.open(json!({ "url": url }))?;
+    let s = approve(&mut w)?;
+    ask_origin(
+        &mut w,
+        tab,
+        "act",
+        session(s, emblem_engine::agent_access::AgentMode::Act),
+        true,
+    )?;
+    Ok((w, s, tab))
+}
+
+const BANK: &str = "https://www.paypal.com/checkout";
+
+/// The `ProveAgentConfirm` effects the app got: `(reply, session, ask)`.
+fn proofs_asked(w: &World) -> Vec<(ReplyId, u64, emblem_domain::consequence::ConfirmAsk)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::ProveAgentConfirm {
+                reply,
+                session,
+                ask,
+            } => Some((*reply, *session, ask.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A click on "Place order" held on `tab`, then **Allow once** in the bar: `(caller's reply,
+/// bar's reply)`.
+fn allow_held_click(w: &mut World, s: u64, tab: TabId) -> Res<(ReplyId, ReplyId)> {
+    let outer = act(w, tab, act_call(s))?;
+    answer_facts(w, vec![place_order()])?;
+    let bar = confirm_asks(w).last().ok_or("no ask")?.0;
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    Ok((outer, bar))
+}
+
+/// The app's half, with a fake authenticator: asks it with the reason the app builds, and sends
+/// what it answered back for the latest proof asked, as the app's own callback does.
+fn authenticate(w: &mut World, auth: &emblem_testkit::FakeAuth, client: &str) -> Res<()> {
+    use emblem_engine::Authenticator as _;
+    let (reply, _, ask) = proofs_asked(w).last().cloned().ok_or("no proof asked")?;
+    let said = Arc::new(std::sync::Mutex::new(None));
+    let into = Arc::clone(&said);
+    auth.authenticate(
+        &ask.auth_reason(client),
+        Box::new(move |p| {
+            if let Ok(mut s) = into.lock() {
+                *s = Some(p);
+            }
+        }),
+    );
+    let proof = said
+        .lock()
+        .map_err(|_| "poisoned")?
+        .ok_or("the authenticator did not answer")?;
+    w.web_event(WebEvent::AgentConfirmProved { reply, proof })?;
+    Ok(())
+}
+
+/// The heart of 3e-ii: on a high-risk site the bar says Touch ID is needed, and **Allow once**
+/// asks the authenticator first, with "allow “<client>” to <action> on <origin>". Nothing is read
+/// again and nothing acts until it says yes; then the 3e-i check runs and the call goes through.
+#[test]
+fn a_high_risk_submit_runs_only_after_allow_and_touch_id() -> Res<()> {
+    use emblem_domain::consequence::{Category, Risk};
+    for test_world in [false, true] {
+        let (mut w, s, bank) = site_world(test_world, BANK)?;
+        let outer = act(&mut w, bank, act_call(s))?;
+        answer_facts(&mut w, vec![place_order()])?;
+        let (bar, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+        assert_eq!(ask.risk, Risk::High(Category::Money));
+        assert_eq!(
+            ask.risk.line().as_deref(),
+            Some("\u{1f512} Banking or payments site: Touch ID or your password is needed")
+        );
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: true,
+        })?;
+        // Allow alone: the authenticator is asked, with a stage and a timer of its own.
+        let proofs = proofs_asked(&w);
+        assert_eq!(proofs.len(), 1);
+        let (prove, sess, asked) = proofs[0].clone();
+        assert_eq!((sess, &asked), (s, &ask));
+        assert_ne!(prove, bar);
+        assert_ne!(prove, outer);
+        assert!(w.web.applied.contains(&Effect::Timer {
+            after_ms: cmds::AGENT_CONFIRM_ASK_MS,
+            reply: prove,
+        }));
+        assert_eq!(facts_asked(&w).len(), 1, "no check before Touch ID");
+        assert!(acts_sent(&w).is_empty());
+        assert_eq!(answer_of(&w, outer)?, None);
+        // Touch ID says yes: the element is read again, then the click goes to the page.
+        let auth = emblem_testkit::FakeAuth::allow();
+        authenticate(&mut w, &auth, "try-agent")?;
+        assert_eq!(
+            auth.reasons(),
+            ["allow \u{201c}try-agent\u{201d} to submit a form on https://www.paypal.com"]
+        );
+        assert_eq!(
+            facts_asked(&w).len(),
+            2,
+            "the 3e-i check runs after Touch ID"
+        );
+        assert!(acts_sent(&w).is_empty());
+        answer_facts(&mut w, vec![place_order()])?;
+        let sent = acts_sent(&w);
+        assert_eq!(sent.len(), 1);
+        w.web_event(WebEvent::EvalResult {
+            reply: sent[0].0,
+            value: Ok(act_payload("clicked button \"Place order\" [ref=e1]")),
+        })?;
+        let got = answer_of(&w, outer)?.ok_or("no answer")??;
+        assert_eq!(got["summary"], "clicked button \"Place order\" [ref=e1]");
+        // A late proof does nothing more.
+        w.web_event(WebEvent::AgentConfirmProved {
+            reply: prove,
+            proof: Proof::Allowed,
+        })?;
+        assert_eq!(acts_sent(&w).len(), 1);
+        assert_eq!(facts_asked(&w).len(), 2);
+        // The next call is asked again, and needs Touch ID again.
+        allow_held_click(&mut w, s, bank)?;
+        assert_eq!(proofs_asked(&w).len(), 2);
+        assert_eq!(acts_sent(&w).len(), 1);
+    }
+    Ok(())
+}
+
+/// Touch ID failed or cancelled (both `Denied`), and its timer: "the person declined: …", as Deny
+/// does. A Mac that can't ask: "this site needs Touch ID or your password, and this Mac can't ask:
+/// …". Never a run, never the check that comes before one.
+#[test]
+fn touch_id_failed_cancelled_or_impossible_declines_the_call() -> Res<()> {
+    let (mut w, s, bank) = site_world(false, BANK)?;
+    let declined = "the person declined: submit a form on https://www.paypal.com";
+    // Failed, then cancelled: LocalAuthentication answers both as no.
+    for _failed_or_cancelled in 0..2 {
+        let (outer, _) = allow_held_click(&mut w, s, bank)?;
+        authenticate(&mut w, &emblem_testkit::FakeAuth::deny(), "c")?;
+        let err = answer_of(&w, outer)?
+            .ok_or("no answer")?
+            .expect_err("declined");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.message, declined);
+    }
+    // Nobody answered the system's sheet in time.
+    let (outer, _) = allow_held_click(&mut w, s, bank)?;
+    let prove = proofs_asked(&w).last().ok_or("no proof")?.0;
+    w.web_event(WebEvent::TimerFired { reply: prove })?;
+    let err = answer_of(&w, outer)?
+        .ok_or("no answer")?
+        .expect_err("timed out");
+    assert_eq!(err.message, declined);
+    // A late yes after the timer does nothing.
+    w.web_event(WebEvent::AgentConfirmProved {
+        reply: prove,
+        proof: Proof::Allowed,
+    })?;
+    // This Mac can't ask.
+    let (outer, _) = allow_held_click(&mut w, s, bank)?;
+    authenticate(&mut w, &emblem_testkit::FakeAuth::cannot(), "c")?;
+    let err = answer_of(&w, outer)?
+        .ok_or("no answer")?
+        .expect_err("can't ask");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(
+        err.message,
+        "this site needs Touch ID or your password, and this Mac can't ask: \
+         submit a form on https://www.paypal.com"
+    );
+    assert!(err.message.starts_with(cmds::AGENT_CONFIRM_CANT_PROVE));
+    assert_eq!(facts_asked(&w).len(), 4, "one read per ask, none after");
+    assert!(acts_sent(&w).is_empty(), "nothing reached the page");
+    Ok(())
+}
+
+/// A normal site is exactly 3e-i: no Touch ID line, Allow reads again at once. The switch turns the
+/// built-in list off; the person's list in Settings is "Site on your Touch ID list"; data carried
+/// to a high-risk site is high-risk too.
+#[test]
+fn the_risk_follows_the_site_the_switch_and_the_persons_list() -> Res<()> {
+    use emblem_domain::consequence::{Category, Risk};
+    // A normal site.
+    let (mut w, s, shop) = shop_world(false)?;
+    allow_held_click(&mut w, s, shop)?;
+    assert_eq!(
+        confirm_asks(&w).last().ok_or("no ask")?.4.risk,
+        Risk::Normal
+    );
+    assert!(proofs_asked(&w).is_empty());
+    assert_eq!(facts_asked(&w).len(), 2, "read again at once, as in 3e-i");
+    // The switch off: the bank is a normal site.
+    let (mut w, s, bank) = site_world(false, BANK)?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_confirm_builtin", "value": false }),
+    )?;
+    allow_held_click(&mut w, s, bank)?;
+    assert_eq!(
+        confirm_asks(&w).last().ok_or("no ask")?.4.risk,
+        Risk::Normal
+    );
+    assert!(proofs_asked(&w).is_empty());
+    // The person's list: the shop is on it.
+    let (mut w, s, shop) = shop_world(false)?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_confirm_hosts", "value": ["Shop.Example"] }),
+    )?;
+    allow_held_click(&mut w, s, shop)?;
+    assert_eq!(
+        confirm_asks(&w).last().ok_or("no ask")?.4.risk,
+        Risk::High(Category::Listed)
+    );
+    assert_eq!(proofs_asked(&w).len(), 1);
+    assert_eq!(facts_asked(&w).len(), 1);
+    // Data carried out to a high-risk site, from a normal one.
+    let (mut w, s, shop) = shop_world(false)?;
+    let to = format!("https://mail.google.com/send?{}", "x".repeat(400));
+    let outer = w.pending(
+        "tab.navigate",
+        json!({ "id": shop.0, "url": to }),
+        act_call(s),
+    )?;
+    let (bar, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    assert_eq!(ask.risk, Risk::High(Category::Email));
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert_eq!(proofs_asked(&w).len(), 1);
+    let navigated = |w: &World| {
+        w.web
+            .applied
+            .iter()
+            .filter(|e| matches!(e, Effect::Navigate { url, .. } if url.as_str().starts_with("https://mail.google.com/")))
+            .count()
+    };
+    assert_eq!(navigated(&w), 0, "not before Touch ID");
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    assert_eq!(navigated(&w), 1);
+    assert!(answer_of(&w, outer)?.is_some());
+    Ok(())
+}
+
+/// The session's end answers a call waiting for Touch ID "session ended"; a proof after that does
+/// nothing.
+#[test]
+fn the_sessions_end_answers_a_call_waiting_for_touch_id() -> Res<()> {
+    let (mut w, s, bank) = site_world(false, BANK)?;
+    let (outer, _) = allow_held_click(&mut w, s, bank)?;
+    w.engine.end_agent_session(s, &mut w.host);
+    let err = answer_of(&w, outer)?
+        .ok_or("no answer")?
+        .expect_err("ended");
+    assert_eq!(err.message, cmds::AGENT_CONFIRM_SESSION_ENDED);
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    assert_eq!(facts_asked(&w).len(), 1);
+    assert!(acts_sent(&w).is_empty());
+    Ok(())
+}
+
+/// No way around Touch ID: with a high-risk call waiting for it, no command on any surface (among
+/// them whole `agentConfirmProved` and `agentConfirmDecided` events for `tab.webEvent`), and no
+/// web event but `AgentConfirmProved` on the proof's own reply, lets it go. Nor does the bar's
+/// Allow again, nor a proof sent before Allow.
+#[test]
+fn no_command_or_web_event_completes_a_high_risk_call() -> Res<()> {
+    use emblem_engine::agent_access::{AgentGrant, AgentMode};
+    // A proof sent before Allow, on the bar's reply: nothing.
+    let (mut w, s, bank) = site_world(false, BANK)?;
+    let outer = act(&mut w, bank, act_call(s))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+    for reply in [bar, outer] {
+        w.web_event(WebEvent::AgentConfirmProved {
+            reply,
+            proof: Proof::Allowed,
+        })?;
+    }
+    assert!(proofs_asked(&w).is_empty());
+    assert_eq!(answer_of(&w, outer)?, None);
+    assert_eq!(facts_asked(&w).len(), 1);
+
+    let ids: Vec<&'static str> = cmds::all().iter().flatten().map(|s| s.id()).collect();
+    for id in ids {
+        let (mut w, s, bank) = site_world(false, BANK)?;
+        let (outer, bar) = allow_held_click(&mut w, s, bank)?;
+        let prove = proofs_asked(&w).last().ok_or("no proof")?.0;
+        let proved = json!({ "type": "agentConfirmProved", "reply": prove.0, "proof": "allowed" });
+        let decided = json!({ "type": "agentConfirmDecided", "reply": bar.0, "allowed": true });
+        let candidates = [
+            json!({}),
+            json!({ "reply": prove.0, "proof": "allowed", "id": bank.0 }),
+            json!({ "reply": outer.0, "proof": "allowed" }),
+            json!({ "event": proved }),
+            json!({ "event": decided }),
+        ];
+        let grant = AgentGrant::approved(s, AgentMode::Act);
+        for params in candidates {
+            for call in [
+                Call::script(),
+                Call::script_for_agent(grant),
+                Call::internal(),
+                Call::ui(),
+                Call::ui_with_gesture(),
+            ] {
+                let _ = w
+                    .engine
+                    .execute(id, params.clone(), call, &mut w.web, &mut w.host);
+            }
+        }
+        assert!(
+            !w.answers(outer).into_iter().any(Result::is_ok),
+            "`{id}` let a high-risk call go"
+        );
+        assert!(acts_sent(&w).is_empty(), "`{id}` reached the page");
+        assert_eq!(facts_asked(&w).len(), 1, "`{id}` started the check");
+    }
+    // Web events naming the proof's reply, the bar's or the caller's.
+    let (mut w, s, bank) = site_world(false, BANK)?;
+    let (outer, bar) = allow_held_click(&mut w, s, bank)?;
+    let prove = proofs_asked(&w).last().ok_or("no proof")?.0;
+    for reply in [prove, bar, outer] {
+        for event in [
+            WebEvent::EvalResult {
+                reply,
+                value: Ok(json!({ "facts": [place_order()] }).to_string()),
+            },
+            WebEvent::AgentOriginDecided {
+                reply,
+                allowed: true,
+            },
+            WebEvent::AgentConfirmDecided {
+                reply,
+                allowed: true,
+            },
+        ] {
+            w.web_event(event)?;
+        }
+    }
+    for reply in [bar, outer] {
+        w.web_event(WebEvent::AgentConfirmProved {
+            reply,
+            proof: Proof::Allowed,
+        })?;
+    }
+    assert!(!w.answers(outer).into_iter().any(Result::is_ok));
+    assert!(acts_sent(&w).is_empty());
+    assert_eq!(facts_asked(&w).len(), 1);
+    assert_eq!(proofs_asked(&w).len(), 1, "Allow again asks nothing more");
+    // The authenticator's own answer still works after all that.
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    assert_eq!(facts_asked(&w).len(), 2);
+    Ok(())
+}
+
+/// "Always confirm agent actions with Touch ID on" through `settings.set`: entries kept as an
+/// origin carries the host, and each wrong one refused with its reason, nothing written.
+#[test]
+fn the_touch_id_list_takes_site_names_only() -> Res<()> {
+    let mut w = World::new()?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_confirm_hosts", "value": ["MyBank.Example.", "bücher.de", "127.0.0.1", "mybank.example"] }),
+    )?;
+    assert_eq!(
+        w.state().settings.agent_confirm_hosts,
+        BTreeSet::from([
+            "127.0.0.1".to_owned(),
+            "mybank.example".to_owned(),
+            "xn--bcher-kva.de".to_owned(),
+        ])
+    );
+    let before = w.state().settings.clone();
+    for (bad, why) in [
+        ("https://mybank.example", "without http:// or https://"),
+        ("mybank.example/login", "without a path"),
+        ("mybank.example:8443", "without a port"),
+        ("[::1]", "IPv6"),
+        ("com", "domain ending"),
+        ("my bank", "is not a site name"),
+    ] {
+        let err = w
+            .ui(
+                "settings.set",
+                json!({ "key": "agent_confirm_hosts", "value": ["ok.example", bad] }),
+            )
+            .expect_err(bad);
+        assert_eq!(err.code, ErrorCode::BadParams, "{bad}");
+        assert!(err.message.contains(why), "{bad}: {}", err.message);
+    }
+    assert_eq!(w.state().settings, before);
+    // The switch is a switch, on by default.
+    assert!(World::new()?.state().settings.agent_confirm_builtin);
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_confirm_builtin", "value": false }),
+    )?;
+    assert!(!w.state().settings.agent_confirm_builtin);
+    // Scripts can't change either.
+    assert_eq!(
+        code(w.script(
+            "settings.set",
+            json!({ "key": "agent_confirm_builtin", "value": true })
+        ))?,
+        ErrorCode::SurfaceDenied
+    );
     Ok(())
 }

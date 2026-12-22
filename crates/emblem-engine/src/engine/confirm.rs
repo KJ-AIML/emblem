@@ -19,7 +19,15 @@
 //!    and the timer answer "the person declined: …". **Allow once** reads the facts again
 //!    (`Rechecking`): if they are not what the person was shown, "the page changed; ask again";
 //!    if they are, the call runs, once. Nothing is remembered: the next call is asked again.
-//! 5. The session's end answers a held call "session ended" (`Engine::end_agent_session`).
+//! 5. **A high-risk site** (MCP 3e-ii, `emblem_domain::high_risk::risk_of`, with the settings at
+//!    the time of the ask): the ask carries `Risk::High` and the bar says Touch ID is needed.
+//!    **Allow once** then asks the app's authenticator (`Effect::ProveAgentConfirm`, a stage of
+//!    its own: `Wait::AgentProve` and its timer). Only `WebEvent::AgentConfirmProved` with
+//!    `Proof::Allowed`, which only the app's own authenticator callback sends, goes on to the
+//!    check of step 4. `Denied` (cancelled or failed) and the timer answer "the person declined:
+//!    …"; `NotPossible` answers "this site needs Touch ID or your password, and this Mac can't
+//!    ask: …". The bar's Allow alone never runs such a call.
+//! 6. The session's end answers a held call "session ended" (`Engine::end_agent_session`).
 //!
 //! Every stage has a reply of its own (so a stage's timer can never answer another stage), and
 //! `Engine::relay` maps each to the outer reply the caller holds: whatever ends a stage (its
@@ -29,14 +37,15 @@
 use std::collections::BTreeSet;
 
 use emblem_domain::consequence::{
-    ConfirmAsk, Consequence, ElementFacts, Gesture, classify_element, classify_navigation,
+    ConfirmAsk, Consequence, ElementFacts, Gesture, Risk, classify_element, classify_navigation,
 };
+use emblem_domain::high_risk::risk_of;
 use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, TabId, WebOrigin};
 use serde_json::Value;
 
 use super::Engine;
 use crate::agent_access::AgentGrant;
-use crate::{Call, Effect, EngineError, Host, Outcome, Wait, WebEngine};
+use crate::{Call, Effect, EngineError, Host, Outcome, Proof, Wait, WebEngine};
 
 /// One held call, by the reply of the stage it is in.
 #[derive(Debug, Clone)]
@@ -66,6 +75,11 @@ enum Stage {
     Resolving,
     /// The bar shows `ask`, made from `facts`.
     Asking {
+        facts: Vec<ElementFacts>,
+        ask: ConfirmAsk,
+    },
+    /// The person allowed a high-risk ask; the app's authenticator is asked.
+    Proving {
         facts: Vec<ElementFacts>,
         ask: ConfirmAsk,
     },
@@ -277,7 +291,15 @@ impl Engine {
             .and_then(|t| t.url.as_ref())
             .and_then(SiteUrl::web_origin);
         let title = tab.map(|t| t.label().to_owned()).unwrap_or_default();
-        let ask = ConfirmAsk::new(consequence, origin, about.as_ref());
+        // The page's site, and for data carried out, where it goes: either one high-risk is.
+        let settings = &self.state.settings;
+        let mut risk = origin
+            .as_ref()
+            .map_or(Risk::Normal, |o| risk_of(o, settings));
+        if let Consequence::Exfiltration { to, .. } = &consequence {
+            risk = risk.or(risk_of(to, settings));
+        }
+        let ask = ConfirmAsk::new(consequence, origin, about.as_ref()).with_risk(risk);
         let reply = self.state.ids.next_reply();
         let session = held.session();
         held.stage = Stage::Asking {
@@ -359,7 +381,7 @@ impl Engine {
                     ),
                 }
             }
-            Stage::Asking { .. } => self.deliver(
+            Stage::Asking { .. } | Stage::Proving { .. } => self.deliver(
                 host,
                 held.outer,
                 Err(EngineError::new(
@@ -379,7 +401,7 @@ impl Engine {
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) {
-        let Some(mut held) = self.held.remove(&reply) else {
+        let Some(held) = self.held.remove(&reply) else {
             return;
         };
         self.relay.remove(&reply);
@@ -396,6 +418,21 @@ impl Engine {
         if !allowed {
             return self.deliver(host, held.outer, Err(declined(&ask)));
         }
+        if matches!(ask.risk, Risk::High(_)) {
+            return self.prove(held, facts, ask, web, host);
+        }
+        self.go_on(held, facts, web, host);
+    }
+
+    /// Allowed (and proved, on a high-risk site): a navigation runs; an element is read again
+    /// first, and runs only if it is what the person was shown.
+    fn go_on(
+        &mut self,
+        mut held: Held,
+        facts: Vec<ElementFacts>,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
         if held.gesture.is_none() {
             return self.run_held(held, web, host);
         }
@@ -403,10 +440,78 @@ impl Engine {
         self.read_facts(held, web, host);
     }
 
+    /// The person allowed a high-risk ask: the app's authenticator is asked (a stage of its own:
+    /// `Wait::AgentProve` and its timer).
+    fn prove(
+        &mut self,
+        mut held: Held,
+        facts: Vec<ElementFacts>,
+        ask: ConfirmAsk,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        let reply = self.state.ids.next_reply();
+        let session = held.session();
+        held.stage = Stage::Proving {
+            facts,
+            ask: ask.clone(),
+        };
+        self.waits.insert(reply, Wait::AgentProve { session });
+        self.relay.insert(reply, held.outer);
+        self.held.insert(reply, held);
+        self.run_effect(
+            &Effect::ProveAgentConfirm {
+                reply,
+                session,
+                ask,
+            },
+            web,
+            host,
+        );
+        self.run_effect(
+            &Effect::Timer {
+                after_ms: crate::cmds::AGENT_CONFIRM_ASK_MS,
+                reply,
+            },
+            web,
+            host,
+        );
+    }
+
+    /// The app's authenticator answered the high-risk held call of `reply` (only its own callback
+    /// sends it): `Allowed` goes on as **Allow once** does; anything else declines it.
+    pub(super) fn confirm_proved(
+        &mut self,
+        reply: ReplyId,
+        proof: Proof,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        let Some(held) = self.held.remove(&reply) else {
+            return;
+        };
+        self.relay.remove(&reply);
+        let Stage::Proving { facts, ask } = held.stage.clone() else {
+            return self.deliver(
+                host,
+                held.outer,
+                Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "a proof for a call that was not being proved",
+                )),
+            );
+        };
+        match proof {
+            Proof::Allowed => self.go_on(held, facts, web, host),
+            Proof::Denied => self.deliver(host, held.outer, Err(declined(&ask))),
+            Proof::NotPossible => self.deliver(host, held.outer, Err(cant_prove(&ask))),
+        }
+    }
+
     /// Why the held call of the bar's ask `reply` is declined (Deny, Esc, its timer).
     pub(super) fn confirm_declined(&self, reply: ReplyId) -> EngineError {
         match self.held.get(&reply).map(|h| &h.stage) {
-            Some(Stage::Asking { ask, .. }) => declined(ask),
+            Some(Stage::Asking { ask, .. } | Stage::Proving { ask, .. }) => declined(ask),
             _ => EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_CONFIRM_DECLINED),
         }
     }
@@ -482,6 +587,19 @@ fn recheck_note(shown: &[ElementFacts], read: &Result<Vec<ElementFacts>, EngineE
         }
     };
     format!("agent held call recheck: {what}")
+}
+
+/// "this site needs Touch ID or your password, and this Mac can't ask: submit a form on
+/// https://bank.example".
+fn cant_prove(ask: &ConfirmAsk) -> EngineError {
+    EngineError::new(
+        ErrorCode::Unavailable,
+        format!(
+            "{}: {}",
+            crate::cmds::AGENT_CONFIRM_CANT_PROVE,
+            ask.summary()
+        ),
+    )
 }
 
 /// "the person declined: submit a form on https://shop.example".

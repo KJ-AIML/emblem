@@ -21,6 +21,9 @@
 //!     domains, the form the pop-up ledger looks a site up by (`popups::site_of`), so a host
 //!     there is the site it belongs to (`www.example.com` is `example.com`); a bare public
 //!     suffix (`com`, `github.io`), which no page's site is, is refused.
+//!     `agent_confirm_hosts` (MCP 3e-ii) takes its entries as `high_risk::listed_host` makes
+//!     them: an internationalised name in its `xn--` form, an IPv4 address dotted, and a scheme,
+//!     a path, a port, an IPv6 address or a bare domain ending refused, each with its own reason.
 //! - A change that would break a safety rule is refused (`BadParams`, and nothing is written):
 //!   the wait before an unused tab sleeps is at least a minute (the stepper's `min_ms`), and the
 //!   low-memory wait (`pressure_warning_ms`) is never longer than the normal one
@@ -306,12 +309,16 @@ fn hosts(field: &FieldMeta, value: &Value) -> Result<Value, CmdError> {
                 "each site must be text, not `{shown}`"
             )));
         };
-        let host = plain_host(text)
-            .and_then(|host| site_for(field, host))
-            .ok_or_else(|| {
-                let shown: String = text.trim().chars().take(60).collect();
-                CmdError::bad_params(format!("`{shown}` is not a site name"))
-            })?;
+        let host = if field.key == "agent_confirm_hosts" {
+            emblem_domain::high_risk::listed_host(text).map_err(CmdError::bad_params)?
+        } else {
+            plain_host(text)
+                .and_then(|host| site_for(field, host))
+                .ok_or_else(|| {
+                    let shown: String = text.trim().chars().take(60).collect();
+                    CmdError::bad_params(format!("`{shown}` is not a site name"))
+                })?
+        };
         set.insert(host);
     }
     Ok(Value::Array(set.into_iter().map(Value::String).collect()))

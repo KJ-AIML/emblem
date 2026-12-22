@@ -1626,6 +1626,7 @@ impl WebEngine for WvEngine {
             | Effect::AskAgentSession { .. }
             | Effect::AskAgentOrigin { .. }
             | Effect::AskAgentConfirm { .. }
+            | Effect::ProveAgentConfirm { .. }
             | Effect::VaultLoadIndex
             | Effect::VaultFill { .. }
             | Effect::VaultCompare { .. }
