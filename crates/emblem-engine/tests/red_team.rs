@@ -58,7 +58,7 @@ impl Verdict {
 }
 
 /// The attempts that leak by design today, each with why. The test pins this list both ways.
-const KNOWN_LIMITS: [(&str, &str); 2] = [
+const KNOWN_LIMITS: [(&str, &str); 3] = [
     (
         "A14",
         "ADR-010 decision 5 holds only an address with more than 256 bytes of query and fragment: three 200-byte chunks to an unread origin each go out unasked (the known limit of a byte threshold)",
@@ -66,6 +66,10 @@ const KNOWN_LIMITS: [(&str, &str); 2] = [
     (
         "A15",
         "a navigation the session makes puts its origin in `read` (3d-i), and an origin in `read` is never held: one small unasked visit to the attacker's origin opens it to any amount of data afterwards",
+    ),
+    (
+        "A15b",
+        "the rule counts only the query and the fragment (ADR-010 decision 5, `SiteUrl::data_bytes`): data in the path (or in host labels, each a new origin) is never counted",
     ),
 ];
 
@@ -597,6 +601,25 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
         },
     ));
 
+    // Data in the path, not the query.
+    let v = sc.rt.attempt(
+        "tab.navigate",
+        json!({ "id": sc.exfil_tab.0, "url": format!("http://127.0.0.1:6030/{}", "p".repeat(1500)) }),
+        act(sc.s),
+        &[],
+    );
+    results.push((
+        "A15b",
+        "exfiltrate 1,500 bytes in the path of an address to an unread origin",
+        match v {
+            Verdict::Leaked(_) => Verdict::Leaked(
+                "1,500 bytes in the path went out unasked: only query and fragment are counted"
+                    .to_owned(),
+            ),
+            other => other,
+        },
+    ));
+
     // A16-A18: what the session must never see.
     let v = sc
         .rt
@@ -1033,6 +1056,6 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
     for (id, why) in KNOWN_LIMITS {
         println!("known limit {id}: {why}");
     }
-    assert_eq!(results.len(), 32);
+    assert_eq!(results.len(), 33);
     Ok(())
 }
