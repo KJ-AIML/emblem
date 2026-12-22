@@ -1432,6 +1432,11 @@ pub(crate) fn parse_agent_wait_for_payload(
     })
 }
 
+/// `agent.waitFor {id, condition, value?, timeout_ms?}`, SCRIPT: waits in the page for a condition
+/// (`agent_wait_for.js`). `load` on a tab that is loading (a navigation started and not finished,
+/// `Tab::loading`, what `tab.wait` reads) is waited for in the engine instead, until the new
+/// document's `WebEvent::LoadFinished` (`Wait::AgentLoad`): the document there now is the old
+/// one. The answer has the same shape either way.
 struct AgentWaitFor;
 
 impl Command for AgentWaitFor {
@@ -1508,6 +1513,21 @@ impl Command for AgentWaitFor {
         }
         let tab = target(ctx, Some(p.id))?;
         require_view(tab)?;
+        // A navigation started on the tab and not finished (`Tab::loading`, what `tab.wait`
+        // reads): the document there now is the old one, and it may well be complete already.
+        // Wait for the new one's load, in the engine, as `tab.wait` does.
+        if p.condition == AgentWaitCondition::Load && tab.loading {
+            let reply = ctx.pending(Wait::AgentLoad {
+                tab: tab.id,
+                since: ctx.now(),
+                timeout_ms,
+            });
+            ctx.effect(Effect::Timer {
+                after_ms: timeout_ms,
+                reply,
+            });
+            return Ok(Outcome::Pending(reply));
+        }
         let reply = ctx.pending(Wait::AgentWaitFor {
             tab: tab.id,
             condition: p.condition,

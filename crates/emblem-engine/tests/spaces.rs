@@ -2307,3 +2307,137 @@ fn renaming_can_carry_a_colour_and_an_unchanged_name_still_takes_it() -> Res<()>
     );
     Ok(())
 }
+
+// ---- the Agent Space's tabs while the flag is off (MCP 3e follow-up) ------------------------------
+
+/// The flag off, space 3 is the Agent Space: Personal has a pin and `a.test` (selected); Agent has
+/// `ag1.test` and `ag2.test` (the second remembered); space 2 has `b.test`.
+fn agent_aside_world() -> Res<W> {
+    let list = vec![
+        space(1, "Personal", true),
+        space(2, "Work", true),
+        Space {
+            agent: true,
+            icon: "🤖".to_owned(),
+            ..space(3, "Agent", false)
+        },
+    ];
+    let state = BrowserState {
+        spaces: Spaces::from_parts(list, SpaceId::FIRST),
+        ..BrowserState::default()
+    };
+    assert!(!state.settings.flags.spaces);
+    let clock = Arc::new(FakeClock::new(1_000));
+    let mut w = W {
+        engine: Engine::new(Registry::build(cmds::all())?, state, clock.clone()),
+        web: FakeWeb::new(),
+        host: FakeHost::new(),
+        clock,
+    };
+    w.restore(session(
+        1,
+        &[("pin1.test", true), ("a.test", false)],
+        Some(1),
+        vec![
+            (2, vec![("b.test", false)], Some(0)),
+            (3, vec![("ag1.test", false), ("ag2.test", false)], Some(1)),
+        ],
+    ))?;
+    Ok(w)
+}
+
+/// With the flag off the window shows the Agent Space's tabs after the person's. A click on one
+/// (`tab.select` from the window) enters the Agent Space with that tab on screen, as a switch with
+/// the flag on would; the person's tabs are then the ones aside, and a click on one goes back.
+/// Scripts, agent sessions and other spaces are not changed.
+#[test]
+fn with_spaces_off_the_window_selects_an_agent_tab_and_comes_back() -> Res<()> {
+    let mut w = agent_aside_world()?;
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.selected().as_deref(), Some("a.test"));
+    let ag1 = w.id("ag1.test")?;
+    // A tab of another space is not the window's to select, nor a script's (as before).
+    let b = w.id("b.test")?;
+    assert_eq!(
+        code(w.ui("tab.select", json!({ "id": b.0 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w.ui("tab.close", json!({ "id": b.0 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w.script("tab.select", json!({ "id": ag1.0 })))?,
+        ErrorCode::NotFound
+    );
+    assert_eq!(w.current(), SpaceId::FIRST);
+
+    // The click: the Agent Space is entered, ag1 (not its remembered ag2) is shown and woken on the
+    // Agent Space's own store. The flag stays off.
+    w.ui("tab.select", json!({ "id": ag1.0 }))?;
+    assert_eq!(w.current(), sid(3));
+    assert_eq!(w.selected().as_deref(), Some("ag1.test"));
+    assert_eq!(w.life("ag1.test")?, Life::Active);
+    assert_eq!(
+        w.life("ag2.test")?,
+        Life::Record,
+        "only the tab shown wakes"
+    );
+    assert!(!w.state().settings.flags.spaces);
+    let (host, store) = w.created_with().pop().ok_or("a view")?;
+    assert_eq!(host, "ag1.test");
+    assert!(
+        matches!(store, StoreKey::Space(_, s) if s == sid(3)),
+        "{store:?}"
+    );
+    assert_eq!(w.parked(1), ["pin1.test", "a.test"]);
+
+    // Back: a click on the person's tab enters the first space with it shown.
+    let a = w.id("a.test")?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.selected().as_deref(), Some("a.test"));
+
+    // With the flag on nothing is aside: the window selects only in the space it is in.
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
+    assert_eq!(
+        code(w.ui("tab.select", json!({ "id": ag1.0 })))?,
+        ErrorCode::NotFound
+    );
+    Ok(())
+}
+
+/// The × on a tab shown aside closes it where it is, without going there. The last tab of the first
+/// space closed that way from the Agent Space takes the person back to a blank tab there.
+#[test]
+fn with_spaces_off_an_aside_tab_closes_in_its_own_space() -> Res<()> {
+    let mut w = agent_aside_world()?;
+    let ag2 = w.id("ag2.test")?;
+    w.ui("tab.close", json!({ "id": ag2.0 }))?;
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.selected().as_deref(), Some("a.test"));
+    assert_eq!(w.parked(3), ["ag1.test"]);
+    // A script's close of it is refused, as before.
+    let ag1 = w.id("ag1.test")?;
+    assert_eq!(
+        code(w.script("tab.close", json!({ "id": ag1.0 })))?,
+        ErrorCode::NotFound
+    );
+
+    // In the Agent Space, the person's tabs are aside: closing one stays here.
+    w.ui("tab.select", json!({ "id": ag1.0 }))?;
+    let pin = w.id("pin1.test")?;
+    w.ui("tab.close", json!({ "id": pin.0 }))?;
+    assert_eq!(w.current(), sid(3));
+    assert_eq!(w.parked(1), ["a.test"]);
+    // Its last one: back to the first space, on a blank tab.
+    let a = w.id("a.test")?;
+    w.ui("tab.close", json!({ "id": a.0 }))?;
+    assert_eq!(w.current(), SpaceId::FIRST);
+    assert_eq!(w.here(), ["blank"]);
+    assert_eq!(w.parked(3), ["ag1.test"]);
+    Ok(())
+}

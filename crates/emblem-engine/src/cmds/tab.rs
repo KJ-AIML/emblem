@@ -26,11 +26,12 @@
 //! view and there is one per page, so it takes no place. A closed bench tab is gone (it is never
 //! on the closed list), so `tab.reopen` is no way round the cap. The window is never refused.
 
+use super::spaces::Pick;
 use emblem_domain::{
     Event, IconKey, IconLink, InternalPage, Life, Persistence, Png, Tab, TabOrigin, icons,
     strip_click_ids,
 };
-use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -40,9 +41,9 @@ use super::internal::{open_page, page_of, tab_of};
 use super::popup;
 use super::window::give_field_the_keyboard;
 use super::{
-    MaybeTab, NoParams, OneTab, agent_home_space, refuse_private_for_script, script_on_real_world,
-    select_and_wake, store_key_for, store_key_in, target, test_world_only, visible_strip, wake,
-    wake_effect,
+    MaybeTab, NoParams, OneTab, agent_home_space, aside_tab, refuse_private_for_script,
+    script_on_real_world, select_and_wake, store_key_for, store_key_in, target, test_world_only,
+    visible_strip, wake, wake_effect,
 };
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surface, Surfaces,
@@ -361,6 +362,11 @@ impl Command for TabNewPrivate {
 /// A last tab that is blank already stays (nothing closes, so a held ⌘W does not fill the reopen
 /// list with blanks) and the field gets the keyboard. A script's `tab.close` of the last tab is
 /// what it was: the strip is empty (the bench closes every tab that way).
+///
+/// **A tab the window shows aside** while the `spaces` flag is off (`BrowserState::agent_aside`)
+/// closes where it is, in its space, which is not entered. The last tab of the first space, closed
+/// that way while the person is in the Agent Space, takes the person back there, to a blank tab:
+/// those tabs are the way back, and the window shows no other.
 pub(crate) struct TabClose;
 
 impl Command for TabClose {
@@ -386,6 +392,18 @@ impl Command for TabClose {
     }
 
     fn run(ctx: &mut Ctx<'_>, p: MaybeTab) -> Result<Outcome<()>, CmdError> {
+        if let Some((space, tab)) = aside_tab(ctx, p.id) {
+            close_tab_events(ctx, tab);
+            let last = ctx
+                .state()
+                .parked
+                .get(&space)
+                .is_some_and(|s| s.tabs.len() == 1);
+            if last && space == SpaceId::FIRST {
+                super::spaces::enter_at(ctx, space, Pick::Blank);
+            }
+            return Ok(Outcome::Ready(()));
+        }
         let tab = target(ctx, p.id)?;
         let last_of_the_window = ctx.surface() == Surface::Ui && ctx.state().strip.tabs.len() == 1;
         if last_of_the_window && tab.url.is_none() {
@@ -534,6 +552,9 @@ const NO_CLOSED_TAB: DisabledReason = DisabledReason {
 /// `tab.select {id}`: selects the tab and wakes it if it has no view (a record or a crashed page
 /// gets a new view, a sleeping one is restored). An agent session may select a tab of a space of
 /// its scope that is not on screen: it is selected in its space, which is not entered (MCP 3d-ii).
+/// The window may select a tab it shows aside while the `spaces` flag is off (an Agent Space tab
+/// after the person's, or one of the person's while in the Agent Space: `BrowserState::agent_aside`):
+/// that space is entered with the tab shown, as a switch to it with the flag on would.
 pub(crate) struct TabSelect;
 
 impl Command for TabSelect {
@@ -552,6 +573,10 @@ impl Command for TabSelect {
     }
 
     fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<()>, CmdError> {
+        if let Some((space, tab)) = aside_tab(ctx, Some(p.id)) {
+            super::spaces::enter_at(ctx, space, Pick::Tab(tab.id));
+            return Ok(Outcome::Ready(()));
+        }
         let tab = target(ctx, Some(p.id))?;
         if ctx.state().strip.get(tab.id).is_none() {
             // A tab of a space that is not on screen, which only an agent session can name (MCP

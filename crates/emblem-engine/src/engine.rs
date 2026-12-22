@@ -882,7 +882,7 @@ impl Engine {
     /// `EvalResult` and `ScreenshotDone` answer the `Wait::Eval` reply they name (an `EvalResult` for
     /// a `Wait::Reader` runs `reader.finish` on the page's text, and its answer is the reply's:
     /// `finish_reader`), `FindResult` the
-    /// `Wait::Find` one, `LoadFinished` every `Wait::Loaded` for that tab, `Committed` every
+    /// `Wait::Find` one, `LoadFinished` every `Wait::Loaded` and `Wait::AgentLoad` for that tab, `Committed` every
     /// `Wait::Find` for that tab with `Err(Unavailable)` (the page went), `ContentCrashed` every
     /// wait on that tab (`Loaded`, `Eval` or `Find`) with `Err(WebEngine, "page crashed")`, and `TimerFired` the reply it names (`Err`
     /// with `ErrorCode::Timeout` if it waited for something else, `Ok` if it was a
@@ -966,6 +966,7 @@ impl Engine {
                         | Wait::AgentAct { .. }
                         | Wait::AgentFillForm { .. }
                         | Wait::AgentWaitFor { .. }
+                        | Wait::AgentLoad { .. }
                         | Wait::AgentFindRefs { .. }
                         | Wait::AgentNetworkBody { .. }
                         | Wait::AgentPageShim { .. }
@@ -1815,6 +1816,7 @@ impl Engine {
                 matches!(
                     w,
                     Wait::Loaded(t)
+                        | Wait::AgentLoad { tab: t, .. }
                         | Wait::Eval(t)
                         | Wait::AgentSnapshot { tab: t, .. }
                         | Wait::AgentAct { tab: t, .. }
@@ -1881,6 +1883,7 @@ impl Engine {
                         | Wait::AgentAct { tab: t, .. }
                         | Wait::AgentFillForm { tab: t, .. }
                         | Wait::AgentWaitFor { tab: t, .. }
+                        | Wait::AgentLoad { tab: t, .. }
                         | Wait::AgentFindRefs { tab: t, .. }
                         | Wait::AgentNetworkBody { tab: t, .. }
                         | Wait::AgentPageShim { tab: t }
@@ -2412,6 +2415,9 @@ impl Engine {
                         Wait::AgentOrigin { .. } => Err(self.origin_denied(*reply)),
                         // Nobody answered the confirmation bar in time: declined.
                         Wait::AgentConfirm { .. } => Err(self.confirm_declined(*reply)),
+                        // The new document did not finish loading in time: the page's own wait
+                        // answers a timeout the same way.
+                        Wait::AgentLoad { timeout_ms, .. } => agent_load_answer(false, timeout_ms),
                         Wait::UpdateStage { silent, .. } => {
                             return Some(Answer::Update(UpdateAnswer {
                                 reply: *reply,
@@ -2447,12 +2453,22 @@ impl Engine {
                 let done: Vec<ReplyId> = self
                     .waits
                     .iter()
-                    .filter(|(_, w)| **w == Wait::Loaded(*tab))
+                    .filter(|(_, w)| {
+                        **w == Wait::Loaded(*tab)
+                            || matches!(w, Wait::AgentLoad { tab: t, .. } if t == tab)
+                    })
                     .map(|(reply, _)| *reply)
                     .collect();
+                let now = self.clock.now();
                 for reply in done {
-                    self.waits.remove(&reply);
-                    self.deliver(host, reply, Ok(Value::Null));
+                    let answer = match self.waits.remove(&reply) {
+                        // `agent.waitFor {condition: load}` that waited for a navigation.
+                        Some(Wait::AgentLoad { since, .. }) => {
+                            agent_load_answer(true, now.0.saturating_sub(since.0))
+                        }
+                        _ => Ok(Value::Null),
+                    };
+                    self.deliver(host, reply, answer);
                 }
             }
             WebEvent::ContentCrashed { tab } => {
@@ -2687,6 +2703,19 @@ impl Engine {
 /// failed (`UpdateReport::failure`), an error with that reason's fixed sentence and code (nothing the
 /// network said is in it).
 /// The answer to an agent session the person denied, or did not answer in time (ADR-010).
+/// The answer of `agent.waitFor {condition: load}` that the engine gives itself (`Wait::AgentLoad`):
+/// the same shape as the page's own wait (`AgentWaitForOutput`).
+fn agent_load_answer(met: bool, elapsed_ms: u64) -> Result<Value, EngineError> {
+    let out = crate::cmds::AgentWaitForOutput {
+        condition: crate::cmds::AgentWaitCondition::Load,
+        met,
+        timed_out: !met,
+        elapsed_ms,
+    };
+    serde_json::to_value(out)
+        .map_err(|e| EngineError::new(ErrorCode::Internal, format!("waitFor answer: {e}")))
+}
+
 fn agent_session_denied() -> EngineError {
     EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_SESSION_DENIED)
 }

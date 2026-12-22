@@ -272,6 +272,7 @@ pub fn tab_row(
                         selected: selected == Some(t.id),
                         look: Look::Top,
                         split_drop: false,
+                        aside: false,
                     };
                     Some(tab(t, at, theme, icons.of(state, t), browser, &root))
                 }
@@ -311,6 +312,47 @@ pub fn tab_row(
             )
             .child("+")
     };
+    // The tabs shown aside while the `spaces` flag is off (`sidebar::aside`): the Agent Space's
+    // after the person's, behind a "🤖 Agent" mark, whichever of the two is current.
+    let (before, after) = match crate::ui::sidebar::aside(state) {
+        None => (Vec::new(), Vec::new()),
+        Some(aside) => {
+            let parked = state.parked.get(&aside.space);
+            let mark = div()
+                .id("aside-mark")
+                .flex()
+                .flex_none()
+                .items_center()
+                .h_full()
+                .px(px(4.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.ink_dim)
+                .child(aside.heading.clone())
+                .into_any_element();
+            let tabs = aside.tabs.iter().enumerate().filter_map(|(index, id)| {
+                let t = parked?.get(*id)?;
+                let at = Place {
+                    index,
+                    selected: false,
+                    look: Look::Top,
+                    split_drop: false,
+                    aside: true,
+                };
+                Some(tab(t, at, theme, icons.of(state, t), browser, &root))
+            });
+            match aside.place {
+                crate::ui::sidebar::AsidePlace::After => {
+                    (Vec::new(), std::iter::once(mark).chain(tabs).collect())
+                }
+                crate::ui::sidebar::AsidePlace::Before => {
+                    let mut before: Vec<AnyElement> = tabs.collect();
+                    before.push(mark);
+                    (before, Vec::new())
+                }
+            }
+        }
+    };
     // A filler after the "+" that takes only what the tabs cannot: a tab grows by `TAB_GROW`
     // (1000), the filler by `FILLER_GROW` (1), so the filler gets the space only once every tab is
     // at its widest.
@@ -329,7 +371,9 @@ pub fn tab_row(
         .min_w(px(0.))
         .h(px(TOP_HEIGHT))
         .overflow_hidden()
+        .children(before)
         .children(tabs)
+        .children(after)
         .child(new_tab)
         .child(filler)
         .into_any_element()
@@ -548,6 +592,11 @@ pub(super) struct Place {
     /// Whether this sidebar row should expose the 3-band split/reorder drop zones while another
     /// tab is being dragged over it (`split_view` flag on).
     pub split_drop: bool,
+    /// A tab of the space the window shows aside while the `spaces` flag is off
+    /// (`BrowserState::agent_aside`): it is clicked and closed as any tab (the engine enters its
+    /// space, or closes it there), but never dragged nor dropped on: `index` is a position in
+    /// its own strip, not in the one `tab.move` orders.
+    pub aside: bool,
 }
 
 /// The tile of a tab that has no icon of its own (`stand_in`), `size` points on a side with corners
@@ -722,7 +771,10 @@ pub(super) fn tab(
         selected,
         look,
         split_drop,
+        aside,
     } = at;
+    // No drop zones on a tab shown aside (`Place::aside`).
+    let split_drop = split_drop && !aside;
     let id = t.id;
     let ink = if is_asleep(t) && !selected {
         theme.ink_dim
@@ -785,18 +837,24 @@ pub(super) fn tab(
                 }
             })
         })
-        .drag_over::<DraggedTab>({
-            let browser = browser.clone();
-            move |s, d, _, cx| {
-                let joinable = split_drop
-                    && !d.whole_pair
-                    && crate::ui::split_view::can_join(&browser.read(cx).state().strip, d.id, id);
-                if d.id == id || joinable {
-                    s
-                } else {
-                    s.bg(hover)
+        .when(!aside, |d| {
+            d.drag_over::<DraggedTab>({
+                let browser = browser.clone();
+                move |s, d, _, cx| {
+                    let joinable = split_drop
+                        && !d.whole_pair
+                        && crate::ui::split_view::can_join(
+                            &browser.read(cx).state().strip,
+                            d.id,
+                            id,
+                        );
+                    if d.id == id || joinable {
+                        s
+                    } else {
+                        s.bg(hover)
+                    }
                 }
-            }
+            })
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -824,18 +882,20 @@ pub(super) fn tab(
                 );
             }),
         )
-        // The drag's closure only builds the drag's view from a clone: no body to guard.
-        .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
-        .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
-            let asked = crate::ui::split_view::drop_command(
-                &drop.0.read(cx).state().strip,
-                d.id,
-                crate::ui::split_view::Row::Tab(index),
-            );
-            if let Some((cmd, params)) = asked {
-                run(&drop.0, &drop.1, cmd, params, window, cx);
-            }
-        }));
+        .when(!aside, |d| {
+            // The drag's closure only builds the drag's view from a clone: no body to guard.
+            d.on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
+                .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
+                    let asked = crate::ui::split_view::drop_command(
+                        &drop.0.read(cx).state().strip,
+                        d.id,
+                        crate::ui::split_view::Row::Tab(index),
+                    );
+                    if let Some((cmd, params)) = asked {
+                        run(&drop.0, &drop.1, cmd, params, window, cx);
+                    }
+                }))
+        });
     if t.pinned {
         if pin {
             // A private tab keeps a mark in the corner of its tile.

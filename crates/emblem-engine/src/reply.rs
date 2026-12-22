@@ -8,7 +8,7 @@
 //!
 //! Pending replies are resolved by the engine, not by commands: `Engine::on_web_event` matches
 //! `EvalResult`, `ScreenshotDone`, `FindResult` and `TimerFired` by reply id, and matches `LoadFinished(tab)`
-//! against the pendings that hold `Wait::Loaded(tab)`.
+//! against the pendings that hold `Wait::Loaded(tab)` (or `Wait::AgentLoad` of that tab).
 //!
 //! A reply that waits on a tab (`Loaded(tab)`, `Eval(tab)`) cannot outlive it or its page: when
 //! the tab is closed (`Event::TabClosed`) the engine fails the reply with `NotFound`, when its page
@@ -130,6 +130,17 @@ pub enum Wait {
     AgentWaitFor {
         tab: TabId,
         condition: crate::cmds::AgentWaitCondition,
+    },
+    /// `agent.waitFor {condition: load}` on a tab that is loading (`Tab::loading`, the state
+    /// `tab.wait` reads): a navigation is under way, so the document there now is not the one to
+    /// wait for. Resolved like `Loaded(tab)`, by `WebEvent::LoadFinished` of the tab, as
+    /// `{met: true}`; its timer answers `{met: false, timed_out: true}` (the same shape as the
+    /// page's own wait). `since` is when the call began, for `elapsed_ms`. A closed tab, a crash
+    /// or the view going fail it, as they fail `Loaded`.
+    AgentLoad {
+        tab: TabId,
+        since: emblem_primitives::Millis,
+        timeout_ms: u64,
     },
     /// `agent.findRefs` (ADR-009 Slice 1e): `Effect::AgentFindRefs` searching refs across frames
     /// on `tab`. Resolved by `WebEvent::EvalResult`.
