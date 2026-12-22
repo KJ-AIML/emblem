@@ -164,6 +164,14 @@ pub struct Settings {
     /// to the person and approved or denied in Emblem's own window. Off until turned on (R6);
     /// never turned on by a command-line flag or the environment.
     pub agent_access: bool,
+    /// Touch ID for agent actions on banking, email and health sites (ADR-010 decision 5, MCP
+    /// 3e-ii): a held call on a site of the built-in table (`emblem_domain::high_risk`) needs Touch
+    /// ID or the Mac's password after **Allow once**. On by default: it is a safety layer on Agent
+    /// access, which is itself off until turned on (R6), not a feature of its own.
+    pub agent_confirm_builtin: bool,
+    /// The person's own sites (host names, each covering its subdomains) where a held agent call
+    /// needs Touch ID or the Mac's password too. Empty by default.
+    pub agent_confirm_hosts: BTreeSet<String>,
     /// Hosts whose tabs never sleep.
     pub keep_awake_hosts: BTreeSet<String>,
     /// How the sidebar changes when the person goes to another Space (`SpaceMotion`).
@@ -207,6 +215,8 @@ impl Default for Settings {
             search_engine: SearchEngine::DuckDuckGo,
             script_socket: false,
             agent_access: false,
+            agent_confirm_builtin: true,
+            agent_confirm_hosts: BTreeSet::new(),
             keep_awake_hosts: BTreeSet::new(),
             space_motion: SpaceMotion::default(),
             popup_sites: BTreeSet::new(),
@@ -343,6 +353,20 @@ impl Settings {
             )
             .restart()
             .warns("Agents you allow can read and act on the sites you are signed in to."),
+            FieldMeta::new(
+                "agent_confirm_builtin",
+                Section::Advanced,
+                "Touch ID for agent actions on bank, email and health sites",
+                "When an agent you allowed wants to submit, pay, type a password or send data on a well-known bank, payment, email or health site, Allow once also asks for Touch ID or your password. The list is small on purpose; add your own sites to \"Always confirm agent actions with Touch ID on\".",
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "agent_confirm_hosts",
+                Section::Advanced,
+                "Always confirm agent actions with Touch ID on",
+                "On these sites and their subdomains, Allow once for an agent's action also asks for Touch ID or your password. Type a site name only, such as mybank.example.",
+                FieldKind::HostSet,
+            ),
         ];
         FIELDS
     }
@@ -402,6 +426,10 @@ struct Stored {
     script_socket: Option<bool>,
     agent_access: Option<bool>,
     #[serde(deserialize_with = "tolerant")]
+    agent_confirm_builtin: Option<bool>,
+    #[serde(deserialize_with = "tolerant")]
+    agent_confirm_hosts: Option<BTreeSet<String>>,
+    #[serde(deserialize_with = "tolerant")]
     keep_awake_hosts: Option<BTreeSet<String>>,
     #[serde(deserialize_with = "tolerant")]
     space_motion: Option<SpaceMotion>,
@@ -438,6 +466,12 @@ impl From<Stored> for Settings {
             search_engine: stored.search_engine.unwrap_or(default.search_engine),
             script_socket: stored.script_socket.unwrap_or(default.script_socket),
             agent_access: stored.agent_access.unwrap_or(default.agent_access),
+            agent_confirm_builtin: stored
+                .agent_confirm_builtin
+                .unwrap_or(default.agent_confirm_builtin),
+            agent_confirm_hosts: stored
+                .agent_confirm_hosts
+                .unwrap_or(default.agent_confirm_hosts),
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
             space_motion: stored.space_motion.unwrap_or(default.space_motion),
             popup_sites: stored.popup_sites.unwrap_or(default.popup_sites),
@@ -489,6 +523,42 @@ mod tests {
         assert!(!s.script_socket);
         assert!(s.keep_awake_hosts.is_empty());
         assert!(s.popup_sites.is_empty());
+        assert!(s.agent_confirm_builtin);
+        assert!(s.agent_confirm_hosts.is_empty());
+    }
+
+    /// MCP 3e-ii: the two Touch ID settings sit under Agent access, the switch on by default (a
+    /// safety layer on an opt-in feature), the list empty; a stored value is read tolerantly, and a
+    /// bad one never turns the switch off.
+    #[test]
+    fn the_agent_touch_id_settings_follow_agent_access() {
+        let keys: Vec<&str> = Settings::fields().iter().map(|f| f.key).collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert_eq!(at("agent_confirm_builtin"), at("agent_access") + 1);
+        assert_eq!(at("agent_confirm_hosts"), at("agent_access") + 2);
+        let b = Settings::field("agent_confirm_builtin").unwrap();
+        assert_eq!((b.kind, b.section), (FieldKind::Bool, Section::Advanced));
+        assert!(!b.needs_restart, "read at each ask");
+        let h = Settings::field("agent_confirm_hosts").unwrap();
+        assert_eq!((h.kind, h.section), (FieldKind::HostSet, Section::Advanced));
+        assert!(h.help.contains("subdomains"), "{}", h.help);
+        assert!(b.help.contains(h.label), "{}", b.help);
+        let s: Settings = serde_json::from_str(
+            r#"{"agent_confirm_builtin":false,"agent_confirm_hosts":["mybank.example"]}"#,
+        )
+        .unwrap();
+        assert!(!s.agent_confirm_builtin);
+        assert_eq!(
+            s.agent_confirm_hosts,
+            BTreeSet::from(["mybank.example".to_owned()])
+        );
+        let s: Settings = serde_json::from_str(
+            r#"{"agent_confirm_builtin":"no","agent_confirm_hosts":7,"shield":false}"#,
+        )
+        .unwrap();
+        assert!(s.agent_confirm_builtin, "a bad value keeps the default");
+        assert!(s.agent_confirm_hosts.is_empty());
+        assert!(!s.shield);
     }
 
     #[test]
@@ -773,6 +843,8 @@ mod tests {
             search_engine: SearchEngine::Kagi,
             script_socket: true,
             agent_access: true,
+            agent_confirm_builtin: false,
+            agent_confirm_hosts: BTreeSet::from(["mybank.example".to_owned()]),
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
             space_motion: SpaceMotion::Fade,
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),

@@ -1349,7 +1349,8 @@ impl WebEngine for WkEngine {
             | Effect::Share { .. }
             | Effect::AskAgentSession { .. }
             | Effect::AskAgentOrigin { .. }
-            | Effect::AskAgentConfirm { .. } => Ok(None),
+            | Effect::AskAgentConfirm { .. }
+            | Effect::ProveAgentConfirm { .. } => Ok(None),
             // P4: the vault's effects are the app's (it calls `vault_fill`, `vault_with_hold` and
             // `vault_drop_hold` itself); the forms switch and the check after a sign-in are the web
             // engine's (`forms`).

@@ -556,7 +556,8 @@ impl WebEngine for FakeWeb {
             | Effect::Share { .. }
             | Effect::AskAgentSession { .. }
             | Effect::AskAgentOrigin { .. }
-            | Effect::AskAgentConfirm { .. } => None,
+            | Effect::AskAgentConfirm { .. }
+            | Effect::ProveAgentConfirm { .. } => None,
             // Passwords (P4): the vault's are the app's, and the forms switch is kept in
             // `applied` for the tests.
             Effect::VaultLoadIndex

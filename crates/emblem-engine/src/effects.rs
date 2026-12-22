@@ -597,6 +597,17 @@ pub enum Effect {
         title: String,
         ask: emblem_domain::consequence::ConfirmAsk,
     },
+    /// The person allowed a held call on a high-risk site (ADR-010 decision 5, MCP 3e-ii): the
+    /// app asks its authenticator (the vault's: Touch ID or the Mac's password; a test world's
+    /// `EMBLEM_TEST_AUTH`) with the reason `ask.auth_reason(<client of session>)`, and its own
+    /// callback answers `WebEvent::AgentConfirmProved { reply, proof }`. A `Timer` on the same
+    /// reply declines it if no answer comes; the session's end answers it too. The web engine has
+    /// nothing to do.
+    ProveAgentConfirm {
+        reply: ReplyId,
+        session: u64,
+        ask: emblem_domain::consequence::ConfirmAsk,
+    },
     /// Show the share picker for `url` (`page.share`): the app does it (`emblem_sys_mac::share`),
     /// anchored near the page's top-right corner; a test world shows nothing and logs (R9). The web
     /// engine has nothing to do.

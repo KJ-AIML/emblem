@@ -30,6 +30,7 @@ pub mod dialogs;
 pub mod downloads;
 pub mod events;
 pub mod find;
+pub mod high_risk;
 pub mod history;
 pub mod icons;
 pub mod internal;

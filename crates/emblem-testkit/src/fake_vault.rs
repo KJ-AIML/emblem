@@ -11,7 +11,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emblem_domain::vault::Site;
-use emblem_engine::{Authenticator, KeptItem, SaveMode, SecretBoard, VaultError, VaultStore};
+use emblem_engine::{
+    Authenticator, KeptItem, Proof, SaveMode, SecretBoard, VaultError, VaultStore,
+};
 use emblem_primitives::{Secret, Username};
 
 /// How many times each `VaultStore` method was called (failed calls included).
@@ -222,25 +224,39 @@ impl VaultStore for FakeVault {
 /// An `Authenticator` that answers at once with what it was made with, and counts the questions.
 #[derive(Debug)]
 pub struct FakeAuth {
-    allow: bool,
+    answer: Proof,
     calls: AtomicUsize,
+    reasons: Mutex<Vec<String>>,
 }
 
 impl FakeAuth {
-    /// Says yes to every question.
-    pub fn allow() -> FakeAuth {
+    /// Answers every question with `answer`.
+    pub fn answering(answer: Proof) -> FakeAuth {
         FakeAuth {
-            allow: true,
+            answer,
             calls: AtomicUsize::new(0),
+            reasons: Mutex::new(Vec::new()),
         }
     }
 
-    /// Says no to every question.
+    /// Says yes to every question.
+    pub fn allow() -> FakeAuth {
+        FakeAuth::answering(Proof::Allowed)
+    }
+
+    /// Says no to every question (the person cancelled, or failed).
     pub fn deny() -> FakeAuth {
-        FakeAuth {
-            allow: false,
-            calls: AtomicUsize::new(0),
-        }
+        FakeAuth::answering(Proof::Denied)
+    }
+
+    /// A Mac that can't ask (no Touch ID and no login password).
+    pub fn cannot() -> FakeAuth {
+        FakeAuth::answering(Proof::NotPossible)
+    }
+
+    /// The reasons it was asked with, in order.
+    pub fn reasons(&self) -> Vec<String> {
+        self.reasons.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
     /// How many times `prove` was called.
@@ -250,9 +266,12 @@ impl FakeAuth {
 }
 
 impl Authenticator for FakeAuth {
-    fn prove(&self, _reason: &str, done: Box<dyn FnOnce(bool) + Send>) {
+    fn authenticate(&self, reason: &str, done: Box<dyn FnOnce(Proof) + Send>) {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        done(self.allow);
+        if let Ok(mut r) = self.reasons.lock() {
+            r.push(reason.to_owned());
+        }
+        done(self.answer);
     }
 }
 
@@ -428,7 +447,18 @@ mod tests {
             assert_eq!(got.load(Ordering::SeqCst), want);
             auth.prove("copy", Box::new(|_| {}));
             assert_eq!(auth.calls(), 2);
+            assert_eq!(auth.reasons(), ["reveal", "copy"]);
         }
+        // The whole answer, a Mac that can't ask included; `prove` says no to it.
+        let cannot = FakeAuth::cannot();
+        let got = Arc::new(Mutex::new(None));
+        let into = Arc::clone(&got);
+        cannot.authenticate("allow", Box::new(move |p| *into.lock().unwrap() = Some(p)));
+        assert_eq!(*got.lock().unwrap(), Some(Proof::NotPossible));
+        let said = Arc::new(AtomicBool::new(true));
+        let into = Arc::clone(&said);
+        cannot.prove("x", Box::new(move |ok| into.store(ok, Ordering::SeqCst)));
+        assert!(!said.load(Ordering::SeqCst));
     }
 
     #[test]

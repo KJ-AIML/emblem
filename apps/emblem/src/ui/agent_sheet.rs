@@ -115,6 +115,9 @@ pub struct ConfirmLook {
     pub element: String,
     /// "Tab: Shop · 🤖 Agent" (`agent_session::tab_line`); none for a tab not opened yet.
     pub tab: Option<String>,
+    /// A high-risk site (MCP 3e-ii): "🔒 Banking or payments site: Touch ID or your password is
+    /// needed" (`Risk::line`). **Allow once** then asks for it before the call goes on.
+    pub touch_id: Option<String>,
     /// "2 more waiting".
     pub waiting: Option<String>,
 }
@@ -135,6 +138,7 @@ pub fn confirm_look(
         title: held.ask.title(client),
         element: held.ask.element.clone(),
         tab,
+        touch_id: held.ask.risk.line(),
         waiting: match board.waiting() {
             0 => None,
             n => Some(format!("{n} more waiting")),
@@ -720,6 +724,9 @@ impl AgentSheet {
         if let Some(tab) = look.tab {
             text = text.child(div().text_color(theme.ink_dim).truncate().child(tab));
         }
+        if let Some(touch_id) = look.touch_id {
+            text = text.child(div().text_color(theme.warn).truncate().child(touch_id));
+        }
         let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
         if let Some(waiting) = look.waiting {
             buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
@@ -1051,7 +1058,9 @@ mod tests {
     #[test]
     fn the_confirmation_bar_names_the_action_the_element_and_the_tab() {
         use crate::wiring::{HeldAsk, OriginAsk};
-        use emblem_domain::consequence::{ConfirmAsk, Consequence, ElementFacts, SensitiveField};
+        use emblem_domain::consequence::{
+            Category, ConfirmAsk, Consequence, ElementFacts, Risk, SensitiveField,
+        };
         use emblem_engine::agent_access::OriginLevel;
         let now = Instant::now();
         let origin = |s: &str| emblem_primitives::SiteUrl::parse(s).unwrap().web_origin();
@@ -1107,6 +1116,7 @@ mod tests {
             Some("Tab: Shop \u{00b7} \u{1F3E0} Personal")
         );
         assert_eq!(l.waiting, None);
+        assert_eq!(l.touch_id, None, "a normal site needs no Touch ID");
         board.decide_confirm(ReplyId(2), false);
         let pw = facts("input", "password", "Password");
         let cases = [
@@ -1176,6 +1186,27 @@ mod tests {
         let l = confirm_look(&board, &state).unwrap();
         assert_eq!(l.tab, None);
         assert!(l.title.starts_with("\u{201c}An agent\u{201d}"));
+        board.decide_confirm(ReplyId(30), false);
+        // MCP 3e-ii: a high-risk site says Touch ID or the password is needed, under the tab.
+        for (category, words) in [
+            (Category::Money, "Banking or payments site"),
+            (Category::Email, "Email site"),
+            (Category::Health, "Health site"),
+            (Category::Listed, "Site on your Touch ID list"),
+        ] {
+            let mut ask = held(40, Consequence::Submit, Some(&order));
+            ask.ask = ask.ask.with_risk(Risk::High(category));
+            board.ask_confirm(ask);
+            let l = confirm_look(&board, &state).unwrap();
+            assert_eq!(
+                l.touch_id,
+                Some(format!(
+                    "\u{1f512} {words}: Touch ID or your password is needed"
+                ))
+            );
+            assert_eq!(l.element, "button \u{201c}Place order\u{201d}");
+            board.decide_confirm(ReplyId(40), true);
+        }
         assert_eq!(
             CONFIRM_BUTTONS.map(|(label, _)| label),
             ["Deny", "Allow once"]
@@ -1237,6 +1268,8 @@ mod tests {
         let mut clicks = Vec::new();
         let mut toggles = Vec::new();
         let mut confirms = Vec::new();
+        let mut proofs = Vec::new();
+        let mut proved_calls = Vec::new();
         for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
             // Only the code that ships: a file's `#[cfg(test)]` module is at its end.
@@ -1254,6 +1287,12 @@ mod tests {
                 }
                 if line.contains("WebEvent::AgentConfirmDecided") {
                     confirms.push(format!("{name}:{}", n + 1));
+                }
+                if line.contains("WebEvent::AgentConfirmProved") {
+                    proofs.push(format!("{name}:{}", n + 1));
+                }
+                if line.contains(".agent_proved(") {
+                    proved_calls.push(format!("{name}:{}", n + 1));
                 }
                 if line.contains("PersonsClick::new()") {
                     clicks.push(format!("{name}:{}", n + 1));
@@ -1295,6 +1334,24 @@ mod tests {
         assert!(confirmed.contains("click: crate::ui::agent_sheet::PersonsClick"));
         assert!(confirmed.contains("WebEvent::AgentConfirmDecided"));
         assert!(confirmed.contains(".decide_confirm("));
+        // MCP 3e-ii: a high-risk held call goes on only with the authenticator's answer. Its event
+        // is built once, in `agent_proved`, which only `prove_agent_confirm`'s callback calls, with
+        // what `Authenticator::authenticate` answered (or "can't ask" when there is no vault).
+        assert_eq!(proofs.len(), 1, "{proofs:?}");
+        assert!(proofs[0].starts_with("app.rs:"), "{proofs:?}");
+        let proved = &app[app.find("    fn agent_proved(").unwrap()..];
+        let proved = &proved[..proved.find("\n    }\n").unwrap()];
+        assert!(proved.contains("WebEvent::AgentConfirmProved { reply, proof }"));
+        assert_eq!(proved_calls.len(), 1, "{proved_calls:?}");
+        let prove = &app[app.find("    fn prove_agent_confirm(").unwrap()..];
+        let prove = &prove[..prove.find("\n    }\n").unwrap()];
+        assert!(prove.contains(".authenticate("));
+        assert!(prove.contains("b.agent_proved(reply, proof, cx)"));
+        assert!(prove.contains("Proof::NotPossible"));
+        assert!(
+            !prove.contains("Proof::Allowed"),
+            "only the authenticator says yes"
+        );
         // The buttons' listener (one per button, built by `button`), Esc's, and the space chips'
         // (one per chip, built by `space_chip`).
         assert_eq!(clicks.len(), 3, "{clicks:?}");

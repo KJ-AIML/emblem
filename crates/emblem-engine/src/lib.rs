@@ -47,7 +47,7 @@ pub use effects::{ClipText, Effect, ImportSource, InspectPanel, SaveKind};
 pub use engine::{Engine, INTERNAL_PAGE_REFUSED, READER_VIEW_REFUSED};
 pub use error::EngineError;
 pub use ports::{
-    Authenticator, Capabilities, EngineKind, Host, KeptItem, PickEnd, PipAnswer, SaveMode,
+    Authenticator, Capabilities, EngineKind, Host, KeptItem, PickEnd, PipAnswer, Proof, SaveMode,
     SecretBoard, Stopwatch, VaultError, VaultStore, WebEngine, WebError, WebEvent,
 };
 pub use registry::{Registry, RegistryError};
