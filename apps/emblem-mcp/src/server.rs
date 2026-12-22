@@ -2078,6 +2078,14 @@ mod tests {
                 call(2, "open_tab", json!({ "url": "https://a.example/" })),
             );
             assert!(is_error(&a), "{a}");
+            // The tool that finds out says so at once, with Emblem's own words when it gave some.
+            assert!(
+                first_text(&a).contains("has ended") && first_text(&a).contains(says),
+                "{a}"
+            );
+            if let Some(message) = ending {
+                assert!(first_text(&a).contains(message), "Emblem's words: {a}");
+            }
             for n in 0..3 {
                 let a = one(&mut rig.tools, call(3 + n, "list_tabs", json!({})));
                 assert!(is_error(&a), "{a}");

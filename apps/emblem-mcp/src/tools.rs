@@ -1097,7 +1097,10 @@ impl Tools {
         within: Duration,
         overall: Instant,
     ) -> Result<Value, CallError> {
-        if let Access::Session(_) = self.access {
+        // `agent.capabilities` reads nothing of the person's: it is answered with or without a
+        // session (an Allow once session is over after its tool, so it is never the one call).
+        let gated = cmd != "agent.capabilities";
+        if let (Access::Session(_), true) = (self.access, gated) {
             match &self.state {
                 State::Over(_) => return Err(CallError::SessionOver),
                 State::Live(live) if live.once && self.once_spent => {
@@ -1113,7 +1116,7 @@ impl Tools {
         }
         let deadline = overall.min(Instant::now() + within);
         let out = self.link.call(cmd, params, deadline);
-        if let Access::Session(_) = self.access {
+        if let (Access::Session(_), true) = (self.access, gated) {
             let ended = match &out {
                 Err(CallError::Engine { message, .. }) => session::ended_by(message),
                 Err(_) if self.link.lost() => Some(
@@ -1124,6 +1127,11 @@ impl Tools {
             };
             if let (Some(reason), State::Live(_)) = (ended, &self.state) {
                 self.state = State::Over(reason);
+                // A connection that went is the end itself: say so. Emblem's own refusal keeps
+                // its words, and the end is said after them (`fail`).
+                if !matches!(out, Err(CallError::Engine { .. })) {
+                    return Err(CallError::SessionOver);
+                }
             }
         }
         out
@@ -1147,6 +1155,20 @@ impl Tools {
                 "The agent session has ended: {reason}. Stop using the browser for now. Emblem is not asked again on its own: only if the user still needs the browser, call request_session, and the person decides in Emblem's window."
             ));
         }
+        if let CallError::Engine { message, .. } = error
+            && let (Some(_), State::Over(reason)) = (session::ended_by(message), &self.state)
+        {
+            let reason = reason.clone();
+            let said = self.fail_words(error);
+            return failure(format!(
+                "{said} The agent session has ended: {reason}. Stop using the browser for now. Emblem is not asked again on its own: only if the user still needs the browser, call request_session, and the person decides in Emblem's window."
+            ));
+        }
+        failure(self.fail_words(error))
+    }
+
+    /// What `fail` says of an error, before any word about the session's end.
+    fn fail_words(&mut self, error: &CallError) -> String {
         if let CallError::Engine { code, message } = error {
             if code != &"web-engine" && quotes_a_page(message) {
                 // Emblem's exact words, but they carry a page's: inside an untrusted block.
@@ -1159,16 +1181,16 @@ impl Tools {
                 }
                 text.push('\n');
                 text.push_str(&self.block(message));
-                return failure(text);
+                return text;
             }
             if let Some(hint) = session::hint(message) {
-                return failure(format!("Emblem refused: {code}: {message}. {hint}"));
+                return format!("Emblem refused: {code}: {message}. {hint}");
             }
         }
         let socket = self.link.socket();
         // In the profile folder or not: a socket that is not there is in the temporary folder.
         let in_temp = socket.parent() != Some(self.profile.as_path());
-        failure(explain(error, &self.world, socket, in_temp, self.real))
+        explain(error, &self.world, socket, in_temp, self.real)
     }
 
     fn block(&mut self, body: &str) -> String {

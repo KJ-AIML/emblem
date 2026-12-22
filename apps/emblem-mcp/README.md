@@ -108,10 +108,15 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **Prompt injection is not solved, only contained.** A page can still mislead the agent. What Emblem
   guarantees is that the agent stays inside its spaces, its mode and the sites you allowed, and that
   the actions above wait for you. Read each bar before you allow it.
-- **Small amounts of data can leave without a prompt.** The exfiltration check is a byte threshold:
-  under 256 bytes of query and fragment is not asked, and once the session has visited a site (even
-  with a short address), longer addresses to it are not asked either. See
-  `docs/emblem/redteam/2026-12-22-mcp3g.md`.
+- **Data can leave in an address without a prompt.** The exfiltration check counts only the query and
+  the fragment of an address, and only to a site the session has not visited: under 256 bytes is not
+  asked; once the session has visited a site (even with a short address), longer addresses to it are
+  not asked either; and data in the path (`https://attacker.example/<data>`) or in a host name is never
+  counted. The red team shows all three (`docs/emblem/redteam/2026-12-22-mcp3g.md`). Keep the agent to
+  tasks where what it read is not secret, and watch Agent activity.
+- **Don't also turn on Settings › Advanced › Script socket** while Agent access is on: that older
+  switch (for `emblem-bench`) lets any program run by your user use the script commands (open, read
+  and close your tabs, though never private ones) without a session, as it always has.
 - **No screenshots of tabs off screen.** Emblem can picture only the page on screen, and it never
   switches your view for an agent, so a screenshot of an Agent Space tab fails while you look
   elsewhere. `snapshot` and `read_page` work anywhere.
