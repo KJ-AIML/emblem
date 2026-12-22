@@ -174,8 +174,9 @@ fn shown_selected(ctx: &Ctx<'_>) -> Option<TabId> {
 
 /// Goes to `space`, which is not the current one: see the module docs ("Leaving", "Arriving").
 /// `sleep_pins` is false when the space left is about to be deleted (its tabs close anyway). The
-/// tab that is shown afterwards, as the caller may know it.
-fn arrive(ctx: &mut Ctx<'_>, space: &Space, sleep_pins: bool) -> Option<TabId> {
+/// tab that is shown afterwards, as the caller may know it. `pick` says which tab of `space` is
+/// shown (`Pick`).
+fn arrive(ctx: &mut Ctx<'_>, space: &Space, sleep_pins: bool, pick: Pick) -> Option<TabId> {
     let st = ctx.state();
     let now = ctx.now();
     if sleep_pins {
@@ -200,9 +201,10 @@ fn arrive(ctx: &mut Ctx<'_>, space: &Space, sleep_pins: bool) -> Option<TabId> {
     }
     ctx.emit(Event::SpaceEntered { space: space.id });
     let strip = st.parked.get(&space.id);
-    let chosen = strip.and_then(|s| {
-        s.selected_tab()
-            .or_else(|| s.tabs.iter().find(|t| !t.pinned))
+    let chosen = strip.and_then(|s| match pick {
+        Pick::Remembered => remembered(s),
+        Pick::Tab(id) => s.get(id).or_else(|| remembered(s)),
+        Pick::Blank => None,
     });
     match chosen {
         Some(tab) => {
@@ -260,7 +262,37 @@ pub(super) fn enter_first_space(ctx: &mut Ctx<'_>) {
         return;
     }
     if let Some(first) = st.spaces.get(SpaceId::FIRST) {
-        arrive(ctx, first, true);
+        arrive(ctx, first, true, Pick::Remembered);
+    }
+}
+
+/// The tab a space shows when it is entered: its remembered one, else its first that is not a pin.
+fn remembered(strip: &Strip) -> Option<&Tab> {
+    strip
+        .selected_tab()
+        .or_else(|| strip.tabs.iter().find(|t| !t.pinned))
+}
+
+/// Which tab of the space entered is shown (`arrive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pick {
+    /// Its remembered tab; with none, its first tab that is not a pin; with none, a blank tab.
+    Remembered,
+    /// This one (`Remembered` when the space has no such tab).
+    Tab(TabId),
+    /// A new blank tab: the space's last tab was just closed in this call.
+    Blank,
+}
+
+/// Enters `space`, which is not the current one, showing `pick`: a tab the window shows aside while
+/// the `spaces` flag is off (`BrowserState::agent_aside`), as a switch to it with the flag on would
+/// (`tab.select`, `tab.close`). Nothing when `space` is the current one or no space.
+pub(super) fn enter_at(ctx: &mut Ctx<'_>, space: SpaceId, pick: Pick) {
+    if space == ctx.state().spaces.current() {
+        return;
+    }
+    if let Some(space) = ctx.state().spaces.get(space) {
+        arrive(ctx, space, true, pick);
     }
 }
 
@@ -273,7 +305,7 @@ fn enter(ctx: &mut Ctx<'_>, space: &Space) -> Entered {
             changed: false,
         };
     }
-    let selected = arrive(ctx, space, true);
+    let selected = arrive(ctx, space, true, Pick::Remembered);
     Entered {
         space: space.id,
         selected,
@@ -376,7 +408,7 @@ impl Command for SpaceNew {
         ctx.emit(Event::SpaceAdded {
             space: space.clone(),
         });
-        let selected = arrive(ctx, &space, true);
+        let selected = arrive(ctx, &space, true, Pick::Remembered);
         Ok(Outcome::Ready(Entered {
             space: space.id,
             selected,
@@ -656,7 +688,7 @@ impl Command for SpaceDelete {
             // never left in a space that is gone. Its pins are not slept: the tabs of the space
             // that is left close in a moment.
             let first = st.spaces.get(SpaceId::FIRST).unwrap_or(space);
-            arrive(ctx, first, false);
+            arrive(ctx, first, false, Pick::Remembered);
         }
         let doomed: Vec<&Tab> = if was_current {
             st.strip.tabs.iter().collect()

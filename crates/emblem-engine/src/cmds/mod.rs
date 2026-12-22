@@ -177,7 +177,7 @@ use emblem_domain::tabs::lifecycle;
 use std::borrow::Cow;
 
 use emblem_domain::{BrowserState, Event, Life, Space, Strip, Tab};
-use emblem_primitives::{DisabledReason, ErrorCode, StoreKey, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, StoreKey, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -318,6 +318,20 @@ pub(crate) fn target<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Result<&'a Tab, Cm
             .filter(|t| !hidden_from_script(ctx, t))
             .ok_or_else(|| CmdError::not_found("no tab is selected")),
     }
+}
+
+/// The tab `id` when the window shows it aside, and the space it is in: a tab of the Agent Space
+/// drawn after the person's while the `spaces` flag is off, or one of the first space's while the
+/// person is in the Agent Space (`BrowserState::agent_aside`). Only for the window (`Surface::Ui`):
+/// a script and an agent session name tabs as before.
+pub(crate) fn aside_tab<'a>(ctx: &Ctx<'a>, id: Option<TabId>) -> Option<(SpaceId, &'a Tab)> {
+    if ctx.surface() != Surface::Ui || ctx.agent().is_some() {
+        return None;
+    }
+    let id = id?;
+    let state = ctx.state();
+    let space = state.aside_space_of(id)?;
+    Some((space, state.parked.get(&space)?.get(id)?))
 }
 
 /// The strip as the caller may see it: the whole one, except for a script on a real world, which

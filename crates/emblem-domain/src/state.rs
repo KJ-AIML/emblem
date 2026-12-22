@@ -23,6 +23,27 @@ use crate::update::UpdateRuntime;
 use crate::vault::{self, VaultState};
 use crate::zoom::Zoom;
 
+/// What the window shows of a second space while the `spaces` flag is off
+/// (`BrowserState::agent_aside`): the profile's Agent Space and the person's first space, one of
+/// them current and the other `aside`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentAside {
+    /// The profile's Agent Space.
+    pub agent: SpaceId,
+    /// The space that is not the current one, whose tabs are drawn besides the current strip: the
+    /// Agent Space while the person is in the first space, the first space while they are in the
+    /// Agent Space.
+    pub aside: SpaceId,
+}
+
+impl AgentAside {
+    /// Is the person in the Agent Space (so the current strip is its tabs, and the aside ones are
+    /// the person's own)?
+    pub fn in_agent_space(&self) -> bool {
+        self.aside != self.agent
+    }
+}
+
 /// The state the engine owns. Commands read it; only `apply` changes it.
 #[derive(Debug, Clone)]
 pub struct BrowserState {
@@ -298,6 +319,45 @@ impl BrowserState {
         }
         let icons = &self.icons;
         self.icon_recency.retain(|key| icons.contains_key(key));
+    }
+
+    /// The space whose tabs the window shows besides the current space's while the `spaces` flag is
+    /// off (`AgentAside`), if any.
+    ///
+    /// With the flag off the window shows one space, the first, and no space dots. The Agent Space
+    /// (MCP 3d-ii) is the one exception: an approved agent session works there by default, and every
+    /// tab an agent works in must be one the person can see and Stop (ADR-010 decision 3). So:
+    /// - in the first space, the Agent Space's tabs are shown after the person's, while it has any;
+    /// - in the Agent Space (the person clicked one of its tabs), the first space's tabs are shown
+    ///   before its own, so the person can go back. A launch with the flag off is in the first
+    ///   space, and so is turning the flag off.
+    ///
+    /// `None` with the flag on (every space has its dot), with no Agent Space, with an Agent Space
+    /// holding no tab while the person is in the first space, and in any other space.
+    pub fn agent_aside(&self) -> Option<AgentAside> {
+        if self.settings.flags.spaces {
+            return None;
+        }
+        let agent = self.spaces.agent_space()?.id;
+        let current = self.spaces.current();
+        if current == agent {
+            return Some(AgentAside {
+                agent,
+                aside: SpaceId::FIRST,
+            });
+        }
+        let holds_tabs = self.parked.get(&agent).is_some_and(|s| !s.tabs.is_empty());
+        (current == SpaceId::FIRST && holds_tabs).then_some(AgentAside {
+            agent,
+            aside: agent,
+        })
+    }
+
+    /// The aside space (`agent_aside`) when it holds the open tab `tab`: a tab the window shows that
+    /// is not in the current strip, which the person may select or close from there.
+    pub fn aside_space_of(&self, tab: TabId) -> Option<SpaceId> {
+        let aside = self.agent_aside()?.aside;
+        self.parked.get(&aside)?.get(tab).map(|_| aside)
     }
 
     /// The strip that holds the tab `tab` (an open one: not a tab in a closed list): the current
@@ -1194,6 +1254,86 @@ mod tests {
         });
         assert_eq!(st.strip.selected, Some(TabId(3)));
         assert_eq!(life(&st, 3), Life::Active);
+    }
+
+    /// MCP 3e follow-up: with the `spaces` flag off the window shows the Agent Space's tabs too,
+    /// after the person's; while the person is in the Agent Space, the first space's before its
+    /// own. Never another space, and nothing aside with the flag on.
+    #[test]
+    fn with_spaces_off_only_the_agent_space_is_shown_aside() {
+        let space = |id: u64, agent: bool| crate::Space {
+            id: SpaceId::from_raw(id),
+            name: format!("S{id}"),
+            icon: "💼".to_owned(),
+            shares_sign_ins: !agent,
+            agent,
+            accent: 0,
+        };
+        let mut st = BrowserState {
+            spaces: crate::Spaces::from_parts(
+                vec![space(1, false), space(2, false), space(3, true)],
+                SpaceId::FIRST,
+            ),
+            ..BrowserState::default()
+        };
+        assert!(!st.settings.flags.spaces, "off by default (R6)");
+        let (work, agent) = (SpaceId::from_raw(2), SpaceId::from_raw(3));
+        for id in 1..=4 {
+            open(&mut st, id, Life::Background);
+        }
+        // An Agent Space with no tab: nothing aside.
+        assert_eq!(st.agent_aside(), None);
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(2),
+            space: work,
+        });
+        assert_eq!(st.agent_aside(), None, "another space never shows");
+        assert_eq!(st.aside_space_of(TabId(2)), None);
+        for id in [3, 4] {
+            st.apply(&Event::TabMovedToSpace {
+                tab: TabId(id),
+                space: agent,
+            });
+        }
+        let in_first = AgentAside {
+            agent,
+            aside: agent,
+        };
+        assert_eq!(st.agent_aside(), Some(in_first));
+        assert!(!in_first.in_agent_space());
+        assert_eq!(st.aside_space_of(TabId(3)), Some(agent));
+        assert_eq!(st.aside_space_of(TabId(1)), None, "the current strip's own");
+        assert_eq!(st.aside_space_of(TabId(2)), None);
+        // With the flag on, every space has its dot: nothing aside.
+        st.settings.flags.spaces = true;
+        assert_eq!(st.agent_aside(), None);
+        assert_eq!(st.aside_space_of(TabId(3)), None);
+        st.settings.flags.spaces = false;
+        // In the Agent Space: the first space's tabs are aside.
+        st.apply(&Event::SpaceEntered { space: agent });
+        let in_agent = AgentAside {
+            agent,
+            aside: SpaceId::FIRST,
+        };
+        assert_eq!(st.agent_aside(), Some(in_agent));
+        assert!(in_agent.in_agent_space());
+        assert_eq!(st.aside_space_of(TabId(1)), Some(SpaceId::FIRST));
+        assert_eq!(st.aside_space_of(TabId(3)), None);
+        assert_eq!(st.aside_space_of(TabId(2)), None);
+        // Its tabs closed while the person is in the first space: nothing aside.
+        st.apply(&Event::SpaceEntered {
+            space: SpaceId::FIRST,
+        });
+        st.apply(&Event::TabClosed(TabId(3)));
+        st.apply(&Event::TabClosed(TabId(4)));
+        assert_eq!(st.agent_aside(), None);
+        // In another space (only with the flag on, or a stored state): nothing aside.
+        st.apply(&Event::TabMovedToSpace {
+            tab: TabId(1),
+            space: agent,
+        });
+        st.apply(&Event::SpaceEntered { space: work });
+        assert_eq!(st.agent_aside(), None);
     }
 
     #[test]
