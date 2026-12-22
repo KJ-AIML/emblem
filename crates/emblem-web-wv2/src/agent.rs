@@ -22,8 +22,8 @@ use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
     AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome,
     MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script, agent_act_script,
-    agent_fill_form_script, agent_find_refs_script, agent_marks_script,
-    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
+    agent_facts_script, agent_fill_form_script, agent_find_refs_script, agent_marks_script,
+    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect, facts_frame,
     format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
     render_marks_on_png,
 };
@@ -100,6 +100,13 @@ pub(crate) struct ActRequest {
 pub(crate) struct FillFormRequest {
     pub(crate) fields: Vec<(String, String)>,
     pub(crate) max_chars: usize,
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Arguments for `facts_on_tab`.
+pub(crate) struct FactsRequest {
+    pub(crate) refs: Vec<String>,
     pub(crate) reply: ReplyId,
     pub(crate) max_units: usize,
 }
@@ -1087,6 +1094,46 @@ pub(crate) fn fill_form_on_tab(
         eval_agent_str(&wv, &main_id, None, script, false, max_units, move |res| {
             finish_fill(wv_after, frames_owned, res, events);
         });
+    });
+}
+
+/// Executes `Effect::AgentElementFacts` on WebView2 (ADR-010 decision 5, MCP 3e-i): the macOS
+/// twin's `agent_facts.js`, by CDP `Runtime.evaluate` in the isolated world `"Emblem"` of the frame
+/// that holds the refs (`facts_frame`: a tracked child frame, else the main frame), answering
+/// `WebEvent::EvalResult`. It reads the elements and changes nothing.
+pub(crate) fn facts_on_tab(
+    webview: &ICoreWebView2,
+    frames: &AgentFrames,
+    req: FactsRequest,
+    events: Events,
+) {
+    let reply = req.reply;
+    let max_units = req.max_units;
+    let script = agent_facts_script(&req.refs);
+    let done =
+        move |res: Result<String, String>| events(WebEvent::EvalResult { reply, value: res });
+    if let Some(fid) = facts_frame(&req.refs) {
+        match frames.get(fid) {
+            Some(target) => eval_agent_str(
+                webview,
+                &target.frame_id,
+                target.session_id.as_deref(),
+                script,
+                false,
+                max_units,
+                done,
+            ),
+            None => done(Ok(format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#))),
+        }
+        return;
+    }
+    let wv = webview.clone();
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+            done(Err("Page.getFrameTree failed".to_owned()));
+            return;
+        };
+        eval_agent_str(&wv, &main_id, None, script, false, max_units, done);
     });
 }
 

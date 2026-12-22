@@ -21,8 +21,8 @@ use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
     AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome,
     MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script, agent_act_script,
-    agent_fill_form_script, agent_find_refs_script, agent_marks_script,
-    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
+    agent_facts_script, agent_fill_form_script, agent_find_refs_script, agent_marks_script,
+    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect, facts_frame,
     format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
     render_marks_on_png,
 };
@@ -726,6 +726,50 @@ pub(crate) fn fill_form_on_tab(
                 );
             }
         },
+    );
+}
+
+/// Arguments for `facts_on_tab`.
+pub(crate) struct FactsRequest<'a> {
+    pub(crate) refs: &'a [String],
+    pub(crate) reply: ReplyId,
+    pub(crate) max_units: usize,
+}
+
+/// Executes `Effect::AgentElementFacts` (ADR-010 decision 5, MCP 3e-i): `agent_facts.js` in
+/// `WKContentWorld` `"Emblem"` of the frame that holds the refs (`facts_frame`), answering
+/// `WebEvent::EvalResult`. It reads the elements and changes nothing. WebView2's twin is
+/// `emblem_web_wv2::agent::facts_on_tab`.
+pub(crate) fn facts_on_tab(
+    web: &Retained<WKWebView>,
+    delegate: &Retained<Delegate>,
+    world: &Retained<WKContentWorld>,
+    req: FactsRequest<'_>,
+    events: crate::Events,
+) {
+    let reply = req.reply;
+    let target_frame = match facts_frame(req.refs) {
+        Some(fid) => match delegate.agent_frame(fid) {
+            Some(f) => Some(f),
+            None => {
+                let err_json = format!(r#"{{"error":"{FRAME_NOT_FOUND_MESSAGE}"}}"#);
+                events(WebEvent::EvalResult {
+                    reply,
+                    value: Ok(err_json),
+                });
+                return;
+            }
+        },
+        None => None,
+    };
+    let script = agent_facts_script(req.refs);
+    eval_in_frame(
+        web,
+        world,
+        target_frame.as_deref(),
+        &script,
+        req.max_units,
+        move |value| events(WebEvent::EvalResult { reply, value }),
     );
 }
 

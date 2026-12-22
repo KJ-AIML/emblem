@@ -98,7 +98,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
 /// A URL a caller typed or sent, checked (`SiteUrl::parse`: `BadParams` when it is not one, or
 /// has a scheme off the allow-list, or is over 2 MiB: `check_address_len`) and without its click IDs
 /// (`clean_link`).
-fn clean_url(s: &str) -> Result<SiteUrl, CmdError> {
+pub(crate) fn clean_url(s: &str) -> Result<SiteUrl, CmdError> {
     // The text first: it is never shorter than the address it makes, so a 20 MB paste is refused
     // before it is parsed.
     check_address_len(s.len())?;
@@ -1474,7 +1474,8 @@ impl Command for TabWebEvent {
             | WebEvent::UpdateFailed { .. }
             // Resolved by `Engine::on_web_event` (the agent session's pending reply).
             | WebEvent::AgentSessionDecided { .. }
-            | WebEvent::AgentOriginDecided { .. } => {}
+            | WebEvent::AgentOriginDecided { .. }
+            | WebEvent::AgentConfirmDecided { .. } => {}
             WebEvent::TimerFired { reply } => super::vault::on_timer(ctx, reply),
             // Passwords (P4): the forms script's reports (`vault::on_web_event`).
             ev @ (WebEvent::SignInField { .. }
@@ -1608,6 +1609,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::TimerFired { .. }
         | WebEvent::AgentSessionDecided { .. }
         | WebEvent::AgentOriginDecided { .. }
+        | WebEvent::AgentConfirmDecided { .. }
         | WebEvent::IconFetched { .. }
         | WebEvent::AgentConsole { .. }
         | WebEvent::AgentNetwork { .. } => None,

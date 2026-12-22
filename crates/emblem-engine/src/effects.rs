@@ -571,6 +571,32 @@ pub enum Effect {
         level: crate::agent_access::OriginLevel,
         title: String,
     },
+    /// Read what the elements `refs` are in `tab`'s page (ADR-010 decision 5, MCP 3e-i): the
+    /// engine's own step before a held agent call. The web engine runs `cmds::agent_facts_script`
+    /// in the isolated world of the frame that holds the refs (the main frame, or child frame
+    /// `f<M>` when every ref is `f<M>:…`; an unknown frame answers `FRAME_NOT_FOUND_MESSAGE`) and
+    /// answers `WebEvent::EvalResult` with `reply`. It reads, never changes, the page, and never a
+    /// field's value. `max_units` bounds the answer as for `Eval`.
+    AgentElementFacts {
+        tab: TabId,
+        refs: Vec<String>,
+        reply: ReplyId,
+        max_units: usize,
+    },
+    /// An agent session's call is consequential (ADR-010 decision 5, MCP 3e-i) and held: the app
+    /// shows the confirmation bar in Emblem's own window ("“<client>” wants to submit a form on
+    /// https://shop.example", the element and the tab of `tab`, titled `title`) and answers
+    /// `WebEvent::AgentConfirmDecided { reply, allowed }`. A `Timer` on the same reply declines
+    /// it if nobody answers; the session's end declines it too (`Engine::end_agent_session`). One
+    /// answer covers this one call. `ask` holds no typed value and no raw address. The web engine
+    /// has nothing to do.
+    AskAgentConfirm {
+        reply: ReplyId,
+        session: u64,
+        tab: Option<TabId>,
+        title: String,
+        ask: emblem_domain::consequence::ConfirmAsk,
+    },
     /// Show the share picker for `url` (`page.share`): the app does it (`emblem_sys_mac::share`),
     /// anchored near the page's top-right corner; a test world shows nothing and logs (R9). The web
     /// engine has nothing to do.

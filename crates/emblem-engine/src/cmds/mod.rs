@@ -112,30 +112,33 @@ mod window;
 mod zoom;
 
 pub use agent::{
-    ACT_TIMEOUT_MS, AGENT_APPROVAL_TEST_ONLY, AGENT_INTERNAL_PAGE, AGENT_NEEDS_SESSION,
-    AGENT_NO_SPACE, AGENT_NO_WEB_ORIGIN, AGENT_ORIGIN_ASK_MS, AGENT_ORIGIN_DENIED,
-    AGENT_ORIGIN_SESSION_ENDED, AGENT_SESSION_ASK_MS, AGENT_SESSION_DENIED, AGENT_SPACE_NO_ROOM,
-    AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction, AgentCapabilitiesAnswer,
-    AgentCapabilityFlags, AgentConsoleMessagesOutput, AgentEnableShimOutput, AgentFillFormOutput,
-    AgentFindRefsOutput, AgentFormField, AgentHandleDialogOutput, AgentNetworkBodyKind,
-    AgentNetworkRequestOutput, AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput,
-    AgentRefMatch, AgentRequestOriginParams, AgentSessionAnswer, AgentSessionSpace,
-    AgentSnapshotOutput, AgentStorageKind, AgentStorageOutput, AgentWaitCondition,
-    AgentWaitForOutput, DEFAULT_DIAG_LIMIT, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS,
-    DEFAULT_WAIT_FOR_TIMEOUT_MS, DetectedFramework, FRAME_NOT_FOUND_MESSAGE, FillFieldResult,
-    FrameSummary, LocateOutcome, MAX_ACT_KEYS_CHARS, MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT,
-    MAX_FILL_FORM_FIELDS, MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS,
-    MAX_SNAPSHOT_EVAL_UNITS, MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET,
-    PageFrameInfo, PageScriptInfo, PageSourceMapsInfo, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE,
-    STALE_SNAPSHOT_MESSAGE, SnapshotMode, StorageEntry, WebVitalsInfo, agent_act_locate_script,
-    agent_act_script, agent_fill_form_script, agent_find_refs_script, agent_snapshot_script,
+    ACT_TIMEOUT_MS, AGENT_APPROVAL_TEST_ONLY, AGENT_CONFIRM_ASK_MS, AGENT_CONFIRM_DECLINED,
+    AGENT_CONFIRM_PAGE_CHANGED, AGENT_CONFIRM_SESSION_ENDED, AGENT_INTERNAL_PAGE,
+    AGENT_NEEDS_SESSION, AGENT_NO_SPACE, AGENT_NO_WEB_ORIGIN, AGENT_ORIGIN_ASK_MS,
+    AGENT_ORIGIN_DENIED, AGENT_ORIGIN_SESSION_ENDED, AGENT_SESSION_ASK_MS, AGENT_SESSION_DENIED,
+    AGENT_SPACE_NO_ROOM, AGENT_TEST_WORLD_ONLY, AgentActOutput, AgentAction,
+    AgentCapabilitiesAnswer, AgentCapabilityFlags, AgentConsoleMessagesOutput,
+    AgentEnableShimOutput, AgentFillFormOutput, AgentFindRefsOutput, AgentFormField,
+    AgentHandleDialogOutput, AgentNetworkBodyKind, AgentNetworkRequestOutput,
+    AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput, AgentRefMatch,
+    AgentRequestOriginParams, AgentSessionAnswer, AgentSessionSpace, AgentSnapshotOutput,
+    AgentStorageKind, AgentStorageOutput, AgentWaitCondition, AgentWaitForOutput,
+    DEFAULT_DIAG_LIMIT, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS, DEFAULT_WAIT_FOR_TIMEOUT_MS,
+    DetectedFramework, FRAME_NOT_FOUND_MESSAGE, FillFieldResult, FrameSummary, LocateOutcome,
+    MAX_ACT_KEYS_CHARS, MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT, MAX_FILL_FORM_FIELDS,
+    MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS,
+    MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET, PageFrameInfo, PageScriptInfo,
+    PageSourceMapsInfo, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, STALE_SNAPSHOT_MESSAGE,
+    SnapshotMode, StorageEntry, WebVitalsInfo, agent_act_locate_script, agent_act_script,
+    agent_facts_script, agent_fill_form_script, agent_find_refs_script, agent_snapshot_script,
     agent_snapshot_script_for_frame, agent_wait_for_body, build_agent_shim_script,
-    build_agent_storage_script, format_agent_act_result, is_valid_frame_id, is_valid_ref,
-    parse_agent_act_locate, parse_snapshot_id, redact_page_info_output, redact_storage_output,
+    build_agent_storage_script, facts_frame, format_agent_act_result, is_valid_frame_id,
+    is_valid_ref, parse_agent_act_locate, parse_snapshot_id, redact_page_info_output,
+    redact_storage_output,
 };
 pub(crate) use agent::{
-    parse_agent_act_payload, parse_agent_fill_form_payload, parse_agent_find_refs_payload,
-    parse_agent_snapshot_payload, parse_agent_wait_for_payload,
+    parse_agent_act_payload, parse_agent_facts_payload, parse_agent_fill_form_payload,
+    parse_agent_find_refs_payload, parse_agent_snapshot_payload, parse_agent_wait_for_payload,
 };
 pub use agent_diag::{
     AgentDiagCache, ConsoleEntry, DEFAULT_BODY_MAX_BYTES, HARD_BODY_MAX_BYTES,
@@ -162,6 +165,7 @@ pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
 pub use reader::{NO_READER_MESSAGE, page_script as reader_page_script};
 pub(crate) use spaces::MAX_SPACES;
 pub use split::{CANT_SPLIT_MESSAGE, NO_SPLIT_MESSAGE, SplitShown};
+pub(crate) use tab::clean_url;
 pub use tab_menu::markdown_link;
 pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,

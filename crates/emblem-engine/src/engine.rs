@@ -54,6 +54,8 @@
 //! refused, `ErrorCode::Internal` for a panic. (A record whose `persist` failed is not retried:
 //! the session and the settings are whole documents, and the next event writes them again.)
 
+mod confirm;
+
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,6 +175,10 @@ struct UpdateAnswer {
 
 /// What `resolve_waits` leaves for the engine to run: a reply whose answer is a command's.
 enum Answer {
+    /// A held agent call's element facts came (ADR-010 decision 5): `Engine::facts_arrived`.
+    Facts(ReplyId, Result<String, String>),
+    /// The person answered a held agent call's confirmation bar: `Engine::confirm_decided`.
+    Confirm(ReplyId, bool),
     Reader(ReaderAnswer),
     Pick(PickReply),
     Pip(PipReply),
@@ -224,6 +230,12 @@ pub struct Engine {
     /// origin and the level the person is shown. Read from the command's `Effect::AskAgentOrigin`
     /// when it commits, and gone with its wait.
     origin_asks: BTreeMap<ReplyId, OriginAsk>,
+    /// The agent calls held for the person, or whose element facts are being read (ADR-010
+    /// decision 5, `confirm`), by the reply of the stage each is in.
+    held: BTreeMap<ReplyId, confirm::Held>,
+    /// The reply a stage of a held call (or the held call, once it runs and waits on the page)
+    /// answers through: the caller's own. `deliver` follows it.
+    relay: BTreeMap<ReplyId, ReplyId>,
     /// What the web engine refused during the latest `execute`.
     effect_errors: Vec<EngineError>,
     /// The last `Effect::WatchDownloads` sent: is the downloads page on screen?
@@ -252,6 +264,8 @@ impl Engine {
             agent_origins: BTreeMap::new(),
             agent_scopes: BTreeMap::new(),
             origin_asks: BTreeMap::new(),
+            held: BTreeMap::new(),
+            relay: BTreeMap::new(),
             effect_errors: Vec::new(),
             watching_downloads: false,
             inspector_flag,
@@ -289,6 +303,20 @@ impl Engine {
         id: &str,
         params: Value,
         call: Call,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) -> Result<Outcome<Value>, EngineError> {
+        self.run_command_as(id, params, call, false, web, host)
+    }
+
+    /// `run_command`; `confirmed`: a held agent call the person allowed (ADR-010 decision 5,
+    /// `confirm`), which passes the consequential gate once. Every other gate runs again.
+    fn run_command_as(
+        &mut self,
+        id: &str,
+        params: Value,
+        call: Call,
+        confirmed: bool,
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) -> Result<Outcome<Value>, EngineError> {
@@ -383,6 +411,18 @@ impl Engine {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
             Err(payload) => return Err(panicked(stage.get(), payload.as_ref())),
+        }
+
+        // ADR-010 decision 5, after the mode and the origin grant: an approved session's
+        // consequential call is held for the person (`confirm`), decided from what Emblem reads in
+        // the page. On the real profile and for a test world's approved session alike; a plain
+        // script call (no grant) never is.
+        if !confirmed
+            && call.surface() == Surface::Script
+            && let Some(grant) = call.agent().copied()
+            && let Some(held) = self.hold_if_consequential(id, &params, grant, web, host)
+        {
+            return Ok(held);
         }
 
         // Before the sleeper chooses, the web engine is asked what floats (see `sync_floating`),
@@ -584,6 +624,8 @@ impl Engine {
     pub fn end_agent_session(&mut self, session: u64, host: &mut dyn Host) {
         self.agent_origins.remove(&session);
         self.agent_scopes.remove(&session);
+        // ADR-010 decision 5: a call of it still held is answered "session ended".
+        self.end_held_of(session, host);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -612,6 +654,7 @@ impl Engine {
             .chain(self.agent_scopes.keys())
             .copied()
             .chain(self.origin_asks.values().map(|a| a.session))
+            .chain(self.held.values().map(confirm::Held::session))
             .collect();
         for session in sessions {
             self.end_agent_session(session, host);
@@ -837,6 +880,10 @@ impl Engine {
     ) -> Result<(), EngineError> {
         self.effect_errors.clear();
         match self.resolve_waits(&e, host) {
+            Some(Answer::Facts(reply, value)) => self.facts_arrived(reply, value, web, host),
+            Some(Answer::Confirm(reply, allowed)) => {
+                self.confirm_decided(reply, allowed, web, host);
+            }
             Some(Answer::Reader(answer)) => self.finish_reader(answer, web, host),
             Some(Answer::Pick(answer)) => self.finish_pick(answer, web, host),
             Some(Answer::Pip(answer)) => self.finish_pip(answer, web, host),
@@ -911,6 +958,8 @@ impl Engine {
                         // An ask for this profile is not one for the profile entered.
                         | Wait::AgentSession { .. }
                         | Wait::AgentOrigin { .. }
+                        | Wait::AgentFacts { .. }
+                        | Wait::AgentConfirm { .. }
                 )
             })
             .map(|(reply, _)| *reply)
@@ -926,6 +975,9 @@ impl Engine {
         self.agent_origins.clear();
         self.agent_scopes.clear();
         self.origin_asks.clear();
+        // Every held call's stage was failed above (and answered its caller); nothing is left.
+        self.held.clear();
+        self.relay.clear();
         let old = std::mem::take(&mut self.state);
         self.state = next(old);
         // The web engine numbers new downloads from the profile it was started in: tell it where
@@ -1245,6 +1297,7 @@ impl Engine {
             | Effect::AgentNetworkBody { tab, .. }
             | Effect::AgentPageShim { tab, .. }
             | Effect::AgentStorage { tab, .. }
+            | Effect::AgentElementFacts { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -1391,6 +1444,7 @@ impl Engine {
         | Effect::AgentNetworkBody { reply, .. }
         | Effect::AgentPageShim { reply, .. }
         | Effect::AgentStorage { reply, .. }
+        | Effect::AgentElementFacts { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
         | Effect::Find { reply, .. }
@@ -1405,7 +1459,15 @@ impl Engine {
 
     /// `Host::reply`, guarded: a host that panics loses that one answer (the reply is resolved
     /// all the same) and the error is kept with the others.
+    /// A stage of a held agent call answers its caller's reply instead (`relay`), and ends there.
     fn deliver(&mut self, host: &mut dyn Host, reply: ReplyId, answer: Result<Value, EngineError>) {
+        let reply = match self.relay.remove(&reply) {
+            Some(outer) => {
+                self.held.remove(&reply);
+                outer
+            }
+            None => reply,
+        };
         if let Err(failed) = guarded("Host::reply", || host.reply(reply, answer)) {
             self.effect_errors.push(failed);
         }
@@ -1740,6 +1802,7 @@ impl Engine {
                         | Wait::AgentPageShim { tab: t }
                         | Wait::AgentStorage { tab: t, .. }
                         | Wait::AgentPageInfo { tab: t }
+                        | Wait::AgentFacts { tab: t }
                         | Wait::Find(t)
                         | Wait::Pick(t)
                         | Wait::Reader { tab: t, .. }
@@ -1803,6 +1866,7 @@ impl Engine {
                         | Wait::AgentPageShim { tab: t }
                         | Wait::AgentStorage { tab: t, .. }
                         | Wait::AgentPageInfo { tab: t }
+                        | Wait::AgentFacts { tab: t }
                         if *t == tab
                 )
             })
@@ -1872,6 +1936,12 @@ impl Engine {
     fn resolve_waits(&mut self, e: &WebEvent, host: &mut dyn Host) -> Option<Answer> {
         match e {
             WebEvent::EvalResult { reply, value } => {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::AgentFacts { .. }))
+                    .is_some()
+                {
+                    return Some(Answer::Facts(*reply, value.clone()));
+                }
                 if let Some(Wait::Reader { tab, navs, select }) =
                     self.take_wait(*reply, |w| matches!(w, Wait::Reader { .. }))
                 {
@@ -2275,6 +2345,14 @@ impl Engine {
                     self.deliver(host, *reply, answer);
                 }
             }
+            WebEvent::AgentConfirmDecided { reply, allowed } => {
+                if self
+                    .take_wait(*reply, |w| matches!(w, Wait::AgentConfirm { .. }))
+                    .is_some()
+                {
+                    return Some(Answer::Confirm(*reply, *allowed));
+                }
+            }
             WebEvent::TimerFired { reply } => {
                 // A timer is either what the reply waits for, or its timeout.
                 if let Some(wait) = self.take_wait(*reply, |_| true) {
@@ -2312,6 +2390,8 @@ impl Engine {
                         // Nobody answered the approval sheet in time: denied.
                         Wait::AgentSession { .. } => Err(agent_session_denied()),
                         Wait::AgentOrigin { .. } => Err(self.origin_denied(*reply)),
+                        // Nobody answered the confirmation bar in time: declined.
+                        Wait::AgentConfirm { .. } => Err(self.confirm_declined(*reply)),
                         Wait::UpdateStage { silent, .. } => {
                             return Some(Answer::Update(UpdateAnswer {
                                 reply: *reply,
@@ -2333,6 +2413,7 @@ impl Engine {
                         | Wait::AgentPageShim { .. }
                         | Wait::AgentStorage { .. }
                         | Wait::AgentPageInfo { .. }
+                        | Wait::AgentFacts { .. }
                         | Wait::Find(_)
                         | Wait::Reader { .. }
                         | Wait::Pip { .. } => {

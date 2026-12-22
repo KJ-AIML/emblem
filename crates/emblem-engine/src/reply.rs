@@ -98,6 +98,16 @@ pub enum Wait {
     /// origin and level asked are the engine's, kept beside the wait (`Engine::origin_asks`).
     /// `session` is the agent session that asked: its end denies the ask.
     AgentOrigin { session: u64 },
+    /// A held agent call's element facts (ADR-010 decision 5, MCP 3e-i): `Effect::AgentElementFacts`
+    /// on `tab`, resolved by `WebEvent::EvalResult`, which the engine reads itself (the classifier,
+    /// or the check after **Allow**); never the caller's answer as it is. Failed as an `Eval` is (a
+    /// closed tab, a crash, a refused effect, the timer); the caller then gets that error.
+    AgentFacts { tab: TabId },
+    /// A held consequential call waiting for the person (ADR-010 decision 5): the confirmation
+    /// bar's `WebEvent::AgentConfirmDecided` carrying the reply's id, or the timer, which declines
+    /// it. `session` is the agent session that called: its end answers it. What was asked is the
+    /// engine's, kept beside the wait (`Engine::held`).
+    AgentConfirm { session: u64 },
     /// `agent.snapshot` (ADR-009): `Effect::AgentSnapshot` running the isolated-world ARIA
     /// snapshot script on `tab` (main frame + tracked child frames, or a single `frame`).
     /// Resolved by `WebEvent::EvalResult` (parsed, stitched, cached, and optionally diffed

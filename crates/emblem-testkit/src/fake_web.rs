@@ -488,6 +488,7 @@ impl WebEngine for FakeWeb {
             | Effect::AgentNetworkBody { .. }
             | Effect::AgentPageShim { .. }
             | Effect::AgentStorage { .. }
+            | Effect::AgentElementFacts { .. }
             | Effect::Screenshot { .. }
             | Effect::Find { .. }
             | Effect::FindEnd { .. }
@@ -554,7 +555,8 @@ impl WebEngine for FakeWeb {
             Effect::ChooseSavePath { .. }
             | Effect::Share { .. }
             | Effect::AskAgentSession { .. }
-            | Effect::AskAgentOrigin { .. } => None,
+            | Effect::AskAgentOrigin { .. }
+            | Effect::AskAgentConfirm { .. } => None,
             // Passwords (P4): the vault's are the app's, and the forms switch is kept in
             // `applied` for the tests.
             Effect::VaultLoadIndex

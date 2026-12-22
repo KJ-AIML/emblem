@@ -1364,6 +1364,22 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
+            Effect::AgentElementFacts {
+                tab,
+                refs,
+                reply,
+                max_units,
+            } => {
+                self.run_on_view(
+                    *tab,
+                    PendingOp::AgentFacts(agent::FactsRequest {
+                        refs: refs.clone(),
+                        reply: *reply,
+                        max_units: *max_units,
+                    }),
+                )?;
+                Ok(None)
+            }
             Effect::AgentFillForm {
                 tab,
                 fields,
@@ -1609,6 +1625,7 @@ impl WebEngine for WvEngine {
             | Effect::Share { .. }
             | Effect::AskAgentSession { .. }
             | Effect::AskAgentOrigin { .. }
+            | Effect::AskAgentConfirm { .. }
             | Effect::VaultLoadIndex
             | Effect::VaultFill { .. }
             | Effect::VaultCompare { .. }

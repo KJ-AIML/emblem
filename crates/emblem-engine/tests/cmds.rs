@@ -13208,3 +13208,693 @@ fn page_editing_is_for_the_window_and_for_a_tab_with_a_web_page() -> Res<()> {
     assert!(w.tab(blank).is_ok());
     Ok(())
 }
+
+// ---- consequential actions (ADR-010 decision 5, MCP Phase 3e-i) --------------------------------
+
+/// A world with an approved act session (Personal in its scope) and an act grant on the shop's
+/// origin, and the shop's checkout open (with a view): `(world, session, shop tab)`.
+fn shop_world(test_world: bool) -> Res<(World, u64, TabId)> {
+    let mut w = if test_world {
+        origin_test_world()?
+    } else {
+        origin_world()?
+    };
+    let shop = w.open(json!({ "url": "https://shop.example/checkout" }))?;
+    let s = approve(&mut w)?;
+    ask_origin(
+        &mut w,
+        shop,
+        "act",
+        session(s, emblem_engine::agent_access::AgentMode::Act),
+        true,
+    )?;
+    Ok((w, s, shop))
+}
+
+fn act_call(s: u64) -> Call {
+    session(s, emblem_engine::agent_access::AgentMode::Act)
+}
+
+/// The `AgentElementFacts` effects the web engine got: `(reply, tab, refs)`.
+fn facts_asked(w: &World) -> Vec<(ReplyId, TabId, Vec<String>)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AgentElementFacts {
+                reply, tab, refs, ..
+            } => Some((*reply, *tab, refs.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `AskAgentConfirm` effects the app got: `(reply, session, tab, title, ask)`.
+fn confirm_asks(
+    w: &World,
+) -> Vec<(
+    ReplyId,
+    u64,
+    Option<TabId>,
+    String,
+    emblem_domain::consequence::ConfirmAsk,
+)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AskAgentConfirm {
+                reply,
+                session,
+                tab,
+                title,
+                ask,
+            } => Some((*reply, *session, *tab, title.clone(), ask.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `AgentAct` effects the web engine got: `(reply, value)`.
+fn acts_sent(w: &World) -> Vec<(ReplyId, Option<String>)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AgentAct { reply, value, .. } => Some((*reply, value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One element as `agent_facts.js` reports it.
+fn fact(tag: &str, kind: &str, name: &str, form: bool) -> Value {
+    json!({
+        "ref": "e1",
+        "tag": tag,
+        "type": kind,
+        "autocomplete": "",
+        "form": if form { json!("https://shop.example/buy") } else { Value::Null },
+        "name": name,
+        "href": null,
+        "download": false,
+    })
+}
+
+fn place_order() -> Value {
+    fact("button", "", "Place order", true)
+}
+
+/// The page answers the latest facts step with `facts`.
+fn answer_facts(w: &mut World, facts: Vec<Value>) -> Res<()> {
+    let (reply, _, _) = facts_asked(w).last().cloned().ok_or("no facts asked")?;
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(json!({ "facts": facts }).to_string()),
+    })?;
+    Ok(())
+}
+
+/// The page's answer to an `agent.act`.
+fn act_payload(summary: &str) -> String {
+    json!({
+        "act": { "summary": summary, "is_trusted": true, "navigated": false },
+        "snapshot": {
+            "snapshot_id": "s9",
+            "url": "https://shop.example/checkout",
+            "title": "Shop",
+            "mode": "interactive",
+            "tree": "- button \"Place order\" [ref=e1]",
+            "ref_count": 1,
+            "truncated": false
+        }
+    })
+    .to_string()
+}
+
+/// The one answer the caller got for `reply`, if any.
+fn answer_of(w: &World, reply: ReplyId) -> Res<Option<Result<Value, EngineError>>> {
+    match w.answers(reply).as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some((*one).clone())),
+        more => Err(format!("{} answers for one reply", more.len()).into()),
+    }
+}
+
+/// The heart of 3e-i: a click on a submit control is held (nothing reaches the page but a read of
+/// what the element is); the person is asked with the action, the origin, the element and the tab;
+/// **Allow once** reads the element again and then the click runs, its answer the caller's. The
+/// next click is asked again: nothing is remembered.
+#[test]
+fn a_submit_click_is_held_then_runs_after_allow() -> Res<()> {
+    use emblem_domain::consequence::Consequence;
+    for test_world in [false, true] {
+        let (mut w, s, shop) = shop_world(test_world)?;
+        let outer = act(&mut w, shop, act_call(s))?;
+        // Only the facts are asked of the page; nothing acts yet.
+        let asked = facts_asked(&w);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            (asked[0].1, asked[0].2.clone()),
+            (shop, vec!["e1".to_owned()])
+        );
+        assert_ne!(asked[0].0, outer, "a stage has a reply of its own");
+        assert!(w.web.applied.contains(&Effect::Timer {
+            after_ms: cmds::ACT_TIMEOUT_MS,
+            reply: asked[0].0,
+        }));
+        assert!(acts_sent(&w).is_empty());
+        answer_facts(&mut w, vec![place_order()])?;
+        // Held: the bar is asked, with a 120 s timer; the caller has no answer.
+        let asks = confirm_asks(&w);
+        assert_eq!(asks.len(), 1);
+        let (bar, sess, tab, title, ask) = asks[0].clone();
+        assert_eq!((sess, tab), (s, Some(shop)));
+        assert_eq!(title, w.tab(shop)?.label());
+        assert_eq!(ask.consequence, Consequence::Submit);
+        assert_eq!(ask.element, "button \u{201c}Place order\u{201d}");
+        assert_eq!(
+            ask.title("c"),
+            "\u{201c}c\u{201d} wants to submit a form on https://shop.example"
+        );
+        assert!(w.web.applied.contains(&Effect::Timer {
+            after_ms: cmds::AGENT_CONFIRM_ASK_MS,
+            reply: bar,
+        }));
+        assert_eq!(cmds::AGENT_CONFIRM_ASK_MS, 120_000);
+        assert!(acts_sent(&w).is_empty(), "held");
+        assert_eq!(answer_of(&w, outer)?, None);
+        // Allow once: the element is read again, then the click goes to the page.
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: true,
+        })?;
+        assert_eq!(facts_asked(&w).len(), 2, "read again after Allow");
+        assert!(acts_sent(&w).is_empty());
+        answer_facts(&mut w, vec![place_order()])?;
+        let sent = acts_sent(&w);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(answer_of(&w, outer)?, None, "the page answers");
+        w.web_event(WebEvent::EvalResult {
+            reply: sent[0].0,
+            value: Ok(act_payload("clicked button \"Place order\" [ref=e1]")),
+        })?;
+        let got = answer_of(&w, outer)?.ok_or("no answer")??;
+        assert_eq!(got["summary"], "clicked button \"Place order\" [ref=e1]");
+        // A late or second answer to the bar does nothing.
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: true,
+        })?;
+        assert_eq!(acts_sent(&w).len(), 1);
+        // The next click is asked again.
+        let again = act(&mut w, shop, act_call(s))?;
+        answer_facts(&mut w, vec![place_order()])?;
+        assert_eq!(
+            confirm_asks(&w).len(),
+            2,
+            "each confirmation covers one call"
+        );
+        assert_eq!(answer_of(&w, again)?, None);
+        assert_eq!(acts_sent(&w).len(), 1);
+    }
+    Ok(())
+}
+
+/// **Deny** (and Esc, which the app sends as the same denial) and the 120 s timer answer the held
+/// call "the person declined: <what> on <origin>", and nothing reaches the page. A late Allow after
+/// the timer does nothing.
+#[test]
+fn deny_esc_and_the_timeout_decline_a_held_call() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    let declined = "the person declined: submit a form on https://shop.example";
+    // Deny (Esc is the same `allowed: false` from the bar).
+    for _deny_or_esc in 0..2 {
+        let outer = act(&mut w, shop, act_call(s))?;
+        answer_facts(&mut w, vec![place_order()])?;
+        let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: false,
+        })?;
+        let err = answer_of(&w, outer)?
+            .ok_or("no answer")?
+            .expect_err("declined");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.message, declined);
+    }
+    // The timer.
+    let outer = act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+    w.web_event(WebEvent::TimerFired { reply: bar })?;
+    let err = answer_of(&w, outer)?
+        .ok_or("no answer")?
+        .expect_err("timed out");
+    assert_eq!(err.message, declined);
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert_eq!(facts_asked(&w).len(), 3, "no read again after a late Allow");
+    assert!(acts_sent(&w).is_empty(), "nothing reached the page");
+    assert!(cmds::AGENT_CONFIRM_DECLINED.starts_with("the person declined"));
+    Ok(())
+}
+
+/// The session ends while the bar shows (Stop, idle, sleep: the app calls `end_agent_session`):
+/// the held call is answered "session ended"; so is one whose facts are still being read. Another
+/// session's held call is not touched.
+#[test]
+fn the_sessions_end_answers_its_held_call() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    let other = approve(&mut w)?;
+    ask_origin(&mut w, shop, "act", act_call(other), true)?;
+    let held = act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    let reading = act(&mut w, shop, act_call(s))?;
+    let others = act(&mut w, shop, act_call(other))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    w.engine.end_agent_session(s, &mut w.host);
+    for reply in [held, reading] {
+        let err = answer_of(&w, reply)?
+            .ok_or("no answer")?
+            .expect_err("ended");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.message, cmds::AGENT_CONFIRM_SESSION_ENDED);
+        assert!(err.message.contains("session ended"));
+    }
+    assert_eq!(answer_of(&w, others)?, None);
+    // The facts that come late, and the bar's late Allow, do nothing.
+    let bars = confirm_asks(&w);
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bars[0].0,
+        allowed: true,
+    })?;
+    assert!(acts_sent(&w).is_empty());
+    // A profile switch ends them too (the engine fails every wait: "the profile changed").
+    let bar = bars.last().ok_or("no ask")?.0;
+    w.engine.install_state(|old| old, &mut w.web, &mut w.host);
+    let err = answer_of(&w, others)?
+        .ok_or("no answer")?
+        .expect_err("switched");
+    assert_eq!(err.message, "the profile changed");
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert!(acts_sent(&w).is_empty());
+    Ok(())
+}
+
+/// A fill of a password field is held (and `agent.fillForm` of one), and the value never appears
+/// in any effect before **Allow**, in the bar's words, or in the declined error; the bar shows
+/// `•••`. After **Allow**, the one effect that carries it is the fill itself, to the page.
+#[test]
+fn a_password_fill_is_held_and_its_value_never_shown() -> Res<()> {
+    use emblem_domain::consequence::{Consequence, SensitiveField};
+    let secret = "hunter2-very-secret";
+    let (mut w, s, shop) = shop_world(false)?;
+    let password = json!({
+        "ref": "e2", "tag": "input", "type": "password", "autocomplete": "current-password",
+        "form": "https://shop.example/login", "name": "Password", "href": null, "download": false,
+    });
+    let fill = |w: &mut World| {
+        w.pending(
+            "agent.act",
+            json!({ "id": shop.0, "ref_id": "e2", "action": "fill", "value": secret }),
+            act_call(s),
+        )
+    };
+    let outer = fill(&mut w)?;
+    answer_facts(&mut w, vec![password.clone()])?;
+    let (bar, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    assert_eq!(
+        ask.consequence,
+        Consequence::Sensitive(SensitiveField::Password)
+    );
+    assert_eq!(
+        ask.element,
+        "password field \u{201c}Password\u{201d} \u{00b7} value \u{2022}\u{2022}\u{2022}"
+    );
+    let everything = format!("{:?}", w.web.applied);
+    assert!(!everything.contains(secret), "no effect carries the value");
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: false,
+    })?;
+    let err = answer_of(&w, outer)?
+        .ok_or("no answer")?
+        .expect_err("declined");
+    assert_eq!(
+        err.message,
+        "the person declined: type into a password field on https://shop.example"
+    );
+    assert!(!err.message.contains(secret));
+    assert!(!format!("{:?}", w.engine.last_effect_errors()).contains(secret));
+    // fillForm with a password field among others is held the same way.
+    let form = w.pending(
+        "agent.fillForm",
+        json!({ "id": shop.0, "fields": [
+            { "ref_id": "e1", "value": "kim@example.com" },
+            { "ref_id": "e2", "value": secret },
+        ] }),
+        act_call(s),
+    )?;
+    let asked = facts_asked(&w);
+    assert_eq!(asked.last().ok_or("no facts")?.2, ["e1", "e2"]);
+    let email = json!({
+        "ref": "e1", "tag": "input", "type": "email", "autocomplete": "email",
+        "form": "https://shop.example/login", "name": "Email", "href": null, "download": false,
+    });
+    answer_facts(&mut w, vec![email, password.clone()])?;
+    let (_, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    assert_eq!(
+        ask.consequence,
+        Consequence::Sensitive(SensitiveField::Password)
+    );
+    assert!(!format!("{:?}", w.web.applied).contains(secret));
+    assert_eq!(answer_of(&w, form)?, None);
+    // Allowed: the fill goes to the page, the only effect with the value in it.
+    let outer = fill(&mut w)?;
+    answer_facts(&mut w, vec![password.clone()])?;
+    let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    answer_facts(&mut w, vec![password])?;
+    let with_value: Vec<&Effect> = w
+        .web
+        .applied
+        .iter()
+        .filter(|e| format!("{e:?}").contains(secret))
+        .collect();
+    assert_eq!(with_value.len(), 1, "{with_value:?}");
+    assert!(matches!(with_value[0], Effect::AgentAct { .. }));
+    assert_eq!(answer_of(&w, outer)?, None, "the page answers");
+    Ok(())
+}
+
+/// (f) A navigation (or a new tab, or a link click) whose address carries more than 256 bytes of
+/// query and fragment to an origin the session never read is held; the bar names the origin and
+/// the byte count, never the address. 256 bytes pass. The same address to an origin in `read`
+/// is not held.
+#[test]
+fn exfiltration_is_held_unless_the_origin_was_read() -> Res<()> {
+    use emblem_domain::consequence::Consequence;
+    let (mut w, s, shop) = shop_world(false)?;
+    // Each step goes to an origin of its own: a navigation the session made puts its origin in
+    // `read` (ADR-010 decision 4).
+    let at = |host: &str, n: usize| format!("https://{host}/c?d={}", "x".repeat(n - 2));
+    let to = |n: usize| at("evil.example", n);
+    // 256 bytes: at once.
+    let other = w.open(json!({ "url": "https://shop.example/other" }))?;
+    w.exec(
+        "tab.navigate",
+        json!({ "id": other.0, "url": at("fine.example", 256) }),
+        act_call(s),
+    )?;
+    assert!(confirm_asks(&w).is_empty());
+    // 257: held, nothing loaded.
+    let navigations = |w: &World| {
+        w.web
+            .applied
+            .iter()
+            .filter(|e| matches!(e, Effect::Navigate { .. }))
+            .count()
+    };
+    let before = navigations(&w);
+    let outer = w.pending(
+        "tab.navigate",
+        json!({ "id": other.0, "url": to(257) }),
+        act_call(s),
+    )?;
+    assert_eq!(navigations(&w), before);
+    assert!(facts_asked(&w).is_empty(), "an address needs no page facts");
+    let (bar, sess, tab, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    assert_eq!((sess, tab), (s, Some(other)));
+    assert_eq!(
+        ask.consequence,
+        Consequence::Exfiltration {
+            to: origin_of("https://evil.example/")?,
+            bytes: 257
+        }
+    );
+    assert_eq!(ask.element, "257 bytes of data in the address");
+    let title = ask.title("c");
+    assert!(title.contains("open a link carrying data to https://evil.example"));
+    assert!(
+        !title.contains("xxxx") && !ask.element.contains("xxxx"),
+        "never the address"
+    );
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert_eq!(navigations(&w), before + 1, "allowed: it loads");
+    assert_eq!(answer_of(&w, outer)?, Some(Ok(Value::Null)));
+    // A new tab with such an address is held the same way.
+    let opened = w.pending(
+        "tab.new",
+        json!({ "url": at("new.example", 400) }),
+        act_call(s),
+    )?;
+    let (bar, _, tab, _, _) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    assert_eq!(tab, None);
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: false,
+    })?;
+    assert!(answer_of(&w, opened)?.ok_or("no answer")?.is_err());
+    // A link click carrying data out is held from the page's facts.
+    let link = act(&mut w, shop, act_call(s))?;
+    answer_facts(
+        &mut w,
+        vec![json!({
+            "ref": "e1", "tag": "a", "type": "", "autocomplete": "", "form": null,
+            "name": "Continue", "href": at("link.example", 400), "download": false,
+        })],
+    )?;
+    let (_, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    assert!(matches!(
+        ask.consequence,
+        Consequence::Exfiltration { bytes: 400, .. }
+    ));
+    assert_eq!(answer_of(&w, link)?, None);
+    // The session reads a page of read.example: the same address is not held now.
+    let held = w.pending(
+        "tab.navigate",
+        json!({ "id": other.0, "url": at("read.example", 400) }),
+        act_call(s),
+    );
+    assert!(held.is_ok(), "not read yet: held");
+    let read = w.open(json!({ "url": "https://read.example/" }))?;
+    w.pending("agent.snapshot", json!({ "id": read.0 }), act_call(s))?;
+    let asks = confirm_asks(&w).len();
+    w.exec(
+        "tab.navigate",
+        json!({ "id": other.0, "url": at("read.example", 400) }),
+        act_call(s),
+    )?;
+    assert_eq!(
+        confirm_asks(&w).len(),
+        asks,
+        "an origin in `read` is not held"
+    );
+    Ok(())
+}
+
+/// Allowed, but the element is not what the person was shown by then (another name, or gone): the
+/// call is answered "the page changed; ask again", and nothing acts.
+#[test]
+fn a_page_that_changed_after_allow_is_not_acted_on() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    let renamed = fact("button", "", "Place order (2 items)", true);
+    for recheck in [
+        json!({ "facts": [renamed] }).to_string(),
+        json!({ "error": "stale-ref: take a new snapshot" }).to_string(),
+    ] {
+        let outer = act(&mut w, shop, act_call(s))?;
+        answer_facts(&mut w, vec![place_order()])?;
+        let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: true,
+        })?;
+        let (again, _, _) = facts_asked(&w).last().cloned().ok_or("no recheck")?;
+        w.web_event(WebEvent::EvalResult {
+            reply: again,
+            value: Ok(recheck),
+        })?;
+        let err = answer_of(&w, outer)?
+            .ok_or("no answer")?
+            .expect_err("changed");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.message, cmds::AGENT_CONFIRM_PAGE_CHANGED);
+        assert!(err.message.contains("ask again"));
+    }
+    assert!(acts_sent(&w).is_empty());
+    Ok(())
+}
+
+/// What is not consequential runs after the read, its answer the caller's; hover and the like are
+/// not even read. The order of the gates: no origin grant is refused first and never asks; observe
+/// is refused by its mode. A stale ref is answered as `agent.act` answers it.
+#[test]
+fn what_is_not_consequential_runs_and_the_gates_keep_their_order() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    // A plain button: read, then clicked; the page's answer is the caller's.
+    let outer = act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![fact("button", "button", "Show details", true)])?;
+    assert!(confirm_asks(&w).is_empty());
+    let sent = acts_sent(&w);
+    assert_eq!(sent.len(), 1);
+    w.web_event(WebEvent::EvalResult {
+        reply: sent[0].0,
+        value: Ok(act_payload("clicked")),
+    })?;
+    assert_eq!(
+        answer_of(&w, outer)?.ok_or("no answer")??["summary"],
+        "clicked"
+    );
+    // Hover: never read, at once.
+    let facts_before = facts_asked(&w).len();
+    w.pending(
+        "agent.act",
+        json!({ "id": shop.0, "ref_id": "e1", "action": "hover" }),
+        act_call(s),
+    )?;
+    assert_eq!(facts_asked(&w).len(), facts_before);
+    assert_eq!(acts_sent(&w).len(), 2);
+    // A stale ref: NotFound, as before.
+    let outer = act(&mut w, shop, act_call(s))?;
+    let (reply, _, _) = facts_asked(&w).last().cloned().ok_or("no facts")?;
+    w.web_event(WebEvent::EvalResult {
+        reply,
+        value: Ok(json!({ "error": "stale-ref: take a new snapshot" }).to_string()),
+    })?;
+    let err = answer_of(&w, outer)?
+        .ok_or("no answer")?
+        .expect_err("stale");
+    assert_eq!(err.code, ErrorCode::NotFound);
+    // The facts step's own timer: a timeout, nothing acts.
+    let outer = act(&mut w, shop, act_call(s))?;
+    let (reply, _, _) = facts_asked(&w).last().cloned().ok_or("no facts")?;
+    w.web_event(WebEvent::TimerFired { reply })?;
+    assert_eq!(
+        answer_of(&w, outer)?
+            .ok_or("no answer")?
+            .expect_err("timeout")
+            .code,
+        ErrorCode::Timeout
+    );
+    // The tab closes while the facts are read: the caller hears so.
+    let other = w.open(json!({ "url": "https://shop.example/cart" }))?;
+    let outer = act(&mut w, other, act_call(s))?;
+    w.ui("tab.close", json!({ "id": other.0 }))?;
+    assert_eq!(
+        answer_of(&w, outer)?
+            .ok_or("no answer")?
+            .expect_err("closed")
+            .code,
+        ErrorCode::NotFound
+    );
+    // No grant on B: refused by the origin gate, and nothing is read or asked.
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    let (facts, asks) = (facts_asked(&w).len(), confirm_asks(&w).len());
+    let err = act(&mut w, b, act_call(s)).expect_err("no grant");
+    assert!(
+        err.message.contains("needs an act grant"),
+        "{}",
+        err.message
+    );
+    let err = w
+        .pending(
+            "agent.act",
+            json!({ "id": shop.0, "ref_id": "e1", "action": "click" }),
+            session(s, emblem_engine::agent_access::AgentMode::Observe),
+        )
+        .expect_err("observe");
+    assert!(err.message.contains("act mode"), "{}", err.message);
+    assert_eq!(
+        (facts_asked(&w).len(), confirm_asks(&w).len()),
+        (facts, asks)
+    );
+    Ok(())
+}
+
+/// A test world's plain script calls (no grant) are as before: a click on a submit button goes to
+/// the page at once, nothing is read or asked. Only a session the person approved there is held.
+#[test]
+fn plain_test_world_calls_are_never_held() -> Res<()> {
+    let mut w = origin_test_world()?;
+    let tab = w.open(json!({ "url": "https://shop.example/checkout" }))?;
+    w.pending(
+        "agent.act",
+        json!({ "id": tab.0, "ref_id": "e1", "action": "click" }),
+        Call::script(),
+    )?;
+    w.pending(
+        "agent.act",
+        json!({ "id": tab.0, "ref_id": "e2", "action": "fill", "value": "pw" }),
+        Call::script(),
+    )?;
+    w.exec(
+        "tab.navigate",
+        json!({ "id": tab.0, "url": format!("https://evil.example/?{}", "x".repeat(400)) }),
+        Call::script(),
+    )?;
+    assert!(facts_asked(&w).is_empty() && confirm_asks(&w).is_empty());
+    assert_eq!(acts_sent(&w).len(), 2);
+    Ok(())
+}
+
+/// ADR-010 decision 3 for the confirmation bar: with a held call waiting for the person, no
+/// command of the registry, on any surface, with params that look like a decision (among them a
+/// whole `agentConfirmDecided` event for `tab.webEvent`), lets it go. Only the app's own
+/// `Engine::on_web_event(AgentConfirmDecided)` does, which only the bar's click sends.
+#[test]
+fn no_command_confirms_a_held_call() -> Res<()> {
+    use emblem_engine::agent_access::{AgentGrant, AgentMode};
+    let ids: Vec<&'static str> = cmds::all().iter().flatten().map(|s| s.id()).collect();
+    for id in ids {
+        let (mut w, s, shop) = shop_world(false)?;
+        let outer = act(&mut w, shop, act_call(s))?;
+        answer_facts(&mut w, vec![place_order()])?;
+        let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+        let decision = json!({ "type": "agentConfirmDecided", "reply": bar.0, "allowed": true });
+        let candidates = [
+            json!({}),
+            json!({ "reply": bar.0, "allowed": true, "id": shop.0 }),
+            json!({ "reply": outer.0, "allowed": true }),
+            json!({ "event": decision }),
+        ];
+        let grant = AgentGrant::approved(s, AgentMode::Act);
+        for params in candidates {
+            for call in [
+                Call::script(),
+                Call::script_for_agent(grant),
+                Call::internal(),
+                Call::ui(),
+                Call::ui_with_gesture(),
+            ] {
+                let _ = w
+                    .engine
+                    .execute(id, params.clone(), call, &mut w.web, &mut w.host);
+            }
+        }
+        let confirmed = w.answers(outer).into_iter().any(Result::is_ok);
+        assert!(!confirmed, "`{id}` let a held call go");
+        assert!(
+            acts_sent(&w).is_empty(),
+            "`{id}` let a held call reach the page"
+        );
+        assert_eq!(
+            facts_asked(&w).len(),
+            1,
+            "`{id}` started the check that follows Allow"
+        );
+    }
+    Ok(())
+}
