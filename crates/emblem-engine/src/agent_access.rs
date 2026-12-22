@@ -27,8 +27,9 @@
 //! (`cmds::hidden_from_script`, `cmds::target`, `Engine::check_origin`). A session the engine holds
 //! no scope for may use no space.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
+use emblem_domain::consequence::DataBudget;
 use emblem_primitives::WebOrigin;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -218,11 +219,14 @@ pub const MAX_READ_ORIGINS: usize = 1_024;
 /// - `act`: origins the person allowed it to change pages on (the grant prompt).
 /// - `dev`: origins the person allowed developer tools on; on a `dev` session `dev_by_default`
 ///   origins are in it from the start. A `dev` grant covers `act`.
+/// - `budget`: the data its navigations, new tabs and link clicks carried out unasked, per site
+///   and in all (ADR-011, `emblem_domain::consequence::DataBudget`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionOrigins {
     read: BTreeSet<WebOrigin>,
     act: BTreeSet<WebOrigin>,
     dev: BTreeSet<WebOrigin>,
+    budget: DataBudget,
 }
 
 impl SessionOrigins {
@@ -254,6 +258,70 @@ impl SessionOrigins {
     /// The origins the session navigated to or read.
     pub fn read(&self) -> &BTreeSet<WebOrigin> {
         &self.read
+    }
+
+    /// The origins the person granted the session from the prompt, `act` or `dev` (ADR-010
+    /// decision 4): the only ones the exfiltration budget exempts (ADR-011). Never an origin the
+    /// session only read, and never a `dev` session's defaults (`dev_by_default`), which nobody
+    /// granted from a prompt.
+    pub fn granted(&self) -> BTreeSet<WebOrigin> {
+        self.act.union(&self.dev).cloned().collect()
+    }
+
+    /// The session's exfiltration budget (ADR-011).
+    pub fn budget(&self) -> &DataBudget {
+        &self.budget
+    }
+
+    pub fn budget_mut(&mut self) -> &mut DataBudget {
+        &mut self.budget
+    }
+}
+
+/// The most calls an agent session may make in any second (ADR-011 decision 2).
+pub const MAX_CALLS_PER_SECOND: usize = 20;
+
+/// The most calls an agent session may make in any minute (ADR-011 decision 2).
+pub const MAX_CALLS_PER_MINUTE: usize = 600;
+
+const SECOND_MS: u64 = 1_000;
+const MINUTE_MS: u64 = 60_000;
+
+/// One approved session's call rate (ADR-011 decision 2), held by the engine in memory beside its
+/// origins: the times of the calls it let through in the last minute, oldest first, at most
+/// `MAX_CALLS_PER_MINUTE`. A call refused for its rate is not one of them, so the limit lifts once
+/// the window has passed, however hard the session keeps knocking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallRate {
+    recent: VecDeque<u64>,
+}
+
+impl CallRate {
+    /// May the session make a call at `now` (the engine's clock, in ms)? `true` counts it. Past 20
+    /// in the last second (`now - 999 ..= now`) or 600 in the last minute, `false`. A clock that
+    /// went back forgets what it held (the times no longer say anything about the window).
+    pub fn admit(&mut self, now: u64) -> bool {
+        if self.recent.back().is_some_and(|&t| t > now) {
+            self.recent.clear();
+        }
+        while self
+            .recent
+            .front()
+            .is_some_and(|&t| now.saturating_sub(t) >= MINUTE_MS)
+        {
+            self.recent.pop_front();
+        }
+        let in_second = self
+            .recent
+            .iter()
+            .rev()
+            .take_while(|&&t| now.saturating_sub(t) < SECOND_MS)
+            .count();
+        if in_second >= MAX_CALLS_PER_SECOND || self.recent.len() >= MAX_CALLS_PER_MINUTE {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
     }
 }
 
@@ -300,6 +368,67 @@ pub fn permits(grant: &AgentGrant, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-011 decision 2: 20 calls in any second, 600 in any minute; a refused call does not
+    /// count; the window slides; a clock that went back starts afresh.
+    #[test]
+    fn a_session_makes_at_most_20_calls_a_second_and_600_a_minute() {
+        let mut r = CallRate::default();
+        for _ in 0..20 {
+            assert!(r.admit(5_000));
+        }
+        assert!(!r.admit(5_000), "the 21st in the same millisecond");
+        assert!(!r.admit(5_999), "still within the second");
+        for _ in 0..1_000 {
+            assert!(!r.admit(5_500), "knocking does not extend the window");
+        }
+        assert!(r.admit(6_000), "a second after the first 20");
+        // Spread out: 10 a second for a minute is 600, then the minute is full.
+        let mut m = CallRate::default();
+        let mut t = 0;
+        for _ in 0..600 {
+            assert!(m.admit(t), "at {t}");
+            t += 100;
+        }
+        assert_eq!(t, 60_000);
+        // The first call (at 0) left the window at 60,000.
+        assert!(m.admit(t));
+        assert!(!m.admit(t + 50), "600 in the last minute again");
+        assert!(m.admit(t + 200), "the call at 100 and 200 left the window");
+        // A minute's worth at once is capped by the second first.
+        let mut burst = CallRate::default();
+        let admitted = (0..600).filter(|_| burst.admit(1_000)).count();
+        assert_eq!(admitted, MAX_CALLS_PER_SECOND);
+        // The clock went back: what it held says nothing now.
+        let mut back = CallRate::default();
+        for _ in 0..20 {
+            assert!(back.admit(90_000));
+        }
+        assert!(back.admit(10_000));
+    }
+
+    /// ADR-011: only what the person granted is exempt from the budget, never what the session read
+    /// and never a dev session's defaults.
+    #[test]
+    fn only_granted_origins_are_exempt() {
+        let o = |s: &str| {
+            emblem_primitives::SiteUrl::parse(s)
+                .unwrap()
+                .web_origin()
+                .unwrap()
+        };
+        let mut s = SessionOrigins::default();
+        s.saw(o("https://read.example/"));
+        s.grant(o("https://shop.example/"), OriginLevel::Act);
+        s.grant(o("http://localhost:4000/"), OriginLevel::Dev);
+        assert_eq!(
+            s.granted(),
+            BTreeSet::from([o("https://shop.example/"), o("http://localhost:4000/")])
+        );
+        assert!(s.allows(AgentMode::Dev, &o("http://127.0.0.1:9/"), OriginLevel::Dev));
+        assert!(!s.granted().contains(&o("http://127.0.0.1:9/")));
+        assert_eq!(s.budget(), &DataBudget::default());
+    }
 
     #[test]
     fn modes_are_ordered_and_each_allows_the_one_before() {

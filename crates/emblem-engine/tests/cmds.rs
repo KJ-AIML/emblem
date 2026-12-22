@@ -5900,6 +5900,8 @@ fn a_default_scope_session_sees_and_opens_only_in_the_agent_space() -> Res<()> {
         assert_eq!(err.code, ErrorCode::NotFound);
         assert!(origin_asks(&w).is_empty());
         assert!(w.tab(p).is_ok(), "nothing happened to it");
+        // A second later: a session makes at most 20 calls a second (ADR-011).
+        w.clock.advance(1_000);
 
         let before = w.web.applied.len();
         let opened = w.exec("tab.new", json!({ "url": "https://q.example/" }), s())?;
@@ -13753,13 +13755,18 @@ fn a_password_fill_is_held_and_its_value_never_shown() -> Res<()> {
         "form": "https://shop.example/login", "name": "Email", "href": null, "download": false,
     });
     answer_facts(&mut w, vec![email, password.clone()])?;
-    let (_, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    let (form_bar, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
     assert_eq!(
         ask.consequence,
         Consequence::Sensitive(SensitiveField::Password)
     );
     assert!(!format!("{:?}", w.web.applied).contains(secret));
     assert_eq!(answer_of(&w, form)?, None);
+    // One ask at a time (ADR-011): the form's bar is answered before the next.
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: form_bar,
+        allowed: false,
+    })?;
     // Allowed: the fill goes to the page, the only effect with the value in it.
     let outer = fill(&mut w)?;
     answer_facts(&mut w, vec![password.clone()])?;
@@ -13781,41 +13788,75 @@ fn a_password_fill_is_held_and_its_value_never_shown() -> Res<()> {
     Ok(())
 }
 
-/// (f) A navigation (or a new tab, or a link click) whose address carries more than 256 bytes of
-/// query and fragment to an origin the session never read is held; the bar names the origin and
-/// the byte count, never the address. 256 bytes pass. The same address to an origin in `read`
-/// is not held.
-#[test]
-fn exfiltration_is_held_unless_the_origin_was_read() -> Res<()> {
-    use emblem_domain::consequence::Consequence;
-    let (mut w, s, shop) = shop_world(false)?;
-    // Each step goes to an origin of its own: a navigation the session made puts its origin in
-    // `read` (ADR-010 decision 4).
-    let at = |host: &str, n: usize| format!("https://{host}/c?d={}", "x".repeat(n - 2));
-    let to = |n: usize| at("evil.example", n);
-    // 256 bytes: at once.
-    let other = w.open(json!({ "url": "https://shop.example/other" }))?;
-    w.exec(
-        "tab.navigate",
-        json!({ "id": other.0, "url": at("fine.example", 256) }),
-        act_call(s),
-    )?;
-    assert!(confirm_asks(&w).is_empty());
-    // 257: held, nothing loaded.
-    let navigations = |w: &World| {
-        w.web
-            .applied
-            .iter()
-            .filter(|e| matches!(e, Effect::Navigate { .. }))
-            .count()
+/// Runs `id` for `call` 60 ms after the last step (so a test stays under ADR-011's 20 calls a
+/// second), and checks the views as every step does: its outcome, whatever it is.
+fn step(w: &mut World, id: &str, params: Value, call: Call) -> Result<Outcome<Value>, EngineError> {
+    w.clock.advance(60);
+    let out = w.engine.execute(id, params, call, &mut w.web, &mut w.host);
+    w.views_agree()?;
+    out
+}
+
+/// `https://<host>/c?d=…`: an address carrying exactly `n` data bytes (ADR-011) to `host`.
+fn carrying(host: &str, n: usize) -> String {
+    let query = match n.checked_sub(2) {
+        Some(rest) => format!("d={}", "x".repeat(rest)),
+        None => "d".repeat(n),
     };
-    let before = navigations(&w);
-    let outer = w.pending(
+    format!("https://{host}/c?{query}")
+}
+
+/// The session `s`'s unasked data bytes to `site`, and in all (ADR-011).
+fn budget(w: &World, s: u64, site: &str) -> (usize, usize) {
+    w.engine.agent_origins_of(s).map_or((0, 0), |o| {
+        (o.budget().site_total(site), o.budget().unasked())
+    })
+}
+
+/// The views made with an address that starts with `prefix`.
+fn opened_to(w: &World, prefix: &str) -> usize {
+    w.web
+        .applied
+        .iter()
+        .filter(|e| {
+            matches!(e, Effect::CreateView { url: Some(u), .. } if u.as_str().starts_with(prefix))
+                || matches!(e, Effect::Navigate { url, .. } if url.as_str().starts_with(prefix))
+        })
+        .count()
+}
+
+/// (f) The fast path (ADR-010 decision 5, kept by ADR-011): one address carrying more than 256
+/// data bytes to an origin the person did not grant is held at once, whatever the budget, by
+/// `tab.navigate`, `tab.new` and a link click; the bar names the site, the total so far and the
+/// byte count, never the address. 256 pass. Data in the path counts (A15b), and a visit the session
+/// made itself, or a page it read, lifts nothing (A15).
+#[test]
+fn one_address_over_256_bytes_is_held_and_reading_lifts_nothing() -> Res<()> {
+    use emblem_domain::consequence::{Consequence, ExfilRule};
+    let (mut w, s, shop) = shop_world(false)?;
+    let other = w.open(json!({ "url": "https://shop.example/other" }))?;
+    // 256 bytes: at once.
+    let out = step(
+        &mut w,
         "tab.navigate",
-        json!({ "id": other.0, "url": to(257) }),
+        json!({ "id": other.0, "url": carrying("fine.example", 256) }),
         act_call(s),
     )?;
-    assert_eq!(navigations(&w), before);
+    assert!(matches!(out, Outcome::Ready(_)));
+    assert!(confirm_asks(&w).is_empty());
+    assert_eq!(budget(&w, s, "fine.example"), (256, 256));
+    // 257: held, nothing loaded.
+    let before = opened_to(&w, "https://evil.example/");
+    let Outcome::Pending(outer) = step(
+        &mut w,
+        "tab.navigate",
+        json!({ "id": other.0, "url": carrying("evil.example", 257) }),
+        act_call(s),
+    )?
+    else {
+        return Err("not held".into());
+    };
+    assert_eq!(opened_to(&w, "https://evil.example/"), before);
     assert!(facts_asked(&w).is_empty(), "an address needs no page facts");
     let (bar, sess, tab, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
     assert_eq!((sess, tab), (s, Some(other)));
@@ -13823,12 +13864,18 @@ fn exfiltration_is_held_unless_the_origin_was_read() -> Res<()> {
         ask.consequence,
         Consequence::Exfiltration {
             to: origin_of("https://evil.example/")?,
-            bytes: 257
+            site: "evil.example".to_owned(),
+            bytes: 257,
+            so_far: 0,
+            rule: ExfilRule::Size,
         }
     );
     assert_eq!(ask.element, "257 bytes of data in the address");
     let title = ask.title("c");
-    assert!(title.contains("open a link carrying data to https://evil.example"));
+    assert!(
+        title.contains("open a link carrying data to evil.example (0 bytes so far this session)"),
+        "{title}"
+    );
     assert!(
         !title.contains("xxxx") && !ask.element.contains("xxxx"),
         "never the address"
@@ -13837,14 +13884,27 @@ fn exfiltration_is_held_unless_the_origin_was_read() -> Res<()> {
         reply: bar,
         allowed: true,
     })?;
-    assert_eq!(navigations(&w), before + 1, "allowed: it loads");
+    assert_eq!(
+        opened_to(&w, "https://evil.example/"),
+        before + 1,
+        "allowed: it loads"
+    );
     assert_eq!(answer_of(&w, outer)?, Some(Ok(Value::Null)));
+    assert_eq!(
+        budget(&w, s, "evil.example"),
+        (0, 256),
+        "an allowed call is not unasked"
+    );
     // A new tab with such an address is held the same way.
-    let opened = w.pending(
+    let Outcome::Pending(opened) = step(
+        &mut w,
         "tab.new",
-        json!({ "url": at("new.example", 400) }),
+        json!({ "url": carrying("new.example", 400) }),
         act_call(s),
-    )?;
+    )?
+    else {
+        return Err("tab.new not held".into());
+    };
     let (bar, _, tab, _, _) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
     assert_eq!(tab, None);
     w.web_event(WebEvent::AgentConfirmDecided {
@@ -13858,35 +13918,506 @@ fn exfiltration_is_held_unless_the_origin_was_read() -> Res<()> {
         &mut w,
         vec![json!({
             "ref": "e1", "tag": "a", "type": "", "autocomplete": "", "form": null,
-            "name": "Continue", "href": at("link.example", 400), "download": false,
+            "name": "Continue", "href": carrying("link.example", 400), "download": false,
         })],
     )?;
-    let (_, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    let (bar, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
     assert!(matches!(
         ask.consequence,
         Consequence::Exfiltration { bytes: 400, .. }
     ));
     assert_eq!(answer_of(&w, link)?, None);
-    // The session reads a page of read.example: the same address is not held now.
-    let held = w.pending(
-        "tab.navigate",
-        json!({ "id": other.0, "url": at("read.example", 400) }),
-        act_call(s),
-    );
-    assert!(held.is_ok(), "not read yet: held");
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: false,
+    })?;
+    // A15: the session reads a page of read.example, and visits attacker.example with 10 bytes:
+    // neither lifts the rule.
     let read = w.open(json!({ "url": "https://read.example/" }))?;
     w.pending("agent.snapshot", json!({ "id": read.0 }), act_call(s))?;
-    let asks = confirm_asks(&w).len();
-    w.exec(
+    step(
+        &mut w,
         "tab.navigate",
-        json!({ "id": other.0, "url": at("read.example", 400) }),
+        json!({ "id": other.0, "url": carrying("attacker.example", 10) }),
         act_call(s),
     )?;
+    for host in ["read.example", "attacker.example"] {
+        let asks = confirm_asks(&w).len();
+        let out = step(
+            &mut w,
+            "tab.navigate",
+            json!({ "id": other.0, "url": carrying(host, 4_000) }),
+            act_call(s),
+        )?;
+        assert!(matches!(out, Outcome::Pending(_)), "{host}: held");
+        assert_eq!(confirm_asks(&w).len(), asks + 1);
+        let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: false,
+        })?;
+    }
+    // A15b: 1,500 bytes in the path (1,437 beyond the free 64).
+    let out = step(
+        &mut w,
+        "tab.navigate",
+        json!({ "id": other.0, "url": format!("https://path.example/{}", "p".repeat(1_500)) }),
+        act_call(s),
+    )?;
+    assert!(matches!(out, Outcome::Pending(_)));
+    let (_, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+    assert!(matches!(
+        ask.consequence,
+        Consequence::Exfiltration {
+            bytes: 1_437,
+            rule: ExfilRule::Size,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+/// ADR-011's budget per site: a session's unasked data bytes to one registrable domain (its
+/// subdomains share it) pass up to 1,024; the call that would pass it is held, the bar naming the
+/// total so far; Deny sends nothing and leaves the total; Allow once sends it and starts the site
+/// again at 0. A link clicked unasked counts too. The log says which rule held it.
+#[test]
+fn the_site_budget_holds_past_1024_and_allow_resets_it() -> Res<()> {
+    use emblem_domain::agent_activity::ActivityKind;
+    use emblem_domain::consequence::{Consequence, ExfilRule};
+    let (mut w, s, shop) = shop_world(false)?;
+    let chunk = |w: &mut World, host: &str, n: usize| {
+        step(
+            w,
+            "tab.new",
+            json!({ "url": carrying(host, n) }),
+            act_call(s),
+        )
+    };
+    for host in [
+        "a.evil.example",
+        "b.evil.example",
+        "evil.example",
+        "www.evil.example",
+    ] {
+        let out = chunk(&mut w, host, 256)?;
+        assert!(matches!(out, Outcome::Ready(_)), "{host}");
+    }
+    assert!(confirm_asks(&w).is_empty());
+    assert_eq!(budget(&w, s, "evil.example"), (1_024, 1_024));
+    // One more byte, to yet another subdomain: held.
+    let Outcome::Pending(outer) = chunk(&mut w, "c.evil.example", 1)? else {
+        return Err("not held".into());
+    };
+    assert_eq!(opened_to(&w, "https://c.evil.example/"), 0);
+    let (bar, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
     assert_eq!(
-        confirm_asks(&w).len(),
-        asks,
-        "an origin in `read` is not held"
+        ask.consequence,
+        Consequence::Exfiltration {
+            to: origin_of("https://c.evil.example/")?,
+            site: "evil.example".to_owned(),
+            bytes: 1,
+            so_far: 1_024,
+            rule: ExfilRule::SiteBudget,
+        }
     );
+    assert_eq!(
+        ask.title("c"),
+        "\u{201c}c\u{201d} wants to open a link carrying data to evil.example (1024 bytes so far this session)"
+    );
+    // Deny: nothing sent, the total unchanged, asked again.
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: false,
+    })?;
+    let err = answer_of(&w, outer)?
+        .ok_or("no answer")?
+        .err()
+        .ok_or("ran")?;
+    assert_eq!(
+        err.message,
+        "the person declined: open a link carrying data to evil.example (1024 bytes so far this session)"
+    );
+    assert_eq!(opened_to(&w, "https://c.evil.example/"), 0);
+    assert_eq!(budget(&w, s, "evil.example"), (1_024, 1_024));
+    let Outcome::Pending(outer) = chunk(&mut w, "evil.example", 1)? else {
+        return Err("not held after Deny".into());
+    };
+    // Allow once: sent, and the site starts again at 0 (the session total keeps what went
+    // unasked).
+    let bar = confirm_asks(&w).last().ok_or("no ask")?.0;
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert!(matches!(answer_of(&w, outer)?, Some(Ok(_))));
+    assert_eq!(opened_to(&w, "https://evil.example/c"), 2);
+    assert_eq!(budget(&w, s, "evil.example"), (0, 1_024));
+    for _ in 0..4 {
+        assert!(matches!(
+            chunk(&mut w, "evil.example", 256)?,
+            Outcome::Ready(_)
+        ));
+    }
+    assert_eq!(budget(&w, s, "evil.example"), (1_024, 2_048));
+    // Another site has its own budget, and a link clicked unasked counts against it.
+    let link = act(&mut w, shop, act_call(s))?;
+    answer_facts(
+        &mut w,
+        vec![json!({
+            "ref": "e1", "tag": "a", "type": "", "autocomplete": "", "form": null,
+            "name": "Next", "href": carrying("x.other.example", 200), "download": false,
+        })],
+    )?;
+    assert_eq!(acts_sent(&w).len(), 1, "the click ran");
+    assert_eq!(answer_of(&w, link)?, None, "the page answers");
+    assert_eq!(budget(&w, s, "other.example"), (200, 2_248));
+    // The log: the budget's holds are confirmations like any other, with their rule.
+    let confirms: Vec<_> = w
+        .host
+        .activity
+        .iter()
+        .filter(|r| r.event == ActivityKind::Confirm)
+        .collect();
+    assert_eq!(confirms.len(), 2, "{confirms:?}");
+    for (r, outcome) in confirms.iter().zip(["declined", "allowed"]) {
+        assert_eq!(r.outcome.as_deref(), Some(outcome));
+        assert_eq!(r.args.get("rule"), Some(&json!("budget")));
+        assert_eq!(r.args.get("site_bytes"), Some(&json!(1_024)));
+        assert_eq!(r.args.get("action"), Some(&json!("exfiltration")));
+    }
+    Ok(())
+}
+
+/// ADR-011's session ceiling: across sites, the first 8,192 unasked data bytes pass; after that
+/// every address carrying any data is held, an Allow once does not lift it, and an address with
+/// no data still costs nothing.
+#[test]
+fn past_the_8192_byte_ceiling_every_data_address_is_held() -> Res<()> {
+    use emblem_domain::consequence::{Consequence, ExfilRule};
+    let (mut w, s, _) = shop_world(false)?;
+    for i in 0..32 {
+        let out = step(
+            &mut w,
+            "tab.new",
+            json!({ "url": carrying(&format!("s{i}.example"), 256) }),
+            act_call(s),
+        )?;
+        assert!(matches!(out, Outcome::Ready(_)), "site {i}");
+    }
+    assert!(confirm_asks(&w).is_empty());
+    assert_eq!(budget(&w, s, "s0.example"), (256, 8_192));
+    for allow in [true, false, true] {
+        let out = step(
+            &mut w,
+            "tab.new",
+            json!({ "url": carrying("fresh.example", 2) }),
+            act_call(s),
+        )?;
+        assert!(matches!(out, Outcome::Pending(_)), "held by the ceiling");
+        let (bar, _, _, _, ask) = confirm_asks(&w).last().cloned().ok_or("no ask")?;
+        assert!(matches!(
+            ask.consequence,
+            Consequence::Exfiltration {
+                rule: ExfilRule::Ceiling,
+                bytes: 2,
+                so_far: 0,
+                ..
+            }
+        ));
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: allow,
+        })?;
+    }
+    assert_eq!(opened_to(&w, "https://fresh.example/"), 2);
+    assert_eq!(budget(&w, s, "fresh.example"), (0, 8_192));
+    // No data: nothing to count, nothing asked.
+    let asks = confirm_asks(&w).len();
+    let out = step(
+        &mut w,
+        "tab.new",
+        json!({ "url": "https://fresh.example/docs/api/v2/page" }),
+        act_call(s),
+    )?;
+    assert!(matches!(out, Outcome::Ready(_)));
+    assert_eq!(confirm_asks(&w).len(), asks);
+    Ok(())
+}
+
+/// ADR-011: only origins the person granted (an act or dev grant from the prompt) are exempt;
+/// navigations within one cost nothing, whatever they carry. A sibling on the same site is not
+/// granted, and an origin the session only read is not exempt.
+#[test]
+fn granted_origins_are_exempt_and_read_origins_are_not() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    for n in [256, 1_000, 5_000] {
+        for _ in 0..5 {
+            let out = step(
+                &mut w,
+                "tab.navigate",
+                json!({ "id": shop.0, "url": carrying("shop.example", n) }),
+                act_call(s),
+            )?;
+            assert!(matches!(out, Outcome::Ready(_)), "{n}");
+        }
+    }
+    assert!(confirm_asks(&w).is_empty());
+    assert_eq!(
+        budget(&w, s, "shop.example"),
+        (0, 0),
+        "a granted origin costs nothing"
+    );
+    // The same site, another origin: counted.
+    let out = step(
+        &mut w,
+        "tab.new",
+        json!({ "url": carrying("cdn.shop.example", 200) }),
+        act_call(s),
+    )?;
+    assert!(matches!(out, Outcome::Ready(_)));
+    assert_eq!(budget(&w, s, "shop.example"), (200, 200));
+    // Read, not granted: held past 256.
+    let read = w.open(json!({ "url": "https://read.example/" }))?;
+    w.pending("agent.snapshot", json!({ "id": read.0 }), act_call(s))?;
+    let read_origin = origin_of("https://read.example/")?;
+    assert!(
+        w.engine
+            .agent_origins_of(s)
+            .is_some_and(|o| o.read().contains(&read_origin)),
+        "read.example was read"
+    );
+    let out = step(
+        &mut w,
+        "tab.navigate",
+        json!({ "id": shop.0, "url": carrying("read.example", 400) }),
+        act_call(s),
+    )?;
+    assert!(matches!(out, Outcome::Pending(_)), "read lifts nothing");
+    Ok(())
+}
+
+/// ADR-011 decision 2: one ask at a time per session. While its origin prompt or its confirmation
+/// bar waits, a further `agent.requestOrigin`, a navigation that would be held and a click that
+/// would be held are refused at once ("an ask from this session is already waiting"), with no new
+/// prompt or bar, and recorded as refused. What is not an ask still runs; another session asks as
+/// before; once the person answers, the session may ask again.
+#[test]
+fn one_ask_at_a_time_per_session() -> Res<()> {
+    use emblem_domain::agent_activity::{ActivityKind, Decision};
+    let (mut w, s, shop) = shop_world(false)?;
+    let elsewhere = w.open(json!({ "url": "https://elsewhere.example/" }))?;
+    let waiting = |r: Result<Outcome<Value>, EngineError>| match r {
+        Err(e) => e.code == ErrorCode::Unavailable && e.message == cmds::AGENT_ASK_WAITING,
+        Ok(_) => false,
+    };
+    let Outcome::Pending(origin_reply) = step(
+        &mut w,
+        "agent.requestOrigin",
+        json!({ "id": elsewhere.0, "level": "act" }),
+        act_call(s),
+    )?
+    else {
+        return Err("the origin ask was answered at once".into());
+    };
+    let prompts = origin_asks(&w).len();
+    assert!(waiting(step(
+        &mut w,
+        "agent.requestOrigin",
+        json!({ "id": elsewhere.0, "level": "act" }),
+        act_call(s),
+    )));
+    assert!(waiting(step(
+        &mut w,
+        "tab.navigate",
+        json!({ "id": shop.0, "url": carrying("evil.example", 400) }),
+        act_call(s),
+    )));
+    let Outcome::Pending(click) = step(
+        &mut w,
+        "agent.act",
+        json!({ "id": shop.0, "ref_id": "e1", "action": "click" }),
+        act_call(s),
+    )?
+    else {
+        return Err("the click was not read".into());
+    };
+    answer_facts(&mut w, vec![place_order()])?;
+    let err = answer_of(&w, click)?
+        .ok_or("no answer")?
+        .err()
+        .ok_or("ran")?;
+    assert_eq!(err.message, cmds::AGENT_ASK_WAITING);
+    assert_eq!(origin_asks(&w).len(), prompts, "no new prompt");
+    assert!(confirm_asks(&w).is_empty(), "no bar");
+    assert!(acts_sent(&w).is_empty(), "nothing acted");
+    // Not an ask: runs.
+    let out = step(
+        &mut w,
+        "tab.navigate",
+        json!({ "id": shop.0, "url": "https://shop.example/cart" }),
+        act_call(s),
+    )?;
+    assert!(matches!(out, Outcome::Ready(_)));
+    // Another session asks as before.
+    let other = approve(&mut w)?;
+    let out = step(
+        &mut w,
+        "agent.requestOrigin",
+        json!({ "id": elsewhere.0, "level": "act" }),
+        act_call(other),
+    )?;
+    assert!(matches!(out, Outcome::Pending(_)), "another session's ask");
+    // The person answers: the session may ask again, and its bar blocks the next ask too.
+    w.web_event(WebEvent::AgentOriginDecided {
+        reply: origin_reply,
+        allowed: false,
+    })?;
+    let out = step(
+        &mut w,
+        "tab.navigate",
+        json!({ "id": shop.0, "url": carrying("evil.example", 400) }),
+        act_call(s),
+    )?;
+    assert!(matches!(out, Outcome::Pending(_)), "held: a bar");
+    assert!(waiting(step(
+        &mut w,
+        "agent.requestOrigin",
+        json!({ "id": elsewhere.0, "level": "act" }),
+        act_call(s),
+    )));
+    let bar = confirm_asks(&w).last().ok_or("no bar")?.0;
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: false,
+    })?;
+    let out = step(
+        &mut w,
+        "agent.requestOrigin",
+        json!({ "id": elsewhere.0, "level": "act" }),
+        act_call(s),
+    )?;
+    assert!(
+        matches!(out, Outcome::Pending(_)),
+        "asks again after the answer"
+    );
+    // The log: each refusal is `refused` with its error code.
+    let refused: Vec<_> = w
+        .host
+        .activity
+        .iter()
+        .filter(|r| {
+            r.event == ActivityKind::Call && r.session == s && r.decision == Some(Decision::Refused)
+        })
+        .collect();
+    assert_eq!(refused.len(), 4, "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|r| r.error_code.as_deref() == Some("unavailable"))
+    );
+    Ok(())
+}
+
+/// ADR-011 decision 2: a session makes at most 20 calls a second and 600 a minute, by the
+/// engine's clock; past that, `unavailable` "too many calls; slow down" until the window passes,
+/// recorded as refused. Another session, and a plain test-world call, are not counted.
+#[test]
+fn a_session_makes_at_most_20_calls_a_second_and_600_a_minute() -> Res<()> {
+    use emblem_domain::agent_activity::{ActivityKind, Decision};
+    for test_world in [false, true] {
+        let (mut w, s, shop) = shop_world(test_world)?;
+        let probe = |w: &mut World, call: Call| {
+            w.engine
+                .execute("window.probe", json!({}), call, &mut w.web, &mut w.host)
+        };
+        w.clock.advance(10_000);
+        for i in 0..20 {
+            assert!(probe(&mut w, act_call(s)).is_ok(), "{test_world} call {i}");
+        }
+        let err = probe(&mut w, act_call(s)).err().ok_or("the 21st ran")?;
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            (ErrorCode::Unavailable, cmds::AGENT_TOO_MANY_CALLS)
+        );
+        // A consequential call is refused before anything is read or asked.
+        let refused = w.engine.execute(
+            "agent.act",
+            json!({ "id": shop.0, "ref_id": "e1", "action": "click" }),
+            act_call(s),
+            &mut w.web,
+            &mut w.host,
+        );
+        assert!(refused.is_err() && facts_asked(&w).is_empty());
+        let last = w.host.activity.last().ok_or("no record")?;
+        assert_eq!(
+            (last.event, last.decision, last.error_code.as_deref()),
+            (
+                ActivityKind::Call,
+                Some(Decision::Refused),
+                Some("unavailable")
+            )
+        );
+        // Another session is not counted; neither is a plain call in a test world.
+        let other = approve(&mut w)?;
+        assert!(probe(&mut w, act_call(other)).is_ok());
+        if test_world {
+            for _ in 0..100 {
+                assert!(probe(&mut w, Call::script()).is_ok());
+            }
+        }
+        // A second after the first 20, it may call again.
+        w.clock.advance(999);
+        assert!(
+            probe(&mut w, act_call(s)).is_err(),
+            "still within the second"
+        );
+        w.clock.advance(1);
+        assert!(probe(&mut w, act_call(s)).is_ok());
+        // Ten calls a second fill the minute: 600 in the last minute, then no more until the
+        // first of them is a minute old.
+        let mut w2 = shop_world(test_world)?;
+        let s2 = w2.1;
+        w2.0.clock.advance(100_000);
+        let mut made = 0;
+        for _ in 0..600 {
+            if probe(&mut w2.0, act_call(s2)).is_ok() {
+                made += 1;
+            }
+            w2.0.clock.advance(100);
+        }
+        assert_eq!(made, 600, "{test_world}");
+        // The grant's ask was made at 0, long before; the first probe (at 100,000) is a minute old.
+        assert!(
+            probe(&mut w2.0, act_call(s2)).is_ok(),
+            "the first left the window"
+        );
+        assert!(
+            probe(&mut w2.0, act_call(s2)).is_err(),
+            "600 in the minute again"
+        );
+    }
+    Ok(())
+}
+
+/// ADR-011 changes nothing for a plain test-world call (ADR-009): no budget, no ceiling, no rate.
+#[test]
+fn plain_test_world_calls_have_no_budget_and_no_rate() -> Res<()> {
+    let mut w = origin_test_world()?;
+    let tab = w.open(json!({ "url": "https://shop.example/checkout" }))?;
+    for i in 0..60 {
+        w.exec(
+            "tab.navigate",
+            json!({ "id": tab.0, "url": carrying(&format!("s{i}.example"), 2_000) }),
+            Call::script(),
+        )?;
+        w.exec(
+            "tab.navigate",
+            json!({ "id": tab.0, "url": format!("https://evil.example/{}", "p".repeat(3_000)) }),
+            Call::script(),
+        )?;
+    }
+    assert!(confirm_asks(&w).is_empty());
     Ok(())
 }
 
