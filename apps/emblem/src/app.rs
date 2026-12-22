@@ -110,6 +110,12 @@ pub(crate) const PIP_TOGGLE: &str = "pip.toggle";
 /// (`Browser::reap_update`).
 pub const UPDATE_CHECK_NOW: &str = "update.checkNow";
 
+/// What the notice bar says after **Clear activity** (Settings › Agent activity).
+pub const ACTIVITY_CLEARED: &str = "Agent activity cleared.";
+
+/// What it says when the log's files could not be deleted.
+pub const ACTIVITY_NOT_CLEARED: &str = "Agent activity couldn\u{2019}t be cleared.";
+
 /// The command the Install button runs: pending while the archive is downloaded and staged.
 pub const UPDATE_INSTALL: &str = "update.install";
 
@@ -511,6 +517,28 @@ impl Browser {
     /// isolated per world under R9).
     pub fn world_dir(&self) -> Option<&std::path::Path> {
         self.host.world_dir()
+    }
+
+    /// Settings › Agent activity (ADR-010 decision 8): what the current profile's log shows, newest
+    /// first, grouped by session (read once, then kept: `activity`).
+    pub fn agent_activity(&self) -> Vec<emblem_domain::agent_activity::ViewGroup> {
+        self.host.agent_activity()
+    }
+
+    /// **Clear activity**, after the person confirmed it: deletes the current profile's log (both
+    /// files). The notice bar says how it went.
+    pub fn clear_agent_activity(&mut self, cx: &mut Context<Browser>) {
+        match self.host.clear_agent_activity() {
+            Ok(()) => {
+                log("agent activity cleared");
+                self.show_notice(Notice::info(ACTIVITY_CLEARED), cx);
+            }
+            Err(e) => {
+                log(&format!("agent activity was not cleared: {e}"));
+                self.show_notice(Notice::problem(ACTIVITY_NOT_CLEARED), cx);
+            }
+        }
+        cx.notify();
     }
 
     /// "Pin or Unpin Tab" (the Tabs menu): `tab.pin` for the selected tab, with the opposite of

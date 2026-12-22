@@ -30,6 +30,15 @@
 //!   gives the keyboard back to the page. A control focused from the keyboard has a ring in the
 //!   accent colour (`focus_visible`, so a click draws none); a dimmed control is not a stop.
 //!
+//! - **Agent activity** (ADR-010 decision 8, MCP 3f) closes the page, after Advanced: what agent
+//!   sessions did with Agent access (the current profile's `agent-activity.jsonl`), newest first,
+//!   at most the newest 500 lines, grouped by session (a heading per run of one session's lines),
+//!   each line its time, what happened in plain words, and the decision. It shows only while Agent
+//!   access is on or the log has lines (`activity_shown`), so a default install never shows it.
+//!   **Clear activity…** asks first ("Delete all agent activity?", Cancel or Clear), then deletes
+//!   both files (`Browser::clear_agent_activity`). It is drawn with the page's own heading, rule,
+//!   text sizes and buttons.
+//!
 //! Chrome as the history and downloads pages: a column of at most 720 points, a 22 point title,
 //! hairline rules. What the page decides (which rows a search keeps, what a row's control shows,
 //! where a stepper goes next) is plain functions of the schema and the settings, unit tested here;
@@ -320,6 +329,60 @@ pub fn without_host(hosts: &[String], host: &str) -> Vec<String> {
     hosts.iter().filter(|h| *h != host).cloned().collect()
 }
 
+// ---- Agent activity ------------------------------------------------------------------------------
+
+/// The heading of the Agent activity section.
+pub const ACTIVITY_TITLE: &str = "Agent activity";
+
+/// What the section says above the lines.
+pub const ACTIVITY_HELP: &str =
+    "What agents did with Agent access, newest first. It stays on this computer.";
+
+/// What it says with no line yet.
+pub const ACTIVITY_EMPTY: &str = "No agent activity yet.";
+
+/// The button that asks to clear it.
+pub const ACTIVITY_CLEAR: &str = "Clear activity\u{2026}";
+
+/// The question before anything is deleted.
+pub const ACTIVITY_CONFIRM: &str = "Delete all agent activity? This can\u{2019}t be undone.";
+
+/// The words the search finds the section by.
+const ACTIVITY_WORDS: &str = "agent activity log clear history audit";
+
+/// Is the Agent activity section drawn? Only while Agent access is on or the log has lines, and
+/// for a search, when every word of it is one of the section's words (an empty search keeps it).
+pub fn activity_shown(agent_access: bool, has_lines: bool, query: &str) -> bool {
+    (agent_access || has_lines)
+        && query
+            .split_whitespace()
+            .all(|word| ACTIVITY_WORDS.contains(&word.to_lowercase()))
+}
+
+/// Is `decision` drawn in the warning colour? Everything the person or a gate said no to.
+pub fn decision_warns(decision: emblem_domain::agent_activity::Decision) -> bool {
+    use emblem_domain::agent_activity::Decision;
+    matches!(
+        decision,
+        Decision::Denied | Decision::Declined | Decision::Stopped | Decision::Refused
+    )
+}
+
+/// A line's right-hand words: the decision, and the error code when the call failed.
+pub fn outcome_words(entry: &emblem_domain::agent_activity::ViewEntry) -> String {
+    let mut words = entry
+        .decision
+        .map(|d| d.word().to_owned())
+        .unwrap_or_default();
+    if let Some(code) = &entry.error_code {
+        if !words.is_empty() {
+            words.push_str(" \u{00b7} ");
+        }
+        words.push_str(code);
+    }
+    words
+}
+
 // ---- the Updates block --------------------------------------------------------------------------
 
 /// What the Updates block says when the build has no feed or no key.
@@ -476,6 +539,8 @@ pub struct SettingsPage {
     /// Each control's focus (a tab stop), by its element id: kept across frames, so the control
     /// the keyboard is on stays focused while the page is drawn again.
     stops: RefCell<BTreeMap<(&'static str, usize), FocusHandle>>,
+    /// **Clear activity…** was pressed: the section asks before anything is deleted.
+    confirming_clear: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -561,6 +626,7 @@ impl SettingsPage {
             focus_picker: false,
             slot_focus,
             stops: RefCell::new(BTreeMap::new()),
+            confirming_clear: false,
             _subscriptions: subscriptions,
         }
     }
@@ -850,6 +916,165 @@ impl SettingsPage {
             .into_any_element()
     }
 
+    /// The Agent activity section's body (see the module docs): what it is and **Clear
+    /// activity…** (or its question), then the groups of lines.
+    fn activity_block(
+        &self,
+        groups: &[emblem_domain::agent_activity::ViewGroup],
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+    ) -> AnyElement {
+        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
+        let words = if self.confirming_clear {
+            buttons = buttons
+                .child(self.button(
+                    ("settings-activity-cancel", 0),
+                    "Cancel",
+                    theme,
+                    Look::Plain,
+                    cx,
+                    |this, cx| {
+                        this.confirming_clear = false;
+                        cx.notify();
+                    },
+                ))
+                .child(self.button(
+                    ("settings-activity-clear", 0),
+                    "Clear",
+                    theme,
+                    Look::Chosen,
+                    cx,
+                    |this, cx| {
+                        this.confirming_clear = false;
+                        with_browser(&this.browser, cx, |b, cx| b.clear_agent_activity(cx));
+                        cx.notify();
+                    },
+                ));
+            div()
+                .text_size(px(12.))
+                .text_color(theme.warn)
+                .child(ACTIVITY_CONFIRM)
+        } else {
+            if !groups.is_empty() {
+                buttons = buttons.child(self.button(
+                    ("settings-activity-ask", 0),
+                    ACTIVITY_CLEAR,
+                    theme,
+                    Look::Plain,
+                    cx,
+                    |this, cx| {
+                        this.confirming_clear = true;
+                        cx.notify();
+                    },
+                ));
+            }
+            div()
+                .text_size(px(12.))
+                .text_color(theme.ink_dim)
+                .child(ACTIVITY_HELP)
+        };
+        let mut block = div().id("settings-activity").flex().flex_col().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(theme.rule)
+                .child(div().flex_1().min_w_0().child(words))
+                .child(buttons),
+        );
+        if groups.is_empty() {
+            return block
+                .child(
+                    div()
+                        .py(px(10.))
+                        .text_size(px(12.))
+                        .text_color(theme.ink_dim)
+                        .child(ACTIVITY_EMPTY),
+                )
+                .into_any_element();
+        }
+        let tz = crate::platform::sys::time_zone::utc_offset_min();
+        let now = emblem_primitives::Clock::now(&crate::wiring::SystemClock);
+        let today = emblem_domain::history::day_of(now, tz);
+        for group in groups {
+            let day = group
+                .entries
+                .first()
+                .and_then(|e| e.at)
+                .map(|at| {
+                    crate::ui::pages::history::day_label(
+                        emblem_domain::history::day_of(at, tz),
+                        today,
+                    )
+                })
+                .unwrap_or_default();
+            block = block.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child(group.heading()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.ink_dim)
+                            .child(day),
+                    ),
+            );
+            for entry in &group.entries {
+                let warns = entry.decision.is_some_and(decision_warns);
+                block = block.child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.))
+                        .py(px(3.))
+                        .border_b_1()
+                        .border_color(theme.rule)
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(40.))
+                                .text_size(px(11.))
+                                .text_color(theme.ink_dim)
+                                .child(
+                                    entry
+                                        .at
+                                        .map(|at| crate::ui::pages::history::time_label(at.0, tz))
+                                        .unwrap_or_default(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(theme.ink)
+                                .child(entry.what.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(if warns { theme.warn } else { theme.ink_dim })
+                                .child(outcome_words(entry)),
+                        ),
+                );
+            }
+        }
+        block.into_any_element()
+    }
+
     /// The row of `row`: its words on the left, its control on the right (a host set's list goes
     /// under the words), and a picker's options under the row while it is open.
     fn row_view(
@@ -1095,8 +1320,14 @@ impl Render for SettingsPage {
         let avail = Availability::of(self.browser.read(cx).state());
         let query = self.search.read(cx).text().to_owned();
         let sections = visible_for(&query, avail.pc);
+        let activity = self.browser.read(cx).agent_activity();
+        let show_activity = activity_shown(
+            self.browser.read(cx).state().settings.agent_access,
+            !activity.is_empty(),
+            &query,
+        );
         let mut list = div().flex().flex_col().w_full();
-        if sections.is_empty() {
+        if sections.is_empty() && !show_activity {
             list = list.child(
                 div()
                     .py(px(24.))
@@ -1127,6 +1358,19 @@ impl Render for SettingsPage {
                     cx,
                 ));
             }
+        }
+        if show_activity {
+            list = list
+                .child(
+                    div()
+                        .pt(px(20.))
+                        .pb(px(2.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink_dim)
+                        .child(ACTIVITY_TITLE),
+                )
+                .child(self.activity_block(&activity, theme, cx));
         }
         div()
             .id("settings-page")
@@ -1272,6 +1516,44 @@ mod tests {
 
     fn field(key: &str) -> &'static FieldMeta {
         Settings::field(key).unwrap()
+    }
+
+    /// The Agent activity section shows only while Agent access is on or the log has lines, and a
+    /// search keeps it for its own words only; refusals are drawn in the warning colour, and a
+    /// line's right-hand words are its decision and its error code.
+    #[test]
+    fn the_agent_activity_section_shows_only_when_it_has_something_to_say() {
+        use emblem_domain::agent_activity::{Decision, ViewEntry};
+        assert!(!activity_shown(false, false, ""), "a default install");
+        assert!(activity_shown(true, false, ""));
+        assert!(activity_shown(false, true, ""));
+        assert!(activity_shown(true, true, "Agent"));
+        assert!(activity_shown(true, true, "activity clear"));
+        assert!(!activity_shown(true, true, "zoom"));
+        assert!(!activity_shown(true, true, "agent zoom"));
+        for (d, warns) in [
+            (Decision::Auto, false),
+            (Decision::Approved, false),
+            (Decision::Denied, true),
+            (Decision::Declined, true),
+            (Decision::Stopped, true),
+            (Decision::Refused, true),
+        ] {
+            assert_eq!(decision_warns(d), warns, "{d:?}");
+        }
+        let entry = |decision, error_code: Option<&str>| ViewEntry {
+            at: None,
+            what: String::new(),
+            decision,
+            error_code: error_code.map(str::to_owned),
+        };
+        assert_eq!(outcome_words(&entry(Some(Decision::Auto), None)), "auto");
+        assert_eq!(
+            outcome_words(&entry(Some(Decision::Refused), Some("unavailable"))),
+            "refused \u{00b7} unavailable"
+        );
+        assert_eq!(outcome_words(&entry(None, None)), "");
+        assert!(ACTIVITY_CONFIRM.starts_with("Delete all agent activity?"));
     }
 
     #[test]
