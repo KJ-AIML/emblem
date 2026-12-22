@@ -34,6 +34,16 @@
 //!
 //! **Untrusted.** Page text and the titles and addresses of pages go back inside a block that says
 //! so (`untrusted`).
+//!
+//! **An agent session** (`Access::Session`: `--mode` on a test world, or `--real-profile`, MCP 3g).
+//! Every tool but `capabilities` and `request_session` first needs a session the person approved in
+//! Emblem's own window (`session`); `request_origin` asks the person for a site; the list of tools
+//! is the mode's own (observe lists nothing that changes a page or a tab); the calls Emblem may hold
+//! for the person (`tab.new`, `tab.navigate`, `agent.act`, `agent.fillForm`) and the asks wait as
+//! long as the person may take (`Limits::held`, `Limits::ask`); `screenshot` never selects a tab
+//! (it would move the person's view); and Emblem's refusals keep its exact words, inside an
+//! untrusted block when they quote a page (an element's name or an address), with a sentence of
+//! this server's on what to do next.
 
 use std::fs::File;
 use std::io::Read as _;
@@ -44,7 +54,9 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
 use crate::link::{CallError, Link};
+use crate::session::{self, State};
 use crate::untrusted;
+use crate::world::{Access, Mode};
 
 /// The longest address `open_tab` and `navigate` take, in bytes.
 pub const MAX_URL_BYTES: usize = 2048;
@@ -114,6 +126,10 @@ pub const COMMANDS: [&str; 17] = [
     "agent.findRefs",
 ];
 
+/// The commands only an agent session sends (MCP 3g): the ask for a session and for a site.
+#[cfg(test)]
+pub const SESSION_COMMANDS: [&str; 2] = ["agent.requestSession", "agent.requestOrigin"];
+
 /// How many times `screenshot` asks for the picture when the page was not drawn yet.
 const SHOT_ATTEMPTS: u32 = 3;
 
@@ -140,6 +156,12 @@ pub struct Limits {
     pub slack: Duration,
     /// What `page.findEnd` may take, after a find.
     pub close: Duration,
+    /// A session's call that Emblem may hold for the person (a consequential action): the
+    /// confirmation bar's 120 s, Touch ID's 120 s, two reads of the page, and some.
+    pub held: Duration,
+    /// An ask the person answers (`agent.requestSession`, `agent.requestOrigin`): Emblem's 120 s,
+    /// and some.
+    pub ask: Duration,
 }
 
 impl Default for Limits {
@@ -149,6 +171,8 @@ impl Default for Limits {
             page: Duration::from_secs(15),
             slack: Duration::from_secs(5),
             close: Duration::from_secs(5),
+            held: Duration::from_secs(270),
+            ask: Duration::from_secs(130),
         }
     }
 }
@@ -181,8 +205,14 @@ fn failure(text: impl Into<String>) -> ToolOutput {
 /// The sentence an agent gets for a failure to talk to Emblem. `socket` is where this server looked;
 /// `in_temp` says it is in the per-user temporary folder (the world's profile path was too long for a
 /// socket), which this server takes from its own `TMPDIR`.
-fn explain(error: &CallError, world: &str, socket: &Path, in_temp: bool) -> String {
+fn explain(error: &CallError, world: &str, socket: &Path, in_temp: bool, real: bool) -> String {
     match error {
+        // The real profile's socket is open only while Settings › Agent access is on (or the
+        // person's own script switch): no socket says that first.
+        CallError::NotRunning if real => format!(
+            "Emblem's agent socket is not open ({}): Emblem is not running, or Settings › Agent access is off. Turn on Settings › Agent access in Emblem, restart Emblem, then try again.",
+            socket.display()
+        ),
         CallError::NotRunning => {
             let looked = socket.display();
             let tmp = if in_temp {
@@ -206,7 +236,15 @@ fn explain(error: &CallError, world: &str, socket: &Path, in_temp: bool) -> Stri
             code: "web-engine", ..
         } => "Emblem refused: web-engine: the page or the web engine could not do that.".to_owned(),
         CallError::Engine { code, message } => format!("Emblem refused: {code}: {message}"),
+        CallError::SessionOver => "The agent session has ended.".to_owned(),
     }
+}
+
+/// Does Emblem's `message` carry a page's words or an address a page (or the agent) chose? The
+/// gates quote an element's name in curly quotes ("the person declined: click “Pay now” on …") and
+/// name origins (`https://shop.example`); such a message goes back inside an untrusted block.
+fn quotes_a_page(message: &str) -> bool {
+    message.contains('\u{201c}') || message.contains("://")
 }
 
 /// Is `url` one the tools may send (see `URL_REFUSED`)?
@@ -291,8 +329,92 @@ fn flag(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, BadArgumen
     }
 }
 
-/// The tool definitions, as `tools/list` answers them.
-pub fn definitions() -> Value {
+/// The tool definitions, as `tools/list` answers them for `access`: all of them for plain calls;
+/// for an agent session, only its mode's (`session_tools`), with words that say what Emblem asks
+/// the person, plus `request_origin` and `request_session`.
+pub fn definitions_for(access: Access) -> Value {
+    let all = all_definitions();
+    let Access::Session(mode) = access else {
+        return all;
+    };
+    let names = session_tools(mode);
+    let mut listed: Vec<Value> = all
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter(|t| t["name"].as_str().is_some_and(|n| names.contains(&n)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for tool in &mut listed {
+        let name = tool["name"].as_str().unwrap_or_default().to_owned();
+        let said = tool["description"].as_str().unwrap_or_default();
+        let mut text = said
+            .replace(" of the test world", "")
+            .replace(" (this changes which tab the test world shows)", "")
+            .replace(", in a test world,", "")
+            .replace(" (test worlds only, off by default)", " (off by default)")
+            .replace("mode (test)", "mode");
+        if name == "screenshot" {
+            text = "Takes a picture of a tab's page with Emblem's own screenshot command and returns it as a PNG image (at most 5 MiB). With no tab, the selected tab. Emblem can only picture a page that is on screen, and it never switches the person's view for an agent: a tab in the Agent Space or in the background fails. Set `marks: true` to draw host-side set-of-marks boxes and ref labels onto the PNG; set `ref_id` to crop to a main-frame ref `e<N>`. A text block that says the picture is untrusted page content comes before the image.".to_owned();
+        }
+        if let Some(note) = session_note(&name) {
+            text.push(' ');
+            text.push_str(note);
+        }
+        tool["description"] = json!(text);
+    }
+    let tab = json!({ "type": "integer", "minimum": 0, "description": "The tab's id, as open_tab and list_tabs give it." });
+    if names.contains(&"request_origin") {
+        listed.push(json!({
+            "name": "request_origin",
+            "description": "Asks the person, in Emblem's window, to let this session change pages of a tab's site (its origin: scheme, host and port). `act` lets act, fill_form and handle_dialog work there; `dev` (dev mode only) also console messages, request bodies and page hooks. Call it when a tool says the site needs a grant, then try again. It waits until the person answers (up to 2 minutes). A grant lasts until the session ends and covers that origin only: not another port, scheme or host. If the person says no, do not ask again for it unless the user asks you to.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": tab,
+                    "level": { "type": "string", "enum": ["act", "dev"], "description": "`act` (default) or `dev`." }
+                },
+                "required": ["tab"],
+                "additionalProperties": false
+            }
+        }));
+    }
+    listed.push(json!({
+        "name": "request_session",
+        "description": "Asks the person, in Emblem's window, for a new agent session after the last one was denied or ended (Stop, Agent access turned off, 30 minutes without a call, Allow once). The first tool call asks by itself; after that, nothing asks again unless you call this, and only call it if the user still needs the browser. It waits until the person answers (up to 2 minutes).",
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    }));
+    Value::Array(listed)
+}
+
+/// What a session's tool adds to its description: what Emblem asks the person before it runs.
+fn session_note(name: &str) -> Option<&'static str> {
+    match name {
+        "act" | "fill_form" => Some(
+            "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
+        ),
+        "handle_dialog" => Some(
+            "This session must hold an act grant for the tab's site first: call request_origin. A dialog in a tab that is not on screen is cancelled by Emblem at once, so there may be none to answer.",
+        ),
+        "open_tab" | "navigate" => Some(
+            "New tabs open in the background, in the session's signed-out Agent Space. An address that carries more than 256 bytes of query or fragment to a site this session has not read is held until the person allows it.",
+        ),
+        "close_tab" => Some("Only tabs this session can see (its spaces, never private tabs)."),
+        "list_tabs" => Some(
+            "Only the tabs of the session's spaces (the Agent Space, and any the person turned on); never private tabs or Emblem's own pages.",
+        ),
+        "console_messages" | "network_request" | "page_hooks" => Some(
+            "Needs a dev grant for the tab's site (request_origin with level dev); localhost, 127.0.0.1 and *.test have one in dev mode.",
+        ),
+        _ => None,
+    }
+}
+
+/// Every tool's definition.
+fn all_definitions() -> Value {
     let tab = json!({ "type": "integer", "minimum": 0, "description": "The tab's id, as open_tab and list_tabs give it." });
     let url = json!({ "type": "string", "maxLength": MAX_URL_BYTES, "description": "An http:// or https:// address (or about:blank)." });
     json!([
@@ -606,24 +728,164 @@ pub struct Tools {
     link: Link,
     /// The world's profile folder, where the app writes screenshots.
     profile: PathBuf,
+    /// How messages name what is driven: the test world's name, or `the real profile`.
     world: String,
+    /// The real profile (`--real-profile`)?
+    real: bool,
+    access: Access,
     limits: Limits,
     /// How many untrusted blocks were made (their nonces differ).
     blocks: u64,
     /// How many screenshots were asked for (their file names differ).
     shots: u64,
+    /// Who asks for the session: MCP `initialize`'s `clientInfo`, else this server.
+    client: String,
+    version: String,
+    /// The session (`Access::Session` only).
+    state: State,
+    /// Denials in a row (`session::MAX_DENIALS`).
+    denials: u32,
+    /// **Allow once**: its one call has been sent.
+    once_spent: bool,
+}
+
+/// What the client says it is when it says nothing (MCP `initialize` without `clientInfo`).
+pub const DEFAULT_CLIENT: &str = "emblem-mcp";
+
+/// The longest client name Emblem takes (`emblem_engine::cmds::MAX_AGENT_CLIENT_CHARS`), and the
+/// longest version.
+const MAX_CLIENT_CHARS: usize = 100;
+
+/// The tools an agent session in `mode` may call (ADR-010 decision 2; the engine's
+/// `agent_access::class_of` says the same of the commands they send). Observe: reads only. Act:
+/// also what changes a page or the tabs, and the ask for a site. Dev: also developer tools.
+pub fn session_tools(mode: Mode) -> &'static [&'static str] {
+    const OBSERVE: [&str; 11] = [
+        "read_page",
+        "wait_for",
+        "screenshot",
+        "list_tabs",
+        "find",
+        "capabilities",
+        "snapshot",
+        "network_requests",
+        "storage",
+        "page_info",
+        "request_session",
+    ];
+    const ACT: [&str; 18] = [
+        "open_tab",
+        "navigate",
+        "read_page",
+        "wait_for",
+        "screenshot",
+        "list_tabs",
+        "find",
+        "close_tab",
+        "capabilities",
+        "snapshot",
+        "act",
+        "fill_form",
+        "handle_dialog",
+        "network_requests",
+        "storage",
+        "page_info",
+        "request_origin",
+        "request_session",
+    ];
+    const DEV: [&str; 21] = [
+        "open_tab",
+        "navigate",
+        "read_page",
+        "wait_for",
+        "screenshot",
+        "list_tabs",
+        "find",
+        "close_tab",
+        "capabilities",
+        "snapshot",
+        "act",
+        "fill_form",
+        "handle_dialog",
+        "console_messages",
+        "network_requests",
+        "network_request",
+        "storage",
+        "page_info",
+        "page_hooks",
+        "request_origin",
+        "request_session",
+    ];
+    match mode {
+        Mode::Observe => &OBSERVE,
+        Mode::Act => &ACT,
+        Mode::Dev => &DEV,
+    }
 }
 
 impl Tools {
+    /// Tools for a test world driven with plain script calls (no session).
+    #[cfg(test)]
     pub fn new(link: Link, profile: PathBuf, world: String, limits: Limits) -> Tools {
+        Tools::with_access(link, profile, world, false, Access::Plain, limits)
+    }
+
+    /// Tools for `access` on the profile named `world` (`real`: the real profile).
+    pub fn with_access(
+        link: Link,
+        profile: PathBuf,
+        world: String,
+        real: bool,
+        access: Access,
+        limits: Limits,
+    ) -> Tools {
         Tools {
             link,
             profile,
             world,
+            real,
+            access,
             limits,
             blocks: 0,
             shots: 0,
+            client: DEFAULT_CLIENT.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            state: State::NotAsked,
+            denials: 0,
+            once_spent: false,
         }
+    }
+
+    /// MCP `initialize`'s `clientInfo`: the name and version the session is asked for with. A
+    /// client that names nothing is `emblem-mcp` and this crate's version. Control characters are
+    /// dropped and each is cut to 100 characters (Emblem's limit). What a client says of itself is
+    /// not checked by anyone: the approval sheet also shows the process that connected (this one).
+    pub fn set_client(&mut self, name: Option<&str>, version: Option<&str>) {
+        let name = name
+            .map(|n| untrusted::clean_and_cut(n.trim(), MAX_CLIENT_CHARS).0)
+            .filter(|n| !n.trim().is_empty());
+        match name {
+            Some(name) => {
+                self.client = name;
+                self.version = version
+                    .map(|v| untrusted::clean_and_cut(v.trim(), MAX_CLIENT_CHARS).0)
+                    .unwrap_or_default();
+            }
+            None => {
+                DEFAULT_CLIENT.clone_into(&mut self.client);
+                env!("CARGO_PKG_VERSION").clone_into(&mut self.version);
+            }
+        }
+    }
+
+    /// How this server drives Emblem.
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    /// The tool definitions `tools/list` answers for this server's access.
+    pub fn definitions(&self) -> Value {
+        definitions_for(self.access)
     }
 
     /// Runs the tool `name` with `args`. `Err` is the message of a `-32602`: no such tool, or
@@ -634,6 +896,50 @@ impl Tools {
         name: &str,
         args: &Map<String, Value>,
     ) -> Result<ToolOutput, BadArguments> {
+        let Access::Session(mode) = self.access else {
+            return self.run(name, args);
+        };
+        if !session_tools(mode).contains(&name) {
+            return Err(format!(
+                "unknown tool: this server's agent session is in {} mode",
+                mode.as_str()
+            ));
+        }
+        match name {
+            "request_session" => {
+                only(args, &[])?;
+                return Ok(self.request_session());
+            }
+            // Reads nothing of the person's: Emblem answers it without a session.
+            "capabilities" => return self.run(name, args),
+            _ => {}
+        }
+        // The person approves a session before any tool reaches a tab.
+        let mut approved_now = None;
+        if self.state == State::NotAsked {
+            if let Err(why) = self.ask_session() {
+                return Ok(why);
+            }
+            approved_now = Some(self.approval_note());
+        }
+        if let State::Over(_) = &self.state {
+            return Ok(self.fail(&CallError::SessionOver));
+        }
+        let mut out = self.run(name, args)?;
+        if let State::Live(live) = &self.state
+            && live.once
+            && self.once_spent
+        {
+            self.state =
+                State::Over("the person chose Allow once, and its one call is done".to_owned());
+        }
+        if let Some(note) = approved_now {
+            out.content.push(text_block(note));
+        }
+        Ok(out)
+    }
+
+    fn run(&mut self, name: &str, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
         match name {
             "open_tab" => self.open_tab(args),
             "navigate" => self.navigate(args),
@@ -654,11 +960,136 @@ impl Tools {
             "storage" => self.storage(args),
             "page_info" => self.page_info(args),
             "page_hooks" => self.page_hooks(args),
+            "request_origin" if matches!(self.access, Access::Session(_)) => {
+                self.request_origin(args)
+            }
             _ => Err("unknown tool".to_owned()),
         }
     }
 
-    /// Runs a command with at most `within` to answer, and no later than `overall`.
+    /// The mode asked for (`Access::Session`), else none.
+    fn asked_mode(&self) -> Option<Mode> {
+        match self.access {
+            Access::Session(mode) => Some(mode),
+            Access::Plain => None,
+        }
+    }
+
+    /// Asks Emblem for a session and waits for the person's answer. `Err` is what the tool
+    /// answers instead: the person said no, Agent access is off, Emblem is not running.
+    fn ask_session(&mut self) -> Result<(), ToolOutput> {
+        let Some(mode) = self.asked_mode() else {
+            return Ok(());
+        };
+        let mut params = Map::new();
+        params.insert("client".to_owned(), json!(self.client));
+        params.insert("version".to_owned(), json!(self.version));
+        params.insert("mode".to_owned(), json!(mode.as_str()));
+        if !self.real {
+            // A test world set up like the real profile: the same sheet, answered by hand.
+            params.insert("approval".to_owned(), json!(true));
+        }
+        let deadline = Instant::now() + self.limits.ask;
+        self.once_spent = false;
+        match self
+            .link
+            .call("agent.requestSession", Value::Object(params), deadline)
+        {
+            Ok(answer) => match session::approved(&answer) {
+                Some(live) => {
+                    self.link.hold();
+                    self.denials = 0;
+                    self.state = State::Live(live);
+                    Ok(())
+                }
+                None => {
+                    self.state = State::Over(
+                        "Emblem answered without a session the person approved".to_owned(),
+                    );
+                    Err(self.fail(&CallError::SessionOver))
+                }
+            },
+            Err(CallError::Engine { code, message }) => {
+                let reason = if message.starts_with(session::SESSION_DENIED) {
+                    self.denials = self.denials.saturating_add(1);
+                    "the person denied this agent session in Emblem".to_owned()
+                } else if let Some(reason) = session::ended_by(&message) {
+                    reason
+                } else {
+                    format!("Emblem refused the session: {code}: {message}")
+                };
+                self.state = State::Over(reason);
+                Err(self.fail(&CallError::SessionOver))
+            }
+            // Nobody was asked (Emblem is not running, Agent access is off so there is no socket,
+            // or it is busy): the next tool call may ask, as this one did.
+            Err(e @ (CallError::NotRunning | CallError::Foreign | CallError::Busy)) => {
+                Err(self.fail(&e))
+            }
+            // No answer in time, or the connection went: an ask may have shown, so it is not
+            // made again on its own.
+            Err(e) => {
+                let why = explain(&e, &self.world, self.link.socket(), false, self.real);
+                self.state = State::Over(format!("the ask got no answer ({why})"));
+                Err(self.fail(&CallError::SessionOver))
+            }
+        }
+    }
+
+    /// A sentence after the first tool call of an approved session: what the person allowed.
+    fn approval_note(&self) -> String {
+        let State::Live(live) = &self.state else {
+            return String::new();
+        };
+        let asked = self.asked_mode().unwrap_or(live.mode);
+        let lowered = if live.mode < asked {
+            format!(
+                " (asked for {}; tools that need more are refused)",
+                asked.as_str()
+            )
+        } else {
+            String::new()
+        };
+        let once = if live.once {
+            " for one call only (Allow once)"
+        } else {
+            " until it ends"
+        };
+        let spaces = if live.spaces.is_empty() {
+            String::new()
+        } else {
+            format!(" Spaces it may use: {}.", live.spaces.join(", "))
+        };
+        format!(
+            "[Emblem: the person approved this agent session in {} mode{lowered}{once}. New tabs open in the signed-out Agent Space.{spaces}]",
+            live.mode.as_str()
+        )
+    }
+
+    /// The `request_session` tool: asks the person again, never on its own.
+    fn request_session(&mut self) -> ToolOutput {
+        if let State::Live(live) = &self.state {
+            return success(format!(
+                "An agent session is already live ({} mode). Emblem is not asked again while it lasts.",
+                live.mode.as_str()
+            ));
+        }
+        if self.denials >= session::MAX_DENIALS {
+            return failure(format!(
+                "The person denied {} asks in a row, so this server will not ask again. If the user wants Emblem used, they can restart the MCP server.",
+                self.denials
+            ));
+        }
+        self.link.release();
+        self.state = State::NotAsked;
+        match self.ask_session() {
+            Ok(()) => success(self.approval_note()),
+            Err(why) => why,
+        }
+    }
+
+    /// Runs a command with at most `within` to answer, and no later than `overall`. In a session,
+    /// nothing is sent once it is over, and what Emblem says of its end ends it here too.
     fn rpc(
         &mut self,
         cmd: &str,
@@ -666,15 +1097,100 @@ impl Tools {
         within: Duration,
         overall: Instant,
     ) -> Result<Value, CallError> {
+        // `agent.capabilities` reads nothing of the person's: it is answered with or without a
+        // session (an Allow once session is over after its tool, so it is never the one call).
+        let gated = cmd != "agent.capabilities";
+        if let (Access::Session(_), true) = (self.access, gated) {
+            match &self.state {
+                State::Over(_) => return Err(CallError::SessionOver),
+                State::Live(live) if live.once && self.once_spent => {
+                    return Err(CallError::SessionOver);
+                }
+                State::Live(live) => {
+                    if live.once {
+                        self.once_spent = true;
+                    }
+                }
+                State::NotAsked => {}
+            }
+        }
         let deadline = overall.min(Instant::now() + within);
-        self.link.call(cmd, params, deadline)
+        let out = self.link.call(cmd, params, deadline);
+        if let (Access::Session(_), true) = (self.access, gated) {
+            let ended = match &out {
+                Err(CallError::Engine { message, .. }) => session::ended_by(message),
+                Err(_) if self.link.lost() => Some(
+                    "Emblem closed the session's connection (Stop, Settings › Agent access turned off, 30 minutes without a call, the Mac slept, or Emblem quit)"
+                        .to_owned(),
+                ),
+                _ => None,
+            };
+            if let (Some(reason), State::Live(_)) = (ended, &self.state) {
+                self.state = State::Over(reason);
+                // A connection that went is the end itself: say so. Emblem's own refusal keeps
+                // its words, and the end is said after them (`fail`).
+                if !matches!(out, Err(CallError::Engine { .. })) {
+                    return Err(CallError::SessionOver);
+                }
+            }
+        }
+        out
     }
 
-    fn fail(&self, error: &CallError) -> ToolOutput {
+    /// The time a call Emblem may hold for the person gets: `held` in a session, else `normal`.
+    fn holdable(&self, normal: Duration) -> Duration {
+        match self.access {
+            Access::Session(_) => self.limits.held.max(normal),
+            Access::Plain => normal,
+        }
+    }
+
+    fn fail(&mut self, error: &CallError) -> ToolOutput {
+        if let CallError::SessionOver = error {
+            let reason = match &self.state {
+                State::Over(reason) => reason.clone(),
+                _ => "its one call (Allow once) is done".to_owned(),
+            };
+            return failure(format!(
+                "The agent session has ended: {reason}. Stop using the browser for now. Emblem is not asked again on its own: only if the user still needs the browser, call request_session, and the person decides in Emblem's window."
+            ));
+        }
+        if let CallError::Engine { message, .. } = error
+            && let (Some(_), State::Over(reason)) = (session::ended_by(message), &self.state)
+        {
+            let reason = reason.clone();
+            let said = self.fail_words(error);
+            return failure(format!(
+                "{said} The agent session has ended: {reason}. Stop using the browser for now. Emblem is not asked again on its own: only if the user still needs the browser, call request_session, and the person decides in Emblem's window."
+            ));
+        }
+        failure(self.fail_words(error))
+    }
+
+    /// What `fail` says of an error, before any word about the session's end.
+    fn fail_words(&mut self, error: &CallError) -> String {
+        if let CallError::Engine { code, message } = error {
+            if code != &"web-engine" && quotes_a_page(message) {
+                // Emblem's exact words, but they carry a page's: inside an untrusted block.
+                let mut text = format!(
+                    "Emblem refused: {code}. Its message names a page's address or words, so it is inside the block below."
+                );
+                if let Some(hint) = session::hint(message) {
+                    text.push(' ');
+                    text.push_str(hint);
+                }
+                text.push('\n');
+                text.push_str(&self.block(message));
+                return text;
+            }
+            if let Some(hint) = session::hint(message) {
+                return format!("Emblem refused: {code}: {message}. {hint}");
+            }
+        }
         let socket = self.link.socket();
         // In the profile folder or not: a socket that is not there is in the temporary folder.
         let in_temp = socket.parent() != Some(self.profile.as_path());
-        failure(explain(error, &self.world, socket, in_temp))
+        explain(error, &self.world, socket, in_temp, self.real)
     }
 
     fn block(&mut self, body: &str) -> String {
@@ -691,9 +1207,10 @@ impl Tools {
         if let Err(why) = check_url(url) {
             return Ok(failure(why));
         }
-        let end = Instant::now() + self.limits.quick;
+        let within = self.holdable(self.limits.quick);
+        let end = Instant::now() + within;
         Ok(
-            match self.rpc("tab.new", json!({ "url": url }), self.limits.quick, end) {
+            match self.rpc("tab.new", json!({ "url": url }), within, end) {
                 Ok(opened) => match opened.get("id").and_then(Value::as_u64) {
                     Some(id) => success(json!({ "tab": id }).to_string()),
                     None => self.fail(&CallError::Malformed),
@@ -710,12 +1227,13 @@ impl Tools {
         if let Err(why) = check_url(url) {
             return Ok(failure(why));
         }
-        let end = Instant::now() + self.limits.quick;
+        let within = self.holdable(self.limits.quick);
+        let end = Instant::now() + within;
         Ok(
             match self.rpc(
                 "tab.navigate",
                 json!({ "id": tab, "url": url }),
-                self.limits.quick,
+                within,
                 end,
             ) {
                 Ok(_) => success(format!(
@@ -855,7 +1373,11 @@ impl Tools {
                 .saturating_mul(2)
                 .saturating_add(self.limits.page.saturating_mul(SHOT_ATTEMPTS))
                 .saturating_add(SHOT_PAUSE.saturating_mul(SHOT_ATTEMPTS));
+        let in_session = matches!(self.access, Access::Session(_));
         let tab = match asked {
+            // An agent session never moves the person's view: the tab is pictured where it is,
+            // which works only when it is on screen.
+            Some(tab) if in_session => tab,
             Some(tab) => {
                 // The page must be on screen to be pictured: the selected tab's is.
                 if let Err(e) = self.rpc("tab.select", json!({ "id": tab }), self.limits.quick, end)
@@ -923,6 +1445,11 @@ impl Tools {
                 },
                 Err(why) => failure(why),
             },
+            Err(CallError::Engine {
+                code: "web-engine", ..
+            }) if in_session => failure(
+                "Emblem could not picture that tab: it can only picture a page that is on screen, and it does not switch the person's view for an agent. Use snapshot or read_page instead.",
+            ),
             Err(e) => self.fail(&e),
         };
         // Whatever happened, the file is not left behind.
@@ -1066,14 +1593,60 @@ impl Tools {
         if !caps.values().all(Value::is_boolean) {
             return Ok(self.fail(&CallError::Malformed));
         }
-        let body = json!({
+        let mut body = json!({
             "engine": engine,
             "os": os,
             "mode": mode,
             "capabilities": caps,
-        })
-        .to_string();
-        Ok(success(body))
+        });
+        if let Some(asked) = self.asked_mode() {
+            body["session"] = match &self.state {
+                State::NotAsked => {
+                    json!({ "asked_mode": asked.as_str(), "state": "not asked yet: the first tool call asks the person" })
+                }
+                State::Live(live) => {
+                    json!({ "asked_mode": asked.as_str(), "state": "live", "mode": live.mode.as_str(), "once": live.once })
+                }
+                State::Over(reason) => {
+                    json!({ "asked_mode": asked.as_str(), "state": "ended", "why": reason })
+                }
+            };
+        }
+        Ok(success(body.to_string()))
+    }
+
+    /// `request_origin {tab, level}`: `agent.requestOrigin`, which waits for the person.
+    fn request_origin(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+        only(args, &["tab", "level"])?;
+        let tab = required_number(args, "tab")?;
+        let level = text(args, "level")?.unwrap_or("act");
+        if !matches!(level, "act" | "dev") {
+            return Err("level must be act or dev".to_owned());
+        }
+        let end = Instant::now() + self.limits.ask;
+        Ok(
+            match self.rpc(
+                "agent.requestOrigin",
+                json!({ "id": tab, "level": level }),
+                self.limits.ask,
+                end,
+            ) {
+                Ok(answer) => match (
+                    answer.get("origin").and_then(Value::as_str),
+                    answer.get("granted").and_then(Value::as_bool),
+                ) {
+                    (Some(origin), Some(true)) => {
+                        let body = json!({ "origin": untrusted::clean_and_cut(origin, 300).0, "level": level, "granted": true }).to_string();
+                        success(format!(
+                            "The person granted {level} on this tab's site for the rest of the session. The site, as the page's address names it:\n{}",
+                            self.block(&body)
+                        ))
+                    }
+                    _ => self.fail(&CallError::Malformed),
+                },
+                Err(e) => self.fail(&e),
+            },
+        )
     }
 
     fn snapshot(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
@@ -1179,9 +1752,10 @@ impl Tools {
                 .ok_or_else(|| format!("max_chars must be from 1 to {MAX_READ_CHARS}"))?;
             params.insert("max_chars".to_owned(), json!(max));
         }
-        let end = Instant::now() + self.limits.page;
+        let within = self.holdable(self.limits.page);
+        let end = Instant::now() + within;
         Ok(
-            match self.rpc("agent.act", Value::Object(params), self.limits.page, end) {
+            match self.rpc("agent.act", Value::Object(params), within, end) {
                 Ok(reply) => {
                     // `summary` and `diff` carry page-derived names: wrap the entire response
                     // inside a nonce-delimited UNTRUSTED PAGE CONTENT block.
@@ -1227,14 +1801,10 @@ impl Tools {
                 .ok_or_else(|| format!("max_chars must be from 1 to {MAX_READ_CHARS}"))?;
             params.insert("max_chars".to_owned(), json!(max));
         }
-        let end = Instant::now() + self.limits.page;
+        let within = self.holdable(self.limits.page);
+        let end = Instant::now() + within;
         Ok(
-            match self.rpc(
-                "agent.fillForm",
-                Value::Object(params),
-                self.limits.page,
-                end,
-            ) {
+            match self.rpc("agent.fillForm", Value::Object(params), within, end) {
                 Ok(reply) => {
                     let body = clean_json_strings(&reply).to_string();
                     success(self.block(&body))
