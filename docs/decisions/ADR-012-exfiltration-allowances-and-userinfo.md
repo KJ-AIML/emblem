@@ -1,6 +1,6 @@
 # ADR-012: count the free allowances per session, and refuse user names in agent addresses (amends ADR-011)
 
-- **Status:** Proposed 2026-12-23. The owner accepts or rejects it.
+- **Status:** **Accepted 2026-12-23 by the owner** ("a"; proposed the same day). Implementation: MCP 3g-iii.
 - **Date:** 2026-12-23
 - **Decided by:** the Mac controller agent, from the MCP 3g-ii red team (engine twin, real run) `[decided-by-agent]`.
 - **Changes:** two rules of ADR-011 decision 1. Everything else in ADR-011 and ADR-010 stands.
