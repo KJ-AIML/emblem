@@ -19,10 +19,10 @@ use gpui::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, IsWindow,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOP, IsWindow,
     IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::host_view::{HostView, OverlayTrack, native_of, screen_physical_rect};
@@ -224,6 +224,17 @@ fn configure_owned_popup(overlay: HWND, owner: HWND) {
     let new_ex = (ex & !topmost) | wanted;
     // SAFETY: clears `WS_EX_TOPMOST` and sets `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
     let _prev = unsafe { SetWindowLongPtrW(overlay, GWL_EXSTYLE, new_ex.cast_signed()) };
+
+    // GPUI makes the popup with a caption's frame (`WS_CAPTION`), which Windows takes out of the
+    // drawing area: 8 px at the left, the right and the bottom. Without it the window is all drawing
+    // area, so an overlay is where `show_at` puts it.
+    // SAFETY: reads the style bits of the live popup window.
+    let style = unsafe { GetWindowLongPtrW(overlay, GWL_STYLE) }.cast_unsigned();
+    let frame = usize::try_from((WS_CAPTION | WS_THICKFRAME).0).unwrap_or(0);
+    let popup = usize::try_from(WS_POPUP.0).unwrap_or(0);
+    let frameless = (style & !frame) | popup;
+    // SAFETY: sets the style bits of the live popup window; `SWP_FRAMECHANGED` below applies them.
+    let _prev = unsafe { SetWindowLongPtrW(overlay, GWL_STYLE, frameless.cast_signed()) };
 
     // SAFETY: drops topmost band and applies extended style change without showing or activating.
     let _ok = unsafe {

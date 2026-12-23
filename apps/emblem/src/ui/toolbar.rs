@@ -146,6 +146,22 @@ pub fn split_buttons_fit(
     length(width) - after - length(right_reserve) >= PILL_GAP + SPLIT_BUTTONS_W + PAD_RIGHT
 }
 
+/// How much of the right end of a toolbar `width` wide the split buttons take (0 where they are not
+/// shown), besides `right_reserve`: what the asking pill keeps clear of (`ask_bar::place`).
+pub fn split_buttons_room(
+    split_on: bool,
+    width: f32,
+    buttons_end: f32,
+    pill: Option<(f32, f32)>,
+    right_reserve: f32,
+) -> f32 {
+    if split_on && split_buttons_fit(width, buttons_end, pill, right_reserve) {
+        SPLIT_BUTTONS_W + PAD_RIGHT
+    } else {
+        0.
+    }
+}
+
 /// Reload, or stop while the page loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadSlot {
@@ -303,7 +319,14 @@ pub fn toolbar(
         field,
         trailing,
     } = slots;
-    let trailing = trailing.map(|t| div().flex_none().overflow_hidden().child(t));
+    let trailing = trailing.map(|t| {
+        div()
+            .relative()
+            .flex_none()
+            .overflow_hidden()
+            .child(t)
+            .child(crate::ui::ask_bar::measure_trailing())
+    });
     let leading_w = if leading.is_some() {
         BUTTON + BUTTON_GAP
     } else {
@@ -314,6 +337,21 @@ pub fn toolbar(
     let loading = tab.is_some_and(|t| t.loading);
     let states = button_states(tab, STOP_COMMAND.is_some());
     let reserve = crate::ui::win_caption::right_reserve(cfg!(windows));
+    // The agent indicator is at the right end too: the pill makes room for it, or it would push the
+    // caption buttons out of the window. Where the pill would not fit then, it keeps its place.
+    let reserve = if trailing.is_some() {
+        let with_indicator = reserve + crate::ui::ask_bar::trailing_room();
+        if geometry_with_right(width, inset + leading_w, with_indicator)
+            .pill
+            .is_some()
+        {
+            with_indicator
+        } else {
+            reserve
+        }
+    } else {
+        reserve
+    };
     let place = geometry_with_right(width, inset + leading_w, reserve);
     let grab = |d: gpui::Div| if drags { drag_area() } else { d };
     let act = |on: bool, command: &'static str| on.then_some(command);
