@@ -359,6 +359,15 @@ pub const AGENT_CONFIRM_PAGE_CHANGED: &str =
 pub const AGENT_CONFIRM_SESSION_ENDED: &str =
     "session ended: the agent session ended before the person answered";
 
+/// What a session's ask answers while another ask of the same session waits for the person (an
+/// origin prompt or a confirmation bar, ADR-011 decision 2): refused at once, never queued. The
+/// approval sheet is not a session's ask.
+pub const AGENT_ASK_WAITING: &str = "an ask from this session is already waiting";
+
+/// What a session's call answers past 20 calls in a second or 600 in a minute (ADR-011 decision
+/// 2), until the window has passed.
+pub const AGENT_TOO_MANY_CALLS: &str = "too many calls; slow down";
+
 /// The isolated-world script that reads the facts of the elements a call acts on.
 const AGENT_FACTS_JS: &str = include_str!("agent_facts.js");
 

@@ -233,6 +233,9 @@ pub struct Engine {
     /// widened after; dropped with the session's origins. A session the engine holds no scope for
     /// may use no space.
     agent_scopes: BTreeMap<u64, BTreeSet<SpaceId>>,
+    /// Each live agent session's call rate (ADR-011 decision 2), by session id: memory only,
+    /// dropped with the session's origins.
+    agent_rates: BTreeMap<u64, crate::agent_access::CallRate>,
     /// What each waiting `agent.requestOrigin` asked (`Wait::AgentOrigin`): the session, the
     /// origin and the level the person is shown. Read from the command's `Effect::AskAgentOrigin`
     /// when it commits, and gone with its wait.
@@ -275,6 +278,7 @@ impl Engine {
             last_agent_session: 0,
             agent_origins: BTreeMap::new(),
             agent_scopes: BTreeMap::new(),
+            agent_rates: BTreeMap::new(),
             origin_asks: BTreeMap::new(),
             held: BTreeMap::new(),
             relay: BTreeMap::new(),
@@ -343,6 +347,24 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Result<Outcome<Value>, EngineError> {
         let not_found = || EngineError::new(ErrorCode::NotFound, format!("no command `{id}`"));
+        // ADR-011 decision 2: an approved session makes at most 20 calls a second and 600 a
+        // minute, by the engine's clock. A held call the person allowed is the same call, not
+        // another; a plain script call is never counted.
+        if !confirmed
+            && call.surface() == Surface::Script
+            && let Some(grant) = call.agent()
+            && !self
+                .agent_rates
+                .entry(grant.session())
+                .or_default()
+                .admit(self.clock.now().0)
+        {
+            self.audit.refused = true;
+            return Err(EngineError::new(
+                ErrorCode::Unavailable,
+                crate::cmds::AGENT_TOO_MANY_CALLS,
+            ));
+        }
         if let Err(refused) = self.gates(id, &params, &call) {
             self.audit.refused = true;
             return Err(refused);
@@ -380,9 +402,24 @@ impl Engine {
         if !confirmed
             && call.surface() == Surface::Script
             && let Some(grant) = call.agent().copied()
-            && let Some(held) = self.hold_if_consequential(id, &params, grant, web, host)
         {
-            return Ok(held);
+            // ADR-011 decision 2: one ask at a time per session. An origin ask while another ask
+            // of the session waits is refused at once, never queued.
+            if id == "agent.requestOrigin" && self.ask_waiting(grant.session()) {
+                self.audit.refused = true;
+                return Err(EngineError::new(
+                    ErrorCode::Unavailable,
+                    crate::cmds::AGENT_ASK_WAITING,
+                ));
+            }
+            match self.hold_if_consequential(id, &params, grant, web, host) {
+                Some(Ok(held)) => return Ok(held),
+                Some(Err(refused)) => {
+                    self.audit.refused = true;
+                    return Err(refused);
+                }
+                None => {}
+            }
         }
 
         // Before the sleeper chooses, the web engine is asked what floats (see `sync_floating`),
@@ -671,6 +708,7 @@ impl Engine {
     ) {
         self.agent_origins.remove(&session);
         self.agent_scopes.remove(&session);
+        self.agent_rates.remove(&session);
         // ADR-010 decision 5: a call of it still held is answered "session ended".
         self.end_held_of(session, host);
         let doomed: Vec<ReplyId> = self
@@ -701,6 +739,7 @@ impl Engine {
             .agent_origins
             .keys()
             .chain(self.agent_scopes.keys())
+            .chain(self.agent_rates.keys())
             .copied()
             .chain(self.origin_asks.values().map(|a| a.session))
             .chain(self.held.values().map(confirm::Held::session))
@@ -1078,6 +1117,7 @@ impl Engine {
         );
         self.agent_origins.clear();
         self.agent_scopes.clear();
+        self.agent_rates.clear();
         self.origin_asks.clear();
         // Every held call's stage was failed above (and answered its caller); nothing is left.
         self.held.clear();

@@ -14,8 +14,9 @@
 //!   client's name and version, the peer's signature sentence and space names.
 //! - **What a held call was** (`confirm_args`) is its kind in fixed words (`submit`, `click`,
 //!   `password-field`…), the submit-like word of Emblem's own table for a click (never the
-//!   element's name), the bytes and the destination of an exfiltration, and the high-risk
-//!   category.
+//!   element's name), the bytes and the destination of an exfiltration (with the site's unasked
+//!   total so far and the ADR-011 rule that held it: `size`, `budget` or `ceiling`), and the
+//!   high-risk category.
 //! - **The viewer** (`view`): the newest `VIEW_MAX_LINES` records, newest first, grouped by session
 //!   (a run of records of one session is one group), each line in plain words (`describe`).
 //!
@@ -493,9 +494,17 @@ pub fn confirm_args(ask: &ConfirmAsk) -> Args {
         Consequence::Upload => "upload",
         Consequence::Download => "download",
         Consequence::Permission => "permission",
-        Consequence::Exfiltration { to, bytes } => {
+        Consequence::Exfiltration {
+            to,
+            site: _,
+            bytes,
+            so_far,
+            rule,
+        } => {
             args.insert("to".to_owned(), text(&to.to_string()));
             args.insert("data_bytes".to_owned(), Value::from(*bytes));
+            args.insert("site_bytes".to_owned(), Value::from(*so_far));
+            args.insert("rule".to_owned(), text(rule.code()));
             "exfiltration"
         }
     };
@@ -1028,7 +1037,7 @@ mod tests {
 
     #[test]
     fn a_held_call_is_named_in_fixed_words() {
-        use crate::consequence::Risk;
+        use crate::consequence::{ExfilRule, Risk};
         use emblem_primitives::WebOrigin;
         let origin = |s: &str| -> WebOrigin { SiteUrl::parse(s).unwrap().web_origin().unwrap() };
         let ask = ConfirmAsk::new(
@@ -1047,15 +1056,39 @@ mod tests {
         let exfil = ConfirmAsk::new(
             Consequence::Exfiltration {
                 to: origin("https://b.example"),
+                site: "b.example".to_owned(),
                 bytes: 400,
+                so_far: 0,
+                rule: ExfilRule::Size,
             },
             Some(origin("https://a.example")),
             None,
         );
         assert_eq!(
             serde_json::to_value(confirm_args(&exfil)).unwrap(),
-            json!({ "action": "exfiltration", "to": "https://b.example", "data_bytes": 400 })
+            json!({ "action": "exfiltration", "to": "https://b.example", "data_bytes": 400, "site_bytes": 0, "rule": "size" })
         );
+        // ADR-011: a call held by the site's budget, or by the session's ceiling, says so.
+        for (rule, code) in [
+            (ExfilRule::SiteBudget, "budget"),
+            (ExfilRule::Ceiling, "ceiling"),
+        ] {
+            let held = ConfirmAsk::new(
+                Consequence::Exfiltration {
+                    to: origin("https://c.b.example"),
+                    site: "b.example".to_owned(),
+                    bytes: 200,
+                    so_far: 900,
+                    rule,
+                },
+                None,
+                None,
+            );
+            assert_eq!(
+                serde_json::to_value(confirm_args(&held)).unwrap(),
+                json!({ "action": "exfiltration", "to": "https://c.b.example", "data_bytes": 200, "site_bytes": 900, "rule": code })
+            );
+        }
     }
 
     /// The viewer: newest first, at most 500 lines, a run of one session's records is one group,

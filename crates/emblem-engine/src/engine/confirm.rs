@@ -8,6 +8,17 @@
 //!    press with Enter is Enter, fill is typing; `agent.fillForm` types into every field it names;
 //!    `tab.navigate` and `tab.new` with an address open that address. Anything else (hover,
 //!    scroll, focus, select, check, a dialog answer, every read) is never held.
+//!
+//!    An address (a navigation, a new tab, a link clicked) is judged by ADR-011's exfiltration
+//!    budget (`emblem_domain::consequence::DataBudget`, kept in the session's `SessionOrigins`):
+//!    no data, or an origin the person granted, costs nothing; more than 256 data bytes is held
+//!    at once; so is the address that would take its site past 1,024 unasked bytes, or the
+//!    session past 8,192. One that passes unasked is charged before it runs. **Allow once** of an
+//!    address starts its site again at 0; Deny leaves the totals as they were.
+//!
+//!    One ask at a time (ADR-011 decision 2): a call that would be held while another ask of its
+//!    session waits (an origin prompt, a bar, a Touch ID sheet) is refused at once, "an ask from
+//!    this session is already waiting", never queued.
 //! 2. **Facts** (`Wait::AgentFacts`): for an element, `Effect::AgentElementFacts` reads what the
 //!    target elements are in the page's isolated world, and the call answers `Pending` with an
 //!    outer reply of its own. Nothing of the call has run yet.
@@ -38,7 +49,7 @@ use std::collections::BTreeSet;
 
 use emblem_domain::agent_activity::{ConfirmOutcome, Decision};
 use emblem_domain::consequence::{
-    ConfirmAsk, Consequence, ElementFacts, Gesture, Risk, classify_element, classify_navigation,
+    ConfirmAsk, Consequence, DataBudget, ElementFacts, Gesture, Navigation, Risk, classify_element,
 };
 use emblem_domain::high_risk::risk_of;
 use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, TabId, WebOrigin};
@@ -187,17 +198,52 @@ fn plan(id: &str, params: &Value) -> Plan {
 }
 
 impl Engine {
-    /// The origins the session `grant` read (ADR-010 decision 4), for the exfiltration rule.
-    fn read_of(&self, grant: &AgentGrant) -> BTreeSet<WebOrigin> {
+    /// The session `grant`'s exfiltration budget and the origins the person granted it (ADR-011).
+    fn budget_of(&self, grant: &AgentGrant) -> (DataBudget, BTreeSet<WebOrigin>) {
         self.agent_origins
             .get(&grant.session())
-            .map(|o| o.read().clone())
+            .map(|o| (o.budget().clone(), o.granted()))
             .unwrap_or_default()
     }
 
-    /// The third gate (see the module docs): `Some(Pending)` when the call is held or its facts
-    /// are being read, `None` when it runs now. A call the command itself would refuse (no such
-    /// tab for the session, no view, a bad ref) is not held: it runs, and is refused.
+    /// An address the session `grant` opens unasked is sent (ADR-011): what it carries counts
+    /// against its site and the session.
+    fn charge(&mut self, grant: &AgentGrant, url: &SiteUrl) {
+        let (budget, granted) = self.budget_of(grant);
+        if let Navigation::Pass(data) = budget.judge(url, &granted) {
+            self.agent_origins
+                .entry(grant.session())
+                .or_default()
+                .budget_mut()
+                .charge(&data);
+        }
+    }
+
+    /// The held call `held` the person allowed, about `ask`, is sent now: an address carrying data
+    /// starts its site's total again at 0 (ADR-011).
+    fn allowed_out(&mut self, held: &Held, ask: &ConfirmAsk) {
+        if let Consequence::Exfiltration { site, .. } = &ask.consequence
+            && let Some(origins) = self.agent_origins.get_mut(&held.session())
+        {
+            origins.budget_mut().allowed(site);
+        }
+    }
+
+    /// Does the session `session` have an ask waiting for the person: an origin prompt, or a held
+    /// call whose bar (or Touch ID sheet) shows (ADR-011 decision 2)?
+    pub(super) fn ask_waiting(&self, session: u64) -> bool {
+        self.origin_asks.values().any(|a| a.session == session)
+            || self.held.values().any(|h| {
+                h.session() == session
+                    && matches!(h.stage, Stage::Asking { .. } | Stage::Proving { .. })
+            })
+    }
+
+    /// The third gate (see the module docs): `Some(Ok(Pending))` when the call is held or its
+    /// facts are being read, `Some(Err)` when it would be held while another ask of its session
+    /// waits (ADR-011 decision 2), `None` when it runs now. A call the command itself would refuse
+    /// (no such tab for the session, no view, a bad ref) is not held: it runs, and is refused. An
+    /// address that runs now unasked is charged to the session's budget first (ADR-011).
     pub(super) fn hold_if_consequential(
         &mut self,
         id: &str,
@@ -205,7 +251,7 @@ impl Engine {
         grant: AgentGrant,
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
-    ) -> Option<Outcome<Value>> {
+    ) -> Option<Result<Outcome<Value>, EngineError>> {
         match plan(id, params) {
             Plan::Nothing => None,
             Plan::Elements { tab, refs, gesture } => {
@@ -225,10 +271,9 @@ impl Engine {
                     stage: Stage::Resolving,
                 };
                 self.read_facts(held, web, host);
-                Some(Outcome::Pending(outer))
+                Some(Ok(Outcome::Pending(outer)))
             }
             Plan::Open { tab, url } => {
-                let consequence = classify_navigation(&url, &self.read_of(&grant))?;
                 let tab = match id {
                     "tab.navigate" => {
                         let named = tab.or(self.state.strip.selected)?;
@@ -236,6 +281,18 @@ impl Engine {
                     }
                     _ => None,
                 };
+                let (budget, granted) = self.budget_of(&grant);
+                let consequence = match budget.judge(&url, &granted) {
+                    Navigation::Free => return None,
+                    Navigation::Pass(_) => {
+                        self.charge(&grant, &url);
+                        return None;
+                    }
+                    Navigation::Hold(c) => c,
+                };
+                if self.ask_waiting(grant.session()) {
+                    return Some(Err(ask_waiting_error()));
+                }
                 let outer = self.state.ids.next_reply();
                 let held = Held {
                     outer,
@@ -248,7 +305,7 @@ impl Engine {
                     stage: Stage::Resolving,
                 };
                 self.ask(held, consequence, None, Vec::new(), web, host);
-                Some(Outcome::Pending(outer))
+                Some(Ok(Outcome::Pending(outer)))
             }
         }
     }
@@ -372,12 +429,25 @@ impl Engine {
                 let Some(gesture) = held.gesture else {
                     return self.run_held(held, web, host);
                 };
-                let seen = self.read_of(&held.grant);
-                let found = facts
-                    .iter()
-                    .find_map(|f| classify_element(gesture, f, &seen).map(|c| (c, f.clone())));
+                let (budget, granted) = self.budget_of(&held.grant);
+                let found = facts.iter().find_map(|f| {
+                    classify_element(gesture, f, &budget, &granted).map(|c| (c, f.clone()))
+                });
                 match found {
-                    None => self.run_held(held, web, host),
+                    None => {
+                        // A link it clicks unasked is an address sent (ADR-011).
+                        if gesture == Gesture::Click {
+                            for url in facts.iter().filter_map(ElementFacts::link_target) {
+                                self.charge(&held.grant, &url);
+                            }
+                        }
+                        self.run_held(held, web, host);
+                    }
+                    Some(_) if self.ask_waiting(held.session()) => {
+                        // ADR-011 decision 2: one ask at a time per session.
+                        self.audit_decision(held.outer, Decision::Refused);
+                        self.deliver(host, held.outer, Err(ask_waiting_error()));
+                    }
                     Some((consequence, about)) => {
                         self.ask(held, consequence, Some(about), facts, web, host);
                     }
@@ -387,7 +457,10 @@ impl Engine {
                 let note = recheck_note(&shown, &read);
                 self.note_agent(note);
                 match read {
-                    Ok(now) if now == shown => self.run_held(held, web, host),
+                    Ok(now) if now == shown => {
+                        self.allowed_out(&held, &ask);
+                        self.run_held(held, web, host);
+                    }
                     _ => {
                         self.audit_confirm(held.step(&ask), ConfirmOutcome::PageChanged, host);
                         self.deliver(
@@ -457,6 +530,7 @@ impl Engine {
         host: &mut dyn Host,
     ) {
         if held.gesture.is_none() {
+            self.allowed_out(&held, &ask);
             return self.run_held(held, web, host);
         }
         held.stage = Stage::Rechecking { facts, ask };
@@ -653,6 +727,11 @@ fn cant_prove(ask: &ConfirmAsk) -> EngineError {
             ask.summary()
         ),
     )
+}
+
+/// "an ask from this session is already waiting" (ADR-011 decision 2).
+fn ask_waiting_error() -> EngineError {
+    EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_ASK_WAITING)
 }
 
 /// "the person declined: submit a form on https://shop.example".

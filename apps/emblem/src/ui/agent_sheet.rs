@@ -20,9 +20,9 @@
 //!   oldest waiting ask is a session's held call (`agent_session::AgentBoard::shown_confirm`),
 //!   "“<client>” wants to submit a form on https://shop.example" (or "click “Place order”", "type
 //!   into a password field", "upload a file", "download a file", "answer a permission prompt",
-//!   "open a link carrying data to <origin>"), then the element as Emblem read it in the page
-//!   (`•••` for a secret's value; for an address carrying data, its byte count, never the address)
-//!   and the tab line. **Deny** / **Allow once**; Esc denies; no "always": each answer covers one
+//!   "open a link carrying data to <site> (<total> bytes so far this session)", ADR-011), then the
+//!   element as Emblem read it in the page (`•••` for a secret's value; for an address carrying
+//!   data, its byte count, never the address) and the tab line. **Deny** / **Allow once**; Esc denies; no "always": each answer covers one
 //!   call. Same place, same queue, same click token, same click guard, drawn in the warning
 //!   colour. It closes on the engine's timer and when its session ends.
 //! - **The tab's banner** (`banner`): on a tab an agent session read or acted on, "Controlled by
@@ -1155,10 +1155,13 @@ mod tests {
             (
                 Consequence::Exfiltration {
                     to: origin("http://localhost:9000/").unwrap(),
+                    site: "localhost".to_owned(),
                     bytes: 412,
+                    so_far: 900,
+                    rule: emblem_domain::consequence::ExfilRule::SiteBudget,
                 },
                 None,
-                "open a link carrying data to http://localhost:9000",
+                "open a link carrying data to localhost (900 bytes so far this session)",
                 "412 bytes of data in the address",
             ),
         ];

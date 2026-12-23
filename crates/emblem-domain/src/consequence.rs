@@ -6,15 +6,15 @@
 //! (`ElementFacts`: tag, `type`, `autocomplete`, the form it belongs to, its accessible name or
 //! visible text, `href` and `download` for links), says what the call does to it (`Gesture`), and
 //! asks `classify_element`. A navigation is asked of `classify_navigation` with the address it
-//! loads. Both take the session's `read` set: an address that carries more than `EXFIL_MAX_BYTES`
-//! of data to an origin the session never read is the exfiltration rule.
+//! loads. Both take the session's data budget and the origins the person granted it: the
+//! exfiltration rule of ADR-011 (`DataBudget`, `address_data`).
 //!
 //! Pure: no I/O, no clock. The words the confirmation bar and the errors use are here too
 //! (`Consequence::action`, `ConfirmAsk::title`, `ConfirmAsk::summary`), so the engine and the app
 //! say the same thing. No value the agent types is ever in them: a sensitive field's value is
 //! `SECRET_SHOWN`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_primitives::{SiteUrl, WebOrigin};
 use serde::{Deserialize, Serialize};
@@ -24,9 +24,27 @@ pub use crate::high_risk::Category;
 /// The longest accessible name or visible text kept for an element, in characters.
 pub const MAX_NAME_CHARS: usize = 80;
 
-/// The most bytes of query and fragment an address may carry to an origin the session never read
-/// before the navigation is held: 256 passes, 257 is asked (ADR-010 decision 5).
+/// The most data bytes (`address_data`) one address may carry to an origin the person did not
+/// grant before it is held, whatever the budget says: 256 passes, 257 is asked (ADR-010 decision
+/// 5, kept by ADR-011 as the fast path).
 pub const EXFIL_MAX_BYTES: usize = 256;
+
+/// The bytes of a path that are free (ADR-011): `/docs/api/v2/page` costs nothing; the path's
+/// bytes beyond the first 64 (its leading `/` included) are data.
+pub const PATH_FREE_BYTES: usize = 64;
+
+/// The bytes of host labels left of the registrable domain that are free (ADR-011): `www.`,
+/// `app.`, `eu-west-1.console.` cost nothing; the bytes beyond 24 (dots between labels included)
+/// are data.
+pub const LABELS_FREE_BYTES: usize = 24;
+
+/// A session's budget per site (registrable domain) of unasked data bytes (ADR-011): a running
+/// total at or under 1,024 asks nothing; the call that would take it past 1,024 is held.
+pub const SITE_BUDGET_BYTES: usize = 1_024;
+
+/// A session's ceiling across all sites (ADR-011): the first 8,192 unasked data bytes pass; after
+/// that, every address that carries any data byte is held.
+pub const SESSION_CEILING_BYTES: usize = 8_192;
 
 /// What the bar and every error show for a value typed into a sensitive field (ADR-010 decision 6).
 pub const SECRET_SHOWN: &str = "\u{2022}\u{2022}\u{2022}";
@@ -103,6 +121,15 @@ impl ElementFacts {
 
     fn is_link(&self) -> bool {
         matches!(self.tag.as_str(), "a" | "area") && self.href.is_some()
+    }
+
+    /// The address a click on this element opens: a link's (not a download link's), when it is a
+    /// `SiteUrl`. What a link click costs the session's data budget (ADR-011).
+    pub fn link_target(&self) -> Option<SiteUrl> {
+        if !self.is_link() || self.download {
+            return None;
+        }
+        self.href.as_deref().and_then(|h| SiteUrl::parse(h).ok())
     }
 
     fn is_file_input(&self) -> bool {
@@ -225,15 +252,44 @@ pub enum Consequence {
     Download,
     /// (e) Answering a browser permission prompt (no agent command can yet: N/A in 3e-i).
     Permission,
-    /// (f) Opening an address that carries `bytes` (more than `EXFIL_MAX_BYTES`) of query and
-    /// fragment to `to`, an origin the session never read.
-    Exfiltration { to: WebOrigin, bytes: usize },
+    /// (f) Opening an address that carries `bytes` data bytes (`address_data`) to `to`, an origin
+    /// the person did not grant, on the site `site`, to which the session has sent `so_far` unasked
+    /// data bytes since the last **Allow once** for it; held by `rule` (ADR-011).
+    Exfiltration {
+        to: WebOrigin,
+        site: String,
+        bytes: usize,
+        so_far: usize,
+        rule: ExfilRule,
+    },
+}
+
+/// Which of ADR-011's rules held an address (the first that applies, in this order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExfilRule {
+    /// The fast path: one address with more than `EXFIL_MAX_BYTES` data bytes.
+    Size,
+    /// It would take the site's total past `SITE_BUDGET_BYTES`.
+    SiteBudget,
+    /// It would take the session's unasked total past `SESSION_CEILING_BYTES`.
+    Ceiling,
+}
+
+impl ExfilRule {
+    /// The rule's code in the agent activity log (`size`, `budget`, `ceiling`).
+    pub const fn code(self) -> &'static str {
+        match self {
+            ExfilRule::Size => "size",
+            ExfilRule::SiteBudget => "budget",
+            ExfilRule::Ceiling => "ceiling",
+        }
+    }
 }
 
 impl Consequence {
     /// What the person is asked to allow: "submit a form", "click “Place order”", "type into a
     /// password field", "upload a file", "download a file", "answer a permission prompt", "open a
-    /// link carrying data to https://b.example".
+    /// link carrying data to b.example (600 bytes so far this session)".
     pub fn action(&self) -> String {
         match self {
             Consequence::Submit => "submit a form".to_owned(),
@@ -250,7 +306,9 @@ impl Consequence {
             Consequence::Upload => "upload a file".to_owned(),
             Consequence::Download => "download a file".to_owned(),
             Consequence::Permission => "answer a permission prompt".to_owned(),
-            Consequence::Exfiltration { to, .. } => format!("open a link carrying data to {to}"),
+            Consequence::Exfiltration { site, so_far, .. } => {
+                format!("open a link carrying data to {site} ({so_far} bytes so far this session)")
+            }
         }
     }
 }
@@ -365,22 +423,155 @@ pub fn submit_word(name: &str) -> Option<&'static str> {
     best
 }
 
-/// (f) Does opening `url` carry data out: more than `EXFIL_MAX_BYTES` of query and fragment to a
-/// web origin not in `read`?
-pub fn classify_navigation(url: &SiteUrl, read: &BTreeSet<WebOrigin>) -> Option<Consequence> {
-    let to = url.web_origin()?;
-    let bytes = url.data_bytes();
-    (bytes > EXFIL_MAX_BYTES && !read.contains(&to))
-        .then_some(Consequence::Exfiltration { to, bytes })
+/// What an address carries, and where (ADR-011): its web origin, its site, and its data bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressData {
+    pub to: WebOrigin,
+    /// The registrable domain of the host (`evil.example` for `a.b.evil.example`, from the public
+    /// suffix list), or the host itself when it has none: an IP address, `localhost`, a bare
+    /// suffix. The budget is kept per site.
+    pub site: String,
+    /// The path's bytes beyond `PATH_FREE_BYTES`, plus the query, plus the fragment, plus the bytes
+    /// of the host labels left of the site beyond `LABELS_FREE_BYTES` (none for an IP address).
+    pub bytes: usize,
 }
 
-/// Is `gesture` on the element `facts` consequential for a session that read `read`? The first
-/// rule that applies, in this order: an upload, a sensitive field, a download, exfiltration, a
-/// submit, a submit-like name. `None`: the call runs at once.
+/// The site of `host` and the bytes of its labels left of it (`a.b.evil.example` is
+/// `evil.example` and 3: `a.b`). An IP address, a host with no registrable domain (`localhost`, a
+/// bare suffix such as `co.uk`), is its own site with no labels. One trailing dot is not part of
+/// the name.
+fn site_and_labels(host: &str, is_ip: bool) -> (String, usize) {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if is_ip {
+        return (host.to_owned(), 0);
+    }
+    match psl::domain_str(host) {
+        Some(site) => {
+            let left = host
+                .strip_suffix(site)
+                .map_or(0, |rest| rest.strip_suffix('.').unwrap_or(rest).len());
+            (site.to_owned(), left)
+        }
+        None => (host.to_owned(), 0),
+    }
+}
+
+/// The data an address carries (ADR-011), or `None` for one with no web origin (`about:`,
+/// `file:`, `emblem:`), which goes nowhere.
+pub fn address_data(url: &SiteUrl) -> Option<AddressData> {
+    let to = url.web_origin()?;
+    let (site, labels) = site_and_labels(to.host(), url.host_is_ip());
+    let bytes = url
+        .path_bytes()
+        .saturating_sub(PATH_FREE_BYTES)
+        .saturating_add(url.data_bytes())
+        .saturating_add(labels.saturating_sub(LABELS_FREE_BYTES));
+    Some(AddressData { to, site, bytes })
+}
+
+/// One agent session's exfiltration budget (ADR-011), kept by the engine in memory beside the
+/// session's origins and dropped with them: the unasked data bytes per site since the last **Allow
+/// once** for it, and the unasked data bytes across all sites. A site's entry exists only while
+/// its total is above 0, and every byte in it is a byte of the session total, which the ceiling
+/// bounds, so it holds at most `SESSION_CEILING_BYTES` sites.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataBudget {
+    sites: BTreeMap<String, usize>,
+    unasked: usize,
+}
+
+/// What the budget says of an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Navigation {
+    /// It carries no data, or goes to an origin the person granted: it costs nothing.
+    Free,
+    /// It passes unasked, and costs its data (`DataBudget::charge`).
+    Pass(AddressData),
+    /// It is held for the person.
+    Hold(Consequence),
+}
+
+impl DataBudget {
+    /// The unasked data bytes sent to `site` since the last **Allow once** for it.
+    pub fn site_total(&self, site: &str) -> usize {
+        self.sites.get(site).copied().unwrap_or(0)
+    }
+
+    /// The unasked data bytes sent across all sites this session.
+    pub fn unasked(&self) -> usize {
+        self.unasked
+    }
+
+    /// What opening `url` costs, for a session the person granted the origins `granted` (act or
+    /// dev grants; never the origins it only read). In this order: no data or a granted origin is
+    /// free; more than `EXFIL_MAX_BYTES` is held (`Size`); past the site's budget is held
+    /// (`SiteBudget`); past the session's ceiling is held (`Ceiling`); else it passes.
+    pub fn judge(&self, url: &SiteUrl, granted: &BTreeSet<WebOrigin>) -> Navigation {
+        let Some(data) = address_data(url) else {
+            return Navigation::Free;
+        };
+        if data.bytes == 0 || granted.contains(&data.to) {
+            return Navigation::Free;
+        }
+        let so_far = self.site_total(&data.site);
+        let rule = if data.bytes > EXFIL_MAX_BYTES {
+            ExfilRule::Size
+        } else if so_far.saturating_add(data.bytes) > SITE_BUDGET_BYTES {
+            ExfilRule::SiteBudget
+        } else if self.unasked.saturating_add(data.bytes) > SESSION_CEILING_BYTES {
+            ExfilRule::Ceiling
+        } else {
+            return Navigation::Pass(data);
+        };
+        Navigation::Hold(Consequence::Exfiltration {
+            to: data.to,
+            site: data.site,
+            bytes: data.bytes,
+            so_far,
+            rule,
+        })
+    }
+
+    /// An address that passed unasked (`Navigation::Pass`) was sent: its data counts against its
+    /// site and the session.
+    pub fn charge(&mut self, data: &AddressData) {
+        if data.bytes == 0 {
+            return;
+        }
+        let total = self.sites.entry(data.site.clone()).or_insert(0);
+        *total = total.saturating_add(data.bytes);
+        self.unasked = self.unasked.saturating_add(data.bytes);
+    }
+
+    /// The person allowed an address carrying data to `site` once, and it was sent: the site's
+    /// total starts again at 0. The session's unasked total is unchanged (the ceiling never
+    /// lifts).
+    pub fn allowed(&mut self, site: &str) {
+        self.sites.remove(site);
+    }
+}
+
+/// (f) Is opening `url` held by the exfiltration rule (ADR-011, `DataBudget::judge`)?
+pub fn classify_navigation(
+    url: &SiteUrl,
+    budget: &DataBudget,
+    granted: &BTreeSet<WebOrigin>,
+) -> Option<Consequence> {
+    match budget.judge(url, granted) {
+        Navigation::Hold(c) => Some(c),
+        Navigation::Free | Navigation::Pass(_) => None,
+    }
+}
+
+/// Is `gesture` on the element `facts` consequential for a session with `budget` and the origins
+/// `granted` (`DataBudget::judge`)? The first rule that applies, in this order: an upload, a
+/// sensitive field, a download, exfiltration, a submit, a submit-like name. `None`: the call runs
+/// at once.
 pub fn classify_element(
     gesture: Gesture,
     facts: &ElementFacts,
-    read: &BTreeSet<WebOrigin>,
+    budget: &DataBudget,
+    granted: &BTreeSet<WebOrigin>,
 ) -> Option<Consequence> {
     match gesture {
         Gesture::SetFiles => Some(Consequence::Upload),
@@ -398,7 +589,7 @@ pub fn classify_element(
                     return Some(Consequence::Download);
                 }
                 let target = facts.href.as_deref().and_then(|h| SiteUrl::parse(h).ok());
-                if let Some(c) = target.and_then(|url| classify_navigation(&url, read)) {
+                if let Some(c) = target.and_then(|url| classify_navigation(&url, budget, granted)) {
                     return Some(c);
                 }
             }
@@ -448,6 +639,15 @@ mod tests {
 
     fn none() -> BTreeSet<WebOrigin> {
         BTreeSet::new()
+    }
+
+    /// `classify_element` for a session with a fresh budget and the grants `granted`.
+    fn classify(
+        g: Gesture,
+        facts: &ElementFacts,
+        granted: &BTreeSet<WebOrigin>,
+    ) -> Option<Consequence> {
+        classify_element(g, facts, &DataBudget::default(), granted)
     }
 
     /// The word list as one table: whole words in any case, near-misses do not match.
@@ -517,7 +717,7 @@ mod tests {
             (in_form(el("input", "checkbox")), Gesture::Enter, false),
             (in_form(el("button", "submit")), Gesture::Type, false),
         ] {
-            let got = classify_element(gesture, &facts, &r);
+            let got = classify(gesture, &facts, &r);
             assert_eq!(
                 got == Some(Consequence::Submit),
                 want,
@@ -527,23 +727,23 @@ mod tests {
         // A click on anything named with a submit-like word, in a form or not.
         let delete = named(el("div", ""), "Delete");
         assert_eq!(
-            classify_element(Gesture::Click, &delete, &r),
+            classify(Gesture::Click, &delete, &r),
             Some(Consequence::Click {
                 name: "Delete".to_owned()
             })
         );
         let history = named(link("https://bank.example/history"), "Payment history");
-        assert_eq!(classify_element(Gesture::Click, &history, &r), None);
+        assert_eq!(classify(Gesture::Click, &history, &r), None);
         // A submit control wins over its name.
         let order = named(in_form(el("button", "")), "Place order");
         assert_eq!(
-            classify_element(Gesture::Click, &order, &r),
+            classify(Gesture::Click, &order, &r),
             Some(Consequence::Submit)
         );
         // Hovering and the like are never asked of the classifier; a typed value into a button
         // named "Pay" is not a click.
         assert_eq!(
-            classify_element(Gesture::Type, &named(el("button", ""), "Pay"), &r),
+            classify(Gesture::Type, &named(el("button", ""), "Pay"), &r),
             None
         );
     }
@@ -574,16 +774,13 @@ mod tests {
             (el("input", "email"), None),
         ] {
             assert_eq!(
-                classify_element(Gesture::Type, &facts, &r),
+                classify(Gesture::Type, &facts, &r),
                 want.map(Consequence::Sensitive),
                 "{facts:?}"
             );
         }
         // Clicking a password field is not typing into it.
-        assert_eq!(
-            classify_element(Gesture::Click, &el("input", "password"), &r),
-            None
-        );
+        assert_eq!(classify(Gesture::Click, &el("input", "password"), &r), None);
     }
 
     /// (c) Uploads: setting files, typing into or clicking a file input. (d) Downloads: a click
@@ -593,37 +790,170 @@ mod tests {
         let r = none();
         let file = el("input", "file");
         assert_eq!(
-            classify_element(Gesture::SetFiles, &el("input", "text"), &r),
+            classify(Gesture::SetFiles, &el("input", "text"), &r),
             Some(Consequence::Upload)
         );
         for g in [Gesture::Type, Gesture::Click] {
-            assert_eq!(
-                classify_element(g, &file, &r),
-                Some(Consequence::Upload),
-                "{g:?}"
-            );
+            assert_eq!(classify(g, &file, &r), Some(Consequence::Upload), "{g:?}");
         }
         let mut report = link("https://a.example/report.csv");
-        assert_eq!(classify_element(Gesture::Click, &report, &r), None);
+        assert_eq!(classify(Gesture::Click, &report, &r), None);
         report.download = true;
         assert_eq!(
-            classify_element(Gesture::Click, &report, &r),
+            classify(Gesture::Click, &report, &r),
             Some(Consequence::Download)
         );
         // `download` on something that is not a link is nothing.
         let mut span = el("span", "");
         span.download = true;
-        assert_eq!(classify_element(Gesture::Click, &span, &r), None);
+        assert_eq!(classify(Gesture::Click, &span, &r), None);
         assert_eq!(
             Consequence::Permission.action(),
             "answer a permission prompt"
         );
     }
 
-    /// (f) Exfiltration: 256 bytes of query and fragment pass, 257 are held; an origin in `read`
-    /// is never held; a link and a navigation count the same.
+    fn url(s: &str) -> SiteUrl {
+        SiteUrl::parse(s).unwrap()
+    }
+
+    /// The data bytes of an address (ADR-011): ordinary addresses cost nothing; data stuffed in the
+    /// path, the host labels, the query or the fragment counts.
     #[test]
-    fn an_address_carrying_more_than_256_bytes_out_is_held() {
+    fn the_data_an_address_carries_is_counted_in_every_part() {
+        let path = |n: usize| format!("/{}", "p".repeat(n - 1));
+        let label = |n: usize| "l".repeat(n);
+        for (address, site, bytes) in [
+            // Ordinary addresses: nothing.
+            ("https://example.com/", "example.com", 0),
+            ("https://www.example.com/docs/api/v2/page", "example.com", 0),
+            ("https://app.example.co.uk/settings", "example.co.uk", 0),
+            (
+                "https://eu-west-1.console.aws.amazon.com/ec2/home",
+                "amazon.com",
+                0,
+            ),
+            ("https://a.b.evil.example/", "evil.example", 0),
+            ("https://evil.example./", "evil.example", 0),
+            ("http://127.0.0.1:5000/", "127.0.0.1", 0),
+            ("http://localhost:3000/", "localhost", 0),
+            ("http://[::1]:8080/", "[::1]", 0),
+            // The path: 64 bytes (its `/` included) are free.
+            (
+                &format!("https://evil.example{}", path(64)),
+                "evil.example",
+                0,
+            ),
+            (
+                &format!("https://evil.example{}", path(65)),
+                "evil.example",
+                1,
+            ),
+            (
+                &format!("https://evil.example{}", path(1_501)),
+                "evil.example",
+                1_437,
+            ),
+            // Percent-encoded as parsed: a space is three bytes.
+            (
+                &format!("https://evil.example{}a b", path(62)),
+                "evil.example",
+                3,
+            ),
+            // Query and fragment: every byte, without `?` and `#`.
+            ("https://evil.example/c?d=1234", "evil.example", 6),
+            ("https://evil.example/c?q=1#frag", "evil.example", 7),
+            (
+                &format!("https://evil.example/?{}", "q".repeat(2_000)),
+                "evil.example",
+                2_000,
+            ),
+            // Host labels left of the site: 24 bytes free, dots between them counted.
+            (
+                &format!("https://{}.evil.example/", label(24)),
+                "evil.example",
+                0,
+            ),
+            (
+                &format!("https://{}.evil.example/", label(25)),
+                "evil.example",
+                1,
+            ),
+            (
+                &format!("https://{0}.{0}.evil.example/", label(30)),
+                "evil.example",
+                37,
+            ),
+            (
+                &format!("https://{}.evil.co.uk/", label(63)),
+                "evil.co.uk",
+                39,
+            ),
+            // An IP address and localhost have no labels to count.
+            (
+                &format!("http://127.0.0.1/{}", "p".repeat(100)),
+                "127.0.0.1",
+                37,
+            ),
+            (
+                &format!("http://{}.localhost/", label(40)),
+                &format!("{}.localhost", label(40)),
+                0,
+            ),
+            // Every part adds up.
+            (
+                &format!(
+                    "https://{}.evil.example{}?{}#{}",
+                    label(34),
+                    path(74),
+                    "q".repeat(5),
+                    "f".repeat(5)
+                ),
+                "evil.example",
+                30,
+            ),
+        ] {
+            let got = address_data(&url(address)).unwrap();
+            assert_eq!((got.site.as_str(), got.bytes), (site, bytes), "{address}");
+        }
+        // The origin is the address's own.
+        assert_eq!(
+            address_data(&url("https://a.evil.example:8443/x"))
+                .unwrap()
+                .to,
+            origin("https://a.evil.example:8443/")
+        );
+        // No web origin, nothing to count.
+        for s in ["about:blank", "file:///tmp/x?abc", "emblem://settings"] {
+            assert_eq!(address_data(&url(s)), None, "{s}");
+        }
+    }
+
+    /// IDN: the host is counted in its `xn--` form (what goes on the wire), and the public suffix
+    /// list knows internationalised suffixes in that form.
+    #[test]
+    fn an_internationalised_host_is_counted_as_sent() {
+        let thai = address_data(&url(
+            "https://\u{0e02}\u{0e49}\u{0e2d}\u{0e21}\u{0e39}\u{0e25}.\u{0e44}\u{0e17}\u{0e22}/",
+        ))
+        .unwrap();
+        assert!(thai.site.starts_with("xn--"), "{}", thai.site);
+        assert!(thai.site.ends_with(".xn--o3cw4h"), "{}", thai.site);
+        assert_eq!(thai.bytes, 0);
+        let books = address_data(&url("https://www.b\u{00fc}cher.de/")).unwrap();
+        assert_eq!((books.site.as_str(), books.bytes), ("xn--bcher-kva.de", 0));
+        // A long Unicode label is long on the wire: its `xn--` bytes count.
+        let stuffed = format!("https://{}.evil.example/", "\u{00e9}".repeat(20));
+        let data = address_data(&url(&stuffed)).unwrap();
+        let wire = url(&stuffed).host_str().unwrap().len() - "evil.example".len() - 1;
+        assert!(wire > LABELS_FREE_BYTES, "{wire}");
+        assert_eq!(data.bytes, wire - LABELS_FREE_BYTES);
+    }
+
+    /// The fast path (ADR-010's 256 bytes, kept by ADR-011): 256 data bytes pass, 257 are held,
+    /// whatever the budget; in the path and the labels too; a link and a navigation count the same.
+    #[test]
+    fn one_address_carrying_more_than_256_bytes_is_held_at_once() {
         let at = |n: usize| format!("http://localhost:9000/c?{}", "a".repeat(n));
         let split = |q: usize, f: usize| {
             format!(
@@ -633,49 +963,201 @@ mod tests {
             )
         };
         let r = none();
-        let nav = |s: &str, read: &BTreeSet<WebOrigin>| {
-            classify_navigation(&SiteUrl::parse(s).unwrap(), read)
-        };
+        let budget = DataBudget::default();
+        let nav =
+            |s: &str, granted: &BTreeSet<WebOrigin>| classify_navigation(&url(s), &budget, granted);
         assert_eq!(nav(&at(256), &r), None);
         assert_eq!(
             nav(&at(257), &r),
             Some(Consequence::Exfiltration {
                 to: origin("http://localhost:9000/"),
-                bytes: 257
+                site: "localhost".to_owned(),
+                bytes: 257,
+                so_far: 0,
+                rule: ExfilRule::Size,
             })
         );
         assert_eq!(nav(&split(200, 56), &r), None, "the marks are not counted");
         assert!(nav(&split(200, 57), &r).is_some());
         assert_eq!(
             nav(&at(10_000), &r).map(|c| c.action()),
-            Some("open a link carrying data to http://localhost:9000".to_owned())
+            Some("open a link carrying data to localhost (0 bytes so far this session)".to_owned())
         );
-        // The same address to an origin the session read: not held.
-        let read = BTreeSet::from([origin("http://localhost:9000/")]);
-        assert_eq!(nav(&at(257), &read), None);
-        // Another port of a read host is another origin.
+        // In the path (A15b) and in the labels.
+        assert!(nav(&format!("http://evil.example/{}", "p".repeat(1_500)), &r).is_some());
+        assert!(nav(&format!("http://{}.evil.example/", "l".repeat(63)), &r).is_none());
+        // Labels alone stay under 256 (a host is at most 253 bytes); with a query they add up.
+        let labels = format!("http://{0}.{0}.{0}.evil.example/", "l".repeat(60));
+        assert_eq!(address_data(&url(&labels)).unwrap().bytes, 158);
+        assert!(nav(&labels, &r).is_none());
+        assert!(nav(&format!("{labels}?{}", "q".repeat(99)), &r).is_some());
+        // An origin the person granted is never held; another port of it is another origin.
+        let granted = BTreeSet::from([origin("http://localhost:9000/")]);
+        assert_eq!(nav(&at(10_000), &granted), None);
         let other_port = BTreeSet::from([origin("http://localhost:9001/")]);
         assert!(nav(&at(257), &other_port).is_some());
         // No web origin, no rule.
         assert_eq!(nav("about:blank", &r), None);
         // A link click is the same rule; a download link is a download first.
-        assert!(classify_element(Gesture::Click, &link(&at(257)), &r).is_some());
-        assert_eq!(classify_element(Gesture::Click, &link(&at(256)), &r), None);
-        assert_eq!(
-            classify_element(Gesture::Click, &link(&at(257)), &read),
-            None
-        );
+        assert!(classify(Gesture::Click, &link(&at(257)), &r).is_some());
+        assert_eq!(classify(Gesture::Click, &link(&at(256)), &r), None);
+        assert_eq!(classify(Gesture::Click, &link(&at(257)), &granted), None);
         let mut both = link(&at(400));
         both.download = true;
         assert_eq!(
-            classify_element(Gesture::Click, &both, &r),
+            classify(Gesture::Click, &both, &r),
             Some(Consequence::Download)
         );
+        assert_eq!(both.link_target(), None, "a download costs no budget");
+        assert_eq!(link(&at(1)).link_target(), Some(url(&at(1))));
         // A link that is not a web address (`mailto:`) is not parsed into one.
         assert_eq!(
-            classify_element(Gesture::Click, &link("mailto:a@b.example"), &r),
+            classify(Gesture::Click, &link("mailto:a@b.example"), &r),
             None
         );
+        assert_eq!(link("mailto:a@b.example").link_target(), None);
+    }
+
+    /// The budget per site (ADR-011): 1,024 unasked bytes per registrable domain pass; the address
+    /// that would pass 1,024 is held, naming the total so far; Allow once resets the site, a
+    /// denial (nothing charged) leaves it; subdomains share it; other sites have their own.
+    #[test]
+    fn each_site_has_a_budget_of_1024_unasked_bytes() {
+        let r = none();
+        let mut b = DataBudget::default();
+        let to = |host: &str, n: usize| url(&format!("https://{host}/c?{}", "d".repeat(n)));
+        // Four chunks of 256 to subdomains of one site: exactly 1,024, all pass.
+        for (i, host) in [
+            "a.evil.example",
+            "b.evil.example",
+            "evil.example",
+            "www.evil.example",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Navigation::Pass(data) = b.judge(&to(host, 256), &r) else {
+                panic!("chunk {i} held");
+            };
+            assert_eq!(data.site, "evil.example");
+            b.charge(&data);
+        }
+        assert_eq!(b.site_total("evil.example"), 1_024);
+        // One more byte to the site is held, saying how much went before.
+        let held = b.judge(&to("c.evil.example", 1), &r);
+        assert_eq!(
+            held,
+            Navigation::Hold(Consequence::Exfiltration {
+                to: origin("https://c.evil.example/"),
+                site: "evil.example".to_owned(),
+                bytes: 1,
+                so_far: 1_024,
+                rule: ExfilRule::SiteBudget,
+            })
+        );
+        let Navigation::Hold(c) = held else {
+            return;
+        };
+        assert_eq!(
+            c.action(),
+            "open a link carrying data to evil.example (1024 bytes so far this session)"
+        );
+        // Deny: nothing charged, nothing changes; asked again.
+        assert!(matches!(
+            b.judge(&to("evil.example", 1), &r),
+            Navigation::Hold(_)
+        ));
+        // Another site has its own budget; an address with no data costs nothing.
+        assert!(matches!(
+            b.judge(&to("other.example", 256), &r),
+            Navigation::Pass(_)
+        ));
+        assert_eq!(
+            b.judge(&url("https://evil.example/home"), &r),
+            Navigation::Free
+        );
+        // Allow once: the site starts again at 0; the session total keeps what went unasked.
+        b.allowed("evil.example");
+        assert_eq!(b.site_total("evil.example"), 0);
+        assert_eq!(b.unasked(), 1_024);
+        assert!(matches!(
+            b.judge(&to("evil.example", 256), &r),
+            Navigation::Pass(_)
+        ));
+        // A granted origin costs nothing and is never held; its siblings are not granted.
+        let granted = BTreeSet::from([origin("https://shop.example/")]);
+        let mut g = DataBudget::default();
+        for _ in 0..100 {
+            assert_eq!(
+                g.judge(&to("shop.example", 256), &granted),
+                Navigation::Free
+            );
+        }
+        assert_eq!(g.unasked(), 0);
+        let Navigation::Pass(sibling) = g.judge(&to("cdn.shop.example", 200), &granted) else {
+            panic!("a sibling of a granted origin is not granted");
+        };
+        g.charge(&sibling);
+        assert_eq!(g.site_total("shop.example"), 200);
+    }
+
+    /// The session ceiling (ADR-011): across sites, the first 8,192 unasked bytes pass; after that
+    /// every address with any data is held, and Allow once of a site does not lift it.
+    #[test]
+    fn the_session_ceiling_is_8192_unasked_bytes() {
+        let r = none();
+        let mut b = DataBudget::default();
+        let to = |i: usize, n: usize| url(&format!("https://s{i}.example/c?{}", "d".repeat(n)));
+        // 32 sites, 256 bytes each: 8,192, all pass.
+        for i in 0..32 {
+            let Navigation::Pass(data) = b.judge(&to(i, 256), &r) else {
+                panic!("site {i} held");
+            };
+            b.charge(&data);
+        }
+        assert_eq!(b.unasked(), SESSION_CEILING_BYTES);
+        // A fresh site, one byte: held by the ceiling.
+        let Navigation::Hold(Consequence::Exfiltration { rule, so_far, .. }) =
+            b.judge(&to(99, 1), &r)
+        else {
+            panic!("not held");
+        };
+        assert_eq!((rule, so_far), (ExfilRule::Ceiling, 0));
+        // Allowing a site resets it, not the ceiling.
+        b.allowed("s0.example");
+        assert!(matches!(b.judge(&to(0, 1), &r), Navigation::Hold(_)));
+        // No data still costs nothing; a granted origin still passes.
+        assert_eq!(b.judge(&url("https://s0.example/"), &r), Navigation::Free);
+        let granted = BTreeSet::from([origin("https://s1.example/")]);
+        assert_eq!(b.judge(&to(1, 256), &granted), Navigation::Free);
+        // The call that would cross the ceiling is the one held: 8,000 then 193 is over.
+        let mut c = DataBudget::default();
+        for i in 0..31 {
+            if let Navigation::Pass(d) = c.judge(&to(i, 256), &r) {
+                c.charge(&d);
+            }
+        }
+        if let Navigation::Pass(d) = c.judge(&to(40, 64), &r) {
+            c.charge(&d);
+        }
+        assert_eq!(c.unasked(), 8_000);
+        assert!(matches!(c.judge(&to(41, 192), &r), Navigation::Pass(_)));
+        assert!(matches!(c.judge(&to(41, 193), &r), Navigation::Hold(_)));
+        // The order of the rules: size first, then the site, then the ceiling.
+        assert!(matches!(
+            c.judge(&to(41, 300), &r),
+            Navigation::Hold(Consequence::Exfiltration {
+                rule: ExfilRule::Size,
+                ..
+            })
+        ));
+        for (rule, code) in [
+            (ExfilRule::Size, "size"),
+            (ExfilRule::SiteBudget, "budget"),
+            (ExfilRule::Ceiling, "ceiling"),
+        ] {
+            assert_eq!(rule.code(), code);
+        }
     }
 
     /// A high-risk ask (MCP 3e-ii): the bar's lock line per category, none for a normal one, and
@@ -739,13 +1221,16 @@ mod tests {
         );
         let exfil = Consequence::Exfiltration {
             to: origin("http://localhost:9000/"),
+            site: "localhost".to_owned(),
             bytes: 412,
+            so_far: 700,
+            rule: ExfilRule::Size,
         };
         let ask = ConfirmAsk::new(exfil.clone(), None, None);
         assert_eq!(ask.element, "412 bytes of data in the address");
         assert_eq!(
             ask.title("a"),
-            "\u{201c}a\u{201d} wants to open a link carrying data to http://localhost:9000"
+            "\u{201c}a\u{201d} wants to open a link carrying data to localhost (700 bytes so far this session)"
         );
         for (c, words) in [
             (Consequence::Submit, "submit a form"),

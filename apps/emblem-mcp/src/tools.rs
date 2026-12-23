@@ -400,7 +400,7 @@ fn session_note(name: &str) -> Option<&'static str> {
             "This session must hold an act grant for the tab's site first: call request_origin. A dialog in a tab that is not on screen is cancelled by Emblem at once, so there may be none to answer.",
         ),
         "open_tab" | "navigate" => Some(
-            "New tabs open in the background, in the session's signed-out Agent Space. An address that carries more than 256 bytes of query or fragment to a site this session has not read is held until the person allows it.",
+            "New tabs open in the background, in the session's signed-out Agent Space. Emblem counts the data an address carries (a long path, the query, the fragment, long subdomains) per site, for the whole session: an address with more than 256 bytes of it, or one that would take its site past 1 KiB (or the session past 8 KiB across sites), is held until the person allows it. Only sites the person granted are exempt. While one ask of this session waits, another is refused; wait for the answer.",
         ),
         "close_tab" => Some("Only tabs this session can see (its spaces, never private tabs)."),
         "list_tabs" => Some(

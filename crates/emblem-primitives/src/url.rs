@@ -164,6 +164,22 @@ impl SiteUrl {
         query.saturating_add(fragment)
     }
 
+    /// How many bytes the path has, as parsed and percent-encoded, with its leading `/`
+    /// (`https://a.com/x/y?q` has 4; `https://a.com` has 1, its `/`). ADR-011 counts the bytes
+    /// beyond the first 64.
+    pub fn path_bytes(&self) -> usize {
+        self.0.path().len()
+    }
+
+    /// Is the host an IPv4 or IPv6 address (`127.0.0.1`, `[::1]`), not a name? Such a host has no
+    /// labels to count (ADR-011).
+    pub fn host_is_ip(&self) -> bool {
+        matches!(
+            self.0.host(),
+            Some(::url::Host::Ipv4(_) | ::url::Host::Ipv6(_))
+        )
+    }
+
     /// `reference` read against this URL, as a link on this page would be (`/favicon.ico` on
     /// `https://a.com/x/y` is `https://a.com/favicon.ico`); `None` when the result is not a
     /// `SiteUrl` (not a URL, or a scheme off the allow-list).
@@ -336,6 +352,27 @@ mod tests {
         // Percent-encoded as parsed: a space is three bytes.
         assert_eq!(bytes("https://a.com/?a b"), 5);
         assert_eq!(bytes("about:blank"), 0);
+    }
+
+    /// ADR-011: the path's bytes (with its `/`, percent-encoded as parsed), and whether the host is
+    /// an address rather than a name.
+    #[test]
+    fn the_path_is_measured_and_an_ip_host_is_known() {
+        let url = |s: &str| SiteUrl::parse(s).unwrap();
+        assert_eq!(url("https://a.com").path_bytes(), 1);
+        assert_eq!(url("https://a.com/x/y?q=1#f").path_bytes(), 4);
+        assert_eq!(url("https://a.com/a b").path_bytes(), 6);
+        assert_eq!(url("about:blank").path_bytes(), 5);
+        for (s, ip) in [
+            ("http://127.0.0.1:5000/", true),
+            ("http://0x7f.1/", true),
+            ("http://[::1]/", true),
+            ("http://localhost/", false),
+            ("https://www.a.com/", false),
+            ("about:blank", false),
+        ] {
+            assert_eq!(url(s).host_is_ip(), ip, "{s}");
+        }
     }
 
     #[test]
