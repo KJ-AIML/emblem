@@ -189,10 +189,12 @@ mod win {
         }
         // A large download that takes ~40 s (longer than `PENDING_TTL`), for a page-opened window
         // that only downloads (#115, #84). Any query string is ignored.
+        // Not an `.exe`: SmartScreen holds an unknown program `IN_PROGRESS` for good here, whatever
+        // window it came from, and this check is about the window.
         if path == "/dl/big" || path.starts_with("/dl/big?") {
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
-                 Content-Disposition: attachment; filename=\"big-setup.exe\"\r\n\
+                 Content-Disposition: attachment; filename=\"big-setup.bin\"\r\n\
                  Cache-Control: no-store\r\nContent-Length: {BIG_TOTAL}\r\nConnection: close\r\n\r\n"
             );
             if stream.write_all(head.as_bytes()).is_err() {
