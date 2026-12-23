@@ -199,9 +199,13 @@ pub struct Settings {
     /// `window.setNewTab` directly from the new-tab page's Customize drawer; not on the Settings
     /// page.
     pub new_tab: NewTabSettings,
-    /// One switch per add-on, all off until turned on (R6). The Settings page lists them from
-    /// the schema, so a flag cannot exist without its switch.
+    /// One switch per add-on, all off until turned on (R6), but the graduated ones (ADR-013). The
+    /// Settings page lists them from the schema, so a flag cannot exist without its switch.
     pub flags: Flags,
+    /// The graduated flags (`flags::GRADUATED`, ADR-013) this profile has had turned on once. A
+    /// profile written before a flag graduated has it turned on once when it is read, and the name
+    /// lands here, so the person's later choice stands. Not on the Settings page.
+    pub graduated: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -226,6 +230,10 @@ impl Default for Settings {
             welcome_shown: false,
             new_tab: NewTabSettings::default(),
             flags: Flags::default(),
+            graduated: crate::flags::GRADUATED
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
         }
     }
 }
@@ -448,6 +456,8 @@ struct Stored {
     new_tab: Option<NewTabSettings>,
     #[serde(deserialize_with = "tolerant")]
     flags: Option<Flags>,
+    #[serde(deserialize_with = "tolerant")]
+    graduated: Option<BTreeSet<String>>,
 }
 
 impl From<Stored> for Settings {
@@ -483,7 +493,22 @@ impl From<Stored> for Settings {
             welcome_shown: stored.welcome_shown.unwrap_or(default.welcome_shown),
             new_tab: stored.new_tab.unwrap_or(default.new_tab).sanitized(),
             flags: stored.flags.unwrap_or(default.flags),
+            graduated: stored.graduated.unwrap_or_default(),
         }
+        .graduate()
+    }
+}
+
+impl Settings {
+    /// ADR-013: every graduated flag this profile has not had turned on yet is turned on now, once,
+    /// and recorded in `graduated`; a flag already recorded keeps the person's choice.
+    fn graduate(mut self) -> Settings {
+        for name in crate::flags::GRADUATED {
+            if self.graduated.insert((*name).to_owned()) {
+                self.flags.graduate(name);
+            }
+        }
+        self
     }
 }
 
@@ -816,6 +841,8 @@ mod tests {
         "welcome_shown",
         // Customised directly on the new-tab page via its Atelier Drawer (`window.setNewTab`).
         "new_tab",
+        // ADR-013: which graduated flags this profile has had turned on once; never set by hand.
+        "graduated",
     ];
 
     #[test]
@@ -881,6 +908,7 @@ mod tests {
                 site_permissions: true,
                 split_view: true,
             },
+            graduated: BTreeSet::from(["site_permissions".to_owned()]),
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -916,16 +944,43 @@ mod tests {
     fn flags_default_to_all_off_and_are_part_of_settings() {
         let s = Settings::default();
         assert_eq!(s.flags, Flags::default());
+        let graduated = crate::flags::GRADUATED;
         for (name, get) in Flags::all() {
-            assert!(!get(&s.flags), "flag {name} must default to false (R6)");
+            assert_eq!(
+                get(&s.flags),
+                graduated.contains(name),
+                "flag {name} must default to false (R6) unless it graduated (ADR-013)"
+            );
         }
         // The Settings page is generated from the schema, so the flags must be in it.
         let schema = serde_json::to_value(schemars::schema_for!(Settings)).unwrap();
         assert!(schema["properties"].get("flags").is_some(), "{schema}");
         let json = serde_json::to_value(&s).unwrap();
         for (name, _) in Flags::all() {
-            assert_eq!(json["flags"][*name], false, "{name}");
+            assert_eq!(json["flags"][*name], graduated.contains(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_graduated_flag_is_turned_on_once_and_then_the_persons_choice_stands() {
+        // ADR-013 (#83): a 0.1.4 profile stored `site_permissions: false` (usually never touched).
+        let old: Settings =
+            serde_json::from_str(r#"{"flags":{"site_permissions":false},"shield":true}"#).unwrap();
+        assert!(old.flags.site_permissions, "turned on once");
+        assert!(old.graduated.contains("site_permissions"));
+        // The person turns it off: written back and read again, it stays off.
+        let mut off = old.clone();
+        off.flags.site_permissions = false;
+        let again: Settings = serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
+        assert!(!again.flags.site_permissions, "the person's choice stands");
+        // A new profile and a profile with no flags at all have it on.
+        assert!(Settings::default().flags.site_permissions);
+        let bare: Settings = serde_json::from_str("{}").unwrap();
+        assert!(bare.flags.site_permissions);
+        // A broken `graduated` is read as empty: the flag is turned on once more, never off.
+        let broken: Settings =
+            serde_json::from_str(r#"{"flags":{"site_permissions":false},"graduated":7}"#).unwrap();
+        assert!(broken.flags.site_permissions);
     }
 
     #[test]

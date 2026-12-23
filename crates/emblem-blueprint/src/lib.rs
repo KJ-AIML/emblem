@@ -15,7 +15,7 @@ mod updates;
 
 pub use budgets::Budgets;
 pub use fields::{FLAG_PREFIX, FieldKind, FieldMeta, HOST_SET_MAX, Section, Status, duration_text};
-pub use flags::{FlagGetter, Flags};
+pub use flags::{FlagGetter, Flags, GRADUATED};
 pub use keymap::{KeyBinding, Keymap, SystemAction, SystemKey, WindowAction, WindowKey};
 pub use newtab::{
     NEWTAB_MAX_HIDDEN, NEWTAB_MAX_LABEL_CHARS, NEWTAB_MAX_PINS, NEWTAB_MAX_WALLPAPER_NAME,
