@@ -114,12 +114,11 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **Prompt injection is not solved, only contained.** A page can still mislead the agent. What Emblem
   guarantees is that the agent stays inside its spaces, its mode and the sites you allowed, and that
   the actions above wait for you. Read each bar before you allow it.
-- **Some data can still leave in addresses without a prompt.** Up to 1 KiB per site and 8 KiB in all
-  go out unasked before Emblem asks. Short pieces that fit the free allowances (64 bytes of path and 24
-  of subdomain on every address) are not counted at all, so data sent a little at a time is bounded only
-  by the call rate, and the user name and password part of an address (`https://<data>@site/`) is not
-  counted either. The red team shows both (`docs/emblem/redteam/2026-12-22-mcp3g.md`, A14c and A15c).
-  Keep the agent to tasks where what it read is not secret, and watch Agent activity.
+- **Some data can still leave in addresses without a prompt, up to a bound.** Up to 1 KiB per site
+  and 8 KiB in all go out unasked before Emblem asks, and the free bytes of ordinary addresses (64 of
+  path and 24 of subdomain each) come from a 16 KiB pool per session: at most about 24 KiB per session
+  in all (ADR-011, ADR-012). Addresses with a user name (`https://<data>@site/`) are never opened for
+  an agent. Keep the agent to tasks where what it read is not secret, and watch Agent activity.
 - **Don't also turn on Settings › Advanced › Script socket** while Agent access is on: that older
   switch (for `emblem-bench`) lets any program run by your user use the script commands (open, read
   and close your tabs, though never private ones) without a session, as it always has.

@@ -354,6 +354,10 @@ pub const AGENT_CONFIRM_CANT_PROVE: &str =
 pub const AGENT_CONFIRM_PAGE_CHANGED: &str =
     "the page changed while the person was asked; ask again";
 
+/// What an agent session's navigation, new tab or link click answers when the address carries a
+/// user name or a password (`user@site`, ADR-012): refused outright, never counted or asked.
+pub const AGENT_ADDRESS_USERINFO: &str = "addresses with a user name are not opened for agents";
+
 /// What a held call answers when its session ends while the bar shows (Stop, idle, sleep, a
 /// profile switch, Agent access off).
 pub const AGENT_CONFIRM_SESSION_ENDED: &str =

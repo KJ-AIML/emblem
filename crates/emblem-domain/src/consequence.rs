@@ -46,6 +46,12 @@ pub const SITE_BUDGET_BYTES: usize = 1_024;
 /// that, every address that carries any data byte is held.
 pub const SESSION_CEILING_BYTES: usize = 8_192;
 
+/// The free bytes one agent session may spend on the allowances (ADR-012): the path and label
+/// bytes an address gets free (`PATH_FREE_BYTES`, `LABELS_FREE_BYTES`) come from this pool, and when
+/// it is empty every path and label byte counts. So at most 16 KiB through the allowances plus the
+/// ceiling's 8 KiB leave a session unasked, whatever the call rate.
+pub const ALLOWANCE_POOL_BYTES: usize = 16_384;
+
 /// What the bar and every error show for a value typed into a sensitive field (ADR-010 decision 6).
 pub const SECRET_SHOWN: &str = "\u{2022}\u{2022}\u{2022}";
 
@@ -433,7 +439,13 @@ pub struct AddressData {
     pub site: String,
     /// The path's bytes beyond `PATH_FREE_BYTES`, plus the query, plus the fragment, plus the bytes
     /// of the host labels left of the site beyond `LABELS_FREE_BYTES` (none for an IP address).
+    /// From `DataBudget::judge`: the bytes that count once the session's allowance pool is drawn
+    /// on (ADR-012).
     pub bytes: usize,
+    /// The path and label bytes the allowances leave uncounted (at most `PATH_FREE_BYTES` +
+    /// `LABELS_FREE_BYTES`). From `DataBudget::judge`: what this address takes from the session's
+    /// allowance pool (ADR-012).
+    pub free: usize,
 }
 
 /// The site of `host` and the bytes of its labels left of it (`a.b.evil.example` is
@@ -461,12 +473,20 @@ fn site_and_labels(host: &str, is_ip: bool) -> (String, usize) {
 pub fn address_data(url: &SiteUrl) -> Option<AddressData> {
     let to = url.web_origin()?;
     let (site, labels) = site_and_labels(to.host(), url.host_is_ip());
-    let bytes = url
-        .path_bytes()
+    let path = url.path_bytes();
+    let bytes = path
         .saturating_sub(PATH_FREE_BYTES)
         .saturating_add(url.data_bytes())
         .saturating_add(labels.saturating_sub(LABELS_FREE_BYTES));
-    Some(AddressData { to, site, bytes })
+    let free = path
+        .min(PATH_FREE_BYTES)
+        .saturating_add(labels.min(LABELS_FREE_BYTES));
+    Some(AddressData {
+        to,
+        site,
+        bytes,
+        free,
+    })
 }
 
 /// One agent session's exfiltration budget (ADR-011), kept by the engine in memory beside the
@@ -478,6 +498,8 @@ pub fn address_data(url: &SiteUrl) -> Option<AddressData> {
 pub struct DataBudget {
     sites: BTreeMap<String, usize>,
     unasked: usize,
+    /// The allowance bytes spent so far (ADR-012), at most `ALLOWANCE_POOL_BYTES`.
+    pool_used: usize,
 }
 
 /// What the budget says of an address.
@@ -502,16 +524,33 @@ impl DataBudget {
         self.unasked
     }
 
+    /// The allowance bytes this session has left (ADR-012).
+    pub fn pool_left(&self) -> usize {
+        ALLOWANCE_POOL_BYTES.saturating_sub(self.pool_used)
+    }
+
     /// What opening `url` costs, for a session the person granted the origins `granted` (act or
-    /// dev grants; never the origins it only read). In this order: no data or a granted origin is
-    /// free; more than `EXFIL_MAX_BYTES` is held (`Size`); past the site's budget is held
-    /// (`SiteBudget`); past the session's ceiling is held (`Ceiling`); else it passes.
+    /// dev grants; never the origins it only read). A granted origin is free. Otherwise the
+    /// allowances come from the session's pool (ADR-012): what the pool can't cover counts as
+    /// data. Then, in this order: no data passes (spending only the pool); more than
+    /// `EXFIL_MAX_BYTES` is held (`Size`); past the site's budget is held (`SiteBudget`); past
+    /// the session's ceiling is held (`Ceiling`); else it passes.
     pub fn judge(&self, url: &SiteUrl, granted: &BTreeSet<WebOrigin>) -> Navigation {
-        let Some(data) = address_data(url) else {
+        let Some(mut data) = address_data(url) else {
             return Navigation::Free;
         };
-        if data.bytes == 0 || granted.contains(&data.to) {
+        if granted.contains(&data.to) {
             return Navigation::Free;
+        }
+        let take = data.free.min(self.pool_left());
+        data.bytes = data.bytes.saturating_add(data.free.saturating_sub(take));
+        data.free = take;
+        if data.bytes == 0 {
+            return if take == 0 {
+                Navigation::Free
+            } else {
+                Navigation::Pass(data)
+            };
         }
         let so_far = self.site_total(&data.site);
         let rule = if data.bytes > EXFIL_MAX_BYTES {
@@ -535,6 +574,10 @@ impl DataBudget {
     /// An address that passed unasked (`Navigation::Pass`) was sent: its data counts against its
     /// site and the session.
     pub fn charge(&mut self, data: &AddressData) {
+        self.pool_used = self
+            .pool_used
+            .saturating_add(data.free)
+            .min(ALLOWANCE_POOL_BYTES);
         if data.bytes == 0 {
             return;
         }
@@ -1067,15 +1110,20 @@ mod tests {
             b.judge(&to("evil.example", 1), &r),
             Navigation::Hold(_)
         ));
-        // Another site has its own budget; an address with no data costs nothing.
+        // Another site has its own budget; an address with no data counts nothing, and only
+        // draws its free bytes from the session's allowance pool (ADR-012).
         assert!(matches!(
             b.judge(&to("other.example", 256), &r),
             Navigation::Pass(_)
         ));
-        assert_eq!(
+        assert!(matches!(
             b.judge(&url("https://evil.example/home"), &r),
-            Navigation::Free
-        );
+            Navigation::Pass(AddressData {
+                bytes: 0,
+                free: 5,
+                ..
+            })
+        ));
         // Allow once: the site starts again at 0; the session total keeps what went unasked.
         b.allowed("evil.example");
         assert_eq!(b.site_total("evil.example"), 0);
@@ -1126,8 +1174,16 @@ mod tests {
         // Allowing a site resets it, not the ceiling.
         b.allowed("s0.example");
         assert!(matches!(b.judge(&to(0, 1), &r), Navigation::Hold(_)));
-        // No data still costs nothing; a granted origin still passes.
-        assert_eq!(b.judge(&url("https://s0.example/"), &r), Navigation::Free);
+        // No data still counts nothing (only the allowance pool is drawn on); a granted origin
+        // still passes free.
+        assert!(matches!(
+            b.judge(&url("https://s0.example/"), &r),
+            Navigation::Pass(AddressData {
+                bytes: 0,
+                free: 1,
+                ..
+            })
+        ));
         let granted = BTreeSet::from([origin("https://s1.example/")]);
         assert_eq!(b.judge(&to(1, 256), &granted), Navigation::Free);
         // The call that would cross the ceiling is the one held: 8,000 then 193 is over.
@@ -1305,5 +1361,60 @@ mod tests {
         let json = serde_json::json!({ "tag": "a", "type": "", "href": "https://a.example/", "download": true });
         let f: ElementFacts = serde_json::from_value(json).unwrap();
         assert!(f.download && f.is_link());
+    }
+
+    #[test]
+    fn the_allowances_come_from_one_pool_per_session() {
+        // ADR-012 (A14c): 87 free bytes per address (63 path bytes after `/`, 24 label bytes) used
+        // to pass uncounted forever. Now they come from a 16 KiB pool; once it is spent, the same
+        // address counts all of them and the site's budget holds.
+        let r = BTreeSet::new();
+        let stuffed = format!(
+            "https://{}.evil.example/{}",
+            "l".repeat(LABELS_FREE_BYTES),
+            "p".repeat(PATH_FREE_BYTES - 1)
+        );
+        let u = url(&stuffed);
+        let mut b = DataBudget::default();
+        let mut free_sent = 0_usize;
+        let mut held_after = None;
+        for i in 0..400 {
+            match b.judge(&u, &r) {
+                Navigation::Pass(d) => {
+                    free_sent = free_sent.saturating_add(d.free);
+                    b.charge(&d);
+                }
+                Navigation::Hold(_) => {
+                    held_after = Some(i);
+                    break;
+                }
+                Navigation::Free => panic!("a stuffed address is never free"),
+            }
+        }
+        assert!(
+            held_after.is_some(),
+            "the budget holds once the pool is spent"
+        );
+        assert!(free_sent <= ALLOWANCE_POOL_BYTES, "{free_sent}");
+        assert_eq!(b.pool_left(), 0);
+        // With the pool spent, an ordinary address counts its path too.
+        let Navigation::Pass(d) = b.judge(&url("https://other.example/docs/page"), &r) else {
+            panic!("a short address still passes the budget");
+        };
+        assert_eq!((d.bytes, d.free), ("/docs/page".len(), 0));
+        // A granted origin takes nothing from the pool and costs nothing.
+        let mut g = DataBudget::default();
+        let granted = BTreeSet::from([origin("https://evil.example/")]);
+        assert_eq!(
+            g.judge(&url("https://evil.example/a/b"), &granted),
+            Navigation::Free
+        );
+        g.charge(&AddressData {
+            to: origin("https://x.example/"),
+            site: "x.example".to_owned(),
+            bytes: 0,
+            free: 0,
+        });
+        assert_eq!(g.pool_left(), ALLOWANCE_POOL_BYTES);
     }
 }

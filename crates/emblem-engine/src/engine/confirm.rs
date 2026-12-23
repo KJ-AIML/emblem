@@ -281,6 +281,9 @@ impl Engine {
                     }
                     _ => None,
                 };
+                if url.has_credentials() {
+                    return Some(Err(userinfo_error()));
+                }
                 let (budget, granted) = self.budget_of(&grant);
                 let consequence = match budget.judge(&url, &granted) {
                     Navigation::Free => return None,
@@ -429,6 +432,16 @@ impl Engine {
                 let Some(gesture) = held.gesture else {
                     return self.run_held(held, web, host);
                 };
+                // ADR-012: a link to an address with a user name is never followed for an agent.
+                if gesture == Gesture::Click
+                    && facts
+                        .iter()
+                        .filter_map(ElementFacts::link_target)
+                        .any(|url| url.has_credentials())
+                {
+                    self.audit_decision(held.outer, Decision::Refused);
+                    return self.deliver(host, held.outer, Err(userinfo_error()));
+                }
                 let (budget, granted) = self.budget_of(&held.grant);
                 let found = facts.iter().find_map(|f| {
                     classify_element(gesture, f, &budget, &granted).map(|c| (c, f.clone()))
@@ -730,6 +743,11 @@ fn cant_prove(ask: &ConfirmAsk) -> EngineError {
 }
 
 /// "an ask from this session is already waiting" (ADR-011 decision 2).
+/// ADR-012: an address with a user name or a password is never opened for an agent session.
+fn userinfo_error() -> EngineError {
+    EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_ADDRESS_USERINFO)
+}
+
 fn ask_waiting_error() -> EngineError {
     EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_ASK_WAITING)
 }
