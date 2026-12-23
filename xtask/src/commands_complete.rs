@@ -67,6 +67,7 @@ pub fn gate(root: &Path) -> Result<Outcome, String> {
         Flags::all(),
         &Settings::default().flags,
         &settings,
+        &emblem_blueprint::GRADUATED,
     ));
     findings.extend(check_flag_switches(Flags::all(), Flags::fields()));
 
@@ -123,9 +124,16 @@ pub fn check_commands(registry: &Registry, help: Option<&str>) -> Vec<String> {
     out
 }
 
-/// The flag rules (R6): each flag of `all` is off in `defaults` and has an entry under `flags` in
-/// the serialized default `settings`.
-pub fn check_flags(all: &[(&str, FlagGetter)], defaults: &Flags, settings: &Value) -> Vec<String> {
+/// The flag rules (R6): each flag of `all` is off in `defaults`, unless it is one of `graduated`
+/// (ADR-013: a flag that graduated is on by default, by a recorded decision), and has an entry
+/// under `flags` in the serialized default `settings`. A graduated name that is no flag of `all`,
+/// or that is still off, is a finding too: the list and the defaults stay in step.
+pub fn check_flags(
+    all: &[(&str, FlagGetter)],
+    defaults: &Flags,
+    settings: &Value,
+    graduated: &[&str],
+) -> Vec<String> {
     let mut out = Vec::new();
     let entries = settings.get("flags").and_then(Value::as_object);
     if entries.is_none() {
@@ -135,12 +143,27 @@ pub fn check_flags(all: &[(&str, FlagGetter)], defaults: &Flags, settings: &Valu
             "give `Settings` a `flags: Flags` field, so every flag has a switch in the Settings page",
         ));
     }
+    for name in graduated {
+        match all.iter().find(|(n, _)| n == name) {
+            None => out.push(finding(
+                FLAGS_FILE,
+                &format!("graduated flag `{name}` is no flag"),
+                "list only flags of `Flags::all` in `GRADUATED` (ADR-013)",
+            )),
+            Some((_, get)) if !get(defaults) => out.push(finding(
+                FLAGS_FILE,
+                &format!("graduated flag `{name}` defaults to false"),
+                "a graduated flag is on by default (ADR-013): default it to true, or take it off `GRADUATED`",
+            )),
+            Some(_) => {}
+        }
+    }
     for (name, get) in all {
-        if get(defaults) {
+        if get(defaults) && !graduated.contains(name) {
             out.push(finding(
                 FLAGS_FILE,
                 &format!("flag `{name}` defaults to true"),
-                "a new feature is off until the person turns it on (R6): default it to false",
+                "a new feature is off until the person turns it on (R6): default it to false, or graduate it by an ADR (ADR-013)",
             ));
         }
         if entries.is_some_and(|e| !e.contains_key(*name)) {
@@ -500,15 +523,41 @@ mod tests {
     #[test]
     fn real_flags_are_off_and_in_the_default_settings() {
         let settings = serde_json::to_value(Settings::default()).unwrap();
-        let f = check_flags(Flags::all(), &Settings::default().flags, &settings);
+        let f = check_flags(
+            Flags::all(),
+            &Settings::default().flags,
+            &settings,
+            &emblem_blueprint::GRADUATED,
+        );
         assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn only_a_graduated_flag_may_default_on() {
+        let settings = serde_json::json!({ "flags": { "grown": true, "sneaky": true } });
+        let all: &[(&str, FlagGetter)] = &[("grown", |_| true), ("sneaky", |_| true)];
+        let f = check_flags(all, &Flags::default(), &settings, &["grown"]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("flag `sneaky` defaults to true"), "{}", f[0]);
+        // A graduated name that is no flag, or a graduated flag that is off, is a finding.
+        let off: &[(&str, FlagGetter)] = &[("grown", |_| false)];
+        let f = check_flags(off, &Flags::default(), &settings, &["grown", "ghost"]);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(
+            f.iter()
+                .any(|x| x.contains("graduated flag `ghost` is no flag"))
+        );
+        assert!(
+            f.iter()
+                .any(|x| x.contains("graduated flag `grown` defaults to false"))
+        );
     }
 
     #[test]
     fn a_flag_that_defaults_on_is_a_finding() {
         let settings = serde_json::json!({ "flags": { "sneaky": true, "calm": false } });
         let all: &[(&str, FlagGetter)] = &[("sneaky", |_| true), ("calm", |_| false)];
-        let f = check_flags(all, &Flags::default(), &settings);
+        let f = check_flags(all, &Flags::default(), &settings, &[]);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].contains("flag `sneaky` defaults to true"), "{}", f[0]);
         assert!(f[0].contains("R6"), "{}", f[0]);
@@ -518,7 +567,7 @@ mod tests {
     fn a_flag_with_no_settings_entry_is_a_finding() {
         let all: &[(&str, FlagGetter)] = &[("listed", |_| false), ("lost", |_| false)];
         let settings = serde_json::json!({ "flags": { "listed": false } });
-        let f = check_flags(all, &Flags::default(), &settings);
+        let f = check_flags(all, &Flags::default(), &settings, &[]);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(
             f[0].contains("flag `lost` has no entry in the default Settings"),
@@ -530,10 +579,16 @@ mod tests {
             all,
             &Flags::default(),
             &serde_json::json!({ "shield": true }),
+            &[],
         );
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].contains("Settings has no `flags` object"), "{}", f[0]);
-        let f = check_flags(all, &Flags::default(), &serde_json::json!({ "flags": 3 }));
+        let f = check_flags(
+            all,
+            &Flags::default(),
+            &serde_json::json!({ "flags": 3 }),
+            &[],
+        );
         assert_eq!(f.len(), 1, "{f:?}");
     }
 

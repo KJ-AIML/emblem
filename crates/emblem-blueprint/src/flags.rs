@@ -21,9 +21,9 @@ pub type FlagGetter = fn(&Flags) -> bool;
 /// `Settings` turns that into `Flags::default()`.
 ///
 /// `Deserialize` is written by hand, not derived with `#[serde(from)]`, because `JsonSchema`
-/// follows `from` and would describe `Stored`. `Default` is derived, so a new flag is `false`
-/// unless someone writes code to make it `true`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, JsonSchema)]
+/// follows `from` and would describe `Stored`. `Default` is written by hand too: every flag is
+/// `false` (R6) except the ones in `GRADUATED` (ADR-013), which are `true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct Flags {
     /// Search suggestions in the field.
@@ -68,8 +68,9 @@ pub struct Flags {
     pub passwords: bool,
     /// Site permissions (#80): a page that asks for the camera or the microphone gets a question
     /// (**Allow** / **Don't allow**), and **Allow** is kept for that site
-    /// (`Settings::camera_sites`, `microphone_sites`). Off by default (R6): with it off every such
-    /// request is refused at once, as before.
+    /// (`Settings::camera_sites`, `microphone_sites`). With it off every such request is refused at
+    /// once. **On by default** since 0.1.5 (#83, ADR-013: it graduated): the site may only ask, and
+    /// nothing gets the device until the person presses Allow.
     pub site_permissions: bool,
     /// Split view (#28): two pages side by side in one window, Tabs > Split Current Page (⌥⌘N).
     /// Off by default (R6): with it off there is no menu item and no key (the chords reach the
@@ -97,6 +98,40 @@ impl<'de> Deserialize<'de> for Flags {
         }
 
         deserializer.deserialize_map(FlagsVisitor)
+    }
+}
+
+/// The flags that graduated (ADR-013): on by default, and turned on once in a profile that was
+/// written before they graduated (`Settings::graduated` records it, so the person's later choice
+/// stands). Every other flag is off until turned on (R6).
+pub const GRADUATED: [&str; 1] = ["site_permissions"];
+
+impl Default for Flags {
+    fn default() -> Self {
+        Flags {
+            search_suggest: false,
+            bookmarks_bar: false,
+            easylist: false,
+            lite_tabs: false,
+            float_on_leave: false,
+            auto_update: false,
+            sidebar_hides: false,
+            spaces: false,
+            web_inspector: false,
+            tab_switching: false,
+            passwords: false,
+            site_permissions: true,
+            split_view: false,
+        }
+    }
+}
+
+impl Flags {
+    /// Turns the graduated flag `name` on (ADR-013); any other name changes nothing.
+    pub fn graduate(&mut self, name: &str) {
+        if name == "site_permissions" {
+            self.site_permissions = true;
+        }
     }
 }
 
@@ -306,11 +341,28 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn every_flag_defaults_off() {
+    fn every_flag_defaults_off_but_the_graduated_ones() {
         let flags = Flags::default();
         assert!(!Flags::all().is_empty());
         for (name, get) in Flags::all() {
-            assert!(!get(&flags), "flag {name} must default to false (R6)");
+            assert_eq!(
+                get(&flags),
+                GRADUATED.contains(name),
+                "flag {name} must default to false (R6) unless it graduated (ADR-013)"
+            );
+        }
+        // Every graduated name is a flag, and `graduate` turns exactly it on.
+        for name in GRADUATED {
+            let (_, get) = Flags::all()
+                .iter()
+                .find(|(n, _)| n == &name)
+                .expect("a graduated flag is a flag");
+            let mut off = Flags {
+                site_permissions: false,
+                ..Flags::default()
+            };
+            off.graduate(name);
+            assert!(get(&off), "{name}");
         }
     }
 
@@ -557,10 +609,10 @@ mod tests {
     }
 
     #[test]
-    fn site_permissions_defaults_false_with_its_settings_switch() {
-        // R6 (#80): until the person turns it on, every camera and microphone request is refused.
-        assert!(!Flags::default().site_permissions);
-        assert!(!crate::Settings::default().flags.site_permissions);
+    fn site_permissions_defaults_on_with_its_settings_switch() {
+        // #83, ADR-013: it graduated, so a site may ask; nothing gets the device before Allow.
+        assert!(Flags::default().site_permissions);
+        assert!(crate::Settings::default().flags.site_permissions);
         for bad in [
             r#"{}"#,
             r#"{"site_permissions":"yes"}"#,
@@ -649,10 +701,16 @@ mod tests {
 
     #[test]
     fn unknown_names_are_ignored_and_missing_ones_are_off() {
+        // A stored flags object reads a missing flag as off, graduated ones too: turning those on
+        // once is `Settings`' job (ADR-013, `Settings::graduated`).
+        let all_off = Flags {
+            site_permissions: false,
+            ..Flags::default()
+        };
         let flags: Flags = serde_json::from_str(r#"{"future":true}"#).unwrap();
-        assert_eq!(flags, Flags::default());
+        assert_eq!(flags, all_off);
         let flags: Flags = serde_json::from_str("{}").unwrap();
-        assert_eq!(flags, Flags::default());
+        assert_eq!(flags, all_off);
     }
 
     #[test]
