@@ -120,6 +120,30 @@ pub const fn current() -> &'static OsCopy {
     for_pc(IS_WINDOWS)
 }
 
+/// `text`, fixed words of ours that name the Mac's way to prove who you are, as each OS says it:
+/// "Touch ID or your password" is "Windows Hello or your password" on a PC (`emblem_sys_win::auth`).
+pub fn proof_words(text: String, pc: bool) -> String {
+    if pc {
+        text.replace("Touch ID", "Windows Hello")
+    } else {
+        text
+    }
+}
+
+/// The label of Settings field `field` on macOS (`pc == false`) or Windows (`pc == true`).
+pub fn field_label(field: &'static FieldMeta, pc: bool) -> &'static str {
+    if !pc {
+        return field.label;
+    }
+    match field.key {
+        "agent_confirm_builtin" => {
+            "Windows Hello for agent actions on bank, email and health sites"
+        }
+        "agent_confirm_hosts" => "Always confirm agent actions with Windows Hello on",
+        _ => field.label,
+    }
+}
+
 /// The help line of Settings field `field` on macOS (`pc == false`) or Windows (`pc == true`).
 /// Keeps `emblem-blueprint`'s Mac schema strings untouched while giving Windows native PC wording
 /// (parity `D-20`, `B-01`).
@@ -148,6 +172,12 @@ pub fn field_help(field: &'static FieldMeta, pc: bool) -> &'static str {
         }
         "flags.passwords" => {
             "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in Windows Credential Manager). While it is on, sites cannot offer passkeys or security keys in Emblem."
+        }
+        "agent_confirm_builtin" => {
+            "When an agent you allowed wants to submit, pay, type a password or send data on a well-known bank, payment, email or health site, Allow once also asks for Windows Hello or your Windows password. The list is small on purpose; add your own sites to \"Always confirm agent actions with Windows Hello on\"."
+        }
+        "agent_confirm_hosts" => {
+            "On these sites and their subdomains, Allow once for an agent's action also asks for Windows Hello or your Windows password. Type a site name only, such as mybank.example."
         }
         _ => field.help,
     }
@@ -180,6 +210,7 @@ mod tests {
         "your Mac",
         "the Mac",
         "keychain",
+        "Touch ID",
         "WebKit",
         "View menu",
         "View >",
@@ -227,15 +258,28 @@ mod tests {
         }
 
         for field in Settings::every_field() {
-            assert_no_mac_words(field.key, field.label);
+            assert_no_mac_words(field.key, field_label(field, true));
             assert_no_mac_words(field.key, field_help(field, true));
             if let Some(warning) = field_warning(field, true) {
                 assert_no_mac_words(field.key, warning);
             }
             // Mac side keeps the blueprint's strings verbatim.
+            assert_eq!(field_label(field, false), field.label);
             assert_eq!(field_help(field, false), field.help);
             assert_eq!(field_warning(field, false), field.warning);
         }
+    }
+
+    /// MCP 3h step 4: a high-risk site's line names what the PC asks with; the Mac's is untouched.
+    #[test]
+    fn a_high_risk_line_names_each_oss_proof() {
+        use emblem_domain::{consequence::Risk, high_risk::Category};
+        let line = Risk::High(Category::Listed).line().expect("a line");
+        assert_eq!(proof_words(line.clone(), false), line);
+        assert_eq!(
+            proof_words(line, true),
+            "\u{1f512} Site on your Windows Hello list: Windows Hello or your password is needed"
+        );
     }
 
     /// #28 (D-06, D-20): the split-view switch names the PC's own menu and key; the Mac keeps

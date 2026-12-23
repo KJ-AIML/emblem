@@ -114,6 +114,7 @@ nix = { version = "0.31", default-features = false, features = ["socket", "user"
 # exact `windows` 0.62 series GPUI already pulls in on Windows so only one copy is linked.
 windows = "0.62"
 windows-core = "0.62"
+windows-future = "0.3"
 # WebView2 COM bindings built on `windows` 0.62: emblem-web-wv2 only (gate `layers`, ADR-007). MIT.
 webview2-com = "0.39"
 
