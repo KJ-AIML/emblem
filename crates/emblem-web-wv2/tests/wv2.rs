@@ -73,6 +73,7 @@ mod win {
         "reload_from_origin_and_long_title_clip",
         "icon_links_collector_returns_declared_icons_and_skips_private",
         "sleep_and_restore_preserves_scroll_position",
+        "a_refusal_an_older_emblem_left_is_forgotten",
     ];
 
     const T1: TabId = TabId(1);
@@ -3242,6 +3243,50 @@ mod win {
                     );
                 } else {
                     r.check(false, &format!("RestoreView failed: {restored:?}"));
+                }
+            }
+
+            // Emblem 0.1.3 let WebView2 keep its refusals: a site refused then must be able to ask.
+            "a_refusal_an_older_emblem_left_is_forgotten" => {
+                // The record 0.1.3 left, in a profile no view of this run opened yet.
+                let Ok(p7) = ProfileId::parse("p7") else {
+                    r.check(false, "ProfileId::parse failed");
+                    return;
+                };
+                let store = StoreKey::Profile(p7);
+                let folder = h
+                    .profile_dir
+                    .join("WebView2/EBWebView/WV2Profile_emblem-profile-p7");
+                let kept = format!(
+                    r#"{{"profile":{{"content_settings":{{"exceptions":{{"media_stream_mic":{{"http://127.0.0.1:{port},*":{{"last_modified":"13442534732554670","setting":2}}}}}}}}}}}}"#
+                );
+                r.check(
+                    std::fs::create_dir_all(&folder).is_ok()
+                        && std::fs::write(folder.join("Preferences"), kept).is_ok(),
+                    "the old record is written",
+                );
+                if create_and_load(&mut h, T1, url(port, "/"), false, store, r).is_some() {
+                    let _ = h.take_events();
+                    let _asked = h.eval(
+                        T1,
+                        "navigator.mediaDevices.getUserMedia({audio:true}).then(()=>0,()=>0); 1",
+                    );
+                    let ask = h.wait_for(5_000, |e| {
+                        matches!(
+                            e,
+                            WebEvent::Dialog {
+                                kind: DialogKind::Permission { .. },
+                                ..
+                            }
+                        )
+                    });
+                    r.check(ask.is_some(), "the site asks for the microphone again");
+                    if let Some(WebEvent::Dialog { id, .. }) = ask {
+                        let _ = h.apply(&Effect::AnswerDialog {
+                            id,
+                            answer: DialogAnswer::Cancel,
+                        });
+                    }
                 }
             }
 
