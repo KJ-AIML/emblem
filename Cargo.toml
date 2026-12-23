@@ -140,7 +140,7 @@ as_conversions = "deny"
 debug = "line-tables-only"
 
 # The release build is what `cargo xtask bundle` ships (the 20 MB app budget, `Budgets::DEFAULT.app_size_mb`) and
-# what the bench measures. Full ("fat") LTO and one codegen unit trade build time for a smaller,
+# what the bench measures. Full ("fat") LTO, one codegen unit and `opt-level = "s"` trade build time for a smaller,
 # faster binary: on 2026-12-21 fat over thin took the bundle from 20.7 MB to 18.8 MB (#121), for a
 # release build of about 165 s instead of 125 s. Stripped symbols leave the code alone. No `panic`
 # key: a panic unwinds (R5).
@@ -148,3 +148,8 @@ debug = "line-tables-only"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+# Built for size (2026-12-23, #121 follow-up): `opt-level = "s"` took the binary from 19.79 MB to
+# 15.92 MB (-20%) with the same own footprint (`bench footprint --runs 3`: median 79.7 MB against
+# 79.5 MB) and the same CPU for 200 paced tab switches (0.04-0.06 s against 0.05 s). The page work
+# is WebKit's, not ours. Per-crate `opt-level` overrides do nothing under fat LTO (measured: 16 KB).
+opt-level = "s"

@@ -57,6 +57,10 @@ jobs:
         run: cargo deny check licenses bans
       - name: THIRD_PARTY_NOTICES.md is up to date
         run: scripts/notices.sh --check
+      # The app bundle stays within its 20 MB budget (ADR-001; #121: it crept past it unseen
+      # because nothing built the bundle). Ad-hoc signed, no smoke run; fails over the budget.
+      - name: cargo xtask bundle (size budget)
+        run: cargo xtask bundle --out target/ci-bundle
 
   # Windows 11 (P7, ADR-007). The two macOS-only crates are excluded from clippy; `cargo xtask
   # verify` excludes them from its test gate by itself. The notices check is a bash script: it
