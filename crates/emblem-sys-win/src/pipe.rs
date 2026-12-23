@@ -350,10 +350,9 @@ impl PipeListener {
             // `stop` sets its event before it takes this lock: none is left behind it.
             *waiting = next.filter(|_| !self.stopped());
         }
-        let mut pid = 0_u32;
-        // SAFETY: a server end that was connected, and a place for the id, which stays 0 on an error.
-        let _gone = unsafe { GetNamedPipeClientProcessId(raw(&pipe), &raw mut pid) };
-        Ok((PipeStream::new(pipe)?, pid))
+        let stream = PipeStream::new(pipe)?;
+        let pid = stream.client_pid().unwrap_or(0);
+        Ok((stream, pid))
     }
 
     /// The connections as they come, until `Stopper::stop`.
@@ -464,6 +463,15 @@ impl PipeStream {
             .write_within
             .store(milliseconds(within), Ordering::SeqCst);
         Ok(())
+    }
+
+    /// The process id of the client, for a server's end. `None` when it has gone.
+    pub fn client_pid(&self) -> Option<u32> {
+        let pipe = self.pipe()?;
+        let mut pid = 0_u32;
+        // SAFETY: a live handle of ours, and a place for the id.
+        unsafe { GetNamedPipeClientProcessId(raw(&pipe), &raw mut pid) }.ok()?;
+        (pid != 0).then_some(pid)
     }
 
     /// The user who owns the pipe, as a SID string: for a client, who serves it; for a server, the

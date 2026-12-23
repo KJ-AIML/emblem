@@ -240,9 +240,8 @@ pub mod pipe {
             our_user()
         }
 
-        /// Not read yet (MCP Phase 3h, step 2): the approval bar says the program is unknown.
-        fn label(_: &PipeStream) -> Option<Value> {
-            None
+        fn label(stream: &PipeStream) -> Option<Value> {
+            crate::platform::peer_label(stream)
         }
     }
 }

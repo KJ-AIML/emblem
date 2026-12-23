@@ -4063,6 +4063,21 @@ mod tests {
                 open(world, on, Path::new("unused"), &boom, forward_nowhere())
             }
 
+            /// The label of a real pipe, and what the bar makes of it: this test process, unsigned.
+            #[test]
+            fn the_label_of_our_own_pipe_is_this_process() {
+                let path = fresh_address(Path::new("unused"));
+                let listener = Os::bind(&path).unwrap();
+                let _client = connect(&path).unwrap();
+                let server = Os::next(&listener).unwrap().unwrap();
+                let label = Os::label(&server).unwrap();
+                assert_eq!(label["pid"], json!(std::process::id()));
+                let look = crate::agent_session::peer_look(Some(&label));
+                assert!(look.process.ends_with(".exe"), "{}", look.process);
+                assert_eq!(look.signing, "Unsigned binary");
+                assert!(look.warning);
+            }
+
             #[test]
             fn a_world_has_a_pipe_only_when_it_may_and_while_it_is_served() {
                 // The real world with the switch off: nothing is made. (Never opened for real here:
