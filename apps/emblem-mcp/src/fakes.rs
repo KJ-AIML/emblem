@@ -1,12 +1,13 @@
-//! A fake Emblem for the tests: a real `UnixListener` on a path in a fresh folder that speaks the
+//! A fake Emblem for the tests: a real listener (`sock`) of its own that speaks the
 //! script socket's wire (`{"id", "cmd", "params"}` in, `{"id", "ok"}` or `{"id", "err"}` out).
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 use serde_json::{Value, json};
+
+use crate::sock::{Listener, test_address};
 
 /// What the fake server does with one request.
 pub enum Reply {
@@ -28,8 +29,8 @@ pub fn fake(
     answer: impl Fn(&Value) -> Reply + Send + 'static,
 ) -> (tempfile::TempDir, PathBuf, mpsc::Receiver<Value>) {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("script.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let socket = test_address(dir.path());
+    let listener = Listener::bind(&socket).unwrap();
     let (seen, requests) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {

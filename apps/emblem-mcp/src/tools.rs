@@ -1189,7 +1189,9 @@ impl Tools {
         }
         let socket = self.link.socket();
         // In the profile folder or not: a socket that is not there is in the temporary folder.
-        let in_temp = socket.parent() != Some(self.profile.as_path());
+        // A pipe (Windows) is in no folder, and has no `.sock` at its end.
+        let in_temp = socket.extension().is_some_and(|e| e == "sock")
+            && socket.parent() != Some(self.profile.as_path());
         explain(error, &self.world, socket, in_temp, self.real)
     }
 

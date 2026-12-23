@@ -131,11 +131,11 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write, tools: &mut Tools)
 mod tests {
     use super::*;
     use crate::fakes::{Reply, err, fake, ok};
-    use crate::link::{Link, PeerUid, our_uid};
+    use crate::link::{Link, PeerUser};
+    use crate::sock::{self, Stream, User};
     use crate::tools::{COMMANDS, Limits, MAX_READ_CHARS, SESSION_COMMANDS};
     use crate::world::Mode;
     use std::io::Cursor;
-    use std::os::unix::net::UnixStream;
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
@@ -163,14 +163,14 @@ mod tests {
 
     fn rig_with(
         limits: Limits,
-        peer: Option<PeerUid>,
+        peer: Option<PeerUser>,
         answer: impl Fn(&Value, &std::path::Path) -> Reply + Send + 'static,
     ) -> Rig {
         let profile = tempfile::tempdir().unwrap();
         let at = profile.path().to_path_buf();
         let (socket_dir, socket, seen) = fake(move |r| answer(r, &at));
         let link = match peer {
-            Some(peer) => Link::with_peer(socket, peer, our_uid()),
+            Some(peer) => Link::with_peer(socket, peer, sock::us().ok()),
             None => Link::new(socket),
         };
         let tools = Tools::new(link, profile.path().to_path_buf(), "t1".to_owned(), limits);
@@ -1329,13 +1329,13 @@ mod tests {
         assert!(!first_text(&a).contains("TMPDIR"), "{}", first_text(&a));
     }
 
-    fn foreign_uid(_: &UnixStream) -> std::io::Result<u32> {
-        Ok(our_uid().wrapping_add(1))
+    fn foreign_user(_: &Stream) -> std::io::Result<User> {
+        Ok("4294967294".parse().unwrap())
     }
 
     #[test]
     fn a_server_that_is_not_ours_gets_nothing() {
-        let mut rig = rig_with(limits(), Some(foreign_uid), |r, _| ok(r, json!("secret")));
+        let mut rig = rig_with(limits(), Some(foreign_user), |r, _| ok(r, json!("secret")));
         for tool in [
             call(1, "list_tabs", json!({})),
             call(2, "read_page", json!({ "tab": 1 })),
@@ -1477,7 +1477,12 @@ mod tests {
                     3 => {
                         let target = shots.join("elsewhere.dat");
                         std::fs::write(&target, PNG).unwrap();
+                        #[cfg(unix)]
                         std::os::unix::fs::symlink(&target, &path).unwrap();
+                        // Windows lets only some accounts make a link: without one there is no
+                        // file, which is refused too.
+                        #[cfg(windows)]
+                        let _linked = std::os::windows::fs::symlink_file(&target, &path);
                     }
                     // The engine fails after writing: nothing is left behind.
                     4 => {

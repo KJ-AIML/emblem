@@ -5,7 +5,7 @@
 //! handles one tool call at a time, so there is never a second request in flight. Ids are made
 //! here (a counter); an answer under another id is somebody else's and is ignored.
 //!
-//! **Who is on the other end** is checked with `getpeereid` straight after the connect, before
+//! **Who is on the other end** is checked straight after the connect (`sock::peer`: `getpeereid`, or the pipe's owner), before
 //! anything is sent: a socket planted at the expected path by another user never receives a
 //! command (R9).
 //!
@@ -24,11 +24,12 @@
 //! `release` (a new session is asked for, which the person approves again) lets it connect anew.
 
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::sock::{self, Stream, User};
 
 /// The longest answer line read, in bytes. A page's text can be large; past this the answer is
 /// refused and the connection dropped.
@@ -38,8 +39,8 @@ pub const MAX_REPLY_LINE: usize = 8 << 20;
 /// longest quotes an 80-character element name and an origin of up to 253 bytes).
 const MAX_MESSAGE_CHARS: usize = 600;
 
-/// How the server's uid is read: `getpeereid` for real, anything in a test.
-pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
+/// How the server's user is read: `sock::peer` for real, anything in a test.
+pub type PeerUser = fn(&Stream) -> io::Result<User>;
 
 /// Why a call did not give an answer. Each is turned into a short fixed message for the agent
 /// (`tools::explain`); nothing of the socket's path or of an error text of the system is passed on.
@@ -47,7 +48,7 @@ pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
 pub enum CallError {
     /// Nothing is listening (no Emblem on that world, or it has gone).
     NotRunning,
-    /// The server on the socket is not run by the user running this program (or its uid cannot be
+    /// The server on the socket is not run by the user running this program (or that cannot be
     /// read): nothing was sent.
     Foreign,
     /// Emblem answered `busy`: too many connections, or too many requests waiting. Nothing ran.
@@ -99,7 +100,7 @@ enum Hold {
 
 /// A live connection and what was read from it past the last line.
 struct Conn {
-    stream: UnixStream,
+    stream: Stream,
     /// Bytes read after the last full line.
     pending: Vec<u8>,
     /// How many of `pending` were already searched for a newline (so a long line is scanned once).
@@ -108,8 +109,8 @@ struct Conn {
 
 pub struct Link {
     socket: PathBuf,
-    peer: PeerUid,
-    ours: u32,
+    peer: PeerUser,
+    ours: Option<User>,
     conn: Option<Conn>,
     next_id: u64,
     /// Whether the request of the latest `exchange` may have reached the server.
@@ -117,31 +118,20 @@ pub struct Link {
     hold: Hold,
 }
 
-/// The peer's uid (`getpeereid`).
-pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    nix::unistd::getpeereid(stream)
-        .map(|(uid, _gid)| uid.as_raw())
-        .map_err(io::Error::from)
-}
-
-/// Our own uid.
-pub fn our_uid() -> u32 {
-    nix::unistd::getuid().as_raw()
-}
-
-/// Is the server whose uid is `peer` one we may talk to: ourselves, nobody else.
-pub fn server_is_ours(peer: &io::Result<u32>, ours: u32) -> bool {
-    matches!(peer, Ok(uid) if *uid == ours)
+/// Is the server, whose user is `peer`, one we may talk to: ourselves, nobody else. A user that could
+/// not be read, theirs or ours, is nobody.
+pub fn server_is_ours(peer: &io::Result<User>, ours: Option<&User>) -> bool {
+    matches!((peer, ours), (Ok(peer), Some(ours)) if peer == ours)
 }
 
 impl Link {
     /// A link to `socket`, which only a server run by us may answer.
     pub fn new(socket: PathBuf) -> Link {
-        Link::with_peer(socket, peer_uid, our_uid())
+        Link::with_peer(socket, sock::peer, sock::us().ok())
     }
 
-    /// `new` with the way the server's uid is read, and ours, given (tests).
-    pub fn with_peer(socket: PathBuf, peer: PeerUid, ours: u32) -> Link {
+    /// `new` with the way the server's user is read, and ours, given (tests).
+    pub fn with_peer(socket: PathBuf, peer: PeerUser, ours: Option<User>) -> Link {
         Link {
             socket,
             peer,
@@ -224,8 +214,8 @@ impl Link {
     }
 
     fn connect(&self) -> Result<Conn, CallError> {
-        let stream = UnixStream::connect(&self.socket).map_err(|_| CallError::NotRunning)?;
-        if !server_is_ours(&(self.peer)(&stream), self.ours) {
+        let stream = Stream::connect(&self.socket).map_err(|_| CallError::NotRunning)?;
+        if !server_is_ours(&(self.peer)(&stream), self.ours.as_ref()) {
             return Err(CallError::Foreign);
         }
         Ok(Conn {
@@ -333,9 +323,7 @@ fn read_line(conn: &mut Conn, deadline: Instant) -> Result<Vec<u8>, CallError> {
         // refused connection) is not lost.
         let waits = conn.stream.set_read_timeout(Some(left(deadline)?)).is_ok();
         if !waits {
-            conn.stream
-                .set_nonblocking(true)
-                .map_err(|_| CallError::Closed)?;
+            sock::read_without_waiting(&conn.stream).map_err(|_| CallError::Closed)?;
         }
         match conn.stream.read(&mut chunk) {
             Ok(0) => return Err(CallError::Closed),
@@ -395,8 +383,8 @@ fn engine_error(err: &Value) -> CallError {
 mod tests {
     use super::*;
     use crate::fakes::{Reply, err, fake, ok};
+    use crate::sock::{Listener, test_address};
     use std::io::{BufRead as _, BufReader};
-    use std::os::unix::net::UnixListener;
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(5)
@@ -549,8 +537,8 @@ mod tests {
     fn a_trickle_cannot_outlast_the_deadline() {
         // The server sends a byte every 20 ms and never a newline: the call ends at its deadline.
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("script.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let socket = test_address(dir.path());
+        let listener = Listener::bind(&socket).unwrap();
         std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0_u8; 256];
@@ -577,21 +565,21 @@ mod tests {
     #[test]
     fn no_server_is_not_running_and_the_server_is_found_when_it_comes() {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("script.sock");
+        let socket = test_address(dir.path());
         let mut link = Link::new(socket.clone());
         assert_eq!(
             link.call("x", json!({}), soon()),
             Err(CallError::NotRunning)
         );
         // A file that is not a socket is no server either.
-        std::fs::write(&socket, b"x").unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
         assert_eq!(
-            link.call("x", json!({}), soon()),
+            Link::new(file).call("x", json!({}), soon()),
             Err(CallError::NotRunning)
         );
-        std::fs::remove_file(&socket).unwrap();
         // Emblem starts: the next call finds it.
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = Listener::bind(&socket).unwrap();
         std::thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
                 let mut writer = stream.try_clone().unwrap();
@@ -613,8 +601,8 @@ mod tests {
     #[test]
     fn an_answer_written_before_the_server_closed_is_still_read() {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("script.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let socket = test_address(dir.path());
+        let listener = Listener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut writer = stream.try_clone().unwrap();
@@ -627,7 +615,7 @@ mod tests {
             )
             .unwrap();
         });
-        let stream = UnixStream::connect(&socket).unwrap();
+        let stream = Stream::connect(&socket).unwrap();
         (&stream).write_all(b"{}\n").unwrap();
         // The server has answered and closed before anything is read.
         server.join().unwrap();
@@ -649,8 +637,8 @@ mod tests {
     #[test]
     fn a_connection_the_server_closed_is_replaced_for_the_next_call() {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("script.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let socket = test_address(dir.path());
+        let listener = Listener::bind(&socket).unwrap();
         let (closed, closes) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             while let Ok((stream, _)) = listener.accept() {
@@ -731,11 +719,12 @@ mod tests {
         assert_eq!(link.call("x", json!({}), soon()), Ok(json!("fine")));
     }
 
-    fn foreign(_: &UnixStream) -> io::Result<u32> {
-        Ok(our_uid().wrapping_add(1))
+    fn foreign(_: &Stream) -> io::Result<User> {
+        // A uid and a SID that are nobody's here.
+        Ok("4294967294".parse().unwrap())
     }
 
-    fn unknown(_: &UnixStream) -> io::Result<u32> {
+    fn unknown(_: &Stream) -> io::Result<User> {
         Err(io::Error::other("no peer"))
     }
 
@@ -743,9 +732,9 @@ mod tests {
     #[test]
     fn a_foreign_server_is_refused_before_anything_is_sent() {
         let (_dir, socket, seen) = fake(|r| ok(r, json!("secret page text")));
-        let peers: [PeerUid; 2] = [foreign, unknown];
+        let peers: [PeerUser; 2] = [foreign, unknown];
         for peer in peers {
-            let mut link = Link::with_peer(socket.clone(), peer, our_uid());
+            let mut link = Link::with_peer(socket.clone(), peer, sock::us().ok());
             assert_eq!(
                 link.call("page.text", json!({ "id": 1 }), soon()),
                 Err(CallError::Foreign)
@@ -761,8 +750,13 @@ mod tests {
             link.call("x", json!({}), soon()),
             Ok(json!("secret page text"))
         );
-        assert!(server_is_ours(&Ok(5), 5));
-        assert!(!server_is_ours(&Ok(6), 5));
-        assert!(!server_is_ours(&Err(io::Error::other("x")), 5));
+        let us = sock::us().unwrap();
+        assert!(server_is_ours(&sock::us(), Some(&us)));
+        assert!(!server_is_ours(
+            &"4294967294".parse().map_err(io::Error::other),
+            Some(&us)
+        ));
+        assert!(!server_is_ours(&Err(io::Error::other("x")), Some(&us)));
+        assert!(!server_is_ours(&sock::us(), None));
     }
 }

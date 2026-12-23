@@ -66,6 +66,17 @@ pub fn script_socket_path(profile_dir: &Path, world: &World, tmp: &Path) -> Opti
     }
 }
 
+/// The named pipe of `world` on Windows, where a socket is not a file: `\\.\pipe\emblem-<name>`,
+/// `\\.\pipe\emblem` for the real world. The rule that the app and the CLIs share. Pipe names are
+/// shared by the whole machine, so a second user running the same world gets no pipe (the name is
+/// taken), and a client checks who made the one it finds. Pure.
+pub fn script_pipe_name(world: &World) -> String {
+    match world {
+        World::Real => r"\\.\pipe\emblem".to_owned(),
+        World::Named(name) => format!(r"\\.\pipe\emblem-{}", name.as_str()),
+    }
+}
+
 /// The per-user temporary folder a socket may go in: `$TMPDIR` (`env_tmpdir`) when it is set to a
 /// non-empty absolute path, else what the system names (`user_temp`, asked only then), else
 /// `None`. Never `/tmp`: the standard library's own answer when `$TMPDIR` is unset is a folder
@@ -192,6 +203,15 @@ mod tests {
         std::fs::metadata(tempfile::tempdir().unwrap().path())
             .unwrap()
             .uid()
+    }
+
+    /// No test world's pipe is the real one, whatever its name.
+    #[test]
+    fn a_pipe_is_named_for_its_world() {
+        let named = |n: &str| script_pipe_name(&World::parse(n).unwrap());
+        assert_eq!(named("t1"), r"\\.\pipe\emblem-t1");
+        assert_eq!(named("real"), r"\\.\pipe\emblem-real");
+        assert_eq!(script_pipe_name(&World::Real), r"\\.\pipe\emblem");
     }
 
     #[test]

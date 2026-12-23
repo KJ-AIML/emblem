@@ -1,21 +1,32 @@
 //! The real `emblem-mcp` binary, over its stdio, against a fake Emblem on a real socket: what a
 //! host would see. No Emblem is started, and nothing here touches a real profile or the network.
 
-#![cfg(unix)]
-
 use std::error::Error;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::JoinHandle;
 
 use emblem_primitives::World;
 use serde_json::{Value, json};
 
+#[cfg(windows)]
+use emblem_sys_win::pipe::PipeListener as Listener;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener as Listener;
+
 type Res<T> = Result<T, Box<dyn Error>>;
 
 const BIN: &str = env!("CARGO_BIN_EXE_emblem-mcp");
+
+/// What names the folder the profiles are under.
+const HOME: &str = if cfg!(windows) {
+    "LOCALAPPDATA"
+} else {
+    "HOME"
+};
 
 /// `emblem-mcp` with `args`, a `HOME` of the test's own and, when given, a `TMPDIR`; nothing else
 /// of the environment.
@@ -23,7 +34,7 @@ fn command(args: &[&str], home: &Path, tmp: Option<&Path>) -> Command {
     let mut c = Command::new(BIN);
     c.args(args)
         .env_clear()
-        .env("HOME", home)
+        .env(HOME, home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -36,7 +47,7 @@ fn command(args: &[&str], home: &Path, tmp: Option<&Path>) -> Command {
 /// A fake Emblem on `socket`: answers `window.probe` with one tab and everything else with `null`,
 /// and gives back the requests it saw when the connection ends.
 fn fake_emblem(socket: &Path) -> Res<JoinHandle<Vec<Value>>> {
-    let listener = UnixListener::bind(socket)?;
+    let listener = Listener::bind(socket)?;
     Ok(std::thread::spawn(move || {
         let mut seen = Vec::new();
         let Ok((stream, _)) = listener.accept() else {
@@ -98,15 +109,20 @@ fn the_real_binary_refuses_a_real_world_before_touching_anything() -> Res<()> {
     let home = tempfile::tempdir()?;
     let tmp = tempfile::tempdir()?;
     // A socket where the `dev` world's would be (the profile path is too long, so it is in
-    // `$TMPDIR`): nothing may connect to it.
-    let dev = World::parse("dev")?;
-    let dev_socket = emblem_store::client_socket_path(
-        &emblem_store::profile_dir(home.path(), &dev),
-        &dev,
-        Some(tmp.path().as_os_str()),
-    )?;
-    let listener = UnixListener::bind(&dev_socket)?;
-    listener.set_nonblocking(true)?;
+    // `$TMPDIR`): nothing may connect to it. (Not on Windows: that pipe is the whole machine's, and a
+    // developer's Emblem may be serving it.)
+    #[cfg(unix)]
+    let listener = {
+        let dev = World::parse("dev")?;
+        let dev_socket = emblem_store::client_socket_path(
+            &emblem_store::profile_dir(home.path(), &dev),
+            &dev,
+            Some(tmp.path().as_os_str()),
+        )?;
+        let listener = Listener::bind(&dev_socket)?;
+        listener.set_nonblocking(true)?;
+        listener
+    };
     let cases: [&[&str]; 12] = [
         &[],
         &["--real"],
@@ -136,6 +152,7 @@ fn the_real_binary_refuses_a_real_world_before_touching_anything() -> Res<()> {
         0,
         "a file was made in HOME"
     );
+    #[cfg(unix)]
     assert!(
         matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "a refused run connected to the socket"
@@ -157,13 +174,17 @@ fn help_prints_the_usage_on_stderr_and_stops() -> Res<()> {
 /// A non-UTF-8 argument is refused with exit 64 and one line, not a panic (exit 101).
 #[test]
 fn a_non_utf8_argument_exits_64_not_101() -> Res<()> {
-    use std::os::unix::ffi::OsStrExt as _;
+    #[cfg(unix)]
+    let bad: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"t\xff".to_vec());
+    // Half of a surrogate pair.
+    #[cfg(windows)]
+    let bad: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x74, 0xd800]);
     let home = tempfile::tempdir()?;
     let mut c = Command::new(BIN);
     c.arg("--world")
-        .arg(std::ffi::OsStr::from_bytes(b"t\xff"))
+        .arg(bad)
         .env_clear()
-        .env("HOME", home.path())
+        .env(HOME, home.path())
         .stdin(Stdio::null());
     let out = c.output()?;
     assert_eq!(
@@ -185,14 +206,20 @@ fn a_non_utf8_argument_exits_64_not_101() -> Res<()> {
 fn a_session_over_stdio_against_a_fake_socket() -> Res<()> {
     let home = tempfile::tempdir()?;
     let tmp = tempfile::tempdir()?;
-    let world = World::parse("t16stdio")?;
-    let socket = emblem_store::client_socket_path(
-        &emblem_store::profile_dir(home.path(), &world),
-        &world,
-        Some(tmp.path().as_os_str()),
-    )?;
+    // A name of this run's own: a pipe's name is the whole machine's.
+    let name = format!("t16stdio-{}", std::process::id());
+    let world = World::parse(&name)?;
+    let socket = if cfg!(windows) {
+        emblem_store::script_pipe_name(&world).into()
+    } else {
+        emblem_store::client_socket_path(
+            &emblem_store::profile_dir(home.path(), &world),
+            &world,
+            Some(tmp.path().as_os_str()),
+        )?
+    };
     let server = fake_emblem(&socket)?;
-    let child = command(&["--world", "t16stdio"], home.path(), Some(tmp.path())).spawn()?;
+    let child = command(&["--world", &name], home.path(), Some(tmp.path())).spawn()?;
     let messages = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
@@ -238,6 +265,7 @@ fn a_session_over_stdio_against_a_fake_socket() -> Res<()> {
 /// system), exits 2 before it reads a message, says what to set, and sends nothing anywhere: a fake
 /// Emblem in the system's per-user folder, where the app would have bound the socket, is never
 /// connected to. With `TMPDIR` set to that folder, the same home works.
+#[cfg(unix)]
 #[test]
 fn without_tmpdir_and_a_long_profile_path_it_says_what_to_set() -> Res<()> {
     // A home deep enough that the profile folder's own socket path cannot fit.
@@ -259,7 +287,7 @@ fn without_tmpdir_and_a_long_profile_path_it_says_what_to_set() -> Res<()> {
         &world,
         Some(tmp.path().as_os_str()),
     )?;
-    let listener = UnixListener::bind(&socket)?;
+    let listener = Listener::bind(&socket)?;
     listener.set_nonblocking(true)?;
     let child = command(&["--world", "t16rare"], &home, None).spawn()?;
     let input = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string() + "\n";
@@ -296,7 +324,9 @@ fn without_tmpdir_and_a_long_profile_path_it_says_what_to_set() -> Res<()> {
 /// MCP 3g: the real profile only by `--real-profile`, in observe mode unless `--mode` says more.
 /// The real binary over stdio against a fake Emblem where the real profile's socket would be: the
 /// first tool asks for a session with the client's name and the mode (no `approval`: the real
-/// profile always asks), `tools/list` is observe's, and nothing is sent before the ask.
+/// profile always asks), `tools/list` is observe's, and nothing is sent before the ask. Not on
+/// Windows: the real profile's pipe is the whole machine's, and the person's own Emblem may serve it.
+#[cfg(unix)]
 #[test]
 fn the_real_profile_only_by_its_flag_and_through_a_session() -> Res<()> {
     let home = tempfile::tempdir()?;

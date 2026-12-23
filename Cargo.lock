@@ -1118,6 +1118,7 @@ version = "0.1.5"
 dependencies = [
  "emblem-primitives",
  "emblem-store",
+ "emblem-sys-win",
  "nix",
  "serde_json",
  "tempfile",
@@ -1178,6 +1179,7 @@ dependencies = [
  "emblem-engine",
  "emblem-primitives",
  "emblem-store",
+ "emblem-sys-win",
  "emblem-web-wk",
  "nix",
  "serde_json",

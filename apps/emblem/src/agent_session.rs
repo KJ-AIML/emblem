@@ -31,9 +31,7 @@
 //!   answers it with **Allow once** or **Deny** (`decide_confirm`). Each answer covers that one
 //!   call. It goes without an answer on the engine's 120 s timer, and when its session ends.
 //!
-//! The router's news reaches `began` and `called` only through the script socket, which exists only
-//! on unix (`G-05`), so those two are `cfg(any(unix, test))`; everything else is used on both
-//! platforms.
+//! The router's news reaches `began` and `called` only through the script socket.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -339,7 +337,6 @@ impl AgentBoard {
     /// The router bound session `session` (the answer to ask `reply`): it is live from `now`, in
     /// the mode the engine granted. What the person approved names it; an approval the board did
     /// not see (none in practice) is named by the router's word.
-    #[cfg(any(unix, test))]
     pub fn began(
         &mut self,
         session: u64,
@@ -365,7 +362,6 @@ impl AgentBoard {
 
     /// A call of `session` at `now`: its idle clock starts again, and `tab` (the tab it read or
     /// acted on, if any) gets its banner.
-    #[cfg(any(unix, test))]
     pub fn called(&mut self, session: u64, tab: Option<TabId>, now: Instant) {
         if let Some(live) = self.live.get_mut(&session) {
             live.last_call = now;
