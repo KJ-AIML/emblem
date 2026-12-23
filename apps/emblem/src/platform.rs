@@ -128,11 +128,22 @@ pub fn watch_away(on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::an
     Some(held)
 }
 
-/// Windows: not watched yet, so a lock or a sleep does not end an agent session (parity `G-05`; MCP
-/// Phase 3h, step 3: `WTSRegisterSessionNotification`).
+/// Windows: the same, from the suspend notice and the session's lock (`emblem_sys_win::away`). `None`
+/// when neither could be asked for.
 #[cfg(windows)]
-pub fn watch_away(_on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::any::Any>> {
-    None
+pub fn watch_away(on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::any::Any>> {
+    use emblem_sys_win::away::{self, Away};
+    let subscription = away::subscribe(move |why| {
+        on(match why {
+            Away::Sleep => "the PC went to sleep",
+            Away::Lock => "the screen locked",
+        });
+    });
+    if !subscription.is_active() {
+        return None;
+    }
+    let held: Box<dyn std::any::Any> = Box::new(subscription);
+    Some(held)
 }
 
 /// Who is on the other end of the script socket (ADR-010 decision 3), as a label for the approval
