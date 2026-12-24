@@ -131,6 +131,20 @@ pub fn cpu_time_ns(pid: i32) -> Result<u64, SysError> {
 /// The process's short executable filename (e.g. `"msedgewebview2.exe"`), or `None` when the
 /// process has exited or is not ours to inspect.
 pub fn process_name(pid: i32) -> Option<String> {
+    let full = full_name(pid)?;
+    let short = Path::new(&full)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(full);
+    Some(short)
+}
+
+/// The path of the process's executable, or `None` as in [`process_name`].
+pub fn image_path(pid: u32) -> Option<String> {
+    full_name(i32::try_from(pid).ok()?)
+}
+
+fn full_name(pid: i32) -> Option<String> {
     let handle = open_query(pid).ok()?;
     let mut buf = [0_u16; 1024];
     let mut len = u32::try_from(buf.len()).ok()?;
@@ -146,12 +160,7 @@ pub fn process_name(pid: i32) -> Option<String> {
     }
     .ok()?;
     let written = usize::try_from(len).ok()?;
-    let full = String::from_utf16_lossy(buf.get(..written)?);
-    let short = Path::new(&full)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or(full);
-    Some(short)
+    Some(String::from_utf16_lossy(buf.get(..written)?))
 }
 
 /// Snapshot of `(pid, parent_pid)` pairs for every running process.

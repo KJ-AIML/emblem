@@ -131,9 +131,8 @@ true, and none of them can be done by the agent, an environment variable or a de
   things the agent can do through these tools; Emblem's own download and permission dialogs still ask
   you.
 - **On Windows** (parity `G-05`) the socket is a named pipe, `\\.\pipe\emblem-<world>`, open to your
-  Windows user only. Not there yet: the approval bar does not say which program is asking, a locked or
-  sleeping PC does not end a session, and actions on high-risk sites are always declined (they need
-  Windows Hello).
+  Windows user only. Not there yet: a locked or sleeping PC does not end a session, and actions on
+  high-risk sites are always declined (they need Windows Hello).
 
 ## Start a test world, then the server
 

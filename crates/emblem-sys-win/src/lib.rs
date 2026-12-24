@@ -23,6 +23,7 @@ pub mod os;
 pub mod overlay;
 pub mod panels;
 pub mod pasteboard;
+pub mod peer;
 pub mod pipe;
 pub mod pressure;
 pub mod proc;

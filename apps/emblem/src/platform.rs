@@ -161,7 +161,7 @@ pub fn watch_away(_on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::a
 
 /// Who is on the other end of the script socket (ADR-010 decision 3), as a label for the approval
 /// sheet: `{pid, path, signing}`, read from the socket's audit token (`emblem_sys_mac::peer`).
-/// Windows cannot tell yet (`script_transport::pipe`; MCP Phase 3h, step 2: Authenticode).
+/// The Windows one is below.
 #[cfg(target_os = "macos")]
 pub fn peer_label(stream: &std::os::unix::net::UnixStream) -> Option<serde_json::Value> {
     Some(describe_peer(&emblem_sys_mac::peer::identify(stream)))
@@ -186,6 +186,24 @@ fn describe_peer(peer: &emblem_sys_mac::peer::PeerIdentity) -> serde_json::Value
         Signing::Unknown => "unknown".to_owned(),
     };
     serde_json::json!({ "pid": peer.pid, "path": peer.path, "signing": signing })
+}
+
+/// Windows: the pipe's client, its executable and that file's Authenticode signature
+/// (`emblem_sys_win::peer`), in the Mac's words: `signed <name on the certificate>` (a certificate
+/// has no team), `unsigned`, `invalid signature` or `unknown`.
+#[cfg(windows)]
+pub fn peer_label(stream: &emblem_sys_win::pipe::PipeStream) -> Option<serde_json::Value> {
+    use emblem_sys_win::peer::Signing;
+    let peer = emblem_sys_win::peer::identify(stream);
+    let signing = match peer.signing {
+        Signing::Signed { subject } => {
+            format!("signed {}", subject.as_deref().unwrap_or("(no name)"))
+        }
+        Signing::Unsigned => "unsigned".to_owned(),
+        Signing::Invalid => "invalid signature".to_owned(),
+        Signing::Unknown => "unknown".to_owned(),
+    };
+    Some(serde_json::json!({ "pid": peer.pid, "path": peer.path, "signing": signing }))
 }
 
 #[cfg(all(test, target_os = "macos"))]
