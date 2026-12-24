@@ -41,6 +41,9 @@ mod win {
     use emblem_web_wv2::{DownloadSetup, WvEngine, wv};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOP, MSG,
         MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
@@ -73,6 +76,7 @@ mod win {
         "reload_from_origin_and_long_title_clip",
         "icon_links_collector_returns_declared_icons_and_skips_private",
         "sleep_and_restore_preserves_scroll_position",
+        "hidden_tab_loads_promptly_and_stays_hidden",
     ];
 
     const T1: TabId = TabId(1);
@@ -729,6 +733,36 @@ mod win {
         match SiteUrl::parse("http://127.0.0.1/") {
             Ok(u) => u,
             Err(_) => std::process::exit(99),
+        }
+    }
+
+    /// Keeps every core busy, below normal priority, until dropped (30 s at most).
+    struct BusyPc(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl BusyPc {
+        fn start() -> Self {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let until = Instant::now() + Duration::from_secs(30);
+            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    // SAFETY: lowers the priority of this thread only, through its pseudo handle.
+                    let _set = unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
+                    };
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until
+                    {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            Self(stop)
+        }
+    }
+
+    impl Drop for BusyPc {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -3243,6 +3277,54 @@ mod win {
                 } else {
                     r.check(false, &format!("RestoreView failed: {restored:?}"));
                 }
+            }
+
+            "hidden_tab_loads_promptly_and_stays_hidden" => {
+                // #136: a hidden tab's process ran at idle priority, so on a busy PC a page opened
+                // behind a visible one took about 3 s to load, and over 8 s at worst. In front it
+                // takes about 0.1 s. The load here is one thread per core, below normal priority:
+                // above idle, and still behind whatever else the PC is doing.
+                // SAFETY: `h.host_hwnd` is our test-owned off-screen window on the UI thread.
+                let _shown = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                let Some(_front) =
+                    create_and_load(&mut h, T1, url(port, "/"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                h.pump_for(500);
+                let _busy = BusyPc::start();
+                let mut times = Vec::new();
+                for tab in (2..=6).map(TabId) {
+                    let _ = h.take_events();
+                    let started = Instant::now();
+                    // Never placed, so its container is hidden from the start.
+                    let made = h.apply(&Effect::CreateView {
+                        tab,
+                        url: Some(url(port, "/second")),
+                        private: false,
+                        share_store_with: None,
+                        store: StoreKey::World,
+                    });
+                    r.check(made.is_ok(), &format!("CreateView({tab:?}) behind"));
+                    let done = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab });
+                    let took = started.elapsed();
+                    r.check(done.is_some(), &format!("LoadFinished for {tab:?} behind"));
+                    times.push(took.as_millis());
+                    let state = h.eval(tab, "document.visibilityState");
+                    r.check(
+                        state.as_deref() == Ok("hidden"),
+                        &format!("the page knows it is hidden: {state:?}"),
+                    );
+                }
+                // The median: one of the five may meet a cold start on the busy PC.
+                times.sort_unstable();
+                let median = times.get(2).copied().unwrap_or(u128::MAX);
+                println!("  pages opened behind took {times:?} ms");
+                r.check(
+                    median < 2_000,
+                    &format!("the median page opened behind took {median} ms"),
+                );
             }
 
             other => {
