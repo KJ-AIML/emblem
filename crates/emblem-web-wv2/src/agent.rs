@@ -48,11 +48,21 @@ pub(crate) struct FrameTarget {
 #[derive(Default, Clone)]
 pub(crate) struct AgentFrames {
     entries: Rc<RefCell<Vec<(String, FrameTarget)>>>,
+    /// The document (its CDP loader id) an off-screen action last drew ([`dispatch_off_screen`]).
+    drawn: Rc<RefCell<Option<String>>>,
 }
 
 impl AgentFrames {
     pub(crate) fn clear(&self) {
         self.entries.borrow_mut().clear();
+    }
+
+    fn is_drawn(&self, document: &str) -> bool {
+        !document.is_empty() && self.drawn.borrow().as_deref() == Some(document)
+    }
+
+    fn set_drawn(&self, document: String) {
+        *self.drawn.borrow_mut() = Some(document);
     }
 
     pub(crate) fn replace(&self, list: Vec<(String, FrameTarget)>) {
@@ -641,8 +651,80 @@ fn dispatch_cdp_sequence(
     }
     let (method, params) = steps.remove(0);
     let wv_next = webview.clone();
+    if !steps.is_empty() && is_mouse_move(&params) {
+        // Chromium answers a move at the page's next frame, and a hidden page makes none: waiting
+        // costs its 5 s time limit. The press that follows delivers the move first, in order.
+        cdp::call(&webview, method, &params, |_| {});
+        dispatch_cdp_sequence(wv_next, steps, on_done);
+        return;
+    }
     cdp::call(&webview, method, &params, move |_| {
         dispatch_cdp_sequence(wv_next, steps, on_done);
+    });
+}
+
+fn is_mouse_move(params: &Value) -> bool {
+    params.get("type").and_then(Value::as_str) == Some("mouseMoved")
+}
+
+type AfterDraw = Box<dyn FnOnce(bool)>;
+
+/// How long an action waits for a page to be drawn.
+const DRAW_LIMIT_MS: u32 = 1_500;
+
+/// Draws a page that is not on screen, by taking a picture nobody keeps, then runs `then(drawn)`.
+/// Unlike showing the page, this does not tell it that it became visible. A page with nothing new
+/// to draw answers only when something changes, hence the limit.
+fn draw_page(webview: &ICoreWebView2, then: impl FnOnce(bool) + 'static) {
+    let then: Rc<RefCell<Option<AfterDraw>>> = Rc::new(RefCell::new(Some(Box::new(then))));
+    let late = Rc::clone(&then);
+    crate::later::run_in(DRAW_LIMIT_MS, move || {
+        let then = late.borrow_mut().take();
+        if let Some(then) = then {
+            then(false);
+        }
+    });
+    let params = json!({ "format": "jpeg", "quality": 1 });
+    cdp::call(webview, "Page.captureScreenshot", &params, move |answer| {
+        let then = then.borrow_mut().take();
+        if let Some(then) = then {
+            then(answer.is_some());
+        }
+    });
+}
+
+/// Sends `steps` to a page that is not on screen. Chromium drops input to a document it has never
+/// drawn (and still answers that it was sent), so `document` is drawn first, once. A hover is one
+/// move, which arrives at the page's next frame, so a second picture makes that frame.
+fn dispatch_off_screen(
+    webview: ICoreWebView2,
+    frames: &AgentFrames,
+    document: String,
+    action: AgentAction,
+    steps: Vec<(&'static str, Value)>,
+    on_done: impl FnOnce() + 'static,
+) {
+    let wv_input = webview.clone();
+    let input = move || {
+        if action != AgentAction::Hover {
+            dispatch_cdp_sequence(wv_input, steps, on_done);
+            return;
+        }
+        for (method, params) in &steps {
+            cdp::call(&wv_input, method, params, |_| {});
+        }
+        draw_page(&wv_input, move |_| on_done());
+    };
+    if frames.is_drawn(&document) {
+        input();
+        return;
+    }
+    let frames = frames.clone();
+    draw_page(&webview, move |drawn| {
+        if drawn {
+            frames.set_drawn(document);
+        }
+        input();
     });
 }
 
@@ -731,9 +813,11 @@ fn build_cdp_key_steps(chord: &CdpKeyChord) -> Vec<(&'static str, Value)> {
 /// Executes `Effect::AgentAct` on WebView2: uses CDP `Input.*` (`is_trusted: true`) for main-frame
 /// `click`/`dblclick`/`hover`/`press`, falling back to isolated-world JS (`is_trusted: false`) for
 /// `fill`/`select`/`check`/`scroll`/`focus`, subframe refs, zero-area elements, or unknown keys.
+/// `on_screen`: can the person see this page now?
 pub(crate) fn act_on_tab(
     webview: &ICoreWebView2,
     frames: &AgentFrames,
+    on_screen: bool,
     req: ActRequest,
     events: Events,
 ) {
@@ -818,6 +902,11 @@ pub(crate) fn act_on_tab(
             return;
         };
 
+        let document = tree_json
+            .as_deref()
+            .and_then(cdp::main_loader_id)
+            .unwrap_or_default();
+
         if !use_cdp {
             let wv_after = wv.clone();
             let frames_after = frames_owned.clone();
@@ -891,7 +980,8 @@ pub(crate) fn act_on_tab(
                         };
                         if !steps.is_empty() {
                             let wv_done = wv_loc.clone();
-                            dispatch_cdp_sequence(wv_loc, steps, move || {
+                            let frames_draw = frames_owned.clone();
+                            let on_done = move || {
                                 let url_after = view::read_source_url(&wv_done)
                                     .map(|u| u.as_str().to_owned())
                                     .unwrap_or_default();
@@ -906,7 +996,19 @@ pub(crate) fn act_on_tab(
                                     max_units,
                                     events,
                                 );
-                            });
+                            };
+                            if on_screen {
+                                dispatch_cdp_sequence(wv_loc, steps, on_done);
+                            } else {
+                                dispatch_off_screen(
+                                    wv_loc,
+                                    &frames_draw,
+                                    document,
+                                    action,
+                                    steps,
+                                    on_done,
+                                );
+                            }
                             return;
                         }
                         let wv_fb = wv_loc.clone();
@@ -1420,6 +1522,15 @@ mod tests {
         assert!(!can_use_cdp_input(AgentAction::Click, "f1:e1"));
         assert!(!can_use_cdp_input(AgentAction::Fill, "e1"));
         assert!(!can_use_cdp_input(AgentAction::Select, "e1"));
+    }
+
+    #[test]
+    fn a_document_is_drawn_once_and_the_next_one_again() {
+        let frames = AgentFrames::default();
+        assert!(!frames.is_drawn("L1"));
+        frames.set_drawn("L1".to_owned());
+        assert!(frames.is_drawn("L1"));
+        assert!(!frames.is_drawn("L2"));
     }
 
     #[test]

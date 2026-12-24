@@ -56,12 +56,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MBUTTON, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, KillTimer, MSG,
-    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
-    RegisterClassW, SW_HIDE, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_APP,
-    WM_NCDESTROY, WM_QUIT, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GWLP_USERDATA,
+    GetAncestor, GetClientRect, GetWindowLongPtrW, HWND_MESSAGE, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_NCDESTROY, WM_QUIT, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -621,6 +622,46 @@ fn sync_controller_bounds(hwnd: HWND, ctrl: &ICoreWebView2Controller) {
         // SAFETY: resizes the WebView2 controller to fill its container.
         let _ok = unsafe { ctrl.SetBounds(rect) };
     }
+}
+
+/// The size an agent's page gets when nothing has given it one (the Mac's, `agent_input.rs`).
+const UNSIZED_PAGE: (i32, i32) = (1280, 800);
+
+/// Has nobody given this container a size? A tab opened behind another is made 1 x 1 and gets its
+/// place only when it is first shown, and a minimised window shrinks its pages to the same.
+fn is_unsized(width: i32, height: i32) -> bool {
+    width <= 1 || height <= 1
+}
+
+/// Gives an unsized page a real size before an agent uses it. In a 1 x 1 page every element is
+/// outside the view: a click can't be aimed, so it was sent as a script's click, which skips the
+/// check that nothing covers the target. The host's own `place` sets the true size later.
+fn ensure_layout_size(hwnd: HWND) {
+    let mut rect = RECT::default();
+    // SAFETY: queries the client rect of our live container `HWND`.
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() || !is_unsized(rect.right, rect.bottom) {
+        return;
+    }
+    let (w, h) = UNSIZED_PAGE;
+    // SAFETY: resizes our live container without moving, showing or activating it; its `WM_SIZE`
+    // resizes the WebView2 controller.
+    let _ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            w,
+            h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Can the person see this container: shown, in a window that is not minimised?
+fn is_on_screen(hwnd: HWND) -> bool {
+    // SAFETY: these only read the state of our live container `HWND` and of its top window.
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(GetAncestor(hwnd, GA_ROOT)).as_bool() }
 }
 
 /// Arguments to create one WebView2 [`View`].
@@ -2651,6 +2692,19 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
     }
     let Some(webview) = webview else { return };
 
+    // Outside the borrow above: the resize sends `WM_SIZE` to our own window procedure.
+    if matches!(
+        op,
+        PendingOp::AgentSnapshot(_)
+            | PendingOp::AgentAct(_)
+            | PendingOp::AgentFillForm(_)
+            | PendingOp::AgentWaitFor(_)
+            | PendingOp::AgentFindRefs(_)
+    ) {
+        let hwnd = rc.borrow().hwnd;
+        ensure_layout_size(hwnd);
+    }
+
     // Cancel held dialogs before starting a navigation so an `alert` never blocks leaving the page.
     if matches!(
         op,
@@ -2792,7 +2846,8 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
         }
         PendingOp::AgentAct(req) => {
             let frames = rc.borrow().agent_frames.clone();
-            crate::agent::act_on_tab(&webview, &frames, req, events);
+            let hwnd = rc.borrow().hwnd;
+            crate::agent::act_on_tab(&webview, &frames, is_on_screen(hwnd), req, events);
         }
         PendingOp::AgentFillForm(req) => {
             let frames = rc.borrow().agent_frames.clone();
@@ -3072,6 +3127,14 @@ fn read_stream_bytes(stream: &IStream) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_page_nobody_sized_is_given_a_size() {
+        assert!(super::is_unsized(1, 1));
+        assert!(super::is_unsized(0, 600));
+        assert!(!super::is_unsized(2, 2));
+        assert!(!super::is_unsized(484, 746));
+    }
 
     #[test]
     fn restore_finish_is_claimed_once_by_whichever_comes_first() {

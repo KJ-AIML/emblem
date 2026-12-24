@@ -34,6 +34,7 @@ mod win {
     use emblem_domain::{
         DialogAnswer, DialogKind, FindQuery, FindStatus, FindStep, LoadFailure, Secret,
     };
+    use emblem_engine::cmds::{AgentAction, SnapshotMode};
     use emblem_engine::{Effect, PipAnswer, WebEngine, WebEvent};
     use emblem_primitives::{
         DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
@@ -78,6 +79,7 @@ mod win {
         "sleep_and_restore_preserves_scroll_position",
         "a_refusal_an_older_emblem_left_is_forgotten",
         "hidden_tab_loads_promptly_and_stays_hidden",
+        "agent_acts_on_a_tab_never_shown",
     ];
 
     const T1: TabId = TabId(1);
@@ -274,6 +276,22 @@ mod win {
                 "200 OK",
                 "",
                 "<!doctype html><html><head><title>Home Page</title></head><body><h1>Home</h1></body></html>"
+                    .to_owned(),
+            ),
+            "/agent-cover" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>cover</title><body style='margin:0'>\
+                 <button id=go style='position:fixed;left:400px;top:300px'>Go on</button>\
+                 <input id=box aria-label='Name box' style='position:fixed;left:400px;top:400px'>\
+                 <button id=pay style='position:fixed;left:40px;top:40px'>Pay now</button>\
+                 <div style='position:fixed;left:0;top:0;width:300px;height:150px;background:#eee'>\
+                 Cookies</div><script>window.log=[];window.vis=[];\
+                 document.onvisibilitychange=()=>vis.push(document.visibilityState);\
+                 box.onmouseenter=e=>log.push('over-'+e.isTrusted);\
+                 go.onclick=e=>log.push('go-'+e.isTrusted);\
+                 pay.onclick=e=>log.push('paid');\
+                 box.onkeydown=e=>log.push('key-'+e.isTrusted);</script>"
                     .to_owned(),
             ),
             "/second" => (
@@ -674,6 +692,20 @@ mod win {
             match ev {
                 WebEvent::EvalResult { value, .. } => value,
                 _ => Err("unexpected event".to_owned()),
+            }
+        }
+
+        /// Runs one agent effect and returns its JSON answer.
+        fn agent(&mut self, effect: impl FnOnce(ReplyId) -> Effect) -> Result<String, String> {
+            let reply = ReplyId(self.next_reply);
+            self.next_reply = self.next_reply.saturating_add(1);
+            self.apply(&effect(reply))?;
+            match self.wait_for(
+                10_000,
+                |e| matches!(e, WebEvent::EvalResult { reply: r, .. } if *r == reply),
+            ) {
+                Some(WebEvent::EvalResult { value, .. }) => value,
+                _ => Err("the agent's answer timed out".to_owned()),
             }
         }
 
@@ -3371,6 +3403,105 @@ mod win {
                 r.check(
                     median < 2_000,
                     &format!("the median page opened behind took {median} ms"),
+                );
+            }
+
+            "agent_acts_on_a_tab_never_shown" => {
+                // #103: a tab opened behind had a 1 x 1 page. An agent's click there was not
+                // trusted and went through whatever covered its target, and a key press answered
+                // "trusted" and never arrived.
+                // SAFETY: `h.host_hwnd` is our test-owned off-screen window on the UI thread.
+                let _shown = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                let front = create_and_load(&mut h, T2, url(port, "/"), false, StoreKey::World, r);
+                // Never placed, so nothing has given its page a size.
+                let made = h.apply(&Effect::CreateView {
+                    tab: T1,
+                    url: Some(url(port, "/agent-cover")),
+                    private: false,
+                    share_store_with: None,
+                    store: StoreKey::World,
+                });
+                let loaded = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(
+                    front.is_some() && made.is_ok() && loaded.is_some(),
+                    "a tab opened behind another loads",
+                );
+                let tree = h
+                    .agent(|reply| Effect::AgentSnapshot {
+                        tab: T1,
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_default();
+                let ref_of = |name: &str| {
+                    let (_, after) = tree.split_once(name)?;
+                    let (_, id) = after.split_once("[ref=")?;
+                    Some(id.split_once(']')?.0.to_owned())
+                };
+                let act = |h: &mut Harness, name: &str, action, keys: Option<&str>| {
+                    let ref_id = ref_of(name).unwrap_or_default();
+                    h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id,
+                        action,
+                        value: None,
+                        keys: keys.map(str::to_owned),
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                let started = Instant::now();
+                let covered = act(&mut h, "Pay now", AgentAction::Click, None);
+                r.check(
+                    covered.contains("obscured: "),
+                    &format!("a covered button is not clicked: {covered:.160}"),
+                );
+                let click = act(&mut h, "Go on", AgentAction::Click, None);
+                r.check(
+                    click.contains(r#""is_trusted":true"#),
+                    &format!("a click is trusted: {click:.160}"),
+                );
+                let press = act(&mut h, "Name box", AgentAction::Press, Some("a"));
+                r.check(
+                    press.contains(r#""is_trusted":true"#),
+                    &format!("a key press is trusted: {press:.160}"),
+                );
+                let hover = act(&mut h, "Name box", AgentAction::Hover, None);
+                r.check(
+                    hover.contains(r#""is_trusted":true"#),
+                    &format!("a hover is trusted: {hover:.160}"),
+                );
+                let took = started.elapsed().as_millis();
+                println!("  four actions took {took} ms");
+                // These change nothing on the page: a second picture of it would never come.
+                let again = Instant::now();
+                for _ in 0..3 {
+                    let _ = act(&mut h, "Name box", AgentAction::Press, Some("ArrowLeft"));
+                }
+                let again = again.elapsed().as_millis();
+                r.check(
+                    again < 2_000,
+                    &format!("three idle key presses took {again} ms"),
+                );
+                // Each click used to wait 5 s for a frame that a hidden page never makes.
+                r.check(took < 5_000, &format!("four actions took {took} ms"));
+                let log = h.eval(T1, "log.join(',')");
+                r.check(
+                    log.as_deref() == Ok("go-true,key-true,over-true,key-true,key-true,key-true"),
+                    &format!("what the page saw: {log:?}"),
+                );
+                // A `hidden` in the list is the tab being made; `visible` would be our doing.
+                let state = h.eval(T1, "document.visibilityState+vis.includes('visible')");
+                r.check(
+                    state.as_deref() == Ok("hiddenfalse"),
+                    &format!("the page was never told it is visible: {state:?}"),
                 );
             }
 
