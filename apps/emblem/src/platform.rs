@@ -53,6 +53,30 @@ pub const PLAIN_PASTE_ACCEL: &str = "cmd-shift-v";
 #[cfg(windows)]
 pub const PLAIN_PASTE_ACCEL: &str = "ctrl-shift-v";
 
+/// How GPUI's keys follow the keyboard layout (#76, parity `D-06`). On the Mac GPUI and AppKit
+/// see to it, so the keymap is bound as written, once.
+#[cfg(target_os = "macos")]
+pub mod keys {
+    pub fn layout() -> usize {
+        0
+    }
+
+    pub fn bound(accel: &str) -> String {
+        accel.to_owned()
+    }
+}
+
+/// Windows: a key on a digit or punctuation key is bound under the name GPUI gives that key in the
+/// current layout (`win_accel::in_layout`), and bound again when `layout` changes.
+#[cfg(windows)]
+pub mod keys {
+    pub use emblem_sys_win::keyboard::layout;
+
+    pub fn bound(accel: &str) -> String {
+        crate::win_accel::in_layout(accel, emblem_sys_win::keyboard::key_name)
+    }
+}
+
 /// Close Tab's first step (QA F-D): `true` when a native panel had the keyboard (the About panel):
 /// it was closed (or, a sheet or a file panel, left alone) and no tab may close.
 #[cfg(target_os = "macos")]
