@@ -36,7 +36,6 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2_4, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_16,
     ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
     ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2PermissionRequestedEventArgs,
-    ICoreWebView2PermissionRequestedEventArgs3,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
@@ -1342,6 +1341,7 @@ fn on_controller_ready(rc: &Rc<RefCell<ViewInner>>, controller: ICoreWebView2Con
     }
 
     register_event_handlers(rc, &controller, &webview);
+    crate::permissions::forget_refusals(&webview);
 
     // Move the controller from the stable parking window into this view's real container `HWND`,
     // then sync initial bounds, visibility, and memory target level.
@@ -2036,6 +2036,7 @@ fn register_event_handlers(
         let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
             wv::guard(|| {
                 let Some(args) = args else { return };
+                crate::permissions::keep_nothing(&args);
                 let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                 // SAFETY: reads `PermissionKind` from live `PermissionRequested` args.
                 let _k = unsafe { args.PermissionKind(&mut kind) };
@@ -2592,10 +2593,6 @@ fn ask_permission(
     let Some(desk) = desk.filter(|_| !inactive) else {
         return deny(&args);
     };
-    if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
-        // SAFETY: Emblem's settings are the record; WebView2 must not keep its own (#80).
-        let _ok = unsafe { args3.SetSavesInProfile(false) };
-    }
     // SAFETY: takes a deferral on live args so the UI thread is not blocked while the person
     // decides.
     let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
