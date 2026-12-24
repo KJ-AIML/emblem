@@ -87,8 +87,8 @@ use serde_json::{Value, json};
 use crate::agent_session::{AgentBoard, Choice};
 use crate::menu::{CardKind, MenuModel};
 use crate::net::NetBridge;
-use crate::platform::PageEngine;
 use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
+use crate::platform::{self, PageEngine};
 use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
@@ -2094,6 +2094,22 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
         });
     })
     .detach();
+    // What GPUI calls a digit or punctuation key depends on the keyboard layout on Windows, so the
+    // keys are bound again when it has changed (#76). Asked before each key is matched, not when
+    // Windows says so: with a page focused it tells the page's process, not this window.
+    let browser = browser.clone();
+    let mut bound_in = platform::keys::layout();
+    cx.intercept_keystrokes(move |_, _, cx| {
+        trampoline::guard(|| {
+            let now = platform::keys::layout();
+            if now != bound_in {
+                bound_in = now;
+                let flags = MenuModel::of(browser.read(cx).state()).key_flags();
+                bind_keys(&flags, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// One key to bind: its accelerator, its action, and the key context it lives in (`None`: in every
@@ -2135,7 +2151,8 @@ impl KeyTable for App {
                 }
                 None => None,
             };
-            push_binding(&mut bindings, accelerator, action, predicate, self);
+            let accelerator = platform::keys::bound(accelerator);
+            push_binding(&mut bindings, &accelerator, action, predicate, self);
         }
         self.bind_keys(bindings);
     }
@@ -2740,6 +2757,24 @@ mod tests {
             guard_at < bind_at && bind_at < bar_at,
             "keys, then the bar, in the guard"
         );
+    }
+
+    /// #76: every key is bound under its name in the current layout, and the layout is looked at
+    /// before each key is matched (source-level: a test has no GPUI app; the names are tested in
+    /// `win_accel` and, with the real Thai layout, in `emblem-sys-win`'s `keyboard_layout`).
+    #[test]
+    fn the_keys_follow_the_keyboard_layout() {
+        let source = include_str!("app.rs");
+        let table = &source[source.find("impl KeyTable for App {").unwrap()..];
+        let table = &table[..table.find("\n}\n").unwrap()];
+        let named = table.find("platform::keys::bound(accelerator)").unwrap();
+        assert!(named < table.find("push_binding(").unwrap(), "{table}");
+        let install = &source[source.find("pub fn install_keys_and_menus(").unwrap()..];
+        let install = &install[..install.find("\n}\n").unwrap()];
+        let before = &install[install.find("cx.intercept_keystrokes(").unwrap()..];
+        assert!(before.contains("trampoline::guard(|| {"), "{before}");
+        assert!(before.contains("if now != bound_in {"), "{before}");
+        assert!(before.contains("bind_keys(&flags, cx)"), "{before}");
     }
 
     /// A key table that remembers what was bound: what a test sees of GPUI's keymap.

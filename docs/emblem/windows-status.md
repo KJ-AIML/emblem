@@ -37,6 +37,11 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 - `apps/emblem-mcp`, `apps/emblem-bench`: `sock.rs` (new) holds `getpeereid`, `HOME` and `TMPDIR`.
 - **Please check on the Mac:** clippy, `cargo test -p emblem -p emblem-mcp -p emblem-bench`, and one `emblem-bench --world NAME probe`.
 
+**Open (2026-12-23, Windows agent, `win/76-keys-by-position`, #76):** shared lines in `apps/emblem/src/{app.rs,platform.rs,win_accel.rs}`.
+- `KeyTable for App::bind` passes each accelerator through `platform::keys::bound`, which on the Mac returns it unchanged.
+- `install_keys_and_menus` has one new `cx.intercept_keystrokes`, which compares `platform::keys::layout()` (always 0 on the Mac) and does nothing else there.
+- **Please check on the Mac:** shortcuts as before; and, as #76 asks, whether ⌘1–9 and ⌘, work with the Thai layout.
+
 **Open (2026-12-09, Windows agent, `fix/sidebar-swipe-occluder`):** one shared line in `apps/emblem/src/ui/sidebar.rs` `changing()`. The cover over the other Space's layer while the sidebar changes Space is now `.block_mouse_except_scroll()` instead of `.occlude()`.
 - **What was wrong:** `.occlude()` ended GPUI's hit test at the cover, so the sidebar's swipe (`.on_scroll`) heard nothing while that layer was under the pointer.
   - With Slide or Fade, one swipe changed Space 2–3 times.
