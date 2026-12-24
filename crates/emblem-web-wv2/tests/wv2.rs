@@ -70,6 +70,7 @@ mod win {
         "downloads_untrusted_dialog_allow_privacy_and_gesture",
         "downloads_progress_pause_resume_cancel_and_erase_store",
         "popup_download_outlives_pending_ttl_and_tab_close",
+        "an_unknown_program_is_held_and_edge_asks",
         "prewarm_warm_spare_adopts_and_shutdown_unlocks",
         "html5_fullscreen_and_picture_in_picture",
         "print_ui_and_http_error_no_false_load_failed",
@@ -86,6 +87,8 @@ mod win {
     const MAX_EVAL: usize = 1 << 20;
     /// Size of `/dl/big`: 128 chunks of 64 KiB, one every 300 ms (~40 s).
     const BIG_TOTAL: usize = 8 << 20;
+    /// The size of the program SmartScreen does not know.
+    const UNKNOWN_LEN: u64 = 300_000;
 
     /// Private-tab disk-leak sentinel (R4): must never appear anywhere inside `<world>\WebView2\`.
     const PRIVATE_PATH: &str = "/private-sentinel-948271";
@@ -190,6 +193,26 @@ mod win {
             );
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(payload);
+            return;
+        }
+        // A program SmartScreen cannot know: its bytes are new on every request (#84).
+        if path.starts_with("/dl/unknown") {
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos());
+            let payload: Vec<u8> = (0..UNKNOWN_LEN)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    u8::try_from((seed >> 64) & 0xff).unwrap_or(0)
+                })
+                .collect();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=\"tool-setup.exe\"\r\n\
+                 Cache-Control: no-store\r\nContent-Length: {UNKNOWN_LEN}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&payload);
             return;
         }
         // A large download that takes ~40 s (longer than `PENDING_TTL`), for a page-opened window
@@ -410,6 +433,7 @@ mod win {
                 "",
                 "<!doctype html><html><head><title>Popup Download Host</title></head><body>\
                  <script>\
+                 window.openProgram = () => !!window.open('/dl/unknown?popup');\
                  window.openDl = (q) => { window.dlWin = window.open('/dl/big?' + q); return !!window.dlWin; };\
                  </script></body></html>"
                     .to_owned(),
@@ -2569,6 +2593,98 @@ mod win {
                     );
                 }
                 let _ = h.apply(&Effect::WatchDownloads { on: false });
+            }
+
+            // Needs SmartScreen on (the Windows default).
+            // The answer itself is a click in Edge's panel, which a person gives.
+            "an_unknown_program_is_held_and_edge_asks" => {
+                let host = url(port, "/popup-dl-host");
+                let Some(s1) = create_and_load(&mut h, T1, host, false, StoreKey::World, r) else {
+                    h.shutdown();
+                    return;
+                };
+                // SAFETY: shows our test-owned host window without activating it: Edge's panel
+                // needs a page that is on screen.
+                let _sh = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                let held = |h: &mut Harness, r: &mut Report| {
+                    let started =
+                        h.wait_for(10_000, |e| matches!(e, WebEvent::DownloadStarted { .. }));
+                    let Some(WebEvent::DownloadStarted { id, path, .. }) = started else {
+                        r.check(false, "DownloadStarted");
+                        return None;
+                    };
+                    let hold = h.wait_for(15_000, |e| {
+                        matches!(
+                            e,
+                            WebEvent::DownloadHeld { .. } | WebEvent::DownloadFinished { .. }
+                        )
+                    });
+                    let expected = WebEvent::DownloadHeld { id, tab: Some(T1) };
+                    r.check(hold == Some(expected), &format!("held, got {hold:?}"));
+                    Some((id, std::path::PathBuf::from(path)))
+                };
+                let whole = |p: &std::path::Path| {
+                    std::fs::metadata(p).is_ok_and(|m| m.len() == UNKNOWN_LEN)
+                };
+                let _ = h.apply(&Effect::StartDownload {
+                    tab: T1,
+                    url: url(port, "/dl/unknown?1"),
+                });
+                let Some((id, path)) = held(&mut h, r) else {
+                    h.shutdown();
+                    return;
+                };
+                r.check(whole(&path), "the held file is whole");
+                r.check(
+                    !h.engine.download_panel_open(T1),
+                    "Edge's panel is closed until the person asks",
+                );
+                r.check(
+                    h.apply(&Effect::AskToKeep { id, tab: T1 }).is_ok(),
+                    "AskToKeep",
+                );
+                h.pump_for(2_500);
+                r.check(h.engine.download_panel_open(T1), "Edge's panel is open");
+                r.check(whole(&path), "asking changes nothing");
+                r.check(
+                    h.apply(&Effect::CancelDownload { id }).is_ok(),
+                    "Delete while Edge asks",
+                );
+                h.pump_for(1_000);
+                r.check(!path.exists(), "the deleted file is gone");
+
+                // From a window that only downloads: asked about in the tab that opened it.
+                let _ = h.take_events();
+                let _ = h.apply(&Effect::GestureForTest { tab: T1 });
+                let _ = h.eval(T1, "window.openProgram()");
+                match h.wait_for(10_000, |e| matches!(e, WebEvent::Opened { .. })) {
+                    Some(WebEvent::Opened {
+                        surface: Some(surface),
+                        ..
+                    }) => {
+                        // Its answer comes at once: the download has started by then.
+                        h.pump_for(1_500);
+                        let _ = h.apply(&Effect::RejectView { surface });
+                    }
+                    other => r.check(false, &format!("the window opens, got {other:?}")),
+                }
+                let Some((id, path)) = held(&mut h, r) else {
+                    h.shutdown();
+                    return;
+                };
+                // A page that is not on screen can't show the panel, and says so.
+                h.hide(s1);
+                let _ = h.apply(&Effect::AskToKeep { id, tab: T1 });
+                let told = h.wait_for(12_000, |e| matches!(e, WebEvent::DownloadHeld { .. }));
+                r.check(
+                    told == Some(WebEvent::DownloadHeld { id, tab: None }),
+                    &format!("can't ask, got {told:?}"),
+                );
+                // No answer: a normal quit takes the file.
+                r.check(whole(&path), "still held before the quit");
+                h.engine.shutdown();
+                h.pump_for(1_000);
+                r.check(!path.exists(), "gone after a normal quit");
             }
 
             "popup_download_outlives_pending_ttl_and_tab_close" => {

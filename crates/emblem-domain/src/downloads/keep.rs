@@ -16,6 +16,10 @@
 //!   like they still run.
 //! - **An empty "completed" download failed** (`finish_outcome`): the server announced a size
 //!   and nothing arrived.
+//! - **A program SmartScreen does not know is held** (`is_held`, #84): every byte is here and the
+//!   download does not end, because WebView2 waits for an answer in Edge's own panel. Edge lists
+//!   there only what Emblem did not mark as handled, so that is decided first, by the file's name
+//!   (`is_program`).
 //! - **An ended download's placeholder goes** (`placeholders`): the path Emblem chose, and
 //!   WebView2's own first suggestion when it differs, is empty and sits directly in the
 //!   downloads folder. The caller also checks each is a regular file and not a link.
@@ -47,6 +51,48 @@ pub fn orphan_split<K>(items: impl IntoIterator<Item = (K, Hold)>) -> (Vec<K>, V
         }
     }
     (keep, cancel)
+}
+
+/// The endings of files that run something when opened, for which SmartScreen may ask.
+const PROGRAMS: [&str; 24] = [
+    "appx",
+    "appxbundle",
+    "bat",
+    "cmd",
+    "com",
+    "cpl",
+    "dll",
+    "exe",
+    "hta",
+    "jar",
+    "js",
+    "jse",
+    "lnk",
+    "msi",
+    "msix",
+    "msixbundle",
+    "msp",
+    "ps1",
+    "reg",
+    "scr",
+    "vbe",
+    "vbs",
+    "wsf",
+    "xll",
+];
+
+/// May SmartScreen hold a file of this name?
+pub fn is_program(name: &str) -> bool {
+    name.trim_end_matches(['.', ' '])
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| PROGRAMS.iter().any(|p| ext.eq_ignore_ascii_case(p)))
+}
+
+/// Does the web engine hold this download: it says it still runs (`in_progress`) with every byte
+/// of its announced size here? Only an answer that stays the same for a while counts: an ordinary
+/// download looks like this for a moment too.
+pub fn is_held(in_progress: bool, done: u64, total: Option<u64>) -> bool {
+    in_progress && done > 0 && total == Some(done)
 }
 
 /// Takes the events held for `surface` out of `held`, in the order they came; the others stay.
@@ -127,6 +173,32 @@ pub fn placeholders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_means_every_byte_and_no_end() {
+        assert!(is_held(true, 5, Some(5)));
+        assert!(!is_held(true, 4, Some(5)));
+        assert!(!is_held(true, 5, None));
+        assert!(!is_held(true, 0, Some(0)));
+        assert!(!is_held(false, 5, Some(5)));
+    }
+
+    #[test]
+    fn a_program_is_known_by_its_ending() {
+        for yes in [
+            "setup.exe",
+            "Setup.EXE",
+            "a.pdf.exe",
+            "x.msi",
+            "run.ps1",
+            "a.exe. ",
+        ] {
+            assert!(is_program(yes), "{yes}");
+        }
+        for no in ["report.pdf", "exe", "a.exe.pdf", "movie.mp4", "", "notes"] {
+            assert!(!is_program(no), "{no}");
+        }
+    }
 
     #[test]
     fn a_view_that_goes_keeps_placed_downloads_and_cancels_questions() {

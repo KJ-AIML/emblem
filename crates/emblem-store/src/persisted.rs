@@ -191,8 +191,8 @@ impl Persisted<Record> {
     ///   (`BrowserState::icons_dropped`).
     /// - `DownloadStarted` and `DownloadChanged` give `Record::Download` with the row as the list
     ///   holds it now (`None` when the list does not have it: a late report about a removed
-    ///   row); `DownloadRemoved` gives `Record::Download {entry: None}`; `DownloadProgress` gives
-    ///   `None` (runtime only). Only for a download whose row may be written
+    ///   row); `DownloadRemoved` gives `Record::Download {entry: None}`; `DownloadProgress` and
+    ///   `DownloadHeld` give `None` (runtime only). Only for a download whose row may be written
     ///   (`Downloads::written`, a tab that may persist, R4).
     /// - `BookmarksChanged` gives `Record::Bookmarks` of the state's tree (the person's own: no tab
     ///   is involved, and `history.clear` never touches it).
@@ -303,6 +303,7 @@ impl Persisted<Record> {
             Event::HistoryRemoved { key } => Record::VisitRemoved { key: key.clone() },
             Event::HistoryCleared { since, .. } => Record::HistoryCleared { since: *since },
             Event::DownloadProgress { .. }
+            | Event::DownloadHeld { .. }
             | Event::TabLife { .. }
             | Event::TabHold { .. }
             | Event::PressureChanged(_)

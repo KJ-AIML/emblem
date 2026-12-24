@@ -28,6 +28,13 @@
 //!   and loses its placeholders (`keep::placeholders`: Emblem's path, and WebView2's first
 //!   `ResultFilePath` when it differs and is empty). A `COMPLETED` with no byte of an announced
 //!   size is `DownloadFailed` too, never Done (`keep::finish_outcome`).
+//! - **Held by SmartScreen (#84):** a program SmartScreen does not know arrives in full and then
+//!   stays `IN_PROGRESS`: WebView2 waits for an answer in Edge's own download panel, and deletes
+//!   the file when the browser closes. It has no event for this, so a download that has every byte
+//!   and does not end ([`HELD_CHECK_MS`]) is reported as `DownloadHeld`. Edge's panel lists only
+//!   downloads that are not `Handled`, so a program (`keep::is_program`) is not: the view closes the
+//!   panel Edge then opens by itself, and opens it when the person asks (`View::ask_to_keep`). The
+//!   answer is always given to Edge. **Delete** is `cancel`.
 //! - **A view that goes (#115, #84):** a pending popup that is never adopted hands its placed
 //!   downloads to its opener tab (`orphaned`), with the events held for them replayed under it.
 //!   The engine keeps any view that still owns a download (`live_on`) hidden until it ends, since
@@ -57,7 +64,7 @@ use webview2_com::{BytesReceivedChangedEventHandler, StateChangedEventHandler, t
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
 use crate::dialog::{Desk, Handler, Once};
-use crate::{DownloadSetup, Events, nav, view, wv};
+use crate::{DownloadSetup, Events, later, nav, view, wv};
 
 /// Maximum buffered download events held for one pending popup view before `AdoptView`.
 const HELD_PER_VIEW: usize = 64;
@@ -79,6 +86,11 @@ const EXPECTED_DOWNLOAD_TTL: Duration = Duration::from_secs(15);
 /// once it is answered, so this covers a person taking their time in the picker. It is one-shot,
 /// for the exact URL the person chose to save, and never given without a pick.
 const SAVE_PICK_TTL: Duration = Duration::from_secs(120);
+
+/// How often a running download is looked at for a hold: it counts as held when it had every byte at
+/// two looks in a row. An ordinary one ends well under a second after its last byte; a slow virus
+/// scan may take longer, and then `DownloadFinished` simply follows. No timer runs with no download.
+const HELD_CHECK_MS: u32 = 3_000;
 
 /// Maximum concurrent expected `StartDownload` entries remembered per view.
 const MAX_EXPECTED_DOWNLOADS: usize = 16;
@@ -379,6 +391,10 @@ struct Item {
     original: Option<PathBuf>,
     last: Option<(u64, Option<u64>)>,
     phase: Phase,
+    /// A look for a hold is due (`look_for_a_hold`).
+    looking: bool,
+    /// Edge's panel lists this download (it is not `Handled`), so the person can be asked there.
+    in_panel: bool,
 }
 
 impl Item {
@@ -509,7 +525,7 @@ impl Downloads {
 
     /// Entry point from `ICoreWebView2_4::add_DownloadStarting` on the UI thread.
     pub(crate) fn on_starting(&self, source: Source, args: ICoreWebView2DownloadStartingEventArgs) {
-        // Always suppress WebView2's built-in Edge download UI.
+        // Edge's own download UI is off, except below for a program SmartScreen may ask about.
         // SAFETY: marks `DownloadStarting` handled on live COM event args.
         let _h = unsafe { args.SetHandled(true) };
 
@@ -562,6 +578,12 @@ impl Downloads {
         let url = uri.as_deref().and_then(nav::safe_url);
         let suggested = suggested_name(disp.as_deref(), default_path.as_deref());
 
+        let in_panel = keep::is_program(&downloads::sanitize(&suggested));
+        if in_panel {
+            // SAFETY: lets Edge's panel list the download, on live COM event args.
+            let _h = unsafe { args.SetHandled(false) };
+        }
+
         let origin = source.page.clone().or_else(|| url.clone());
         let site = origin
             .as_ref()
@@ -594,6 +616,8 @@ impl Downloads {
                     original: default_path.as_deref().map(PathBuf::from),
                     last: None,
                     phase: initial_phase,
+                    looking: false,
+                    in_panel,
                 },
             );
         }
@@ -713,6 +737,7 @@ impl Downloads {
         };
 
         self.attach_operation_handlers(id, op);
+        self.look_for_a_hold(id);
         self.emit(id, started_event(&path));
         if self.watching.get() {
             self.send_progress(id, false);
@@ -847,6 +872,73 @@ impl Downloads {
                 self.send_progress(id, false);
             }
             _ => {}
+        }
+    }
+
+    /// (phase, state, bytes, size) of download `id` now.
+    fn numbers(
+        &self,
+        id: DownloadId,
+    ) -> Option<(Phase, COREWEBVIEW2_DOWNLOAD_STATE, u64, Option<u64>)> {
+        let (phase, op) = {
+            let items = self.items.try_borrow().ok()?;
+            let item = items.get(&id)?;
+            (item.phase, item.operation.clone()?)
+        };
+        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+        // SAFETY: queries `State` on a live download op.
+        unsafe { op.State(&mut state) }.ok()?;
+        let (mut done, mut total) = (0_i64, -1_i64);
+        // SAFETY: queries `BytesReceived` on a live download op.
+        unsafe { op.BytesReceived(&mut done) }.ok()?;
+        // SAFETY: queries `TotalBytesToReceive` on a live download op.
+        unsafe { op.TotalBytesToReceive(&mut total) }.ok()?;
+        let (done, total) = progress_numbers(done, total);
+        Some((phase, state, done, total))
+    }
+
+    fn looks_held(&self, id: DownloadId) -> bool {
+        self.numbers(id).is_some_and(|(phase, state, done, total)| {
+            let going = phase == Phase::Running && state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+            keep::is_held(going, done, total)
+        })
+    }
+
+    /// Looks at download `id` every [`HELD_CHECK_MS`] while it runs (WebView2 sends no event for the
+    /// last byte): one that had every byte at two looks in a row is held. One look at a time.
+    fn look_for_a_hold(&self, id: DownloadId) {
+        if let Ok(mut items) = self.items.try_borrow_mut()
+            && let Some(item) = items.get_mut(&id)
+            && !item.looking
+        {
+            item.looking = true;
+        } else {
+            return;
+        }
+        let whole = self.looks_held(id);
+        let me = self.weak();
+        later::run_in(HELD_CHECK_MS, move || {
+            let Some(me) = me.upgrade() else { return };
+            let now = me.items.try_borrow_mut().ok().and_then(|mut items| {
+                let item = items.get_mut(&id)?;
+                item.looking = false;
+                let tab = item.source.tab.unwrap_or(PENDING_TAB);
+                Some((item.phase, item.in_panel.then_some(tab)))
+            });
+            let phase = now.map(|(phase, _)| phase);
+            if whole && me.looks_held(id) {
+                let tab = now.and_then(|(_, tab)| tab);
+                me.emit(id, WebEvent::DownloadHeld { id, tab });
+            } else if phase == Some(Phase::Running) {
+                me.look_for_a_hold(id);
+            }
+        });
+    }
+
+    /// Edge's panel did not show for the held download `id`: the row offers another way.
+    pub(crate) fn cannot_ask(&self, id: DownloadId) {
+        if self.looks_held(id) {
+            self.emit(id, WebEvent::DownloadHeld { id, tab: None });
         }
     }
 
@@ -999,6 +1091,8 @@ impl Downloads {
                 },
             );
             self.drop_item(id);
+        } else {
+            self.look_for_a_hold(id);
         }
     }
 
@@ -1244,6 +1338,7 @@ fn read_pwstr(getter: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE,

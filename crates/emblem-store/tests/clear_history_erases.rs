@@ -157,6 +157,7 @@ fn cleared_pages_are_nowhere_in_the_profile_folder() -> Res<()> {
             total: Some(10),
             private: false,
             no_pause: false,
+            held: None,
         },
     });
     e.settle()?;
@@ -250,6 +251,7 @@ fn a_range_clear_takes_what_is_in_the_range_and_leaves_the_rest() -> Res<()> {
                 total: Some(10),
                 private: false,
                 no_pause: false,
+                held: None,
             },
         })
     };

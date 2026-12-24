@@ -35,7 +35,7 @@ pub struct Row {
     pub private: bool,
     /// (label, command), in the order drawn.
     pub buttons: Vec<(&'static str, &'static str)>,
-    /// A line under the row that says why it stopped and the way on (a failed row only).
+    /// A line under the row that says why it stopped and the way on (a failed or a held row).
     pub note: Option<&'static str>,
 }
 
@@ -47,6 +47,19 @@ pub const FAILED_RESUMABLE: &str =
 /// on from where it stopped (it sent no way to ask for the rest), so only a new download gets it.
 pub const FAILED_FOR_GOOD: &str = "It stopped before it was complete and its server can't \
      continue it. To get the file, download it again from its page.";
+
+/// What a held row says (`DownloadEntry::held`) when Windows can ask here: why, and what happens
+/// without an answer.
+pub const HELD: &str = "Windows doesn't recognise this program yet. Keep it only if you trust where \
+     it came from. Without an answer, it is deleted when Emblem closes.";
+
+/// What it says when Windows can't ask here and Microsoft Edge can.
+pub const HELD_EDGE: &str = "Windows doesn't recognise this program yet, and its question can't be \
+     shown here. Microsoft Edge can download it and ask you.";
+
+/// What it says when neither can: a private download, or one with no address of its own.
+pub const HELD_STUCK: &str = "Windows doesn't recognise this program yet, and its question can't be \
+     shown here. The file is deleted when Emblem closes.";
 
 /// The most rows drawn at once (the list holds up to `downloads::DOWNLOAD_CAP`); the rest are
 /// counted, as on the bookmarks page.
@@ -67,7 +80,7 @@ pub fn listing_for(state: &BrowserState, pc: bool) -> Listing {
         rows: all
             .into_iter()
             .take(MAX_ROWS)
-            .map(|(id, d)| row_for(id, d, pc))
+            .map(|(id, d)| row_for(id, d, state.asks_in(d).is_some(), pc))
             .collect(),
         more,
     }
@@ -88,13 +101,15 @@ fn has_rows_over(state: &BrowserState) -> bool {
     state.downloads.entries.values().any(|d| !d.state.is_live())
 }
 
-fn row_for(id: DownloadId, d: &DownloadEntry, pc: bool) -> Row {
+/// The row of `d`. `asks`: Windows can ask about a held file here (`BrowserState::asks_in`).
+fn row_for(id: DownloadId, d: &DownloadEntry, asks: bool, pc: bool) -> Row {
     let site = d
         .from
         .as_ref()
         .and_then(|u| popups::site_of(u).or_else(|| u.host_str().map(str::to_owned)))
         .unwrap_or_default();
     let state = match d.state {
+        DownloadState::Running if d.held.is_some() => "Held by Windows SmartScreen",
         DownloadState::Running => "Downloading",
         DownloadState::Paused => "Paused",
         DownloadState::Finished => "Done",
@@ -102,6 +117,15 @@ fn row_for(id: DownloadId, d: &DownloadEntry, pc: bool) -> Row {
         DownloadState::Cancelled => "Cancelled",
     };
     let mut buttons = match d.state {
+        DownloadState::Running if d.held.is_some() => {
+            let mut answers = vec![("Delete", "download.cancel")];
+            if asks {
+                answers.insert(0, ("Keep…", "download.keep"));
+            } else if d.edge_address().is_some() {
+                answers.insert(0, ("Open in Microsoft Edge", "download.openInEdge"));
+            }
+            answers
+        }
         // No Pause for a download whose server cannot send the rest later: it would only end it.
         DownloadState::Running if d.no_pause => vec![("Cancel", "download.cancel")],
         DownloadState::Running => vec![("Pause", "download.pause"), ("Cancel", "download.cancel")],
@@ -113,8 +137,18 @@ fn row_for(id: DownloadId, d: &DownloadEntry, pc: bool) -> Row {
         )],
         DownloadState::Failed { resumable: false } | DownloadState::Cancelled => vec![],
     };
-    buttons.push(("Remove", "download.remove"));
+    // A held row has its answers and no other button that would delete the file as well.
+    if d.held.is_none() {
+        buttons.push(("Remove", "download.remove"));
+    }
     let note = match d.state {
+        DownloadState::Running if d.held.is_some() => Some(if asks {
+            HELD
+        } else if d.edge_address().is_some() {
+            HELD_EDGE
+        } else {
+            HELD_STUCK
+        }),
         DownloadState::Failed { resumable: true } => Some(FAILED_RESUMABLE),
         DownloadState::Failed { resumable: false } => Some(FAILED_FOR_GOOD),
         _ => None,
@@ -135,6 +169,7 @@ fn row_for(id: DownloadId, d: &DownloadEntry, pc: bool) -> Row {
 pub fn size_text(d: &DownloadEntry) -> String {
     match (d.state, d.total) {
         (DownloadState::Finished, Some(total)) => bytes(total),
+        (_, Some(total)) if d.held.is_some() => bytes(total),
         (_, Some(total)) => format!("{} of {}", bytes(d.done), bytes(total)),
         (_, None) if d.done > 0 => bytes(d.done),
         _ => String::new(),
@@ -323,7 +358,7 @@ mod tests {
     use emblem_primitives::{Millis, SiteUrl};
 
     fn row(id: DownloadId, d: &DownloadEntry) -> Row {
-        row_for(id, d, crate::ui::os_copy::IS_WINDOWS)
+        row_for(id, d, true, crate::ui::os_copy::IS_WINDOWS)
     }
 
     fn entry(state: DownloadState) -> DownloadEntry {
@@ -337,6 +372,7 @@ mod tests {
             total: Some(4_000_000),
             private: false,
             no_pause: false,
+            held: None,
         }
     }
 
@@ -438,6 +474,32 @@ mod tests {
             ["download.remove"]
         );
         assert_eq!(commands(DownloadState::Cancelled), ["download.remove"]);
+    }
+
+    /// #84: a program Windows does not recognise never looks like it still downloads, and always
+    /// has a way on: Windows' own question, Microsoft Edge, or Delete.
+    #[test]
+    fn a_held_row_says_so_and_offers_what_works() {
+        let mut d = entry(DownloadState::Running);
+        d.held = Some(emblem_domain::downloads::Held { tab: None });
+        d.done = 4_000_000;
+        let labels = |r: &Row| r.buttons.iter().map(|(l, _)| *l).collect::<Vec<_>>();
+        let asks = row_for(DownloadId(1), &d, true, true);
+        assert_eq!(asks.state, "Held by Windows SmartScreen");
+        assert_eq!(asks.size, "4.0 MB");
+        assert_eq!(
+            asks.buttons,
+            [("Keep…", "download.keep"), ("Delete", "download.cancel")]
+        );
+        assert_eq!(asks.note, Some(HELD));
+        let edge = row_for(DownloadId(1), &d, false, true);
+        assert_eq!(labels(&edge), ["Open in Microsoft Edge", "Delete"]);
+        assert_eq!(edge.note, Some(HELD_EDGE));
+        // R4: Edge would keep a private address in its history.
+        d.private = true;
+        let private = row_for(DownloadId(1), &d, false, true);
+        assert_eq!(labels(&private), ["Delete"]);
+        assert_eq!(private.note, Some(HELD_STUCK));
     }
 
     /// QA 0.1.0 (downloads 1): Pause is offered only for a download whose server can send the rest

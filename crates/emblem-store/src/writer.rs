@@ -1370,6 +1370,7 @@ mod tests {
                 total: Some(1),
                 private: false,
                 no_pause: false,
+                held: None,
             },
         };
         b.state.apply(&event);
@@ -1496,6 +1497,7 @@ mod tests {
             total: Some(10),
             private: false,
             no_pause: false,
+            held: None,
         };
         writer.submit(
             b.emit(Event::DownloadStarted {

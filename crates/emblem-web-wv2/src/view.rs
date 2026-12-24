@@ -21,7 +21,8 @@ use emblem_domain::{Capture, DialogKind, FindQuery, FindStep, LoadFailure};
 use emblem_engine::{PipAnswer, WebError, WebEvent};
 use emblem_primitives::{ReplyId, SiteUrl, StoreKey, SurfaceId, TabId};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
@@ -33,22 +34,24 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM, COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
-    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_10, ICoreWebView2_14, ICoreWebView2_16,
-    ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_9, ICoreWebView2_10, ICoreWebView2_14,
+    ICoreWebView2_16, ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2NavigationCompletedEventArgs2,
+    ICoreWebView2PermissionRequestedEventArgs,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FocusChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
-    SourceChangedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
+    FocusChangedEventHandler, IsDefaultDownloadDialogOpenChangedEventHandler,
+    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
+    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
+    WindowCloseRequestedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -74,7 +77,7 @@ use crate::popup::{PopupHandoff, Popups};
 use crate::scroll::{self, ScrollPos};
 use crate::{
     AcceleratorKey, AcceleratorSlot, Events, FocusSlot, FullscreenSlot, collect, context_menu, env,
-    erase, pip, snapshot, wv,
+    erase, later, pip, snapshot, wv,
 };
 
 /// Maximum bytes read from a `CapturePreview` PNG stream (64 MiB safety cap).
@@ -230,6 +233,8 @@ pub(crate) struct ViewInner {
     pub(crate) last_visible: Option<bool>,
     pub(crate) contains_fullscreen: bool,
     pub(crate) pip_active: bool,
+    /// The person asked for Edge's download panel (`View::ask_to_keep`); any other time it closes.
+    pub(crate) panel_wanted: bool,
     pub(crate) env_restart_attempted: bool,
     pub(crate) nav: NavTracker,
     /// Pending one-shot scroll offset to restore after initial wake navigation completes (G-08).
@@ -408,6 +413,60 @@ fn apply_visibility_and_memory_level(
     }
 }
 
+/// How often, and how many times, `show_panel` looks: the page may still be on its way to the
+/// screen, and Edge opens the panel a moment after it is told to.
+const PANEL_LOOK_MS: u32 = 500;
+const PANEL_TRIES: u32 = 16;
+
+/// Between the panel and the page's top right corner, in pixels.
+const PANEL_MARGIN: i32 = 12;
+
+fn is_panel_open(wv9: &ICoreWebView2_9) -> bool {
+    let mut open = BOOL(0);
+    // SAFETY: reads a flag of a live `ICoreWebView2_9` on the UI thread.
+    unsafe { wv9.IsDefaultDownloadDialogOpen(&mut open) }.is_ok() && open.as_bool()
+}
+
+/// One step of `View::ask_to_keep`; it calls itself until the panel is open or `tries` is used up.
+fn show_panel(view: Weak<RefCell<ViewInner>>, tries: u32, failed: Box<dyn FnOnce()>) {
+    let ready = view.upgrade().and_then(|rc| {
+        let inner = rc.try_borrow().ok()?;
+        // SAFETY: asks whether this view's own container window is on screen.
+        let shown = !inner.inactive() && unsafe { IsWindowVisible(inner.hwnd) }.as_bool();
+        inner.webview.clone().filter(|_| shown)
+    });
+    if let Some(wv9) = ready.and_then(|wv| wv.cast::<ICoreWebView2_9>().ok()) {
+        if is_panel_open(&wv9) {
+            return;
+        }
+        let margin = POINT {
+            x: PANEL_MARGIN,
+            y: PANEL_MARGIN,
+        };
+        // SAFETY: places Edge's panel in a corner of this live page, on the UI thread.
+        let _corner = unsafe {
+            wv9.SetDefaultDownloadDialogCornerAlignment(
+                COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT,
+            )
+        };
+        // SAFETY: as above.
+        let _margin = unsafe { wv9.SetDefaultDownloadDialogMargin(margin) };
+        // SAFETY: opens Edge's panel over this live page, on the UI thread.
+        let _open = unsafe { wv9.OpenDefaultDownloadDialog() };
+    }
+    if tries == 0 {
+        if let Some(rc) = view.upgrade()
+            && let Ok(mut inner) = rc.try_borrow_mut()
+        {
+            inner.panel_wanted = false;
+        }
+        return failed();
+    }
+    later::run_in(PANEL_LOOK_MS, move || {
+        show_panel(view, tries.saturating_sub(1), failed);
+    });
+}
+
 /// Rebinds the `tab` field of a view-scoped `WebEvent` when replaying held events on `AdoptView`.
 pub(crate) fn rebind_tab(event: WebEvent, tab: TabId) -> WebEvent {
     match event {
@@ -425,6 +484,10 @@ pub(crate) fn rebind_tab(event: WebEvent, tab: TabId) -> WebEvent {
             origin,
         },
         WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
+        WebEvent::DownloadHeld { id, tab: at } => WebEvent::DownloadHeld {
+            id,
+            tab: at.map(|_| tab),
+        },
         WebEvent::ExternalScheme { url, gesture, .. } => {
             WebEvent::ExternalScheme { tab, url, gesture }
         }
@@ -745,6 +808,7 @@ impl View {
             last_visible: None,
             contains_fullscreen: false,
             pip_active: false,
+            panel_wanted: false,
             env_restart_attempted: false,
             nav,
             restore_scroll,
@@ -838,6 +902,21 @@ impl View {
             // SAFETY: best-effort fire-and-forget `ExecuteScript` on live `ICoreWebView2`.
             let _ok = unsafe { wv.ExecuteScript(script, None) };
         }
+    }
+
+    /// `Effect::AskToKeep`: shows Edge's own download panel over this page, once the page is on
+    /// screen. `failed` runs when it can't be shown.
+    pub(crate) fn ask_to_keep(&self, failed: Box<dyn FnOnce()>) {
+        self.inner.borrow_mut().panel_wanted = true;
+        show_panel(Rc::downgrade(&self.inner), PANEL_TRIES, failed);
+    }
+
+    /// Is Edge's download panel open over this page?
+    pub(crate) fn panel_open(&self) -> bool {
+        let webview = self.inner.borrow().webview.clone();
+        webview
+            .and_then(|wv| wv.cast::<ICoreWebView2_9>().ok())
+            .is_some_and(|wv9| is_panel_open(&wv9))
     }
 
     /// Runs `script` via CDP `Runtime.evaluate` with `userGesture: true` (test worlds only, R9).
@@ -2469,6 +2548,38 @@ fn register_event_handlers(
         let mut token = 0_i64;
         // SAFETY: registers guarded `DownloadStarting` COM handler on live `ICoreWebView2_4`.
         let _ok = unsafe { wv4.add_DownloadStarting(&handler, &mut token) };
+    }
+
+    // 17. IsDefaultDownloadDialogOpenChanged (ICoreWebView2_9): Edge opens its panel by itself for a
+    //     download that is not `Handled` (a program, #84). It closes unless the person asked for it.
+    if let Ok(wv9) = webview.cast::<ICoreWebView2_9>() {
+        let weak = Rc::downgrade(rc);
+        let handler =
+            IsDefaultDownloadDialogOpenChangedEventHandler::create(Box::new(move |sender, _| {
+                wv::guard(|| {
+                    let Some(rc) = weak.upgrade() else { return };
+                    let Some(wv9) = sender.and_then(|s| s.cast::<ICoreWebView2_9>().ok()) else {
+                        return;
+                    };
+                    let open = is_panel_open(&wv9);
+                    let wanted = {
+                        let Ok(mut inner) = rc.try_borrow_mut() else {
+                            return;
+                        };
+                        let wanted = inner.panel_wanted;
+                        inner.panel_wanted = wanted && open;
+                        wanted
+                    };
+                    if open && !wanted {
+                        // SAFETY: closes Edge's panel over this live page, on the UI thread.
+                        let _ok = unsafe { wv9.CloseDefaultDownloadDialog() };
+                    }
+                });
+                Ok(())
+            }));
+        let mut token = 0_i64;
+        // SAFETY: registers a guarded COM event handler on a live `ICoreWebView2_9`.
+        let _ok = unsafe { wv9.add_IsDefaultDownloadDialogOpenChanged(&handler, &mut token) };
     }
 
     // 14. ContainsFullScreenElementChanged -> host borderless fullscreen & chrome hiding

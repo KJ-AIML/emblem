@@ -13,7 +13,7 @@ use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
 use crate::curtain::{HiddenRule, PendingPick};
 use crate::dialogs::{Capture, Dialog};
-use crate::downloads::{DownloadEntry, DownloadState};
+use crate::downloads::{DownloadEntry, DownloadState, Held};
 use crate::icons::{IconKey, Png};
 use crate::popups::BlockedPopup;
 use crate::profiles::Profile;
@@ -167,6 +167,13 @@ pub enum Event {
         id: DownloadId,
         done: u64,
         total: Option<u64>,
+    },
+    /// The running download `id` is complete, but the web engine holds its file until the person
+    /// keeps or deletes it (`DownloadEntry::held`). Runtime only: a held file does not outlive the
+    /// run.
+    DownloadHeld {
+        id: DownloadId,
+        held: Held,
     },
     /// The download `id` paused, resumed, finished, failed or was cancelled. Written when its row
     /// is (`Downloads::written`); a private one leaves the list when it is over.
@@ -538,7 +545,7 @@ impl Event {
                 (Persistence::Always, Persistence::Always) => Persistence::Always,
                 _ => Persistence::Never,
             },
-            Event::DownloadProgress { .. } => Persistence::Never,
+            Event::DownloadProgress { .. } | Event::DownloadHeld { .. } => Persistence::Never,
             Event::DownloadChanged { id, .. } | Event::DownloadRemoved { id } => {
                 if state.downloads.written.contains(id) {
                     Persistence::Always
@@ -821,6 +828,7 @@ mod tests {
             total: Some(10),
             private: false,
             no_pause: false,
+            held: None,
         }
     }
 
@@ -858,6 +866,11 @@ mod tests {
                 total: None,
             };
             assert_eq!(progress.persistence(&st), Persistence::Never, "{id}");
+            let held = Event::DownloadHeld {
+                id: DownloadId(id),
+                held: Held { tab: None },
+            };
+            assert_eq!(held.persistence(&st), Persistence::Never, "{id}");
         }
         // Removed: still written as a removal.
         st.apply(&Event::DownloadRemoved { id: DownloadId(1) });

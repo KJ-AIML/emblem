@@ -4389,6 +4389,8 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("download.pause", &[Surface::Ui]),
     ("download.resume", &[Surface::Ui]),
     ("download.cancel", &[Surface::Ui]),
+    ("download.keep", &[Surface::Ui]),
+    ("download.openInEdge", &[Surface::Ui]),
     ("download.reveal", &[Surface::Ui]),
     ("download.remove", &[Surface::Ui]),
     ("download.clear", &[Surface::Ui]),
@@ -4522,7 +4524,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 152);
+    assert_eq!(registry.len(), 154);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -7826,6 +7828,13 @@ fn example_world(id: &str) -> Res<World> {
         if id == "download.resume" {
             w.ui("download.pause", json!({ "id": 1 }))?;
         }
+        if id == "download.keep" || id == "download.openInEdge" {
+            let tab = w.state().strip.selected;
+            w.web_event(WebEvent::DownloadHeld {
+                id: DownloadId(1),
+                tab,
+            })?;
+        }
     }
     Ok(w)
 }
@@ -9913,6 +9922,98 @@ fn private_download_never_persisted() -> Res<()> {
     assert!(!text.contains("pw@"), "{text}");
     assert_eq!(download_state(&w, 1), Some(DownloadState::Finished));
     let _ = bench;
+    Ok(())
+}
+
+/// #84: a file the web engine holds waits for the person, who answers in its own panel.
+#[test]
+fn a_held_download_is_asked_about_in_its_own_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    w.web_event(started(a, 1, "tool.exe")?)?;
+    w.web_event(started(a, 2, "other.exe")?)?;
+    // Not held: there is nothing to ask.
+    assert!(w.ui("download.keep", json!({ "id": 1 })).is_err());
+    assert!(w.ui("download.openInEdge", json!({ "id": 1 })).is_err());
+    assert_eq!(w.state().downloads.running(), 2);
+    for id in 1..=2 {
+        w.web_event(WebEvent::DownloadHeld {
+            id: DownloadId(id),
+            tab: Some(a),
+        })?;
+    }
+    assert_eq!(
+        w.state().downloads.running(),
+        0,
+        "it waits, it does not run"
+    );
+    assert!(w.ui("download.pause", json!({ "id": 1 })).is_err());
+    assert!(w.script("download.keep", json!({ "id": 1 })).is_err());
+    assert!(w.script("download.openInEdge", json!({ "id": 1 })).is_err());
+    // Keep: its tab comes to the front and the web engine asks there. Nothing is kept yet.
+    assert_eq!(w.state().strip.selected, Some(b));
+    w.ui("download.keep", json!({ "id": 1 }))?;
+    assert_eq!(w.state().strip.selected, Some(a));
+    let asked = |w: &World| {
+        w.count(|e| {
+            matches!(
+                e,
+                Effect::AskToKeep {
+                    id: DownloadId(1),
+                    ..
+                }
+            )
+        })
+    };
+    assert_eq!(asked(&w), 1);
+    assert_eq!(download_state(&w, 1), Some(DownloadState::Running));
+    // The person kept it there.
+    w.web_event(WebEvent::DownloadFinished { id: DownloadId(1) })?;
+    let kept = &w.state().downloads.entries[&DownloadId(1)];
+    assert_eq!((kept.state, kept.held), (DownloadState::Finished, None));
+    // The question did not show: only Microsoft Edge is left.
+    w.web_event(WebEvent::DownloadHeld {
+        id: DownloadId(2),
+        tab: None,
+    })?;
+    assert!(w.ui("download.keep", json!({ "id": 2 })).is_err());
+    w.ui("download.openInEdge", json!({ "id": 2 }))?;
+    assert_eq!(
+        w.count(
+            |e| matches!(e, Effect::OpenExternal { url, confirmed: true }
+            if url.as_str().starts_with("microsoft-edge:https://"))
+        ),
+        1
+    );
+    // Delete.
+    w.ui("download.cancel", json!({ "id": 2 }))?;
+    let deleted = &w.state().downloads.entries[&DownloadId(2)];
+    assert_eq!(
+        (deleted.state, deleted.held),
+        (DownloadState::Cancelled, None)
+    );
+    // Started twice, finished, cancelled: the hold itself is never written.
+    assert_eq!(download_records(&w).len(), 4);
+    Ok(())
+}
+
+/// #84: with its tab closed, a held download can't be asked about here.
+#[test]
+fn a_held_download_of_a_closed_tab_is_not_asked_about() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    w.open(json!({ "url": "https://b.example/" }))?;
+    w.web_event(started(a, 1, "tool.exe")?)?;
+    w.web_event(WebEvent::DownloadHeld {
+        id: DownloadId(1),
+        tab: Some(a),
+    })?;
+    let d = w.state().downloads.entries[&DownloadId(1)].clone();
+    assert_eq!(w.state().asks_in(&d), Some(a));
+    w.ui("tab.close", json!({ "id": a }))?;
+    assert_eq!(w.state().asks_in(&d), None);
+    assert!(w.ui("download.keep", json!({ "id": 1 })).is_err());
     Ok(())
 }
 

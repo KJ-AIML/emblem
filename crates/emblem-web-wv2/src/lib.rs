@@ -17,6 +17,7 @@ pub mod env;
 pub mod erase;
 pub mod find;
 pub mod gesture;
+mod later;
 pub mod nav;
 mod permissions;
 pub mod pip;
@@ -810,6 +811,12 @@ impl WvEngine {
         if let Some(view) = self.views.borrow().get(&tab) {
             view.eval_with_gesture_for_test(script);
         }
+    }
+
+    /// Is Edge's own download panel open over the page of `tab`? For the live tests.
+    #[doc(hidden)]
+    pub fn download_panel_open(&self, tab: TabId) -> bool {
+        self.views.borrow().get(&tab).is_some_and(View::panel_open)
     }
 
     /// Password forms flag hook (no-op until W5; `Capabilities::sign_in_forms == false`).
@@ -1607,6 +1614,19 @@ impl WebEngine for WvEngine {
             }
             Effect::CancelDownload { id } => {
                 self.downloads.cancel(*id);
+                Ok(None)
+            }
+            Effect::AskToKeep { id, tab } => {
+                let (id, downloads) = (*id, Rc::downgrade(&self.downloads));
+                let failed = Box::new(move || {
+                    if let Some(downloads) = downloads.upgrade() {
+                        downloads.cannot_ask(id);
+                    }
+                });
+                match self.views.borrow().get(tab) {
+                    Some(view) => view.ask_to_keep(failed),
+                    None => failed(),
+                }
                 Ok(None)
             }
 

@@ -1547,6 +1547,7 @@ mod tests {
             total: Some(1),
             private: false,
             no_pause: false,
+            held: None,
         })
         .unwrap()
     }

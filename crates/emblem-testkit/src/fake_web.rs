@@ -466,6 +466,7 @@ impl WebEngine for FakeWeb {
             Effect::StartDownload { .. }
             | Effect::PauseDownload { .. }
             | Effect::ResumeDownload { .. }
+            | Effect::AskToKeep { .. }
             | Effect::CancelDownload { .. } => {
                 self.download_effects.push(e.clone());
                 None

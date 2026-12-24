@@ -535,6 +535,7 @@ mod tests {
             total: None,
             private: false,
             no_pause: false,
+            held: None,
         };
         let p = b
             .emit(Event::DownloadStarted {

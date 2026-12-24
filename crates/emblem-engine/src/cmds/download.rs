@@ -10,6 +10,11 @@
 //!   (`PauseDownload`, `ResumeDownload`, `CancelDownload`; the resume data stays in its memory)
 //!   and the row says so at once. A download whose server cannot send the rest later
 //!   (`DownloadStarted {no_pause}`) is never paused: a pause would only end it.
+//! - `DownloadHeld` marks a row the web engine will not finish by itself (`DownloadEntry::held`).
+//!   Emblem never answers for the person: `download.keep {id}` (UI) goes to its tab and shows the
+//!   web engine's own question there (`AskToKeep`); where that can't be shown,
+//!   `download.openInEdge {id}` (UI) hands the address to Microsoft Edge. `download.cancel` deletes
+//!   the file. No agent and no script may do any of it.
 //! - `download.reveal {id}` (UI): `Effect::RevealInFinder`.
 //! - `download.remove {id}` (UI): the row goes (a live download is cancelled first); the file
 //!   stays. `download.clear {}` (UI): every row that is over goes; no file is ever deleted.
@@ -19,6 +24,7 @@
 //! Progress is read only while the downloads page is on screen: the engine sends
 //! `Effect::WatchDownloads` itself when that changes (`Engine`).
 
+use emblem_domain::downloads::Held;
 use emblem_domain::{DownloadEntry, DownloadState, Event};
 use emblem_primitives::{DisabledReason, DownloadId, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
@@ -35,6 +41,8 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<DownloadPause>(),
         spec::<DownloadResume>(),
         spec::<DownloadCancel>(),
+        spec::<DownloadKeep>(),
+        spec::<DownloadOpenInEdge>(),
         spec::<DownloadReveal>(),
         spec::<DownloadRemove>(),
         spec::<DownloadClear>(),
@@ -64,6 +72,7 @@ pub(super) fn is_download_event(e: &WebEvent) -> bool {
         e,
         WebEvent::DownloadStarted { .. }
             | WebEvent::DownloadProgress { .. }
+            | WebEvent::DownloadHeld { .. }
             | WebEvent::DownloadFinished { .. }
             | WebEvent::DownloadFailed { .. }
     )
@@ -106,6 +115,7 @@ pub(super) fn on_event(ctx: &mut Ctx<'_>, e: WebEvent) {
                     total: None,
                     private,
                     no_pause,
+                    held: None,
                 },
             });
         }
@@ -115,6 +125,16 @@ pub(super) fn on_event(ctx: &mut Ctx<'_>, e: WebEvent) {
                 && (d.done, d.total) != (done, total)
             {
                 ctx.emit(Event::DownloadProgress { id, done, total });
+            }
+        }
+        WebEvent::DownloadHeld { id, tab } => {
+            let held = Held { tab };
+            if downloads
+                .entries
+                .get(&id)
+                .is_some_and(|d| d.state == DownloadState::Running && d.held != Some(held))
+            {
+                ctx.emit(Event::DownloadHeld { id, held });
             }
         }
         WebEvent::DownloadFinished { id } => {
@@ -210,7 +230,7 @@ impl Command for DownloadPause {
 
     fn run(ctx: &mut Ctx<'_>, p: OneDownload) -> Result<Outcome<()>, CmdError> {
         let d = row(ctx, p.id)?;
-        if d.state != DownloadState::Running {
+        if d.state != DownloadState::Running || d.held.is_some() {
             return Err(wrong_state(p.id, d, "paused"));
         }
         if d.no_pause {
@@ -290,6 +310,74 @@ impl Command for DownloadCancel {
         ctx.emit(Event::DownloadChanged {
             id: p.id,
             state: DownloadState::Cancelled,
+        });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// `download.keep {id}`, UI: the web engine asks the person about the file it holds
+/// (`DownloadEntry::held`), in the tab the download came from, which comes to the front
+/// (`AskToKeep`). The row says Done when the web engine reports it finished. `Unavailable` for a
+/// download that is not held, or whose question can't be shown (`BrowserState::asks_in`).
+pub(crate) struct DownloadKeep;
+
+impl Command for DownloadKeep {
+    const ID: &'static str = "download.keep";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = OneDownload;
+    type Output = ();
+
+    fn examples() -> Vec<Example<OneDownload>> {
+        one_examples("ask about download 1, which Windows does not recognise")
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: OneDownload) -> Result<Outcome<()>, CmdError> {
+        let state = ctx.state();
+        let d = row(ctx, p.id)?;
+        let Some(tab) = state
+            .asks_in(d)
+            .filter(|_| d.state == DownloadState::Running)
+        else {
+            return Err(wrong_state(p.id, d, "kept"));
+        };
+        match (state.strip.get(tab), state.space_holding(tab)) {
+            (Some(t), _) => super::select_and_wake(ctx, t),
+            (None, Some(space)) => {
+                super::spaces::enter_at(ctx, space, super::spaces::Pick::Tab(tab))
+            }
+            (None, None) => return Err(wrong_state(p.id, d, "kept")),
+        }
+        ctx.effect(Effect::AskToKeep { id: p.id, tab });
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// `download.openInEdge {id}`, UI: Microsoft Edge opens the address of a held download, and asks
+/// about it itself. The held file here stays until it is deleted or Emblem closes.
+pub(crate) struct DownloadOpenInEdge;
+
+impl Command for DownloadOpenInEdge {
+    const ID: &'static str = "download.openInEdge";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = OneDownload;
+    type Output = ();
+
+    fn examples() -> Vec<Example<OneDownload>> {
+        one_examples("open the address of download 1, which Windows holds, in Microsoft Edge")
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: OneDownload) -> Result<Outcome<()>, CmdError> {
+        let d = row(ctx, p.id)?;
+        let url = d
+            .edge_address()
+            .ok_or_else(|| wrong_state(p.id, d, "opened in Edge"))?;
+        ctx.effect(Effect::OpenExternal {
+            url,
+            confirmed: true,
         });
         Ok(Outcome::Ready(()))
     }

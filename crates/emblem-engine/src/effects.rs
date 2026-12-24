@@ -431,6 +431,14 @@ pub enum Effect {
     CancelDownload {
         id: DownloadId,
     },
+    /// Show the web engine's own question about the held download `id` in `tab`, which is on screen
+    /// (WebView2: Edge's download panel, with SmartScreen's warning and its Keep). The answer is
+    /// given there, never by Emblem. When it can't be shown, `WebEvent::DownloadHeld {tab: None}`
+    /// follows. The Mac never holds a file: nothing.
+    AskToKeep {
+        id: DownloadId,
+        tab: TabId,
+    },
     /// Show the file at `path` in the Finder (the app does it, `emblem-sys-mac`).
     RevealInFinder {
         path: String,

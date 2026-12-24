@@ -2651,6 +2651,7 @@ impl Engine {
             | WebEvent::CloseRequested { .. }
             | WebEvent::DownloadStarted { .. }
             | WebEvent::DownloadProgress { .. }
+            | WebEvent::DownloadHeld { .. }
             | WebEvent::DownloadFinished { .. }
             | WebEvent::DownloadFailed { .. }
             | WebEvent::PipChanged { .. }

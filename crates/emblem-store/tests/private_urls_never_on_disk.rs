@@ -316,6 +316,7 @@ fn private_urls_never_on_disk() -> Res<()> {
                 total: Some(10),
                 private,
                 no_pause: false,
+                held: None,
             },
         })?;
         engine.emit(Event::DownloadProgress {
