@@ -31,7 +31,6 @@ use serde_json::Value;
 
 use crate::platform::PageEngine;
 use crate::replies::Replies;
-#[cfg(any(unix, test))]
 use crate::replies::Sink;
 
 /// The file in the profile folder that names the process holding the profile (its pid, in
@@ -349,14 +348,12 @@ impl AppHost {
     }
 
     /// From now on the answers of the ids the script router claims (`claim_outcome`) go to `sink`.
-    #[cfg(any(unix, test))]
     pub fn deliver_claimed_replies(&mut self, sink: Sink) {
         self.replies.set_sink(sink);
     }
 
     /// The outcome of a script command, with a `Pending` id claimed for the router, or turned into
     /// its answer when that has landed already (`Replies::claim_outcome`).
-    #[cfg(any(unix, test))]
     pub fn claim_outcome(
         &mut self,
         outcome: Result<Outcome<Value>, EngineError>,

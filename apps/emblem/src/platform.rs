@@ -103,13 +103,9 @@ pub const CAN_PICK_FILE: bool = true;
 pub const CAN_PICK_FILE: bool = false;
 
 /// Whether the local script socket (`emblem-bench`, `emblem-mcp`, parity `G-05`) is wired on this
-/// OS. The Settings page dims `script_socket` when false (`B-03`).
-#[cfg(target_os = "macos")]
+/// OS. The Settings page dims `script_socket` when false (`B-03`). Both have it: a Unix socket on the
+/// Mac, a named pipe on Windows (`script_transport`).
 pub const HAS_SCRIPT_SOCKET: bool = true;
-
-/// Windows: the script socket is not wired yet (parity `G-05`, issue #17).
-#[cfg(windows)]
-pub const HAS_SCRIPT_SOCKET: bool = false;
 
 /// Whether Microsoft Edge WebView2 Runtime is missing on this machine. Windows only: on macOS
 /// WebKit ships with the OS and nothing asks.
@@ -156,8 +152,8 @@ pub fn watch_away(on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::an
     Some(held)
 }
 
-/// Windows: no agent session can exist yet (no script socket, parity `G-05`), so there is nothing
-/// to end; the session lock (`WTSRegisterSessionNotification`) is MCP Phase 3h.
+/// Windows: not watched yet, so a lock or a sleep does not end an agent session (parity `G-05`; MCP
+/// Phase 3h, step 3: `WTSRegisterSessionNotification`).
 #[cfg(windows)]
 pub fn watch_away(_on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::any::Any>> {
     None
@@ -165,8 +161,7 @@ pub fn watch_away(_on: impl Fn(&'static str) + 'static) -> Option<Box<dyn std::a
 
 /// Who is on the other end of the script socket (ADR-010 decision 3), as a label for the approval
 /// sheet: `{pid, path, signing}`, read from the socket's audit token (`emblem_sys_mac::peer`).
-/// Windows has no script socket yet (parity `G-05`), so nothing there asks; Authenticode is
-/// MCP Phase 3h.
+/// Windows cannot tell yet (`script_transport::pipe`; MCP Phase 3h, step 2: Authenticode).
 #[cfg(target_os = "macos")]
 pub fn peer_label(stream: &std::os::unix::net::UnixStream) -> Option<serde_json::Value> {
     Some(describe_peer(&emblem_sys_mac::peer::identify(stream)))

@@ -67,8 +67,8 @@ pub use profile_files::{
 pub use socket::check_socket_dir;
 pub use socket::{
     MAX_SOCKET_PATH, SCRIPT_SOCKET_FILE, SOCKET_DIR_MODE, SocketDirProblem, SocketPlace,
-    client_socket_path, script_socket_path, script_socket_place, socket_dir_problem,
-    socket_tmp_dir,
+    client_socket_path, script_pipe_name, script_socket_path, script_socket_place,
+    socket_dir_problem, socket_tmp_dir,
 };
 use tx::IconRow;
 pub use tx::ProfileTx;

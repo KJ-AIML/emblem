@@ -19,5 +19,9 @@ serde_json.workspace = true
 # The server's uid (`getpeereid`), without `unsafe`: a socket planted by another user is refused.
 nix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# The named pipe and who owns it (`emblem_sys_win::pipe`). Its window code is not called here.
+emblem-sys-win.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

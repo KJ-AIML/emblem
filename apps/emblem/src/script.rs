@@ -9,6 +9,10 @@
 //! the app quits; a browser killed by a signal (`SIGTERM`, `SIGKILL`) leaves it behind, refusing
 //! connections, until the next launch of that world removes it (there is no signal handler).
 //!
+//! **On Windows** it is a named pipe, `\\.\pipe\emblem-<world>`, for the user running Emblem alone. The
+//! table in `script_transport` says what differs; the rest of this page is about both, with "socket"
+//! for either.
+//!
 //! **The folder in `tmp`.** `tmp` is `$TMPDIR` when it is set to an absolute path, else the
 //! folder the system names for the user (`emblem_sys_mac::user_temp_dir`); with neither, no socket
 //! is opened (never a shared `/tmp`). When the socket goes there, the folder must be a real
@@ -146,15 +150,7 @@
 //! bypasses it.
 
 use std::collections::HashMap;
-#[cfg(unix)]
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
-#[cfg(unix)]
-use std::net::Shutdown;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
@@ -169,7 +165,13 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use crate::script_transport::{Os, Remover, Transport};
 use crate::wiring::{AppHost, log};
+
+/// One end of a connection, a listening socket and a user, as this system has them.
+pub type Stream = <Os as Transport>::Stream;
+pub type Listener = <Os as Transport>::Listener;
+pub type User = <Os as Transport>::User;
 
 /// The longest request line, in bytes (the newline not counted): 32 KiB. A longer one is answered
 /// `bad-params` and the connection is closed. The biggest request a script has any reason to send is
@@ -197,10 +199,6 @@ pub const MAX_REQUEST_BYTES: usize = MAX_CONNECTIONS * (MAX_IN_FLIGHT + 3) * MAX
 
 // The claim above, checked by the compiler: a cap raised past it does not build.
 const _: () = assert!(MAX_REQUEST_BYTES <= 64 << 20);
-
-/// The socket's file mode: the owner only.
-#[cfg(unix)]
-pub const SOCKET_MODE: u32 = 0o600;
 
 /// The most connections open at once; the next one is answered `busy` and closed.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -239,12 +237,10 @@ const ORPHAN_TTL: Duration = Duration::from_secs(11 * 60);
 
 /// How long the accept thread waits after `accept` fails (out of file descriptors, say) before it
 /// tries again. Only on an error: an idle socket never wakes.
-#[cfg(unix)]
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 
 /// The longest the accept thread waits to write the one `busy` line to a refused connection (the
 /// line fits in an empty socket buffer, so this only matters for a broken socket).
-#[cfg(unix)]
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// R9: may this world open the socket? A test world always; the real world only when the person
@@ -291,7 +287,6 @@ pub fn response_line(id: Option<u64>, result: &Result<Value, EngineError>) -> St
 }
 
 /// The answer of a connection refused for the cap on connections.
-#[cfg(unix)]
 fn busy_connections() -> EngineError {
     EngineError::new(
         ErrorCode::Busy,
@@ -311,8 +306,7 @@ fn busy_requests() -> EngineError {
 /// flight, how many bytes of its answers are queued, and a way to close it from any of them.
 pub struct ConnState {
     /// A handle on the socket, to shut it down; `None` in tests that have no socket.
-    #[cfg(unix)]
-    stream: Option<UnixStream>,
+    stream: Option<Stream>,
     in_flight: Mutex<usize>,
     /// Told when an in-flight request ends or the connection is closed.
     freed: Condvar,
@@ -326,7 +320,6 @@ pub struct ConnState {
     /// the last of them is answered or dropped, not when the two threads end: a client that
     /// connects, sends its requests and closes, again and again, is counted for as long as the
     /// main thread has not dealt with what it queued. `None` in tests that have no socket.
-    #[cfg(unix)]
     _slot: Option<Slot>,
 }
 
@@ -359,11 +352,9 @@ pub struct Queued {
     _charge: Option<Charge>,
     /// The writer closes the connection after it has written this line (the last answer of a
     /// connection that is being closed: a line over `MAX_LINE`).
-    #[cfg(unix)]
     then_close: bool,
 }
 
-#[cfg(unix)]
 impl Queued {
     /// A line that is not charged (a `bad-params` answer: short, and its sender waits for room).
     fn uncharged(line: String) -> Queued {
@@ -385,8 +376,7 @@ impl Queued {
 }
 
 impl ConnState {
-    #[cfg(unix)]
-    fn new(stream: UnixStream, all: Arc<AtomicUsize>, slot: Slot) -> Arc<ConnState> {
+    fn new(stream: Stream, all: Arc<AtomicUsize>, slot: Slot) -> Arc<ConnState> {
         Arc::new(ConnState {
             stream: Some(stream),
             in_flight: Mutex::new(0),
@@ -408,14 +398,12 @@ impl ConnState {
     #[cfg(test)]
     pub fn detached_with(all: Arc<AtomicUsize>) -> Arc<ConnState> {
         Arc::new(ConnState {
-            #[cfg(unix)]
             stream: None,
             in_flight: Mutex::new(0),
             freed: Condvar::new(),
             closed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             all,
-            #[cfg(unix)]
             _slot: None,
         })
     }
@@ -447,21 +435,18 @@ impl ConnState {
                 conn: Arc::clone(self),
                 bytes,
             }),
-            #[cfg(unix)]
             then_close: false,
         })
     }
 
     /// How many bytes of this connection's answers are queued.
     #[cfg(test)]
-    #[cfg(unix)]
     pub fn queued(&self) -> usize {
         self.queued.load(Ordering::SeqCst)
     }
 
     /// The reader asks for room for one more request: waits while `MAX_IN_FLIGHT` are in flight,
     /// `false` once the connection is closed.
-    #[cfg(unix)]
     fn acquire(&self) -> bool {
         let mut n = self
             .in_flight
@@ -496,9 +481,8 @@ impl ConnState {
     /// Says whether this call closed it (not an earlier one).
     pub fn close(&self) -> bool {
         let first = !self.closed.swap(true, Ordering::SeqCst);
-        #[cfg(unix)]
         if let Some(stream) = &self.stream {
-            close(stream);
+            Os::end(stream);
         }
         // Taking the lock once makes a reader that is about to wait see `closed` or be woken.
         drop(
@@ -518,7 +502,6 @@ impl ConnState {
 
     /// How many requests of the connection are in flight.
     #[cfg(test)]
-    #[cfg(unix)]
     pub fn in_flight(&self) -> usize {
         *self
             .in_flight
@@ -576,16 +559,10 @@ impl Responder {
     fn send(&mut self, result: &Result<Value, EngineError>, then_close: bool) {
         self.answered = true;
         let queued = match self.conn.charge(response_line(Some(self.id), result)) {
-            #[cfg(unix)]
             Ok(queued) => Queued {
                 then_close,
                 ..queued
             },
-            #[cfg(not(unix))]
-            Ok(queued) => {
-                let _ = then_close;
-                queued
-            }
             Err(line) => {
                 if self.conn.close() {
                     log(&format!(
@@ -725,7 +702,6 @@ pub struct Request {
 }
 
 /// What the socket's threads tell the main thread, in the order it happened on each connection.
-#[cfg(unix)]
 pub enum Event {
     Request(Request),
     /// The connection's reader has ended: no more requests will come from it.
@@ -867,7 +843,6 @@ impl Router {
     }
 
     /// Does what the socket's threads reported.
-    #[cfg(unix)]
     pub fn event(&mut self, event: Event, target: &mut dyn Target) {
         match event {
             Event::Request(req) => self.handle(req, target),
@@ -1196,7 +1171,6 @@ impl Router {
     /// How many params trees `handle` has built: one for each request that ran, none for one that
     /// was refused first (an unknown command, the cap).
     #[cfg(test)]
-    #[cfg(unix)]
     pub fn trees_built(&self) -> usize {
         self.trees
     }
@@ -1244,36 +1218,18 @@ fn put_peer(params: &mut Value, peer: Option<&Value>) {
 
 // ---- the socket -------------------------------------------------------------------------------
 
-/// How the server learns who is on the other end: the peer's uid. `getpeereid` in the app.
-#[cfg(unix)]
-pub type PeerUid = fn(&UnixStream) -> io::Result<u32>;
+/// How the server learns who is on the other end: the peer's user. `Transport::peer` in the app.
+pub type PeerUser = fn(&Stream) -> io::Result<User>;
 
 /// How the server tells the person who is on the other end (ADR-010 decision 3): a label
 /// `{pid, path, signing}` read once per accepted connection, or `None` where the platform cannot
-/// tell. `platform::peer_label` in the app.
-#[cfg(unix)]
-pub type PeerLabel = fn(&UnixStream) -> Option<Value>;
+/// tell. `Transport::label` in the app.
+pub type PeerLabel = fn(&Stream) -> Option<Value>;
 
 /// Where the reader hands what happens on its connection: `false` once the main thread is gone.
-#[cfg(unix)]
 pub type Forward = Arc<dyn Fn(Event) -> bool + Send + Sync>;
 
-/// The peer's effective uid (`getpeereid`).
-#[cfg(unix)]
-pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    nix::unistd::getpeereid(stream)
-        .map(|(uid, _gid)| uid.as_raw())
-        .map_err(io::Error::from)
-}
-
-/// Our own uid.
-#[cfg(unix)]
-pub fn our_uid() -> u32 {
-    nix::unistd::getuid().as_raw()
-}
-
 /// How many connections are open (admitted and not ended): the count the cap is checked against.
-#[cfg(unix)]
 pub type Live = Arc<AtomicUsize>;
 
 /// One open connection's place in the count. The connection's `ConnState` holds it, and that is held
@@ -1281,74 +1237,35 @@ pub type Live = Arc<AtomicUsize>;
 /// dropped, so it is given back when the last of them is gone, whichever way: a client that closes
 /// (once the main thread has dealt with what it queued), an error, an oversized line, a browser that
 /// is gone, a thread that could not be started.
-#[cfg(unix)]
 struct Slot(Arc<AtomicUsize>);
 
-#[cfg(unix)]
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// A listening socket. Its file is removed by `remove` (the browser does on quit).
-#[cfg(unix)]
-#[derive(Debug)]
+/// A listening socket. `remove` takes it away (the browser does on quit).
 pub struct Server {
     path: PathBuf,
+    remover: Remover,
 }
 
-#[cfg(unix)]
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Server").field(&self.path).finish()
+    }
+}
+
 impl Server {
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Removes the socket's file, so no client connects to a browser that is going away. The
-    /// accept thread stays blocked until the process ends.
+    /// Takes the socket's address away, so no client connects to a browser that is going away.
     pub fn remove(&self) {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => log(&format!("{}: {e}", self.path.display())),
-        }
-    }
-}
-
-/// Where the socket of `world` is bound: the profile folder's path when it fits, else a file in
-/// the per-user temporary folder `tmp` gives, which must be ours with mode `0700` (see the module
-/// docs). `ours` is our uid.
-#[cfg(unix)]
-fn socket_path(
-    world: &World,
-    profile_dir: &Path,
-    tmp: &dyn Fn() -> Option<PathBuf>,
-    ours: u32,
-) -> io::Result<PathBuf> {
-    match emblem_store::script_socket_place(profile_dir, world) {
-        emblem_store::SocketPlace::Profile(path) => Ok(path),
-        emblem_store::SocketPlace::Tmp { .. } => {
-            let dir = tmp().ok_or_else(|| {
-                io::Error::other(
-                    "the socket does not fit in the profile folder and there is no per-user \
-                     temporary folder ($TMPDIR is unset and the system names none): no socket",
-                )
-            })?;
-            emblem_store::check_socket_dir(&dir, ours).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{}: not a folder a socket may go in: {e}: no socket",
-                        dir.display()
-                    ),
-                )
-            })?;
-            emblem_store::script_socket_path(profile_dir, world, &dir).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "no socket path fits in sun_path (104 bytes)",
-                )
-            })
+        if let Err(e) = (self.remover)() {
+            log(&format!("{}: {e}", self.path.display()));
         }
     }
 }
@@ -1356,7 +1273,6 @@ fn socket_path(
 /// Opens the socket of `world` if R9 allows it (`allowed`), and serves it: `Ok(None)` when it is
 /// not allowed (no file is created). `profile_dir` is the world's profile folder and `tmp` gives
 /// the per-user temporary folder (asked only when the profile path is too long for `sun_path`).
-#[cfg(unix)]
 pub fn open(
     world: &World,
     script_socket: bool,
@@ -1367,15 +1283,16 @@ pub fn open(
     if !allowed(world, script_socket) {
         return Ok(None);
     }
-    let path = socket_path(world, profile_dir, tmp, our_uid())?;
-    let listener = bind(&path)?;
+    let ours = Os::us()?;
+    let path = Os::address(world, profile_dir, tmp, &ours)?;
+    let listener = Os::bind(&path)?;
     serve_bound(path, listener, |listener| {
         serve(
             listener,
-            our_uid(),
+            ours,
             Peers {
-                uid: peer_uid,
-                label: crate::platform::peer_label,
+                user: Os::peer,
+                label: Os::label,
             },
             forward,
             Arc::new(AtomicUsize::new(0)),
@@ -1386,13 +1303,13 @@ pub fn open(
 
 /// Serves the socket bound at `path` with `start` (`serve`). If it cannot be served its file is
 /// removed, so no client connects to a socket nobody accepts on.
-#[cfg(unix)]
 fn serve_bound(
     path: PathBuf,
-    listener: UnixListener,
-    start: impl FnOnce(UnixListener) -> io::Result<Live>,
+    listener: Listener,
+    start: impl FnOnce(Listener) -> io::Result<Live>,
 ) -> io::Result<Server> {
-    let server = Server { path };
+    let remover = Os::remover(&listener, &path);
+    let server = Server { path, remover };
     match start(listener) {
         Ok(_live) => Ok(server),
         Err(e) => {
@@ -1402,37 +1319,21 @@ fn serve_bound(
     }
 }
 
-/// Binds a Unix socket at `path`: a stale file there is removed first, and the socket is made
-/// `0600` once bound.
-#[cfg(unix)]
-pub fn bind(path: &Path) -> io::Result<UnixListener> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_MODE))?;
-    Ok(listener)
-}
-
-/// What the server reads of each connection's peer: its uid (the check) and its label (for the
+/// What the server reads of each connection's peer: its user (the check) and its label (for the
 /// approval sheet; read only for a connection that is admitted).
-#[cfg(unix)]
 #[derive(Clone, Copy)]
 pub struct Peers {
-    pub uid: PeerUid,
+    pub user: PeerUser,
     pub label: PeerLabel,
 }
 
-/// Starts the accept thread on `listener`: a connection from a uid other than `ours` (as
-/// `peers.uid` says; a failed check counts as other) is closed at once, one beyond
+/// Starts the accept thread on `listener`: a connection from a user other than `ours` (as
+/// `peers.user` says; a failed check counts as other) is closed at once, one beyond
 /// `MAX_CONNECTIONS` is answered `busy` and closed, every other gets its label (`peers.label`)
 /// and its reader and writer threads. Answers how many connections are open.
-#[cfg(unix)]
 pub fn serve(
-    listener: UnixListener,
-    ours: u32,
+    listener: Listener,
+    ours: User,
     peers: Peers,
     forward: Forward,
     queued_bytes: Arc<AtomicUsize>,
@@ -1443,12 +1344,12 @@ pub fn serve(
         .name("emblem-script-accept".to_owned())
         .spawn(move || {
             let mut next = 0_u64;
-            for stream in listener.incoming() {
+            while let Some(stream) = Os::next(&listener) {
                 match stream {
                     Ok(stream) => {
                         let conn = ConnId(next);
                         next = next.wrapping_add(1);
-                        admit(stream, conn, ours, peers, &forward, &live, &queued_bytes);
+                        admit(stream, conn, &ours, peers, &forward, &live, &queued_bytes);
                     }
                     Err(e) => {
                         log(&format!("script socket: accept: {e}"));
@@ -1461,30 +1362,29 @@ pub fn serve(
 }
 
 /// The peer check, the cap, the peer's label, then the connection's threads.
-#[cfg(unix)]
 fn admit(
-    stream: UnixStream,
+    mut stream: Stream,
     conn: ConnId,
-    ours: u32,
+    ours: &User,
     peers: Peers,
     forward: &Forward,
     live: &Arc<AtomicUsize>,
     queued_bytes: &Arc<AtomicUsize>,
 ) {
-    match (peers.uid)(&stream) {
-        Ok(uid) if uid == ours => {}
-        Ok(uid) => {
+    match (peers.user)(&stream) {
+        Ok(user) if user == *ours => {}
+        Ok(user) => {
             log(&format!(
-                "script socket: refused a connection from uid {uid}"
+                "script socket: refused a connection from user {user}"
             ));
-            close(&stream);
+            Os::end(&stream);
             return;
         }
         Err(e) => {
             log(&format!(
-                "script socket: refused a connection (no peer uid: {e})"
+                "script socket: refused a connection (no peer user: {e})"
             ));
-            close(&stream);
+            Os::end(&stream);
             return;
         }
     }
@@ -1494,7 +1394,7 @@ fn admit(
         log(&format!(
             "script socket: refused a connection ({MAX_CONNECTIONS} are open)"
         ));
-        refuse_busy(&stream);
+        refuse_busy(&mut stream);
         return;
     }
     live.fetch_add(1, Ordering::SeqCst);
@@ -1502,19 +1402,19 @@ fn admit(
     // Read once, here, from the socket itself (the audit token on the Mac): every request of the
     // connection carries it, and the router puts it in an `agent.requestSession`.
     let peer = (peers.label)(&stream).map(Arc::new);
-    let writer = match stream.try_clone() {
+    let writer = match Os::another(&stream) {
         Ok(w) => w,
         Err(e) => {
             log(&format!("script socket: {e}"));
-            close(&stream);
+            Os::end(&stream);
             return;
         }
     };
-    let state = match stream.try_clone() {
+    let state = match Os::another(&stream) {
         Ok(handle) => ConnState::new(handle, Arc::clone(queued_bytes), slot),
         Err(e) => {
             log(&format!("script socket: {e}"));
-            close(&stream);
+            Os::end(&stream);
             return;
         }
     };
@@ -1536,20 +1436,13 @@ fn admit(
 
 /// Answers a connection beyond the cap with one `busy` line, and closes it. The reader never
 /// starts: nothing it sends is read.
-#[cfg(unix)]
-fn refuse_busy(stream: &UnixStream) {
+fn refuse_busy(stream: &mut Stream) {
     let mut line = response_line(None, &Err(busy_connections()));
     line.push('\n');
     // An error here means the peer is already gone: nothing to tell.
-    let _timeout = stream.set_write_timeout(Some(BUSY_WRITE_TIMEOUT));
-    let _written = (&*stream).write_all(line.as_bytes());
-    close(stream);
-}
-
-#[cfg(unix)]
-fn close(stream: &UnixStream) {
-    // Err when the peer has already gone: closed either way.
-    let _closed = stream.shutdown(Shutdown::Both);
+    let _timeout = Os::write_within(stream, BUSY_WRITE_TIMEOUT);
+    let _written = stream.write_all(line.as_bytes());
+    Os::end(stream);
 }
 
 /// Writes each response line until every sender is gone or the peer has closed. A write that fails
@@ -1557,8 +1450,7 @@ fn close(stream: &UnixStream) {
 /// when the writer takes it off the queue, before it is written (Task 17: a line being written is no
 /// longer waiting, so it must not count against an answer queued behind it); lines left in the queue
 /// when this ends are dropped with it, and given back then.
-#[cfg(unix)]
-fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<Queued>, state: &ConnState) {
+fn write_loop(mut stream: Stream, lines: &mpsc::Receiver<Queued>, state: &ConnState) {
     for queued in lines {
         let Queued {
             line,
@@ -1577,7 +1469,6 @@ fn write_loop(mut stream: UnixStream, lines: &mpsc::Receiver<Queued>, state: &Co
 }
 
 /// What reading one line gave.
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum Line {
     /// A line (its newline taken off), or the last bytes before the end of the stream.
@@ -1588,7 +1479,6 @@ enum Line {
     End,
 }
 
-#[cfg(unix)]
 fn read_line(reader: &mut impl io::BufRead) -> io::Result<Line> {
     let mut buf = Vec::new();
     let limit = u64::try_from(MAX_LINE + 1).unwrap_or(u64::MAX);
@@ -1609,13 +1499,11 @@ fn read_line(reader: &mut impl io::BufRead) -> io::Result<Line> {
 
 /// Tells the main thread that a connection's reader has ended, however it ends (a return, or a
 /// panic that unwinds).
-#[cfg(unix)]
 struct Closing {
     conn: ConnId,
     forward: Forward,
 }
 
-#[cfg(unix)]
 impl Drop for Closing {
     fn drop(&mut self) {
         // False once the main thread is gone: nobody to tell.
@@ -1625,9 +1513,8 @@ impl Drop for Closing {
 
 /// Reads request lines until the end of the stream, an oversized line (which closes the
 /// connection) or a browser that is gone.
-#[cfg(unix)]
 fn read_loop(
-    stream: UnixStream,
+    stream: Stream,
     conn: ConnId,
     peer: Option<Arc<Value>>,
     to_writer: &mpsc::SyncSender<Queued>,
@@ -1638,11 +1525,11 @@ fn read_loop(
         conn,
         forward: Arc::clone(forward),
     };
-    let mut reader = match stream.try_clone() {
+    let mut reader = match Os::another(&stream) {
         Ok(s) => BufReader::new(s),
         Err(e) => {
             log(&format!("script socket: {e}"));
-            close(&stream);
+            Os::end(&stream);
             return;
         }
     };
@@ -1664,7 +1551,7 @@ fn read_loop(
                     .send(Queued::last(response_line(None, &bad)))
                     .is_err()
                 {
-                    close(&stream);
+                    Os::end(&stream);
                 }
                 return;
             }
@@ -1690,7 +1577,7 @@ fn read_loop(
                     reply,
                     peer: peer.clone(),
                 })) {
-                    close(&stream);
+                    Os::end(&stream);
                     return;
                 }
             }
@@ -1706,7 +1593,6 @@ fn read_loop(
 mod tests {
     use super::*;
     use std::sync::Arc as StdArc;
-    #[cfg(unix)]
     use std::sync::Mutex;
 
     use emblem_domain::{BrowserState, SessionDoc, TabOrigin};
@@ -2015,25 +1901,15 @@ mod tests {
         }
     }
 
-    /// 3c-ii: **Stop**. The session's grant goes at once, every request its connection still waits
-    /// on is answered "the person stopped this agent session" (the last one closes the connection
-    /// once it is written), and with nothing waiting the connection is closed at once. Another
-    /// Whether the writer closes the connection after this line: `Queued::then_close` on unix,
-    /// where the socket writer reads it; Windows has no script socket yet, so no line closes one.
-    #[cfg(unix)]
+    /// Whether the writer closes the connection after this line.
     fn closes_after(queued: &Queued) -> bool {
         queued.then_close
     }
 
-    /// Windows: see the unix one.
-    #[cfg(not(unix))]
-    fn closes_after(_queued: &Queued) -> bool {
-        false
-    }
-
-    /// session is untouched; an unknown one changes nothing. Closing after the last line is the
-    /// unix socket writer's (`closes_after`); Windows has no script socket yet, so no line closes
-    /// one there.
+    /// 3c-ii: **Stop**. The session's grant goes at once, every request its connection still waits
+    /// on is answered "the person stopped this agent session" (the last one closes the connection
+    /// once it is written), and with nothing waiting the connection is closed at once. Another
+    /// session is untouched; an unknown one changes nothing.
     #[test]
     fn stop_revokes_answers_in_flight_requests_and_closes_the_connection() {
         let mut fake = Fake::default();
@@ -2075,8 +1951,8 @@ mod tests {
         }
         assert_eq!(
             lines.iter().filter(|c| **c).count(),
-            usize::from(cfg!(unix)),
-            "one line closes it (on unix)"
+            1,
+            "one line closes it"
         );
         assert_eq!(router.session_of(a), None);
         assert_eq!(
@@ -2096,7 +1972,7 @@ mod tests {
         // Its one waiting request is the last line, which closes the connection.
         router.stop(8, SessionEnd::Idle);
         let queued = rx_b.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(closes_after(&queued), cfg!(unix));
+        assert!(closes_after(&queued));
         assert!(queued.line.contains(AGENT_SESSION_STOPPED));
         assert_eq!(router.session_of(b), None);
         assert_eq!(
@@ -2170,7 +2046,7 @@ mod tests {
         let got: Value = serde_json::from_str(&queued.line).unwrap();
         assert_eq!(got["err"]["message"], AGENT_ACCESS_OFF);
         assert_eq!(got["err"]["code"], "unavailable");
-        assert_eq!(closes_after(&queued), cfg!(unix));
+        assert!(closes_after(&queued));
         assert!(sb.is_closed(), "nothing waited: closed at once");
         assert_eq!((router.session_of(a), router.session_of(b)), (None, None));
         assert_eq!(router.parked(), 0);
@@ -2658,9 +2534,26 @@ mod tests {
     }
 
     // ---- the socket, end to end -------------------------------------------------------------
-    #[cfg(unix)]
-    mod unix_socket_tests {
+    mod socket_tests {
         use super::*;
+
+        /// Where a test listens: nobody else's address. On the Mac a stale file is there already,
+        /// which `bind` replaces.
+        #[cfg(unix)]
+        fn fresh_address(dir: &Path) -> PathBuf {
+            let path = dir.join("script.sock");
+            std::fs::write(&path, b"stale").unwrap();
+            path
+        }
+
+        #[cfg(windows)]
+        fn fresh_address(_: &Path) -> PathBuf {
+            emblem_sys_win::pipe::unique_path("script")
+        }
+
+        fn connect(path: &Path) -> io::Result<Stream> {
+            Stream::connect(path)
+        }
 
         /// What the "main thread" of the test hears.
         enum Heard {
@@ -2735,30 +2628,10 @@ mod tests {
             }
         }
 
-        /// Task 16 note (Task 17): a socket that is bound but cannot be served (the accept thread did
-        /// not start) leaves no file behind: a client finds nothing, not a socket nobody accepts on.
-        #[test]
-        fn a_socket_that_cannot_be_served_leaves_no_file() {
+        fn served(peer: PeerUser) -> Served {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("script.sock");
-            let listener = bind(&path).unwrap();
-            assert!(std::fs::symlink_metadata(&path).is_ok(), "bound");
-            let got = serve_bound(path.clone(), listener, |_| {
-                Err(io::Error::other("no accept thread"))
-            });
-            assert_eq!(got.unwrap_err().to_string(), "no accept thread");
-            assert!(
-                std::fs::symlink_metadata(&path).is_err(),
-                "the socket file was left behind"
-            );
-        }
-
-        fn served(peer: PeerUid) -> Served {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("script.sock");
-            // A stale file is replaced.
-            std::fs::write(&path, b"stale").unwrap();
-            let listener = bind(&path).unwrap();
+            let path = fresh_address(dir.path());
+            let listener = Os::bind(&path).unwrap();
             let (tx, rx) = mpsc::channel::<Heard>();
             let forwarded = StdArc::new(AtomicUsize::new(0));
             let counts = StdArc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
@@ -2838,10 +2711,17 @@ mod tests {
                 }
             });
             let peers = Peers {
-                uid: peer,
+                user: peer,
                 label: |_| None,
             };
-            let live = serve(listener, our_uid(), peers, forward, StdArc::clone(&queued)).unwrap();
+            let live = serve(
+                listener,
+                Os::us().unwrap(),
+                peers,
+                forward,
+                StdArc::clone(&queued),
+            )
+            .unwrap();
             Served {
                 _dir: dir,
                 path,
@@ -2860,13 +2740,13 @@ mod tests {
         }
 
         struct Client {
-            stream: UnixStream,
-            reader: BufReader<UnixStream>,
+            stream: Stream,
+            reader: BufReader<Stream>,
         }
 
         impl Client {
             fn connect(path: &Path) -> Client {
-                let stream = UnixStream::connect(path).unwrap();
+                let stream = connect(path).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
@@ -2891,9 +2771,7 @@ mod tests {
 
         #[test]
         fn protocol_round_trip() {
-            let s = served(peer_uid);
-            let mode = std::fs::metadata(&s.path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
+            let s = served(Os::peer);
             let mut c = Client::connect(&s.path);
             c.send(r#"{"id":1,"cmd":"echo","params":{"url":"https://example.com/"}}"#);
             assert_eq!(
@@ -2920,17 +2798,18 @@ mod tests {
             assert_eq!(s.live(), 2);
         }
 
-        fn other_uid(_: &UnixStream) -> io::Result<u32> {
-            Ok(our_uid().wrapping_add(1))
+        fn other_user(_: &Stream) -> io::Result<User> {
+            // A uid and a SID that are nobody's here.
+            Ok("4294967294".parse().unwrap())
         }
 
-        fn no_uid(_: &UnixStream) -> io::Result<u32> {
+        fn no_user(_: &Stream) -> io::Result<User> {
             Err(io::Error::other("no peer"))
         }
 
         #[test]
-        fn peer_uid_mismatch_rejected() {
-            let peers: [PeerUid; 2] = [other_uid, no_uid];
+        fn a_connection_of_another_user_is_rejected() {
+            let peers: [PeerUser; 2] = [other_user, no_user];
             for peer in peers {
                 let s = served(peer);
                 let mut c = Client::connect(&s.path);
@@ -2947,7 +2826,7 @@ mod tests {
 
         #[test]
         fn malformed_line_keeps_connection() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let mut c = Client::connect(&s.path);
             for bad in [
                 "not json",
@@ -3135,7 +3014,7 @@ mod tests {
 
         #[test]
         fn a_hostile_line_at_the_cap_is_answered_and_the_connection_goes_on() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let mut c = Client::connect(&s.path);
             c.send(&hostile_line(MAX_LINE));
             // The command is unknown to the fake browser, so the tree is built on the main thread and
@@ -3152,12 +3031,12 @@ mod tests {
         /// `MAX_REQUEST_BYTES` says: the text of 64 requests on each connection.
         #[test]
         fn requests_waiting_for_the_main_thread_hold_at_most_the_documented_bytes() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             s.hold.store(true, Ordering::SeqCst);
             let line = hostile_line(MAX_LINE);
-            let mut clients: Vec<UnixStream> = Vec::new();
+            let mut clients: Vec<Stream> = Vec::new();
             for _ in 0..MAX_CONNECTIONS {
-                let stream = UnixStream::connect(&s.path).unwrap();
+                let stream = connect(&s.path).unwrap();
                 let mut writer = stream.try_clone().unwrap();
                 let payload = format!("{line}\n").repeat(MAX_IN_FLIGHT + 40);
                 // Blocks once the server stops reading (that is the backpressure); ends when the
@@ -3188,7 +3067,7 @@ mod tests {
             );
             s.hold.store(false, Ordering::SeqCst);
             for client in &clients {
-                let _closed = client.shutdown(Shutdown::Both);
+                Os::end(client);
             }
         }
 
@@ -3201,7 +3080,7 @@ mod tests {
         #[test]
         fn a_client_that_recycles_connections_cannot_queue_more_than_the_cap_while_the_main_thread_lags()
          {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             s.hold.store(true, Ordering::SeqCst);
             let line = hostile_line(MAX_LINE);
             let mut payload = format!("{line}\n").repeat(MAX_IN_FLIGHT);
@@ -3225,7 +3104,7 @@ mod tests {
                     break;
                 }
                 let before = s.forwarded.load(Ordering::SeqCst);
-                let mut client = UnixStream::connect(&s.path).unwrap();
+                let mut client = connect(&s.path).unwrap();
                 // The write may fail on a connection that is refused: that is the point.
                 let _written = client.write_all(payload.as_bytes());
                 // Closed for real, at once: the answer to the malformed line has nowhere to go.
@@ -3252,7 +3131,7 @@ mod tests {
 
         #[test]
         fn oversized_line_closes_connection() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             // A line of exactly MAX_LINE bytes is read (the padding is JSON whitespace).
             let mut c = Client::connect(&s.path);
             let req = r#"{"id":1,"cmd":"echo","params":"max"}"#;
@@ -3293,7 +3172,7 @@ mod tests {
         /// request is never read); a place freed by a closed connection is taken by the next one.
         #[test]
         fn connection_cap_busy() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let mut clients: Vec<Client> = Vec::new();
             for i in 0..u64::try_from(MAX_CONNECTIONS).unwrap() {
                 let mut c = Client::connect(&s.path);
@@ -3348,7 +3227,7 @@ mod tests {
         /// Whichever way a connection ends, its place is given back.
         #[test]
         fn connection_count_decrements_on_every_exit_path() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             // The client closes after a request.
             let mut c = Client::connect(&s.path);
             c.send(r#"{"id":1,"cmd":"echo","params":1}"#);
@@ -3383,7 +3262,7 @@ mod tests {
             drop(c);
             // A client that sends and never reads: its answers fill the writer's queue and the
             // connection is closed, and its place given back.
-            let stream = UnixStream::connect(&s.path).unwrap();
+            let stream = connect(&s.path).unwrap();
             let mut writer = stream.try_clone().unwrap();
             let flood = std::thread::spawn(move || {
                 let padding = "y".repeat(2_000);
@@ -3410,29 +3289,14 @@ mod tests {
                 assert_eq!(line["err"]["code"], "internal", "{line}");
             }
             s.until("a browser that is gone", |s| s.live() == 0);
-            // A connection refused for its uid takes no place (see `peer_uid_mismatch_rejected`), and
+            // A connection refused for its uid takes no place (see `a_connection_of_another_user_is_rejected`), and
             // neither does one refused as `busy` (see `connection_cap_busy`).
-        }
-
-        /// A client that sends its commands and shuts down its writing side still gets the answers
-        /// that were ready.
-        #[test]
-        fn half_closed_client_still_gets_ready_answers() {
-            let s = served(peer_uid);
-            let mut c = Client::connect(&s.path);
-            c.send(r#"{"id":1,"cmd":"echo","params":"a"}"#);
-            c.send(r#"{"id":2,"cmd":"echo","params":"b"}"#);
-            c.stream.shutdown(Shutdown::Write).unwrap();
-            assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "a" })));
-            assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "b" })));
-            assert_eq!(c.recv(), None);
-            s.until("done", |s| s.live() == 0);
         }
 
         /// The router drops what a closed connection parked, through the socket's own events.
         #[test]
         fn closed_connection_drops_parked_over_the_socket() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let mut waiting = Client::connect(&s.path);
             for i in 1..=3 {
                 waiting.send(&format!(r#"{{"id":{i},"cmd":"later","params":{{}}}}"#));
@@ -3580,8 +3444,8 @@ mod tests {
             path: &Path,
             count: u64,
             bytes: usize,
-        ) -> (UnixStream, std::thread::JoinHandle<()>) {
-            let stream = UnixStream::connect(path).unwrap();
+        ) -> (Stream, std::thread::JoinHandle<()>) {
+            let stream = connect(path).unwrap();
             let mut writer = stream.try_clone().unwrap();
             writer
                 .set_write_timeout(Some(Duration::from_secs(2)))
@@ -3604,7 +3468,7 @@ mod tests {
         /// still runs, and everything charged is given back.
         #[test]
         fn a_connection_that_never_reads_is_closed_at_its_byte_budget() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let size = 512 * 1024;
             let (stream, sender) = send_bigs(&s.path, 300, size);
             s.until("it was read", |s| s.forwarded.load(Ordering::SeqCst) > 0);
@@ -3625,7 +3489,7 @@ mod tests {
         /// limit alone allowed 128 answers per connection (12 x 64 MiB here).
         #[test]
         fn page_sized_answers_never_read_over_several_connections_stay_under_the_budget() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let size = 512 * 1024;
             let connections = 12;
             // The main thread waits until every connection has its requests queued (each reader stops at
@@ -3669,7 +3533,7 @@ mod tests {
         /// big ones asked together, whose queue drains as the client reads.
         #[test]
         fn a_reading_client_still_gets_a_large_answer() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let mut c = Client::connect(&s.path);
             let huge = MAX_QUEUED_BYTES_ALL + (1 << 20);
             c.send(&format!(
@@ -3699,7 +3563,7 @@ mod tests {
         /// connection stays open and both answers arrive. What is queued counts as before.
         #[test]
         fn a_small_answer_behind_a_big_one_being_written_is_not_over_the_budget() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let mut c = Client::connect(&s.path);
             let big = MAX_QUEUED_BYTES + (1 << 20);
             c.send(&format!(
@@ -3732,7 +3596,7 @@ mod tests {
         /// read them all and closed, it closed with them queued, the budget closed it.
         #[test]
         fn queued_bytes_return_to_zero_on_every_exit_path() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let size = 256 * 1024;
             // It reads everything, then closes.
             let mut c = Client::connect(&s.path);
@@ -3868,12 +3732,8 @@ mod tests {
         /// its socket, to read answers on, and the thread that writes. The thread ends when everything is
         /// written or the socket is closed; it can wait for ever while the server does not read (that is
         /// the backpressure), so a test closes the socket before it joins.
-        fn send_laters(
-            path: &Path,
-            from: u64,
-            to: u64,
-        ) -> (UnixStream, std::thread::JoinHandle<()>) {
-            let stream = UnixStream::connect(path).unwrap();
+        fn send_laters(path: &Path, from: u64, to: u64) -> (Stream, std::thread::JoinHandle<()>) {
+            let stream = connect(path).unwrap();
             let mut writer = stream.try_clone().unwrap();
             // A write that waits for ever would hang a test that went wrong.
             writer
@@ -3894,7 +3754,7 @@ mod tests {
         /// (the client's writes then wait: backpressure), stays there, and goes on as answers are written.
         #[test]
         fn the_reader_stops_at_the_in_flight_cap_and_goes_on_when_answers_come() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let (stream, sender) = send_laters(&s.path, 1, 100);
             let cap = MAX_IN_FLIGHT;
             s.until("the cap is reached", |s| s.parked() == cap);
@@ -3923,7 +3783,7 @@ mod tests {
             assert_eq!(s.forwarded.load(Ordering::SeqCst), cap + 10);
             assert_eq!(s.parked(), cap);
             // Closed for real (shut down: the writer thread holds a copy of the socket), so it can end.
-            stream.shutdown(Shutdown::Both).unwrap();
+            Os::end(&stream);
             sender.join().unwrap();
         }
 
@@ -3932,7 +3792,7 @@ mod tests {
         /// is told, and the connection's place is given back.
         #[test]
         fn a_reader_waiting_at_the_cap_ends_when_its_client_closes() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let (stream, sender) = send_laters(&s.path, 1, 100);
             s.until("the cap is reached", |s| s.parked() == MAX_IN_FLIGHT);
             // The client goes: its lines are all written (they fit in the socket's buffers), so the writer
@@ -3968,12 +3828,12 @@ mod tests {
         /// main thread runs a few hundred of them, not 50,000, and everyone else is answered meanwhile.
         #[test]
         fn a_client_that_never_reads_is_closed_and_the_queues_stay_bounded() {
-            let s = served(peer_uid);
+            let s = served(Os::peer);
             let mut other = Client::connect(&s.path);
             other.send(r#"{"id":1,"cmd":"echo","params":"first"}"#);
             assert_eq!(other.recv(), Some(json!({ "id": 1, "ok": "first" })));
             let seen = s.forwarded.load(Ordering::SeqCst);
-            let stream = UnixStream::connect(&s.path).unwrap();
+            let stream = connect(&s.path).unwrap();
             let mut writer = stream.try_clone().unwrap();
             let flood = std::thread::spawn(move || {
                 let padding = "x".repeat(2_000);
@@ -4011,134 +3871,215 @@ mod tests {
             Arc::new(|_| false)
         }
 
-        /// The per-user temporary folder of a test, as the system makes it: a fresh folder of ours,
-        /// mode 0700.
-        fn private_dir() -> tempfile::TempDir {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-            dir
-        }
+        /// What only a socket that is a file has: its mode, its folder, its removal, and a client that
+        /// closes one side.
+        #[cfg(unix)]
+        mod unix_only {
+            use std::os::unix::fs::PermissionsExt as _;
 
-        fn tmp_of(dir: &Path) -> impl Fn() -> Option<PathBuf> + '_ {
-            move || Some(dir.to_path_buf())
-        }
+            use super::*;
 
-        #[test]
-        fn socket_absent_on_real_world_without_setting() {
-            let dir = tempfile::tempdir().unwrap();
-            let tmp = private_dir();
-            let none = open(
-                &World::Real,
-                false,
-                dir.path(),
-                &tmp_of(tmp.path()),
-                forward_nowhere(),
-            )
-            .unwrap();
-            assert!(none.is_none());
-            assert!(!dir.path().join("script.sock").exists());
-            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
-            // Switched on, the real world has one; so does a test world, always.
-            for (world, on) in [(World::Real, true), (World::parse("t1").unwrap(), false)] {
-                let server = open(
-                    &world,
-                    on,
+            #[test]
+            fn the_socket_is_for_its_owner_only() {
+                let s = served(Os::peer);
+                let mode = std::fs::metadata(&s.path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+
+            /// Task 16 note (Task 17): a socket that is bound but cannot be served (the accept thread did
+            /// not start) leaves no file behind: a client finds nothing, not a socket nobody accepts on.
+            #[test]
+            fn a_socket_that_cannot_be_served_leaves_no_file() {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("script.sock");
+                let listener = Os::bind(&path).unwrap();
+                assert!(std::fs::symlink_metadata(&path).is_ok(), "bound");
+                let got = serve_bound(path.clone(), listener, |_| {
+                    Err(io::Error::other("no accept thread"))
+                });
+                assert_eq!(got.unwrap_err().to_string(), "no accept thread");
+                assert!(
+                    std::fs::symlink_metadata(&path).is_err(),
+                    "the socket file was left behind"
+                );
+            }
+
+            /// A client that sends its commands and shuts down its writing side still gets the answers
+            /// that were ready.
+            #[test]
+            fn half_closed_client_still_gets_ready_answers() {
+                let s = served(Os::peer);
+                let mut c = Client::connect(&s.path);
+                c.send(r#"{"id":1,"cmd":"echo","params":"a"}"#);
+                c.send(r#"{"id":2,"cmd":"echo","params":"b"}"#);
+                c.stream.shutdown(std::net::Shutdown::Write).unwrap();
+                assert_eq!(c.recv(), Some(json!({ "id": 1, "ok": "a" })));
+                assert_eq!(c.recv(), Some(json!({ "id": 2, "ok": "b" })));
+                assert_eq!(c.recv(), None);
+                s.until("done", |s| s.live() == 0);
+            }
+
+            /// The per-user temporary folder of a test, as the system makes it: a fresh folder of ours,
+            /// mode 0700.
+            fn private_dir() -> tempfile::TempDir {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                dir
+            }
+
+            fn tmp_of(dir: &Path) -> impl Fn() -> Option<PathBuf> + '_ {
+                move || Some(dir.to_path_buf())
+            }
+
+            #[test]
+            fn socket_absent_on_real_world_without_setting() {
+                let dir = tempfile::tempdir().unwrap();
+                let tmp = private_dir();
+                let none = open(
+                    &World::Real,
+                    false,
                     dir.path(),
                     &tmp_of(tmp.path()),
                     forward_nowhere(),
                 )
-                .unwrap()
                 .unwrap();
-                assert_eq!(server.path(), dir.path().join("script.sock"));
-                assert!(server.path().exists());
-                server.remove();
-                assert!(!server.path().exists());
-            }
-        }
-
-        #[test]
-        fn long_profile_path_falls_back_to_tmpdir() {
-            let tmp = private_dir();
-            let home = tempfile::tempdir().unwrap();
-            let long = home.path().join("p".repeat(110));
-            std::fs::create_dir_all(&long).unwrap();
-            let t1 = World::parse("t1").unwrap();
-            let server = open(&t1, false, &long, &tmp_of(tmp.path()), forward_nowhere())
-                .unwrap()
-                .unwrap();
-            assert_eq!(server.path(), tmp.path().join("emblem-t1.sock"));
-            let mode = std::fs::metadata(server.path())
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-            assert!(!long.join("script.sock").exists());
-            UnixStream::connect(server.path()).unwrap();
-            server.remove();
-        }
-
-        /// F1: a socket that has to go in the temporary folder goes only in a folder that is ours
-        /// with mode 0700; otherwise nothing is bound, and the reason is the error.
-        #[test]
-        fn open_checks_the_fallback_folder() {
-            let home = tempfile::tempdir().unwrap();
-            let long = home.path().join("p".repeat(110));
-            std::fs::create_dir_all(&long).unwrap();
-            let t1 = World::parse("t1").unwrap();
-            let try_open =
-                |tmp: &dyn Fn() -> Option<PathBuf>| open(&t1, false, &long, tmp, forward_nowhere());
-            // Shared folders (every mode with a group or other bit) are refused, and no file is made.
-            for mode in [0o755, 0o770, 0o777, 0o701] {
-                let tmp = tempfile::tempdir().unwrap();
-                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
+                assert!(none.is_none());
+                assert!(!dir.path().join("script.sock").exists());
+                assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+                // Switched on, the real world has one; so does a test world, always.
+                for (world, on) in [(World::Real, true), (World::parse("t1").unwrap(), false)] {
+                    let server = open(
+                        &world,
+                        on,
+                        dir.path(),
+                        &tmp_of(tmp.path()),
+                        forward_nowhere(),
+                    )
+                    .unwrap()
                     .unwrap();
-                let err = try_open(&tmp_of(tmp.path())).unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
-                assert!(err.to_string().contains("no socket"), "{err}");
+                    assert_eq!(server.path(), dir.path().join("script.sock"));
+                    assert!(server.path().exists());
+                    server.remove();
+                    assert!(!server.path().exists());
+                }
+            }
+
+            #[test]
+            fn long_profile_path_falls_back_to_tmpdir() {
+                let tmp = private_dir();
+                let home = tempfile::tempdir().unwrap();
+                let long = home.path().join("p".repeat(110));
+                std::fs::create_dir_all(&long).unwrap();
+                let t1 = World::parse("t1").unwrap();
+                let server = open(&t1, false, &long, &tmp_of(tmp.path()), forward_nowhere())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(server.path(), tmp.path().join("emblem-t1.sock"));
+                let mode = std::fs::metadata(server.path())
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600);
+                assert!(!long.join("script.sock").exists());
+                connect(server.path()).unwrap();
+                server.remove();
+            }
+
+            /// F1: a socket that has to go in the temporary folder goes only in a folder that is ours
+            /// with mode 0700; otherwise nothing is bound, and the reason is the error.
+            #[test]
+            fn open_checks_the_fallback_folder() {
+                let home = tempfile::tempdir().unwrap();
+                let long = home.path().join("p".repeat(110));
+                std::fs::create_dir_all(&long).unwrap();
+                let t1 = World::parse("t1").unwrap();
+                let try_open = |tmp: &dyn Fn() -> Option<PathBuf>| {
+                    open(&t1, false, &long, tmp, forward_nowhere())
+                };
+                // Shared folders (every mode with a group or other bit) are refused, and no file is made.
+                for mode in [0o755, 0o770, 0o777, 0o701] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
+                        .unwrap();
+                    let err = try_open(&tmp_of(tmp.path())).unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+                    assert!(err.to_string().contains("no socket"), "{err}");
+                    assert_eq!(
+                        std::fs::read_dir(tmp.path()).unwrap().count(),
+                        0,
+                        "{mode:o}"
+                    );
+                }
+                // A link to a good folder is refused.
+                let good = private_dir();
+                let holder = tempfile::tempdir().unwrap();
+                let link = holder.path().join("tmp");
+                std::os::unix::fs::symlink(good.path(), &link).unwrap();
+                let err = try_open(&tmp_of(&link)).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(std::fs::read_dir(good.path()).unwrap().count(), 0);
+                // No temporary folder at all (`$TMPDIR` unset and the system names none): no socket.
+                let err = try_open(&|| None).unwrap_err();
+                assert!(
+                    err.to_string().contains("no per-user temporary folder"),
+                    "{err}"
+                );
+                // The profile folder holds the socket, so the temporary folder is never looked at.
+                let short = tempfile::tempdir().unwrap();
+                let boom = || -> Option<PathBuf> { panic!("the temporary folder was looked at") };
+                let server = open(&t1, false, short.path(), &boom, forward_nowhere())
+                    .unwrap()
+                    .unwrap();
+                server.remove();
+                // A good one is used.
+                let server = try_open(&tmp_of(good.path())).unwrap().unwrap();
+                assert_eq!(server.path(), good.path().join("emblem-t1.sock"));
+                server.remove();
+            }
+
+            /// The premise of the fallback: the folder the system names for the user is a real folder of
+            /// ours with mode 0700 (it is written with a trailing slash, which `check_socket_dir` copes with).
+            #[test]
+            fn the_systems_per_user_folder_passes_the_fallback_check() {
+                let dir = crate::platform::sys::user_temp_dir().unwrap();
                 assert_eq!(
-                    std::fs::read_dir(tmp.path()).unwrap().count(),
-                    0,
-                    "{mode:o}"
+                    emblem_store::check_socket_dir(&dir, Os::us().unwrap()),
+                    Ok(()),
+                    "{}",
+                    dir.display()
                 );
             }
-            // A link to a good folder is refused.
-            let good = private_dir();
-            let holder = tempfile::tempdir().unwrap();
-            let link = holder.path().join("tmp");
-            std::os::unix::fs::symlink(good.path(), &link).unwrap();
-            let err = try_open(&tmp_of(&link)).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-            assert_eq!(std::fs::read_dir(good.path()).unwrap().count(), 0);
-            // No temporary folder at all (`$TMPDIR` unset and the system names none): no socket.
-            let err = try_open(&|| None).unwrap_err();
-            assert!(
-                err.to_string().contains("no per-user temporary folder"),
-                "{err}"
-            );
-            // The profile folder holds the socket, so the temporary folder is never looked at.
-            let short = tempfile::tempdir().unwrap();
-            let boom = || -> Option<PathBuf> { panic!("the temporary folder was looked at") };
-            let server = open(&t1, false, short.path(), &boom, forward_nowhere())
-                .unwrap()
-                .unwrap();
-            server.remove();
-            // A good one is used.
-            let server = try_open(&tmp_of(good.path())).unwrap().unwrap();
-            assert_eq!(server.path(), good.path().join("emblem-t1.sock"));
-            server.remove();
         }
 
-        /// The premise of the fallback: the folder the system names for the user is a real folder of
-        /// ours with mode 0700 (it is written with a trailing slash, which `check_socket_dir` copes with).
-        #[test]
-        fn the_systems_per_user_folder_passes_the_fallback_check() {
-            let dir = crate::platform::sys::user_temp_dir().unwrap();
-            assert_eq!(
-                emblem_store::check_socket_dir(&dir, our_uid()),
-                Ok(()),
-                "{}",
-                dir.display()
-            );
+        /// What only a pipe has: a name of its world's, taken away by `remove`, held against a second
+        /// listener.
+        #[cfg(windows)]
+        mod windows_only {
+            use super::*;
+
+            fn open_for(world: &World, on: bool) -> io::Result<Option<Server>> {
+                let boom = || -> Option<PathBuf> { panic!("no pipe is in a folder") };
+                open(world, on, Path::new("unused"), &boom, forward_nowhere())
+            }
+
+            #[test]
+            fn a_world_has_a_pipe_only_when_it_may_and_while_it_is_served() {
+                // The real world with the switch off: nothing is made. (Never opened for real here:
+                // the person's own Emblem may be running.)
+                assert!(open_for(&World::Real, false).unwrap().is_none());
+                let world = World::parse(&format!("pipe-{}", std::process::id())).unwrap();
+                let server = open_for(&world, false).unwrap().unwrap();
+                assert_eq!(
+                    server.path(),
+                    Path::new(&emblem_store::script_pipe_name(&world))
+                );
+                drop(connect(server.path()).unwrap());
+                // A second Emblem of the same world does not take the pipe over.
+                assert!(open_for(&world, false).is_err());
+                server.remove();
+                assert!(connect(server.path()).is_err());
+            }
         }
     }
 
@@ -4768,12 +4709,12 @@ mod tests {
         assert!(look(&mut target, &mut board, &mut router, &mut inbox));
         assert_eq!(board.live().count(), 0, "no indicator, no banner");
         assert!(board.front().is_none(), "no sheet, no prompt");
-        // A's waiting request is its last line, which closes it (the unix writer, `closes_after`);
+        // A's waiting request is its last line, which closes it (`closes_after`);
         // B had nothing waiting and is closed at once.
         let queued = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
         let got: Value = serde_json::from_str(&queued.line).unwrap();
         assert_eq!(got["err"]["message"], AGENT_ACCESS_OFF, "{got}");
-        assert_eq!(closes_after(&queued), cfg!(unix));
+        assert!(closes_after(&queued));
         assert!(sb.is_closed());
         assert!(
             !sc.is_closed(),

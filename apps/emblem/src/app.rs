@@ -89,7 +89,6 @@ use crate::menu::{CardKind, MenuModel};
 use crate::net::NetBridge;
 use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
 use crate::platform::{self, PageEngine};
-#[cfg(unix)]
 use crate::script::{self, Router};
 use crate::timers;
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
@@ -150,7 +149,6 @@ pub struct Browser {
     /// The memory-pressure source; dropping it cancels it.
     pressure: Option<PressureSubscription>,
     /// The script socket, when R9 let it open; its file is removed on quit.
-    #[cfg(unix)]
     script: Option<script::Server>,
     /// The Dock tile: a badge and a bar while downloads run, redrawn from the state only.
     dock: crate::platform::sys::Dock,
@@ -243,7 +241,6 @@ impl Browser {
             host,
             net,
             pressure: None,
-            #[cfg(unix)]
             script: None,
             dock: crate::platform::sys::Dock::default(),
             quitting: Rc::new(Cell::new(false)),
@@ -1427,7 +1424,6 @@ impl Browser {
     }
 
     /// What the script router said about its agent sessions (`script::AgentNews`), into the board.
-    #[cfg(unix)]
     fn agent_news(&mut self, news: Vec<script::AgentNews>, cx: &mut Context<Browser>) {
         if news.is_empty() {
             return;
@@ -1478,7 +1474,6 @@ impl Browser {
     /// Serves the script socket `server`, whose threads push into `events`: one task takes each
     /// event (a request, or a connection that ended) and each answer the host delivers for an id the
     /// router claimed, and hands it to a `Router` inside the browser's lease (see the module docs).
-    #[cfg(unix)]
     pub fn serve_script(
         &mut self,
         server: script::Server,
@@ -1537,7 +1532,6 @@ impl Browser {
         if let Some(stops) = &self.agent_stops {
             let _gone = stops.unbounded_send((None, SessionEnd::Quit));
         }
-        #[cfg(unix)]
         if let Some(server) = self.script.take() {
             server.remove();
         }
@@ -1814,7 +1808,6 @@ pub fn with_weak_browser<R: Default>(
 }
 
 /// What wakes the script socket's task.
-#[cfg(unix)]
 enum Wake {
     /// A request from a connection, or the news that one ended.
     Event(script::Event),
@@ -1827,13 +1820,11 @@ enum Wake {
 
 /// The browser as the script router sees it (`script::Runs`): a command runs as `Browser::run` with
 /// `Call::script()`, or `Call::script_for_agent` on a connection with an approved agent session; the claim of a `Pending` id is `script::Hosted`'s (tested without a window).
-#[cfg(unix)]
 struct ScriptRun<'a, 'b> {
     browser: &'a mut Browser,
     cx: &'a mut Context<'b, Browser>,
 }
 
-#[cfg(unix)]
 impl script::Runs for ScriptRun<'_, '_> {
     fn knows(&self, cmd: &str) -> bool {
         self.browser.engine.knows(cmd)

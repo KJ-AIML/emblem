@@ -63,8 +63,8 @@ mod platform;
 mod profile_tests;
 #[cfg(any(target_os = "macos", windows))]
 mod replies;
-#[cfg(any(unix, test))]
 mod script;
+mod script_transport;
 #[cfg(any(target_os = "macos", windows))]
 mod timers;
 #[cfg(any(target_os = "macos", windows))]
@@ -319,7 +319,6 @@ fn start(
         }),
     );
     let announced = ui::notice::announced(&profile.read_only);
-    #[cfg(unix)]
     // The socket also opens for Agent access (ADR-010): agents then need an approved session.
     let script_on = script::allowed(
         world,
@@ -546,8 +545,7 @@ fn start(
         timers::start_tick(cx);
     });
 
-    // 13. Unix script socket (Windows named-pipe transport lands in P7 W1b, Issue #17).
-    #[cfg(unix)]
+    // 13. The script socket (a named pipe on Windows).
     if script_on {
         let (events_in, events) = futures::channel::mpsc::unbounded::<script::Event>();
         let forward: script::Forward = Arc::new(move |e| events_in.unbounded_send(e).is_ok());
