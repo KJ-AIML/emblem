@@ -141,6 +141,40 @@ fn vk_name(vk: u32, shift: bool) -> Option<&'static str> {
     }
 }
 
+/// The digit and punctuation keys of `vk_name`: what they type depends on the keyboard layout
+/// (a letter key is named by its Latin letter in every layout, and the rest have no character).
+const LAYOUT_KEYS: [u32; 16] = [
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0xBB, 0xBC, 0xBD, 0xBE, 0xDB, 0xDD,
+];
+
+/// `accel` as GPUI must be given it in the current keyboard layout (#76): a shortcut belongs to
+/// a key, but GPUI on Windows names a key by the character it types, so with the Thai layout
+/// `alt-1` is `alt-ๅ`, and `ctrl--` left as it is would be Ctrl+3 (that key types `-`).
+///
+/// `name(vk, shift)` is what the key types there. With Shift GPUI gives the shifted character and
+/// no `shift`, so `ctrl-shift-[` is `ctrl-{` on a US keyboard. An accelerator on any other key, or
+/// on one that types nothing, comes back as it is.
+pub fn in_layout(accel: &str, name: impl Fn(u32, bool) -> Option<String>) -> String {
+    // The key is what follows the last `-` that is not the key itself (`ctrl--`).
+    let at = accel
+        .char_indices()
+        .rev()
+        .skip(1)
+        .find(|(_, c)| *c == '-')
+        .map_or(0, |(i, _)| i.saturating_add(1));
+    let (mods, key) = accel.split_at(at);
+    let plain_mods = mods.replace("shift-", "");
+    let shifted = plain_mods.len() != mods.len() || key == "+";
+    let found = LAYOUT_KEYS
+        .into_iter()
+        .find(|vk| vk_name(*vk, false) == Some(key) || vk_name(*vk, true) == Some(key))
+        .and_then(|vk| name(vk, shifted));
+    match found {
+        Some(typed) => format!("{plain_mods}{typed}"),
+        None => accel.to_owned(),
+    }
+}
+
 /// Resolves a Win32 key event from WebView2 against the PC keymap for `flags`.
 ///
 /// Returns `None` when WebView2 should handle the key itself (page typing, `Ctrl+C`/`V`/`X`/`A`/
@@ -504,6 +538,105 @@ mod tests {
                 params: None,
             })
         );
+    }
+
+    /// The Thai Kedmanee layout: what each key of `LAYOUT_KEYS` types, plain and with Shift.
+    const THAI: [(u32, char, char); 16] = [
+        (0x30, 'จ', '๗'),
+        (0x31, 'ๅ', '+'),
+        (0x32, '/', '๑'),
+        (0x33, '-', '๒'),
+        (0x34, 'ภ', '๓'),
+        (0x35, 'ถ', '๔'),
+        (0x36, '\u{e38}', '\u{e39}'),
+        (0x37, '\u{e36}', '฿'),
+        (0x38, 'ค', '๕'),
+        (0x39, 'ต', '๖'),
+        (0xBB, 'ช', '๙'),
+        (0xBC, 'ม', 'ฒ'),
+        (0xBD, 'ข', '๘'),
+        (0xBE, 'ใ', 'ฬ'),
+        (0xDB, 'บ', 'ฐ'),
+        (0xDD, 'ล', ','),
+    ];
+
+    /// The US layout, the same way.
+    const US: [(u32, char, char); 16] = [
+        (0x30, '0', ')'),
+        (0x31, '1', '!'),
+        (0x32, '2', '@'),
+        (0x33, '3', '#'),
+        (0x34, '4', '$'),
+        (0x35, '5', '%'),
+        (0x36, '6', '^'),
+        (0x37, '7', '&'),
+        (0x38, '8', '*'),
+        (0x39, '9', '('),
+        (0xBB, '=', '+'),
+        (0xBC, ',', '<'),
+        (0xBD, '-', '_'),
+        (0xBE, '.', '>'),
+        (0xDB, '[', '{'),
+        (0xDD, ']', '}'),
+    ];
+
+    fn named(
+        layout: &'static [(u32, char, char); 16],
+    ) -> impl Fn(u32, bool) -> Option<String> + Copy {
+        |vk, shift| {
+            let (_, plain, shifted) = layout.iter().find(|(k, ..)| *k == vk)?;
+            Some(if shift { shifted } else { plain }.to_string())
+        }
+    }
+
+    #[test]
+    fn digit_and_punctuation_keys_are_named_as_the_thai_layout_types_them() {
+        for (accel, thai) in [
+            ("alt-1", "alt-ๅ"),
+            ("alt-9", "alt-ต"),
+            ("ctrl-,", "ctrl-ม"),
+            ("ctrl--", "ctrl-ข"),
+            ("ctrl-=", "ctrl-ช"),
+            ("ctrl-+", "ctrl-๙"),
+            ("ctrl-3", "ctrl--"),
+            ("ctrl-shift-[", "ctrl-ฐ"),
+            ("ctrl-shift-]", "ctrl-,"),
+            // Letters and named keys are the same key in every layout.
+            ("ctrl-t", "ctrl-t"),
+            ("ctrl-shift-t", "ctrl-shift-t"),
+            ("ctrl-alt-left", "ctrl-alt-left"),
+            ("f5", "f5"),
+            ("shift-enter", "shift-enter"),
+        ] {
+            assert_eq!(in_layout(accel, named(&THAI)), thai, "{accel}");
+        }
+        assert_eq!(in_layout("ctrl-shift-[", named(&US)), "ctrl-{");
+        // A key that types nothing keeps its name.
+        assert_eq!(in_layout("alt-1", |_, _| None), "alt-1");
+    }
+
+    /// The whole PC keymap in both layouts: no two shortcuts land on one name (Thai Ctrl+3 was
+    /// zoom out), GPUI can read every name, and nothing on a US keyboard changes but the way a
+    /// shifted key is written.
+    #[test]
+    fn no_two_pc_shortcuts_share_a_key_in_the_thai_layout() {
+        let km = pc();
+        let accels = km.accelerators();
+        for layout in [&US, &THAI] {
+            let mut seen = std::collections::HashMap::new();
+            for accel in &accels {
+                let bound = in_layout(accel, named(layout));
+                let stroke = gpui::Keystroke::parse_with_os(&bound, gpui::OperatingSystem::Windows);
+                let stroke = stroke.unwrap_or_else(|e| panic!("{accel} as {bound}: {e}"));
+                assert!(bound.ends_with(&stroke.key), "{accel}: {bound}: {stroke:?}");
+                if let Some(other) = seen.insert(bound.clone(), accel) {
+                    assert_eq!(other, accel, "both are {bound}");
+                }
+            }
+        }
+        for accel in accels.iter().filter(|a| !a.contains("shift-")) {
+            assert_eq!(&in_layout(accel, named(&US)), accel);
+        }
     }
 
     #[test]

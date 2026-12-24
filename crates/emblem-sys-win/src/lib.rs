@@ -17,6 +17,7 @@ mod error;
 pub mod host_view;
 pub mod icon;
 pub mod key_watch;
+pub mod keyboard;
 pub mod keychain;
 pub mod lazy_menu;
 pub mod os;
