@@ -18,6 +18,7 @@ pub mod erase;
 pub mod find;
 pub mod gesture;
 pub mod nav;
+mod permissions;
 pub mod pip;
 pub mod popup;
 pub mod scroll;
