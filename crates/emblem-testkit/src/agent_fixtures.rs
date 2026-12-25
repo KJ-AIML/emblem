@@ -311,6 +311,83 @@ pub const COVERED_FRAME_FIXTURE: &str = r#"<!doctype html>
 </html>
 "#;
 
+/// Frames an agent must not click into, and ones it must (#156): what covers a frame is drawn by a
+/// page around it, and most are on another origin (`localhost`, not `127.0.0.1`), so no page can look
+/// into the next. Each innermost frame is [`framed_leaf`], one button with the name in its address.
+pub fn framed_fixture(port: u16) -> String {
+    let same = format!("http://127.0.0.1:{port}/agent/leaf");
+    let cross = format!("http://localhost:{port}/agent/leaf");
+    let mid = format!("http://localhost:{port}/agent/mid");
+    let frame = |url: &str, left: u32, top: u32| {
+        format!(
+            r#"<iframe src="{url}" style="position:absolute;left:{left}px;top:{top}px;width:220px;height:80px;border:3px solid;padding:5px"></iframe>"#
+        )
+    };
+    let cover = |left: u32, top: u32| {
+        format!(
+            r#"<div role="dialog" aria-label="Cookies" style="position:absolute;left:{left}px;top:{top}px;width:240px;height:100px;background:#eee"></div>"#
+        )
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Framed</title></head>
+<body style="margin:0;height:3000px">
+  {same_clear}{same_under}{cover_a}
+  {cross_clear}{cross_under}{cover_b}
+  {mid_clear}{mid_under}{cover_c}{mid_covers}
+  {below}
+  <div id="host" style="position:absolute;left:0;top:450px"></div>
+  <script>
+    document.getElementById("host").attachShadow({{ mode: "open" }}).innerHTML =
+      '<iframe src="{cross}?Shadow-clear" style="position:absolute;left:0;top:0;width:220px;height:80px"></iframe>' +
+      '<iframe src="{cross}?Shadow-under" style="position:absolute;left:260px;top:0;width:230px;height:80px"></iframe>' +
+      '<div style="position:absolute;left:260px;top:0;width:260px;height:100px;background:#eee"></div>';
+  </script>
+</body>
+</html>
+"#,
+        same_clear = frame(&format!("{same}?Same-clear"), 0, 0),
+        same_under = frame(&format!("{same}?Same-under"), 260, 0),
+        cover_a = cover(260, 0),
+        cross_clear = frame(&format!("{cross}?Cross-clear"), 0, 110),
+        cross_under = frame(&format!("{cross}?Cross-under"), 260, 110),
+        cover_b = cover(260, 110),
+        mid_clear = frame(&format!("{mid}?Deep-clear"), 0, 220),
+        mid_under = frame(&format!("{mid}?Deep-under"), 260, 220),
+        cover_c = cover(260, 220),
+        mid_covers = frame(&format!("{mid}?Deep-inside-cover"), 0, 330),
+        below = frame(&format!("{cross}?Below"), 0, 2400),
+    )
+}
+
+/// The name in the address of a page of [`framed_fixture`].
+fn framed_name(path: &str) -> &str {
+    path.split_once('?').map_or("", |(_, name)| name)
+}
+
+/// The innermost frame of [`framed_fixture`]: a button that says so when it was clicked.
+pub fn framed_leaf(path: &str) -> String {
+    let name = framed_name(path);
+    format!(
+        r#"<!doctype html><title>Leaf</title><body style="margin:0"><button style="margin:8px" onclick="this.textContent += ' clicked'">{name}</button></body>"#
+    )
+}
+
+/// A frame of [`framed_fixture`] with the innermost one in it, on the first page's origin. The one
+/// named `...cover` draws something over it.
+pub fn framed_middle(port: u16, path: &str) -> String {
+    let name = framed_name(path);
+    let cover = if name.ends_with("cover") {
+        r#"<div id="over" style="position:absolute;inset:0;background:#eee"></div>"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<!doctype html><title>Middle</title><body style="margin:0"><iframe src="http://127.0.0.1:{port}/agent/leaf?{name}" style="position:absolute;left:4px;top:4px;width:200px;height:60px;border:0"></iframe>{cover}</body>"#
+    )
+}
+
 /// Fixture for Slice 1e `agent.waitFor` (`load`, `text`, `ref_visible`, `ref_gone`,
 /// `network_idle`) and `agent.handleDialog` (`alert`, `confirm`, `prompt`).
 pub const WAIT_AND_DIALOG_FIXTURE: &str = r#"<!doctype html>

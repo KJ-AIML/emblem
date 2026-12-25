@@ -17,6 +17,7 @@
   const locateOnly = Boolean(opts && opts.locateOnly);
 
   const state = globalThis.__emblemAgent;
+  if (opts && opts.around) return checkAround(opts.around);
   if (!state || state.doc !== document || !state.refToEl) {
     return JSON.stringify({ error: "stale-ref: take a new snapshot" });
   }
@@ -61,9 +62,92 @@
 
   const urlBefore = String(location.href || "");
 
+  /**
+   * Where this frame is: its place among its parent's frames, the parent's among its own, up to the
+   * page. `[]` is the page itself. -1 is a frame its parent does not list (one in a shadow tree).
+   * Only `parent`, `length`, an index and `===` are used: they work across origins.
+   */
+  function framePath() {
+    const path = [];
+    for (let w = window; w !== w.parent && path.length < 16; w = w.parent) {
+      let at = -1;
+      for (let i = 0; i < w.parent.length && at < 0; i += 1) {
+        if (w.parent[i] === w) at = i;
+      }
+      path.unshift(at);
+    }
+    return path;
+  }
+
+  /** Every `iframe`, `frame` and `object` in `root` and its open shadow trees. */
+  function frameElements(root) {
+    const found = Array.from(root.querySelectorAll("iframe,frame,object"));
+    for (const node of root.querySelectorAll("*")) {
+      if (node.shadowRoot) found.push(...frameElements(node.shadowRoot));
+    }
+    return found;
+  }
+
+  /**
+   * Run in the page around a frame (#156): is the frame on top where a click at `x`, `y` inside it
+   * lands? `{other: true}` when this is not that page (`want.page` is its `framePath`);
+   * `{ok, x, y, width, height}` with the point in this page's own view, and its size; else a refusal.
+   */
+  function checkAround(want) {
+    if (JSON.stringify(framePath()) !== JSON.stringify(want.page)) {
+      return JSON.stringify({ other: true });
+    }
+    const all = frameElements(document);
+    // A frame in a shadow tree cannot be told from another there but by its size: each that fits
+    // has to be clear.
+    const fits = (f) =>
+      f.getRootNode() !== document &&
+      Math.abs(f.clientWidth - want.width) <= 2 &&
+      Math.abs(f.clientHeight - want.height) <= 2;
+    const frames =
+      want.index >= 0 ? all.filter((f) => f.contentWindow === window[want.index]) : all.filter(fits);
+    const hidden = JSON.stringify({ error: "not visible: the frame it is in is not in the view" });
+    let first = null;
+    for (const frame of frames) {
+      const place = () => {
+        const rect = frame.getBoundingClientRect();
+        const style = getComputedStyle(frame);
+        const scale = (drawn, laid) => (laid > 0 ? drawn / laid : 1);
+        return {
+          x:
+            rect.left +
+            (frame.clientLeft + (parseFloat(style.paddingLeft) || 0) + want.x) *
+              scale(rect.width, frame.offsetWidth),
+          y:
+            rect.top +
+            (frame.clientTop + (parseFloat(style.paddingTop) || 0) + want.y) *
+              scale(rect.height, frame.offsetHeight),
+        };
+      };
+      const inView = (at) => at.x >= 0 && at.y >= 0 && at.x < innerWidth && at.y < innerHeight;
+      let at = place();
+      if (!inView(at)) {
+        frame.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        at = place();
+      }
+      if (!inView(at)) {
+        // A frame taller than the view: its middle is in view and the point is not.
+        window.scrollBy({ left: at.x - innerWidth / 2, top: at.y - innerHeight / 2, behavior: "instant" });
+        at = place();
+      }
+      const hit = hitAt(at.x, at.y);
+      if (!hit) return hidden;
+      if (hit !== frame) return JSON.stringify({ error: "obscured: " + describeHit(hit) });
+      first = first || at;
+    }
+    return first
+      ? JSON.stringify({ ok: true, x: first.x, y: first.y, width: innerWidth, height: innerHeight })
+      : hidden;
+  }
+
   /** What a refusal calls the element that is in the way. */
   function describeHit(hit) {
-    const cached = state.elToRef && state.elToRef.get(hit);
+    const cached = state && state.elToRef && state.elToRef.get(hit);
     if (cached) return cached.role + (cached.name ? ' "' + cached.name + '"' : "");
     const tag = String(hit.tagName || "element").toLowerCase();
     const id = hit.id ? "#" + hit.id : "";
@@ -136,6 +220,11 @@
     return covered ? { covered } : { hidden: true };
   }
 
+  /** A real checkbox or radio: `check` sets it, so it is not aimed. */
+  function isTickBox() {
+    return el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio");
+  }
+
   /** The refusal for a click aimed at `at`, or null when it can be made. */
   function refusal(at) {
     if (at.covered) return JSON.stringify({ error: "obscured: " + at.covered });
@@ -157,6 +246,9 @@
       }
       at = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     } else {
+      if (action === "check" && isTickBox()) {
+        return JSON.stringify({ fallback: true });
+      }
       at = aim();
       if (at.hidden && action === "hover") {
         return JSON.stringify({ fallback: true });
@@ -176,7 +268,7 @@
         if (typeof el.focus === "function") el.focus({ preventScroll: true });
       } catch (_) {}
       locateSummary = "pressed " + keys + " on " + describeEl(el);
-    } else {
+    } else if (action !== "check") {
       return JSON.stringify({ fallback: true });
     }
     return JSON.stringify({
@@ -185,6 +277,9 @@
       y: at.y,
       summary: locateSummary,
       url_before: urlBefore,
+      path: framePath(),
+      width: innerWidth,
+      height: innerHeight,
     });
   }
 
@@ -349,11 +444,7 @@
       }
       case "check": {
         const target = wantChecked === null ? true : wantChecked;
-        const isNative =
-          el.tagName === "INPUT" &&
-          ((el.getAttribute("type") || "").toLowerCase() === "checkbox" ||
-            (el.getAttribute("type") || "").toLowerCase() === "radio");
-        if (isNative) {
+        if (isTickBox()) {
           if (el.checked !== target) {
             fireClick();
           }

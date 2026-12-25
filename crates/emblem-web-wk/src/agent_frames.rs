@@ -19,11 +19,11 @@ use std::rc::Rc;
 use block2::RcBlock;
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome,
-    MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script, agent_act_script,
-    agent_facts_script, agent_fill_form_script, agent_find_refs_script, agent_marks_script,
-    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect, facts_frame,
-    format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
+    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim, FrameAimStep,
+    LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
+    agent_act_script, agent_facts_script, agent_fill_form_script, agent_find_refs_script,
+    agent_marks_script, agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
+    facts_frame, format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
     render_marks_on_png,
 };
 use emblem_primitives::ReplyId;
@@ -584,7 +584,66 @@ fn act_js_path(
         max_units: req.max_units,
         events,
     };
-    run_js_script_then_snapshot(ctx, target_frame, &act_script);
+    let frames = delegate
+        .agent_frames_list()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    match FrameAim::start(req.ref_id, req.action, frames) {
+        Some((aim, step)) => aim_in_frame(ctx, target_frame, act_script, aim, step),
+        None => run_js_script_then_snapshot(ctx, target_frame, &act_script),
+    }
+}
+
+/// Walks `aim` from the frame of a click to the page (#156): each step's script runs in the frame it
+/// names, and `act_script` runs only when nothing on the way is over the target.
+fn aim_in_frame(
+    ctx: ActContext,
+    target_frame: Option<Retained<WKFrameInfo>>,
+    act_script: String,
+    aim: FrameAim,
+    step: FrameAimStep,
+) {
+    let (frame, script) = match step {
+        FrameAimStep::Click => return run_js_script_then_snapshot(ctx, target_frame, &act_script),
+        FrameAimStep::Refuse(error) => {
+            return (ctx.events)(WebEvent::EvalResult {
+                reply: ctx.reply,
+                value: Ok(error),
+            });
+        }
+        FrameAimStep::Eval { frame, script } => (frame, script),
+    };
+    let info = match &frame {
+        None => None,
+        Some(id) => match ctx.delegate.agent_frame(id) {
+            Some(info) => Some(info),
+            None => {
+                let mut aim = aim;
+                let next = aim.answer("");
+                return aim_in_frame(ctx, target_frame, act_script, aim, next);
+            }
+        },
+    };
+    let (web, world, max_units) = (ctx.web.clone(), ctx.world.clone(), ctx.max_units);
+    eval_in_frame(
+        &web,
+        &world,
+        info.as_deref(),
+        &script,
+        max_units,
+        move |res| {
+            let mut aim = aim.clone();
+            let next = aim.answer(&res.unwrap_or_default());
+            aim_in_frame(
+                ctx.clone(),
+                target_frame.clone(),
+                act_script.clone(),
+                aim,
+                next,
+            );
+        },
+    );
 }
 
 fn run_js_script_then_snapshot(
