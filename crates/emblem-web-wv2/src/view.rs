@@ -77,8 +77,8 @@ use crate::nav::{self, CrashAction, NavTracker, Scheme};
 use crate::popup::{PopupHandoff, Popups};
 use crate::scroll::{self, ScrollPos};
 use crate::{
-    AcceleratorKey, AcceleratorSlot, Events, FocusSlot, FullscreenSlot, collect, context_menu, env,
-    erase, later, pip, snapshot, wv,
+    AcceleratorKey, AcceleratorSlot, ContextMenuSlot, Events, FocusSlot, FullscreenSlot, collect,
+    context_menu, env, erase, later, pip, snapshot, wv,
 };
 
 /// Maximum bytes read from a `CapturePreview` PNG stream (64 MiB safety cap).
@@ -208,6 +208,7 @@ pub(crate) struct ViewInner {
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
     pub(crate) on_fullscreen: FullscreenSlot,
+    pub(crate) on_context_menu: ContextMenuSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
     pub(crate) on_controller_failed: ControllerFailedCallback,
     pub(crate) open_pending: OpenPendingCallback,
@@ -245,7 +246,7 @@ pub(crate) struct ViewInner {
     /// `scroll_nav_seq` of a woken load whose `LoadFinished` waits for the scroll restore or for
     /// [`RESTORE_FINISH_TIMER`], whichever comes first.
     pub(crate) restore_finish_seq: Option<u64>,
-    /// A host-drawn context menu waiting for `WM_APP_CONTEXT_MENU` (G-09); dropping it completes
+    /// A context menu waiting for `WM_APP_CONTEXT_MENU` (G-09); dropping it completes
     /// WebView2's deferral with nothing picked.
     pub(crate) pending_menu: Option<context_menu::PendingMenu>,
     /// True while a sleeping view is briefly capturing its scroll offset before `destroy()` (G-08).
@@ -744,6 +745,7 @@ pub(crate) struct ViewParams {
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
     pub(crate) on_fullscreen: FullscreenSlot,
+    pub(crate) on_context_menu: ContextMenuSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
     pub(crate) on_controller_failed: ControllerFailedCallback,
     pub(crate) open_pending: OpenPendingCallback,
@@ -772,6 +774,7 @@ impl View {
             on_accel,
             on_focus,
             on_fullscreen,
+            on_context_menu,
             on_browser_exit,
             on_controller_failed,
             open_pending,
@@ -827,6 +830,7 @@ impl View {
             on_accel,
             on_focus,
             on_fullscreen,
+            on_context_menu,
             on_browser_exit,
             on_controller_failed,
             open_pending,

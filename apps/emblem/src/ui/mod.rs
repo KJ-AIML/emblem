@@ -91,6 +91,8 @@ pub mod mark;
 pub mod notice;
 pub mod offer_list;
 pub mod os_copy;
+#[cfg(windows)]
+pub mod page_menu;
 pub mod page_slot;
 pub mod pages;
 pub mod peek;

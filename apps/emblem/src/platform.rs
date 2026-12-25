@@ -17,7 +17,7 @@ pub use emblem_web_wk::{DownloadSetup, EventSink, WkEngine as PageEngine};
 #[cfg(windows)]
 pub use emblem_sys_win as sys;
 #[cfg(windows)]
-pub use emblem_web_wv2::{DownloadSetup, EventSink, WvEngine as PageEngine};
+pub use emblem_web_wv2::{DownloadSetup, EventSink, WvEngine as PageEngine, context_menu};
 
 /// Installs the panic sink for the web engine's FFI trampoline (R5).
 #[cfg(target_os = "macos")]

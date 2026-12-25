@@ -39,6 +39,7 @@ mod win {
     use emblem_primitives::{
         DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
     };
+    use emblem_web_wv2::context_menu::{PageMenu, Row};
     use emblem_web_wv2::{DownloadSetup, WvEngine, wv};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -46,10 +47,11 @@ mod win {
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOP, MSG,
-        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetWindowPos, ShowWindow,
-        TranslateMessage, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, HWND_TOP,
+        MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
+        RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
+        SetWindowPos, ShowWindow, TranslateMessage, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::w;
 
@@ -81,6 +83,7 @@ mod win {
         "a_refusal_an_older_emblem_left_is_forgotten",
         "hidden_tab_loads_promptly_and_stays_hidden",
         "agent_acts_on_a_tab_never_shown",
+        "the_app_draws_the_page_menu_and_answers_it",
         "agent_never_clicks_through_what_covers_a_frame",
     ];
 
@@ -301,6 +304,14 @@ mod win {
                 "200 OK",
                 "",
                 "<!doctype html><html><head><title>Home Page</title></head><body><h1>Home</h1></body></html>"
+                    .to_owned(),
+            ),
+            "/menu" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>menu</title><body style='margin:0'>\
+                 <a href='/second' style='position:fixed;left:20px;top:20px;width:200px;\
+                 height:40px'>Second</a>"
                     .to_owned(),
             ),
             "/agent-cover" => (
@@ -599,6 +610,30 @@ mod win {
             )
         }
         .map_err(|e| format!("CreateWindowExW host failed: {e}"))
+    }
+
+    /// A right click at (`x`, `y`) of the page in `container`, as Windows would post it to WebView2.
+    fn right_click(container: HWND, x: u16, y: u16) -> bool {
+        let mut hwnd = container;
+        for class in [w!("Chrome_WidgetWin_0"), w!("Chrome_WidgetWin_1")] {
+            // SAFETY: looks for a child window by class; both strings are static.
+            let Ok(child) = (unsafe { FindWindowExW(Some(hwnd), None, class, None) }) else {
+                return false;
+            };
+            hwnd = child;
+        }
+        let at = LPARAM(isize::try_from((u32::from(y) << 16) | u32::from(x)).unwrap_or(0));
+        const RIGHT_HELD: usize = 2;
+        [
+            (WM_MOUSEMOVE, 0),
+            (WM_RBUTTONDOWN, RIGHT_HELD),
+            (WM_RBUTTONUP, 0),
+        ]
+        .into_iter()
+        .all(|(msg, held)| {
+            // SAFETY: posts plain mouse messages to WebView2's own window.
+            unsafe { PostMessageW(Some(hwnd), msg, WPARAM(held), at) }.is_ok()
+        })
     }
 
     fn pump_once(wait_ms: u32) {
@@ -3552,6 +3587,151 @@ mod win {
                 r.check(
                     median < 2_000,
                     &format!("the median page opened behind took {median} ms"),
+                );
+            }
+
+            "the_app_draws_the_page_menu_and_answers_it" => {
+                // #154: the rows go to the app, and what it answers goes back to WebView2.
+                // SAFETY: `h.host_hwnd` is our test-owned off-screen window on the UI thread.
+                let _shown = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                let Some(s1) =
+                    create_and_load(&mut h, T1, url(port, "/menu"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                h.place(s1);
+                h.pump_for(500);
+                let asked: Rc<RefCell<Vec<PageMenu>>> = Rc::default();
+                let into = Rc::clone(&asked);
+                h.engine
+                    .set_context_menu_handler(Box::new(move |menu| into.borrow_mut().push(menu)));
+                let menu_at = |h: &Harness, x: u16, y: u16| {
+                    let container = h.engine.native_view(s1)?;
+                    if !right_click(container, x, y) {
+                        return None;
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while asked.borrow().is_empty() && Instant::now() < deadline {
+                        pump_once(15);
+                    }
+                    asked.borrow_mut().pop()
+                };
+                // The enabled commands: label, name, id.
+                let commands = |menu: &PageMenu| -> Vec<(String, String, i32)> {
+                    menu.rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            Row::Item {
+                                label,
+                                name,
+                                command_id,
+                                enabled: true,
+                                ..
+                            } => Some((label.clone(), name.clone(), *command_id)),
+                            _ => None,
+                        })
+                        .collect()
+                };
+
+                // A link: Emblem's own row, and nothing happens until the app answers.
+                let _ = h.take_events();
+                let Some(menu) = menu_at(&h, 60, 40) else {
+                    r.check(false, "a right click on a link asks the app for a menu");
+                    h.shutdown();
+                    return;
+                };
+                let offered = commands(&menu);
+                r.check(menu.surface == s1, "the menu names its page");
+                let open = offered.iter().find(|(l, _, _)| l == "Open Link in New Tab");
+                r.check(open.is_some(), &format!("our own row: {offered:?}"));
+                r.check(
+                    offered.iter().any(|(_, n, _)| n == "saveLinkAs"),
+                    &format!("Save link: {offered:?}"),
+                );
+                if let Some((_, _, id)) = open {
+                    menu.answer.pick(*id);
+                }
+                let opened = h.wait_for(10_000, |e| matches!(e, WebEvent::Opened { .. }));
+                r.check(
+                    opened
+                        == Some(WebEvent::Opened {
+                            opener: T1,
+                            surface: None,
+                            url: Some(url(port, "/second")),
+                            gesture: true,
+                            background: true,
+                        }),
+                    &format!("the link opens behind, got {opened:?}"),
+                );
+
+                // Nothing picked: nothing happens, and the page can ask again.
+                let closed = menu_at(&h, 60, 40);
+                r.check(closed.is_some(), "a second menu");
+                drop(closed);
+                h.pump_for(500);
+                let after = h.take_events();
+                r.check(
+                    !after.iter().any(|e| {
+                        matches!(
+                            e,
+                            WebEvent::Opened { .. } | WebEvent::DownloadStarted { .. }
+                        )
+                    }),
+                    &format!("nothing picked does nothing: {after:?}"),
+                );
+
+                // The empty page: one of WebView2's own commands runs, one it never offered does not.
+                let Some(menu) = menu_at(&h, 400, 400) else {
+                    r.check(false, "a menu on the empty page");
+                    h.shutdown();
+                    return;
+                };
+                menu.answer.pick(-12_345);
+                h.pump_for(500);
+                r.check(
+                    !h.take_events()
+                        .iter()
+                        .any(|e| matches!(e, WebEvent::LoadFinished { .. })),
+                    "a command that was not offered does nothing",
+                );
+                let menu = menu_at(&h, 400, 400);
+                let reload = menu.as_ref().and_then(|m| {
+                    commands(m)
+                        .into_iter()
+                        .find(|(_, n, _)| n == "reload")
+                        .map(|(_, _, id)| id)
+                });
+                r.check(reload.is_some(), "Refresh is offered");
+                if let (Some(menu), Some(id)) = (menu, reload) {
+                    menu.answer.pick(id);
+                }
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 })
+                        .is_some(),
+                    "picking Refresh reloads the page",
+                );
+
+                // The page goes while its menu is open: a late answer does no harm. (The reloaded
+                // page takes no input before its first frame.)
+                h.pump_for(500);
+                let menu = menu_at(&h, 60, 40);
+                r.check(menu.is_some(), "a last menu");
+                let _ = h.apply(&Effect::DestroyView {
+                    tab: T1,
+                    snapshot: false,
+                });
+                let _ = h.take_events();
+                if let Some(menu) = menu {
+                    let id = commands(&menu).first().map_or(0, |(_, _, id)| *id);
+                    menu.answer.pick(id);
+                }
+                h.pump_for(300);
+                r.check(
+                    !h.take_events()
+                        .iter()
+                        .any(|e| matches!(e, WebEvent::Opened { .. })),
+                    "an answer after the page has gone does nothing",
                 );
             }
 
