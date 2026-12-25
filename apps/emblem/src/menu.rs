@@ -2097,6 +2097,8 @@ mod tests {
         ("dialog.answer", "the banner a page's dialog puts up"),
         ("download.cancel", "the Downloads page"),
         ("download.clear", "the Downloads page"),
+        ("download.keep", "the Downloads page"),
+        ("download.openInEdge", "the Downloads page"),
         ("download.pause", "the Downloads page"),
         ("download.remove", "the Downloads page"),
         ("download.resume", "the Downloads page"),

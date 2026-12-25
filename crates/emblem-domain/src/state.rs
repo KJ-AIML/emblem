@@ -9,7 +9,7 @@ use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
 use crate::curtain::{Curtain, PendingPick};
 use crate::dialogs::{self, Capture, Device, Dialog};
-use crate::downloads::{DownloadState, Downloads};
+use crate::downloads::{DownloadEntry, DownloadState, Downloads};
 use crate::events::Event;
 use crate::history::History;
 use crate::icons::{self, IconKey, IconRecency, Png};
@@ -388,6 +388,12 @@ impl BrowserState {
         self.strip
             .find(tab)
             .or_else(|| self.parked.values().find_map(|strip| strip.find(tab)))
+    }
+
+    /// The open tab in which the web engine can ask the person about the held file `d`
+    /// (`DownloadEntry::held`). `None`: it can't, or that tab is closed.
+    pub fn asks_in(&self, d: &DownloadEntry) -> Option<TabId> {
+        d.held?.tab.filter(|t| self.space_holding(*t).is_some())
     }
 
     /// The space whose strip holds the open tab `tab`: the current space for a tab in the current
@@ -900,10 +906,21 @@ impl BrowserState {
                     d.total = *total;
                 }
             }
+            Event::DownloadHeld { id, held } => {
+                if let Some(d) = self.downloads.entries.get_mut(id)
+                    && d.state == DownloadState::Running
+                {
+                    d.held = Some(*held);
+                    if let Some(total) = d.total {
+                        d.done = total;
+                    }
+                }
+            }
             Event::DownloadChanged { id, state } => {
                 let gone = match self.downloads.entries.get_mut(id) {
                     Some(d) => {
                         d.state = *state;
+                        d.held = None;
                         if *state == DownloadState::Finished
                             && let Some(total) = d.total
                         {
@@ -1950,6 +1967,7 @@ mod tests {
             total: Some(1),
             private: false,
             no_pause: false,
+            held: None,
         }
     }
 
@@ -2731,6 +2749,7 @@ mod tests {
                 total: Some(1),
                 private: false,
                 no_pause: false,
+                held: None,
             },
         );
         st.apply(&visited(1, "https://a.example/", "A", 10));

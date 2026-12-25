@@ -273,6 +273,9 @@ pub fn download_name(name: &str) -> String {
 /// before the engine took the event (`before`) and after (`after`): fixed sentences around the
 /// file's name (`download_name`), one notice per event and only for a real change.
 /// - It started (it was not listed and now is): "Downloading <name>. See Downloads."
+/// - The web engine holds its file (it was not held and now is): "Windows SmartScreen holds
+///   <name>. Keep or delete it in Downloads."; its question could not be shown: "Windows can't ask
+///   about <name> here. See Downloads."
 /// - It finished (it ran or was paused): "Downloaded <name>."
 /// - It failed (it ran, and the engine took the failure: the row is failed, or gone for a private
 ///   one): "Couldn't download <name>.", or, when it was paused (the pause kept no resume data),
@@ -291,6 +294,20 @@ pub fn for_download(
         WebEvent::DownloadStarted { .. } if before.is_none() => {
             let name = download_name(&after?.name);
             Some(Notice::info(format!("Downloading {name}. See Downloads.")))
+        }
+        WebEvent::DownloadHeld { .. } => {
+            let (was, now) = (before?.held, after?.held?);
+            let name = download_name(&after?.name);
+            match was {
+                None => Some(Notice::problem(format!(
+                    "Windows SmartScreen holds {name}. Keep or delete it in Downloads."
+                ))),
+                // The person pressed Keep, and the question did not show.
+                Some(was) if was.tab.is_some() && now.tab.is_none() => Some(Notice::problem(
+                    format!("Windows can't ask about {name} here. See Downloads."),
+                )),
+                Some(_) => None,
+            }
         }
         WebEvent::DownloadFinished { .. } => {
             let was = before.filter(|d| d.state.is_live())?;
@@ -935,6 +952,7 @@ mod tests {
                 total: None,
                 private,
                 no_pause: false,
+                held: None,
             }
         }
 
@@ -973,6 +991,34 @@ mod tests {
                 Some((
                     "Downloading report.pdf. See Downloads.".to_owned(),
                     NoticeKind::Info
+                ))
+            );
+            // Held by the web engine (#84): said once.
+            let mut held = running.clone();
+            held.held = Some(emblem_domain::downloads::Held {
+                tab: Some(TabId(1)),
+            });
+            let hold = WebEvent::DownloadHeld {
+                id: DownloadId(1),
+                tab: Some(TabId(1)),
+            };
+            assert_eq!(
+                text(for_download(&hold, Some(&running), Some(&held))),
+                Some((
+                    "Windows SmartScreen holds report.pdf. Keep or delete it in Downloads."
+                        .to_owned(),
+                    NoticeKind::Problem
+                ))
+            );
+            assert_eq!(for_download(&hold, Some(&held), Some(&held)), None);
+            // Its question could not be shown.
+            let mut silent = held.clone();
+            silent.held = Some(emblem_domain::downloads::Held { tab: None });
+            assert_eq!(
+                text(for_download(&hold, Some(&held), Some(&silent))),
+                Some((
+                    "Windows can't ask about report.pdf here. See Downloads.".to_owned(),
+                    NoticeKind::Problem
                 ))
             );
             // A second start of a row already listed (a resumed download): nothing.

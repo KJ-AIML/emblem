@@ -1567,10 +1567,11 @@ pub(crate) fn can_pin(state: &BrowserState) -> bool {
 }
 
 /// The download a web event is about when it may change what the notice bar says: one that
-/// starts, finishes or fails (never its progress).
+/// starts, is held, finishes or fails (never its progress).
 fn download_of(e: &WebEvent) -> Option<DownloadId> {
     match e {
         WebEvent::DownloadStarted { id, .. }
+        | WebEvent::DownloadHeld { id, .. }
         | WebEvent::DownloadFinished { id }
         | WebEvent::DownloadFailed { id, .. } => Some(*id),
         _ => None,

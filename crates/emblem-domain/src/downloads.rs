@@ -19,9 +19,11 @@ pub mod keep;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use emblem_primitives::{DownloadId, Millis, SiteUrl};
+use emblem_primitives::{DownloadId, Millis, SiteUrl, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::popups::ExternalUrl;
 
 /// The most rows the list and the store keep: when a download starts past it, the oldest finished
 /// rows go first (`Downloads::evict`, with their rows in the store), and on load the oldest go.
@@ -99,6 +101,32 @@ pub struct DownloadEntry {
     /// turns a running download into a failed one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_pause: bool,
+    /// Every byte is here, but the web engine holds the file until the person keeps or deletes it
+    /// (Windows: SmartScreen does not know the program, #84). The state stays `Running`: an Emblem
+    /// that does not know this field still reads the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+}
+
+/// A finished file the web engine holds (`DownloadEntry::held`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Held {
+    /// The tab the web engine can show its own question in. `None`: it can't show it.
+    pub tab: Option<TabId>,
+}
+
+impl DownloadEntry {
+    /// The address of a held download for Microsoft Edge (`microsoft-edge:https://..`). `None` for
+    /// a private one, which Edge would write to its history (R4), and for an address Edge can't
+    /// fetch.
+    pub fn edge_address(&self) -> Option<ExternalUrl> {
+        let from = self.from.as_ref()?.as_str();
+        let web = from.starts_with("https://") || from.starts_with("http://");
+        if self.held.is_none() || self.private || !web {
+            return None;
+        }
+        ExternalUrl::parse(&format!("microsoft-edge:{from}")).ok()
+    }
 }
 
 /// The list of downloads (see the module docs).
@@ -123,6 +151,7 @@ impl Downloads {
                     e.state = DownloadState::Failed { resumable: false };
                 }
                 e.private = false;
+                e.held = None;
                 (id, e)
             })
             .collect();
@@ -137,11 +166,11 @@ impl Downloads {
         rows
     }
 
-    /// How many are running now.
+    /// How many are running now. One that waits for the person's answer (`held`) is not.
     pub fn running(&self) -> usize {
         self.entries
             .values()
-            .filter(|e| e.state == DownloadState::Running)
+            .filter(|e| e.state == DownloadState::Running && e.held.is_none())
             .count()
     }
 
@@ -151,7 +180,7 @@ impl Downloads {
         let (done, total) = self
             .entries
             .values()
-            .filter(|e| e.state == DownloadState::Running)
+            .filter(|e| e.state == DownloadState::Running && e.held.is_none())
             .filter_map(|e| e.total.filter(|t| *t > 0).map(|t| (e.done.min(t), t)))
             .fold((0_u64, 0_u64), |(d, t), (ed, et)| {
                 (d.saturating_add(ed), t.saturating_add(et))
@@ -442,6 +471,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_held_public_web_download_goes_to_edge() {
+        let mut d = entry(1, DownloadState::Running);
+        d.from = SiteUrl::parse("https://a.example/a.exe").ok();
+        assert_eq!(d.edge_address(), None, "not held");
+        d.held = Some(Held { tab: None });
+        assert_eq!(
+            d.edge_address().map(|u| u.as_str().to_owned()),
+            Some("microsoft-edge:https://a.example/a.exe".to_owned())
+        );
+        d.private = true;
+        assert_eq!(d.edge_address(), None, "R4");
+        d.private = false;
+        d.from = None;
+        assert_eq!(d.edge_address(), None);
+    }
+
+    #[test]
     fn destination_table() {
         let dir = Path::new("/Users/a/Downloads");
         let long = "a".repeat(300);
@@ -592,6 +638,7 @@ mod tests {
             total: None,
             private: false,
             no_pause: false,
+            held: None,
         }
     }
 

@@ -1002,6 +1002,7 @@ fn entry(name: &str, state: emblem_domain::DownloadState) -> emblem_domain::Down
         total: None,
         private: false,
         no_pause: false,
+        held: None,
     }
 }
 

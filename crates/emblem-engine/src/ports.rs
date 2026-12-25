@@ -498,6 +498,12 @@ pub enum WebEvent {
         done: u64,
         total: Option<u64>,
     },
+    /// Every byte of the download `id` arrived, but the web engine does not let it end: it waits
+    /// for the person to keep or delete it (WebView2: SmartScreen does not know the program, #84).
+    /// `tab` is where it can show its own question (`Effect::AskToKeep`); `None` when it can't, also
+    /// sent later, when it tried and nothing showed. `DownloadFinished` may still follow by itself.
+    /// Never sent on the Mac.
+    DownloadHeld { id: DownloadId, tab: Option<TabId> },
     /// The download `id` is complete on disk.
     DownloadFinished { id: DownloadId },
     /// The download `id` stopped on an error (also: a file that appeared at its path before it
@@ -722,6 +728,10 @@ mod tests {
                 id: DownloadId(3),
                 done: 5,
                 total: None,
+            },
+            WebEvent::DownloadHeld {
+                id: DownloadId(3),
+                tab: Some(TabId(1)),
             },
             WebEvent::DownloadFinished { id: DownloadId(3) },
             WebEvent::DownloadFailed {

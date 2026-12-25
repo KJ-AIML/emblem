@@ -1229,6 +1229,8 @@ impl WebEngine for WkEngine {
                 self.downloads.cancel(*id);
                 Ok(None)
             }
+            // WebKit never holds a finished file: `DownloadHeld` is WebView2's.
+            Effect::AskToKeep { .. } => Ok(None),
             Effect::Find {
                 tab,
                 query,

@@ -1489,6 +1489,7 @@ impl Command for TabWebEvent {
             | WebEvent::Dialog { .. }
             | WebEvent::DownloadStarted { .. }
             | WebEvent::DownloadProgress { .. }
+            | WebEvent::DownloadHeld { .. }
             | WebEvent::DownloadFinished { .. }
             | WebEvent::DownloadFailed { .. }
             | WebEvent::Picked { .. }
@@ -1620,6 +1621,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::Dialog { .. }
         | WebEvent::DownloadStarted { .. }
         | WebEvent::DownloadProgress { .. }
+        | WebEvent::DownloadHeld { .. }
         | WebEvent::DownloadFinished { .. }
         | WebEvent::DownloadFailed { .. }
         | WebEvent::Picked { .. }
