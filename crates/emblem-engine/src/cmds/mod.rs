@@ -83,6 +83,7 @@
 mod agent;
 pub mod agent_diag;
 mod agent_diff;
+mod agent_frame_aim;
 mod agent_marks;
 mod bookmark;
 mod curtain;
@@ -151,6 +152,7 @@ pub use agent_diff::{
     MAX_SNAPSHOT_BYTES_PER_TAB, MAX_SNAPSHOT_BYTES_TOTAL, MAX_SNAPSHOTS_PER_TAB, SnapshotCache,
     diff_trees,
 };
+pub use agent_frame_aim::{FrameAim, FrameAimStep};
 pub use agent_marks::{
     MARK_COLOR, MARK_TEXT_COLOR, MAX_SCREENSHOT_MARKS, MarkRect, MarksPayload, agent_marks_script,
     crop_png_to_rect, parse_agent_marks_payload, render_marks_on_png,

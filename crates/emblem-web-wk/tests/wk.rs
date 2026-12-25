@@ -195,6 +195,7 @@ const TESTS: &[&str] = &[
     "agent_trusted_input_offscreen_spike",
     "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs",
     "agent_never_clicks_what_a_person_could_not",
+    "agent_never_clicks_through_what_covers_a_frame",
     "agent_screenshot_host_marks_pixel_test",
     "agent_element_facts_read_twice_agree",
 ];
@@ -290,6 +291,26 @@ fn answer(mut stream: TcpStream) {
         return reply(
             &mut stream,
             emblem_testkit::agent_fixtures::OBSCURED_FIXTURE,
+        );
+    }
+    if path.starts_with("/agent/framed") {
+        let port = SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed);
+        return reply(
+            &mut stream,
+            &emblem_testkit::agent_fixtures::framed_fixture(port),
+        );
+    }
+    if path.starts_with("/agent/mid") {
+        let port = SERVER_PORT.load(std::sync::atomic::Ordering::Relaxed);
+        return reply(
+            &mut stream,
+            &emblem_testkit::agent_fixtures::framed_middle(port, &path),
+        );
+    }
+    if path.starts_with("/agent/leaf") {
+        return reply(
+            &mut stream,
+            &emblem_testkit::agent_fixtures::framed_leaf(&path),
         );
     }
     if path.starts_with("/agent/covered-frame") {
@@ -5376,6 +5397,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_never_clicks_what_a_person_could_not" => {
             agent_never_clicks_what_a_person_could_not(mtm, port, r)
         }
+        "agent_never_clicks_through_what_covers_a_frame" => {
+            agent_never_clicks_through_what_covers_a_frame(mtm, port, r)
+        }
         "agent_screenshot_host_marks_pixel_test" => {
             agent_screenshot_host_marks_pixel_test(mtm, port, r)
         }
@@ -6383,86 +6407,168 @@ fn agent_trusted_input_offscreen_spike(mtm: MainThreadMarker, port: u16, r: &mut
     );
 }
 
+/// The JSON an agent effect answered `reply` with.
+fn agent_answer(h: &mut H, reply: ReplyId) -> serde_json::Value {
+    let got = h.wait(
+        5000,
+        |e| matches!(e, WebEvent::EvalResult { reply: got, .. } if *got == reply),
+    );
+    match got {
+        Some(WebEvent::EvalResult { value: Ok(s), .. }) => {
+            serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)
+        }
+        other => serde_json::json!({ "no_answer": format!("{other:?}") }),
+    }
+}
+/// `Effect::AgentAct` of `action` on `ref_id`, answered.
+fn agent_act_on(
+    h: &mut H,
+    tab: TabId,
+    ref_id: &str,
+    action: emblem_engine::cmds::AgentAction,
+) -> serde_json::Value {
+    h.next_reply += 1;
+    let reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentAct {
+        tab,
+        ref_id: ref_id.to_owned(),
+        action,
+        value: None,
+        keys: None,
+        checked: None,
+        max_chars: emblem_engine::cmds::DEFAULT_SNAPSHOT_CHARS,
+        reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    agent_answer(h, reply)
+}
+
+/// The snapshot of `tab`: every frame's tree, one after the other.
+fn agent_trees(h: &mut H, tab: TabId) -> String {
+    h.next_reply += 1;
+    let reply = ReplyId(h.next_reply);
+    let _ = h.apply(Effect::AgentSnapshot {
+        tab,
+        mode: emblem_engine::cmds::SnapshotMode::Interactive,
+        ref_id: None,
+        frame: None,
+        max_chars: emblem_engine::cmds::DEFAULT_SNAPSHOT_CHARS,
+        reply,
+        max_units: TEST_EVAL_UNITS,
+    });
+    let snap = agent_answer(h, reply);
+    let mut tree = snap["main"]["tree"].as_str().unwrap_or_default().to_owned();
+    for frame in snap["frames"].as_array().into_iter().flatten() {
+        tree.push('\n');
+        tree.push_str(frame["snapshot"]["tree"].as_str().unwrap_or_default());
+    }
+    tree
+}
+
+/// The ref of the element called `name` in a tree of [`agent_trees`].
+fn ref_in(tree: &str, name: &str) -> String {
+    tree.lines()
+        .find(|l| l.contains(&format!("\"{name}\"")))
+        .and_then(|l| l.split_once("[ref="))
+        .and_then(|(_, rest)| rest.split(']').next())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Loads `path` in `tab`: on screen, or as an agent's own tab is (no window, no size).
+fn agent_page(h: &mut H, tab: TabId, path: &str, on_screen: bool) {
+    if on_screen {
+        let _ = h.open(tab, path, false);
+    } else {
+        let url = h.url(path);
+        let _ = h.apply(Effect::CreateView {
+            tab,
+            url: Some(url),
+            private: false,
+            share_store_with: None,
+            store: StoreKey::World,
+        });
+        let _ = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab });
+    }
+    // Each frame says it is ready on its own time.
+    h.spin(500);
+}
+
+/// #156: what a page draws over a whole frame stops an agent's click in that frame, whatever the
+/// origins and however deep the frame is; a clear one is clicked, wherever on the page it is.
+fn agent_never_clicks_through_what_covers_a_frame(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    use emblem_engine::cmds::AgentAction;
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    for (tab, place) in [(T1, "on screen"), (T2, "never shown")] {
+        agent_page(&mut h, tab, "/agent/framed", tab == T1);
+        let tree = agent_trees(&mut h, tab);
+        for (name, why) in [
+            ("Same-under", Some("Cookies")),
+            ("Cross-under", Some("Cookies")),
+            ("Deep-under", Some("Cookies")),
+            ("Deep-inside-cover", Some("div#over")),
+            ("Shadow-under", Some("obscured: div")),
+            ("Same-clear", None),
+            ("Cross-clear", None),
+            ("Deep-clear", None),
+            ("Shadow-clear", None),
+            ("Below", None),
+        ] {
+            let ref_id = ref_in(&tree, name);
+            let started = Instant::now();
+            let got = agent_act_on(&mut h, tab, &ref_id, AgentAction::Click);
+            let ms = started.elapsed().as_millis();
+            let ok = match why {
+                Some(why) => got["error"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("obscured: ") && e.contains(why)),
+                None => got["act"]["summary"].is_string(),
+            };
+            r.check(
+                &format!(
+                    "{place}: {name} is {}",
+                    if why.is_some() { "refused" } else { "clicked" }
+                ),
+                ok,
+                format!("ref={ref_id:?} {ms} ms {} {}", got["error"], got["act"]),
+            );
+        }
+        let after = agent_trees(&mut h, tab);
+        let clicked: Vec<&str> = after
+            .lines()
+            .filter_map(|l| l.split('"').nth(1)?.strip_suffix(" clicked"))
+            .collect();
+        r.check(
+            &format!("{place}: only the clear ones were clicked"),
+            clicked.len() == 5
+                && clicked
+                    .iter()
+                    .all(|n| n.ends_with("clear") || *n == "Below"),
+            format!("{clicked:?}"),
+        );
+    }
+}
+
 /// #153: an agent's click reaches only what a person could click. A button under a banner, one with
 /// no size and one outside the view are refused and never clicked, in the page and in a frame, in
 /// a tab on screen and in one never shown (an agent's own tab: no window, no size). What can be
 /// clicked still is: a clear button, a checkbox drawn by its label, a custom element.
 fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, r: &mut Report) {
-    use emblem_engine::cmds::{AgentAction, DEFAULT_SNAPSHOT_CHARS, SnapshotMode};
-
-    fn answer_of(h: &mut H, reply: ReplyId) -> serde_json::Value {
-        let got = h.wait(
-            5000,
-            |e| matches!(e, WebEvent::EvalResult { reply: got, .. } if *got == reply),
-        );
-        match got {
-            Some(WebEvent::EvalResult { value: Ok(s), .. }) => {
-                serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)
-            }
-            other => serde_json::json!({ "no_answer": format!("{other:?}") }),
-        }
-    }
-    fn act(h: &mut H, tab: TabId, ref_id: &str, action: AgentAction) -> serde_json::Value {
-        h.next_reply += 1;
-        let reply = ReplyId(h.next_reply);
-        let _ = h.apply(Effect::AgentAct {
-            tab,
-            ref_id: ref_id.to_owned(),
-            action,
-            value: None,
-            keys: None,
-            checked: None,
-            max_chars: DEFAULT_SNAPSHOT_CHARS,
-            reply,
-            max_units: TEST_EVAL_UNITS,
-        });
-        answer_of(h, reply)
-    }
+    use emblem_engine::cmds::AgentAction;
 
     let Some(mut h) = H::new(mtm, port, r) else {
         return;
     };
     for (tab, place) in [(T1, "on screen"), (T2, "never shown")] {
-        if tab == T1 {
-            let _ = h.open(tab, "/agent/covered", false);
-        } else {
-            let url = h.url("/agent/covered");
-            let _ = h.apply(Effect::CreateView {
-                tab,
-                url: Some(url),
-                private: false,
-                share_store_with: None,
-                store: StoreKey::World,
-            });
-            let _ = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab });
-        }
-        // The frame says it is ready on its own time.
-        h.spin(400);
-        h.next_reply += 1;
-        let reply = ReplyId(h.next_reply);
-        let _ = h.apply(Effect::AgentSnapshot {
-            tab,
-            mode: SnapshotMode::Interactive,
-            ref_id: None,
-            frame: None,
-            max_chars: DEFAULT_SNAPSHOT_CHARS,
-            reply,
-            max_units: TEST_EVAL_UNITS,
-        });
-        let snap = answer_of(&mut h, reply);
-        let mut tree = snap["main"]["tree"].as_str().unwrap_or_default().to_owned();
-        for frame in snap["frames"].as_array().into_iter().flatten() {
-            tree.push('\n');
-            tree.push_str(frame["snapshot"]["tree"].as_str().unwrap_or_default());
-        }
-        let ref_of = |name: &str| -> String {
-            tree.lines()
-                .find(|l| l.contains(&format!("\"{name}\"")))
-                .and_then(|l| l.split_once("[ref="))
-                .and_then(|(_, rest)| rest.split(']').next())
-                .unwrap_or_default()
-                .to_owned()
-        };
+        agent_page(&mut h, tab, "/agent/covered", tab == T1);
+        let tree = agent_trees(&mut h, tab);
+        let ref_of = |name: &str| ref_in(&tree, name);
         let log = |h: &mut H| {
             h.eval(
                 tab,
@@ -6487,7 +6593,7 @@ fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, 
                 AgentAction::Check,
             ] {
                 let ref_id = ref_of(name);
-                let got = act(&mut h, tab, &ref_id, action);
+                let got = agent_act_on(&mut h, tab, &ref_id, action);
                 r.check(
                     &format!("{place}: {action:?} on {name} is refused"),
                     got["error"].as_str().is_some_and(|e| e.starts_with(why)),
@@ -6511,7 +6617,7 @@ fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, 
             ("Go in frame", false),
         ] {
             let ref_id = ref_of(name);
-            let got = act(&mut h, tab, &ref_id, AgentAction::Click);
+            let got = agent_act_on(&mut h, tab, &ref_id, AgentAction::Click);
             r.check(
                 &format!("{place}: {name} is clicked"),
                 got["act"]["is_trusted"].as_bool() == Some(trusted),

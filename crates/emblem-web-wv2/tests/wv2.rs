@@ -81,6 +81,7 @@ mod win {
         "a_refusal_an_older_emblem_left_is_forgotten",
         "hidden_tab_loads_promptly_and_stays_hidden",
         "agent_acts_on_a_tab_never_shown",
+        "agent_never_clicks_through_what_covers_a_frame",
     ];
 
     const T1: TabId = TabId(1);
@@ -131,6 +132,7 @@ mod win {
     }
 
     fn handle_http(mut stream: TcpStream) {
+        let port = stream.local_addr().map_or(0, |a| a.port());
         let _t = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let Ok(cloned) = stream.try_clone() else {
             return;
@@ -324,6 +326,29 @@ mod win {
                  pay.onclick=e=>log.push('paid');\
                  box.onkeydown=e=>log.push('key-'+e.isTrusted);</script>"
                     .to_owned(),
+            ),
+            // #156: two frames of another origin (`localhost`), and something the page draws over one.
+            "/agent-framed" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><title>framed</title><body style='margin:0'>\
+                     <iframe src='http://localhost:{port}/agent-leaf-clear' \
+                     style='position:absolute;left:0;top:0;width:220px;height:80px'></iframe>\
+                     <iframe src='http://localhost:{port}/agent-leaf-under' \
+                     style='position:absolute;left:260px;top:0;width:220px;height:80px'></iframe>\
+                     <div style='position:absolute;left:260px;top:0;width:260px;height:100px;\
+                     background:#eee'>Cookies</div>"
+                ),
+            ),
+            "/agent-leaf-clear" | "/agent-leaf-under" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><title>leaf</title>\
+                     <button onclick=\"this.textContent+=' clicked'\">{}</button>",
+                    path.trim_start_matches("/agent-leaf-")
+                ),
             ),
             "/second" => (
                 "200 OK",
@@ -3641,6 +3666,62 @@ mod win {
                 r.check(
                     state.as_deref() == Ok("hiddenfalse"),
                     &format!("the page was never told it is visible: {state:?}"),
+                );
+            }
+
+            "agent_never_clicks_through_what_covers_a_frame" => {
+                // #156: a frame's own script does not see what the page draws over the frame.
+                let page = url(port, "/agent-framed");
+                let made = create_and_load(&mut h, T1, page, false, StoreKey::World, r);
+                r.check(made.is_some(), "the page with frames loads");
+                h.pump_for(500);
+                let snapshot = |h: &mut Harness| {
+                    h.agent(|reply| Effect::AgentSnapshot {
+                        tab: T1,
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_default()
+                };
+                let tree = snapshot(&mut h);
+                let click = |h: &mut Harness, name: &str| {
+                    let ref_id = tree
+                        .split_once(&format!("button \\\"{name}"))
+                        .and_then(|(_, after)| after.split_once("[ref="))
+                        .and_then(|(_, id)| id.split_once(']'))
+                        .map(|(id, _)| id.to_owned())
+                        .unwrap_or_default();
+                    h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id,
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                let under = click(&mut h, "under");
+                r.check(
+                    under.contains("obscured: "),
+                    &format!("a button in a covered frame is not clicked: {under:.160}"),
+                );
+                let clear = click(&mut h, "clear");
+                r.check(
+                    clear.contains("clicked button"),
+                    &format!("a button in a clear frame is clicked: {clear:.160}"),
+                );
+                let after = snapshot(&mut h);
+                r.check(
+                    after.contains("clear clicked") && !after.contains("under clicked"),
+                    &format!("only the clear one was clicked: {after:.600}"),
                 );
             }
 

@@ -20,11 +20,11 @@ use std::rc::Rc;
 
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, LocateOutcome,
-    MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script, agent_act_script,
-    agent_facts_script, agent_fill_form_script, agent_find_refs_script, agent_marks_script,
-    agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect, facts_frame,
-    format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
+    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim, FrameAimStep,
+    LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
+    agent_act_script, agent_facts_script, agent_fill_form_script, agent_find_refs_script,
+    agent_marks_script, agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
+    facts_frame, format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
     render_marks_on_png,
 };
 use emblem_primitives::ReplyId;
@@ -810,6 +810,54 @@ fn build_cdp_key_steps(chord: &CdpKeyChord) -> Vec<(&'static str, Value)> {
     steps
 }
 
+/// Walks a `FrameAim` from the frame of a click to the page (#156): each step's script runs in the
+/// frame it names, and `run` is called only when nothing on the way is over the target.
+struct FrameWalk {
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    /// The CDP frame id of the page itself.
+    main_id: String,
+    max_units: usize,
+    run: Box<dyn FnOnce()>,
+    refuse: Box<dyn FnOnce(String)>,
+}
+
+impl FrameWalk {
+    fn step(self, mut aim: FrameAim, step: FrameAimStep) {
+        let (frame, script) = match step {
+            FrameAimStep::Click => return (self.run)(),
+            FrameAimStep::Refuse(error) => return (self.refuse)(error),
+            FrameAimStep::Eval { frame, script } => (frame, script),
+        };
+        let target = match &frame {
+            None => FrameTarget {
+                frame_id: self.main_id.clone(),
+                session_id: None,
+            },
+            Some(id) => match self.frames.get(id) {
+                Some(target) => target,
+                None => {
+                    let next = aim.answer("");
+                    return self.step(aim, next);
+                }
+            },
+        };
+        let (webview, max_units) = (self.webview.clone(), self.max_units);
+        eval_agent_str(
+            &webview,
+            &target.frame_id,
+            target.session_id.as_deref(),
+            script,
+            false,
+            max_units,
+            move |res| {
+                let next = aim.answer(&res.unwrap_or_default());
+                self.step(aim, next);
+            },
+        );
+    }
+}
+
 /// Executes `Effect::AgentAct` on WebView2: uses CDP `Input.*` (`is_trusted: true`) for main-frame
 /// `click`/`dblclick`/`hover`/`press`, falling back to isolated-world JS (`is_trusted: false`) for
 /// `fill`/`select`/`check`/`scroll`/`focus`, subframe refs, zero-area elements, or unknown keys.
@@ -842,40 +890,75 @@ pub(crate) fn act_on_tab(
             req.keys.as_deref(),
             req.checked,
         );
-        let wv_after = webview.clone();
-        let frames_after = frames.clone();
-        eval_agent_str(
-            webview,
-            &target.frame_id,
-            target.session_id.as_deref(),
-            script,
-            false,
-            max_units,
-            move |res| match res {
-                Err(e) => events(WebEvent::EvalResult {
-                    reply,
-                    value: Err(e),
-                }),
-                Ok(act_json) => {
-                    if act_json.contains(r#""error":"#) {
-                        events(WebEvent::EvalResult {
-                            reply,
-                            value: Ok(act_json),
-                        });
-                        return;
-                    }
-                    finish_act_with_snapshot(
-                        wv_after,
-                        frames_after,
-                        act_json,
-                        max_chars,
+        let wv = webview.clone();
+        let frames_run = frames.clone();
+        let events_run = Rc::clone(&events);
+        let run = move || {
+            let wv_after = wv.clone();
+            let frames_after = frames_run.clone();
+            eval_agent_str(
+                &wv,
+                &target.frame_id,
+                target.session_id.as_deref(),
+                script,
+                false,
+                max_units,
+                move |res| match res {
+                    Err(e) => events_run(WebEvent::EvalResult {
                         reply,
-                        max_units,
-                        events,
-                    );
-                }
-            },
-        );
+                        value: Err(e),
+                    }),
+                    Ok(act_json) => {
+                        if act_json.contains(r#""error":"#) {
+                            events_run(WebEvent::EvalResult {
+                                reply,
+                                value: Ok(act_json),
+                            });
+                            return;
+                        }
+                        finish_act_with_snapshot(
+                            wv_after,
+                            frames_after,
+                            act_json,
+                            max_chars,
+                            reply,
+                            max_units,
+                            events_run,
+                        );
+                    }
+                },
+            );
+        };
+        let ids = frames.list().into_iter().map(|(id, _)| id).collect();
+        let Some((aim, step)) = FrameAim::start(&req.ref_id, req.action, ids) else {
+            run();
+            return;
+        };
+        let wv_aim = webview.clone();
+        let frames_aim = frames.clone();
+        cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
+            let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+                events(WebEvent::EvalResult {
+                    reply,
+                    value: Err("Page.getFrameTree failed".to_owned()),
+                });
+                return;
+            };
+            let walk = FrameWalk {
+                webview: wv_aim,
+                frames: frames_aim,
+                main_id,
+                max_units,
+                run: Box::new(run),
+                refuse: Box::new(move |error| {
+                    events(WebEvent::EvalResult {
+                        reply,
+                        value: Ok(error),
+                    });
+                }),
+            };
+            walk.step(aim, step);
+        });
         return;
     }
 
