@@ -180,6 +180,13 @@ pub(crate) fn eval_in_frame(
     );
 }
 
+/// The main frame's loader id from a CDP `Page.getFrameTree` JSON reply: a new one per document.
+pub(crate) fn main_loader_id(tree_json: &str) -> Option<String> {
+    let root = serde_json::from_str::<Value>(tree_json).ok()?;
+    let id = root.get("frameTree")?.get("frame")?.get("loaderId")?;
+    Some(id.as_str()?.to_owned())
+}
+
 /// Parses a CDP `Page.getFrameTree` JSON reply into `(main_frame_id, child_frame_ids)` with
 /// child frames capped at [`MAX_FRAMES_PER_TAB`].
 pub(crate) fn collect_frame_tree(tree_json: &str) -> Option<(String, Vec<String>)> {
@@ -332,6 +339,13 @@ mod tests {
             None
         );
         assert_eq!(extract_string_result("not-json", 16), None);
+    }
+
+    #[test]
+    fn the_main_document_has_its_own_id() {
+        let tree = r#"{"frameTree":{"frame":{"id":"F","loaderId":"L"},"childFrames":[]}}"#;
+        assert_eq!(main_loader_id(tree).as_deref(), Some("L"));
+        assert_eq!(main_loader_id("{}"), None);
     }
 
     #[test]
