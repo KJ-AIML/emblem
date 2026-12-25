@@ -268,6 +268,9 @@ struct Listening {
     user: String,
     /// The instance the next client gets. There is one from `bind` on, so a client that comes
     /// between two `accept`s finds it, and the name is never free for somebody else to take.
+    ///
+    /// `accept` holds the lock for as long as it has an instance a client could open, its wait
+    /// included, so whoever gets the lock after `stop` is set knows that this is the last one (#155).
     waiting: Mutex<Option<OwnedHandle>>,
     stop: OwnedHandle,
 }
@@ -281,8 +284,9 @@ pub struct PipeListener(Arc<Listening>);
 pub struct Stopper(Arc<Listening>);
 
 impl Stopper {
-    /// No client connects from now on, and `incoming` ends. Open connections go on.
+    /// No client connects once this is back, and `incoming` ends. Open connections go on.
     pub fn stop(&self) {
+        // Ends the wait of an `accept`, which then lets the lock go; no later one gets past it.
         set(&self.0.stop);
         drop(
             self.0
@@ -322,17 +326,16 @@ impl PipeListener {
     /// Waits for the next client. Gives its connection and process id (0 when it has gone already).
     pub fn accept(&self) -> io::Result<(PipeStream, u32)> {
         let ended = || io::Error::new(io::ErrorKind::NotConnected, "the pipe is not served");
-        let waiting = || {
-            self.0
-                .waiting
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
+        // Before `pipe`, so that an instance nobody gets is closed before `stop` has the lock.
+        let mut waiting = self
+            .0
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.stopped() {
             return Err(ended());
         }
-        let ready = waiting().take();
-        let pipe = match ready {
+        let pipe = match waiting.take() {
             Some(pipe) => pipe,
             None => instance(&self.0.name, &self.0.user, false)?,
         };
@@ -348,14 +351,14 @@ impl PipeListener {
             Err(e) if raw_is(&e, ERROR_PIPE_CONNECTED.0) || raw_is(&e, ERROR_NO_DATA.0) => {}
             Err(e) => return Err(e),
         }
+        // A client and `stop` in the same moment: the wait tells of the client alone.
+        if self.stopped() {
+            return Err(ended());
+        }
         // The next client's instance, before this one is dealt with. When it cannot be made the next
         // `accept` tries again, and says why.
-        let next = instance(&self.0.name, &self.0.user, false).ok();
-        {
-            let mut waiting = waiting();
-            // `stop` sets its event before it takes this lock: none is left behind it.
-            *waiting = next.filter(|_| !self.stopped());
-        }
+        *waiting = instance(&self.0.name, &self.0.user, false).ok();
+        drop(waiting);
         let stream = PipeStream::new(pipe)?;
         let pid = stream.client_pid().unwrap_or(0);
         Ok((stream, pid))
@@ -634,6 +637,32 @@ mod tests {
             assert_eq!(line, "hello\n");
             (&client).write_all(b"back\n").unwrap();
             assert_eq!(reading.join().unwrap(), "back\n");
+        });
+    }
+
+    /// Once `stop` is back, nobody connects, wherever the accepting thread was (#155): before its wait,
+    /// in it, or at a client that came in the same moment.
+    #[test]
+    fn nobody_connects_once_stop_is_back() {
+        within(Duration::from_secs(60), || {
+            for round in 0..500_u32 {
+                let path = unique_path("stop");
+                let listener = PipeListener::bind(&path).unwrap();
+                let stopper = listener.stopper();
+                let (started, start) = mpsc::channel();
+                let serving = thread::spawn(move || {
+                    started.send(()).unwrap();
+                    listener.incoming().filter_map(Result::ok).count()
+                });
+                start.recv().unwrap();
+                if round % 2 == 0 {
+                    // The thread is back from one client, and on its way to the next wait.
+                    drop(PipeStream::connect(&path).unwrap());
+                }
+                stopper.stop();
+                assert!(PipeStream::connect(&path).is_err(), "round {round}");
+                serving.join().unwrap();
+            }
         });
     }
 
