@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::host_view::{HostView, OverlayTrack, native_of, screen_physical_rect};
+use crate::outside_watch::{self, OutsideWatch};
 use crate::{SysError, trampoline};
 
 /// A GPUI window shown above the main window (and above WebView2) as an owned popup window.
@@ -165,6 +166,12 @@ impl<V: 'static + Render> Overlay<V> {
             // SAFETY: `self.parent_hwnd` is the live main window on the UI thread.
             let _ok = unsafe { SetFocus(Some(self.parent_hwnd)) };
         }
+    }
+
+    /// Calls `told` when a mouse button goes down or the wheel turns outside the overlay, until the
+    /// answer is dropped (`outside_watch`).
+    pub fn watch_outside(&self, told: impl Fn() + 'static) -> Option<OutsideWatch> {
+        outside_watch::watch(self.hwnd, told)
     }
 
     /// Whether the overlay currently holds Win32 keyboard focus.

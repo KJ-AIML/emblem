@@ -1239,6 +1239,7 @@ impl WindowView {
             let async_fs = window.to_async(cx);
             let browser_fs = self.browser.downgrade();
             let async_exit = window.to_async(cx);
+            let (weak_menu, async_menu) = (cx.entity().downgrade(), window.to_async(cx));
             if let Ok(mut h) = self.host.try_borrow_mut()
                 && let Some(h) = h.as_mut()
             {
@@ -1256,6 +1257,24 @@ impl WindowView {
                 });
             }
             self.browser.update(cx, |b, _| {
+                b.wk_mut().set_context_menu_handler(Box::new(move |menu| {
+                    let weak_menu = weak_menu.clone();
+                    // Deferred: the page may ask inside a GPUI update.
+                    async_menu
+                        .spawn(async move |cx: &mut AsyncWindowContext| {
+                            trampoline::guard(|| {
+                                let _gone = weak_menu.update(cx, |root, cx| {
+                                    let Some(main) = root.main else { return };
+                                    let (host, size) = (root.host.clone(), root.window_size);
+                                    root.leave_field(cx);
+                                    cx.defer(move |cx| {
+                                        crate::ui::page_menu::show(menu, &host, main, size, cx);
+                                    });
+                                });
+                            });
+                        })
+                        .detach();
+                }));
                 b.wk_mut().set_focus_handler(Box::new(move |surface| {
                     if let Ok(h) = host.try_borrow()
                         && let Some(h) = h.as_ref()
@@ -1414,6 +1433,12 @@ impl WindowView {
                 });
             });
         }
+    }
+
+    /// The page's right-click menu closed and had the keyboard: the page has it again.
+    #[cfg(windows)]
+    pub(crate) fn page_menu_left(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.focus_page(window, cx);
     }
 
     /// The selected tab's page takes the keyboard: its web view, or GPUI for an internal page

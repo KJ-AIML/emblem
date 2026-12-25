@@ -84,6 +84,11 @@ pub(crate) type FocusSlot = Rc<RefCell<Option<FocusHandler>>>;
 pub type FullscreenHandler = Box<dyn Fn(SurfaceId, bool)>;
 pub(crate) type FullscreenSlot = Rc<RefCell<Option<FullscreenHandler>>>;
 
+/// Callback that draws a page's right-click menu and answers it (`context_menu`, #154). Without one,
+/// WebView2 shows its own menu.
+pub type ContextMenuHandler = Box<dyn Fn(context_menu::PageMenu)>;
+pub(crate) type ContextMenuSlot = Rc<RefCell<Option<ContextMenuHandler>>>;
+
 /// Download setup handed in at launch (mirrors `emblem_web_wk::DownloadSetup`).
 #[derive(Debug, Clone)]
 pub struct DownloadSetup {
@@ -433,6 +438,7 @@ pub struct WvEngine {
     on_accel: AcceleratorSlot,
     on_focus: FocusSlot,
     on_fullscreen: FullscreenSlot,
+    on_context_menu: ContextMenuSlot,
     on_browser_exit: BrowserExitCallback,
     on_controller_failed: ControllerFailedCallback,
     open_pending: OpenPendingCallback,
@@ -482,6 +488,7 @@ impl WvEngine {
         let on_accel: AcceleratorSlot = Rc::default();
         let on_focus: FocusSlot = Rc::default();
         let on_fullscreen: FullscreenSlot = Rc::default();
+        let on_context_menu: ContextMenuSlot = Rc::default();
 
         let env_for_exit = Rc::downgrade(&env_state);
         let spare_for_exit = Rc::downgrade(&spare);
@@ -622,6 +629,7 @@ impl WvEngine {
             let on_accel_cb = Rc::clone(&on_accel);
             let on_focus_cb = Rc::clone(&on_focus);
             let on_fullscreen_cb = Rc::clone(&on_fullscreen);
+            let on_context_menu_cb = Rc::clone(&on_context_menu);
             let on_exit_cb = Rc::clone(&on_browser_exit);
             let on_ctrl_fail_cb = Rc::clone(&on_controller_failed);
             let profile_dir_cb = profile_dir.clone();
@@ -655,6 +663,7 @@ impl WvEngine {
                         on_accel: Rc::clone(&on_accel_cb),
                         on_focus: Rc::clone(&on_focus_cb),
                         on_fullscreen: Rc::clone(&on_fullscreen_cb),
+                        on_context_menu: Rc::clone(&on_context_menu_cb),
                         on_browser_exit: Rc::clone(&on_exit_cb),
                         on_controller_failed: Rc::clone(&on_ctrl_fail_cb),
                         open_pending: Rc::clone(&noop_pending),
@@ -692,6 +701,7 @@ impl WvEngine {
             on_accel,
             on_focus,
             on_fullscreen,
+            on_context_menu,
             on_browser_exit,
             on_controller_failed,
             open_pending,
@@ -713,6 +723,11 @@ impl WvEngine {
     /// fullscreen inside a WebView2 surface.
     pub fn set_fullscreen_handler(&mut self, handler: FullscreenHandler) {
         *self.on_fullscreen.borrow_mut() = Some(handler);
+    }
+
+    /// Registers who draws a page's right-click menu.
+    pub fn set_context_menu_handler(&mut self, handler: ContextMenuHandler) {
+        *self.on_context_menu.borrow_mut() = Some(handler);
     }
 
     /// Asks `surface`'s document to exit HTML5 fullscreen (used when switching/closing tabs or
@@ -961,6 +976,7 @@ impl WvEngine {
             on_accel: Rc::clone(&self.on_accel),
             on_focus: Rc::clone(&self.on_focus),
             on_fullscreen: Rc::clone(&self.on_fullscreen),
+            on_context_menu: Rc::clone(&self.on_context_menu),
             on_browser_exit: Rc::clone(&self.on_browser_exit),
             on_controller_failed: Rc::clone(&self.on_controller_failed),
             open_pending: Rc::clone(&self.open_pending),
