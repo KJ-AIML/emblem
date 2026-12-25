@@ -32,3 +32,49 @@ powershell -ExecutionPolicy Bypass -File tools\bench-compare-win\run_browser_ben
     -ColdRuns 3 `
     -IdleSeconds 20
 ```
+
+# Memory of Spaces, Emblem and Edge (#114)
+
+A second, separate harness (Python 3.12 or later, standard library only; `ffmpeg` on the path for the video case).
+
+| File | What it is |
+|---|---|
+| `spaces_memory.py` | runs one launch (`one`) or whole rounds (`plan`) and writes one JSON file per run |
+| `fixtures.py` | the pages, made from a seed, and the loopback server; the pages report to it when they are ready, usable and where they are scrolled |
+| `winproc.py` | the Job Object, the memory counters of each process (`PrivateWorkingSetSize`, `PrivateUsage`), CPU, window size |
+| `summarize.py` | the tables: median (min to max), n; overlapping ranges are "no measurable difference" |
+| `signals.py` | which "do not sleep this page" signals reach Emblem, asked of the real app |
+
+```powershell
+$env:CARGO_TARGET_DIR = "$PWD\target"; cargo build --release -p emblem; cargo build -p emblem-mcp
+cd tools\bench-compare-win
+python spaces_memory.py plan --rounds 7 --long 3 --emblem ..\..\target\release\emblem.exe --out <folder>
+python summarize.py <folder> --pack <file.json>
+python signals.py --case main --emblem ..\..\target\release\emblem.exe --mcp ..\..\target\debug\emblem-mcp.exe
+```
+
+A plan that was stopped goes on where it was: a run that is on disk is not done again.
+
+**What a run does.** A new test world (`b114-<pid>`) or a new Edge folder; page 1; the window is sized until the viewport is 1280 x 800
+device pixels; one page a second, each in front as it opens, in three Spaces of 8, 6 and 6 that share their sign-ins; every tab is looked at
+once and must report that it is ready and usable; then page 1 again, and the idle clock starts. One sample a second. The window stays over the others
+(a covered page stops drawing) and the display is kept on. Then the window is asked to close, the folder is removed, and 10 s pass.
+
+| Case | Page 1 | Other pages | Idle time |
+|---|---|---|---|
+| `static` | text | 19: images, 6,000 DOM rows with script, canvas, table, 24 MiB of memory, in turn | 150 s; 17 min in the first `--long` rounds |
+| `control` | text | one page with images | 150 s |
+| `video` | a 720p H.264 video that plays | as `static` | 150 s |
+| `replay` | text | as `static` | 2 min, then every page of groups 2, 3 and 1 is shown again |
+
+The seed of round *r* is `11400 + r`, the same for every configuration of the round; the order of the configurations is random in each round.
+"Usable" is: the page is visible, its content is there and it drew two frames. A page scrolls itself to 1,200 px on its first load only, so after a
+reload the place is where the browser put it.
+
+**What it does not do.**
+- Edge's tabs are not in tab groups: nothing outside Edge can make one without an extension, and the run has none.
+- Edge's tab states cannot be asked from outside. The number of renderers is not the number of loaded tabs.
+- `other_new` counts Edge, WebView2 and Emblem processes that started beside the run; the person's own programs start some too. A process that left the
+  job but names the run's folder is in `escaped`, with its memory, and not in the sums.
+- A name of a program that is not Windows' or a browser's is written as "another program".
+- `states_at_end` is asked after the last sample. Looking into a Space shows its remembered tab, which is why one tab in each is `active`.
