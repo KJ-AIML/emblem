@@ -191,6 +191,10 @@ impl<V: 'static + Render> Overlay<V> {
         }
     }
 
+    /// For an overlay that draws its own shadow. Nothing to do here: only AppKit adds one to a
+    /// borderless window (the Mac's turns it off).
+    pub fn draws_own_shadow(&self) {}
+
     /// Hides the overlay. [`Overlay::show_at`] shows it again.
     pub fn hide(&self) {
         *self.track.rect.borrow_mut() = None;

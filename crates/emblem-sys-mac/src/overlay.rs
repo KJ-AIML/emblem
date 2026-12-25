@@ -141,6 +141,13 @@ impl<V: 'static + Render> Overlay<V> {
         &self.window
     }
 
+    /// Turns AppKit's window shadow off, for an overlay that draws its own. AppKit cuts that shadow
+    /// from what the window showed earlier, so round a pill that changes size it leaves a dark line
+    /// beside the edge. Every other overlay keeps it: it is the only shadow they have.
+    pub fn draws_own_shadow(&self) {
+        self.window.setHasShadow(false);
+    }
+
     /// The screen rect `rect` (GPUI coordinates of the main window) covers now.
     pub fn screen_rect(&self, rect: Bounds<Pixels>) -> NSRect {
         let in_view = flipped_rect(&self.parent_view, rect);

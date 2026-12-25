@@ -325,6 +325,7 @@ fn apply(
                     limit_drawables(window);
                     cx.new(|cx| AskBar::new(browser, cx))
                 })
+                .inspect(Overlay::draws_own_shadow)
                 .map_err(|e| crate::wiring::log(&format!("no asking pill: {e}")))
                 .ok()
             })
