@@ -51,6 +51,11 @@ pub const ACCENT: Pair = Pair::new(0x0a64d8ff, 0x4c9bffff);
 pub const SELECTION: Pair = Pair::new(0x0a64d833, 0x4c9bff55);
 /// "Not secure".
 pub const WARN: Pair = Pair::new(0xc0392bff, 0xff6b5bff);
+/// "This needs you": an agent asks (the asking pill). Red (`WARN`) is for what is wrong.
+pub const ATTENTION: Pair = Pair::new(0x8a5000ff, 0xffb454ff);
+/// The ground of a filled button, and the words on it.
+pub const ACCENT_FILL: Pair = Pair::new(0x0a64d8ff, 0x1f6fe0ff);
+pub const ON_ACCENT_FILL: Pair = Pair::new(0xffffffff, 0xffffffff);
 /// The suggestions panel.
 pub const PANEL: Pair = Pair::new(0xffffffff, 0x2c2c30ff);
 /// The chosen suggestion.
@@ -306,6 +311,9 @@ pub struct Theme {
     pub accent: Rgba,
     pub selection: Rgba,
     pub warn: Rgba,
+    pub attention: Rgba,
+    pub accent_fill: Rgba,
+    pub on_accent_fill: Rgba,
     pub panel: Rgba,
     pub panel_chosen: Rgba,
 }
@@ -334,6 +342,9 @@ impl Theme {
             accent: ACCENT.pick(dark),
             selection: SELECTION.pick(dark),
             warn: WARN.pick(dark),
+            attention: ATTENTION.pick(dark),
+            accent_fill: ACCENT_FILL.pick(dark),
+            on_accent_fill: ON_ACCENT_FILL.pick(dark),
             panel: PANEL.pick(dark),
             panel_chosen: PANEL_CHOSEN.pick(dark),
         }
@@ -383,6 +394,23 @@ pub(super) mod measure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The asking pill's words are readable on the panel, and its filled button's on the fill.
+    #[test]
+    fn the_asking_pill_is_aa_in_both_appearances() {
+        for dark in [false, true] {
+            let t = Theme::new(dark);
+            for (ink, ground) in [
+                (t.on_accent_fill, t.accent_fill),
+                (t.attention, t.panel),
+                (t.warn, t.panel),
+                (t.ink_dim, t.panel),
+            ] {
+                let ratio = measure::contrast(ink.into(), ground.into());
+                assert!(ratio >= 4.2, "dark {dark}: {ratio}");
+            }
+        }
+    }
 
     #[test]
     fn each_appearance_has_its_own_colours() {

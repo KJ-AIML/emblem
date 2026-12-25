@@ -1,7 +1,6 @@
 //! The dialog banner: the selected tab's first waiting dialog (`BrowserState::shown_dialog`,
-//! `emblem_domain::dialogs`), drawn by GPUI over the top of the page slot, under the toolbar.
-//! It is in the window's chrome, as the blocked pop-up bar is, because a page covers anything GPUI
-//! paints over it.
+//! `emblem_domain::dialogs`), in the asking pill (`ask_bar`): the address bar grows into the
+//! question. The pill is an overlay window, because a page covers anything GPUI paints over it.
 //!
 //! - It names the site that asks (its registrable domain, `site_name`), never the page's own
 //!   words as the browser's: "example.com says", "example.com asks you to sign in".
@@ -15,7 +14,8 @@
 //!
 //! **No clickjacking.** A page can raise a dialog just under where the person is about to click.
 //! So a button acts on mouse-up, not mouse-down, and ignores clicks for `CLICK_GUARD` after a
-//! dialog appears (`click_counts`). The keyboard too: Enter in a prompt's or a sign-in's field
+//! dialog comes on screen, also when it comes back from behind an agent's ask
+//! (`click_counts`, `DialogBanner::appeared`). The keyboard too: Enter in a prompt's or a sign-in's field
 //! (which takes the keyboard when the dialog appears) is ignored for `CLICK_GUARD` (`key_counts`);
 //! Escape is not, since it cancels.
 //!
@@ -25,16 +25,18 @@
 use std::time::{Duration, Instant};
 
 use crate::platform::sys::trampoline;
-use emblem_domain::dialogs::{Dialog, DialogKind};
+use emblem_domain::dialogs::{Capture, Dialog, DialogKind};
 use emblem_domain::popups;
 use emblem_primitives::{DialogId, SiteUrl};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, MouseButton, Subscription, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, FocusHandle, MouseButton, Subscription, Window, div, prelude::*,
+    px,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
+use crate::ui::ask_bar::{self, Tone};
+use crate::ui::icons::Icon;
 use crate::ui::text_input::{InputEvent, TextInput};
 use crate::ui::theme::Theme;
 
@@ -87,7 +89,10 @@ pub enum Inputs {
 /// What the banner says for one dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
+    pub icon: Icon,
     pub title: String,
+    /// Who asks, on a line of its own under a title that does not say it.
+    pub site: Option<String>,
     pub detail: Option<String>,
     pub inputs: Inputs,
     /// Left to right; the last one is what Enter does.
@@ -111,28 +116,36 @@ pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
     let ok_cancel = vec![("Cancel", Choice::Cancel), ("OK", Choice::Accept)];
     match &dialog.kind {
         DialogKind::Alert { message } => Look {
+            icon: Icon::Globe,
             title: says,
+            site: None,
             detail: Some(message.clone()),
             inputs: Inputs::None,
             buttons: vec![("OK", Choice::Accept)],
             warning: false,
         },
         DialogKind::Confirm { message } => Look {
+            icon: Icon::Globe,
             title: says,
+            site: None,
             detail: Some(message.clone()),
             inputs: Inputs::None,
             buttons: ok_cancel,
             warning: false,
         },
         DialogKind::Prompt { message, default } => Look {
+            icon: Icon::Globe,
             title: says,
+            site: None,
             detail: Some(message.clone()),
             inputs: Inputs::Text(default.clone()),
             buttons: vec![("Cancel", Choice::Cancel), ("OK", Choice::Submit)],
             warning: false,
         },
         DialogKind::BasicAuth { realm, host } => Look {
+            icon: Icon::Lock,
             title: format!("{site} asks you to sign in"),
+            site: None,
             detail: Some(if realm.is_empty() {
                 host.clone()
             } else {
@@ -143,7 +156,9 @@ pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
             warning: false,
         },
         DialogKind::CertError { summary } => Look {
+            icon: Icon::Alert,
             title: format!("{site}: this connection is not private"),
+            site: None,
             detail: Some(summary.clone()),
             inputs: Inputs::None,
             buttons: vec![
@@ -158,7 +173,9 @@ pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
                 str::to_owned,
             );
             Look {
+                icon: Icon::Globe,
                 title: format!("Open {app} to handle this link?"),
+                site: None,
                 detail: Some(format!("{site} wants to open another app.")),
                 inputs: Inputs::None,
                 buttons: vec![("Cancel", Choice::Cancel), ("Open", Choice::Accept)],
@@ -166,7 +183,9 @@ pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
             }
         }
         DialogKind::Download { site, name } => Look {
-            title: format!("{site} wants to download \u{201c}{name}\u{201d}"),
+            icon: Icon::Download,
+            title: format!("Download \u{201c}{name}\u{201d}?"),
+            site: Some(site.clone()),
             detail: Some(
                 "The page started it without a click. Download allows this site for now."
                     .to_owned(),
@@ -180,10 +199,13 @@ pub fn look(dialog: &Dialog, app: Option<&str>) -> Look {
         DialogKind::Permission { what } => {
             let host = emblem_domain::dialogs::capture_site(&dialog.origin).unwrap_or(site);
             Look {
-                title: format!("{host} wants to use your {}", what.words()),
-                detail: Some(
-                    "Allow keeps this for the site; change it in Settings > Privacy.".to_owned(),
-                ),
+                icon: match what {
+                    Capture::Camera | Capture::CameraAndMicrophone => Icon::Camera,
+                    Capture::Microphone => Icon::Microphone,
+                },
+                title: format!("Use your {}?", what.words()),
+                site: Some(host),
+                detail: Some("Allow is remembered for this site".to_owned()),
                 inputs: Inputs::None,
                 buttons: vec![
                     ("Don\u{2019}t Allow", Choice::Cancel),
@@ -215,15 +237,6 @@ pub fn answer_params(
     json!({ "id": id.0, "answer": answer })
 }
 
-/// What the banner tells the window.
-#[derive(Clone)]
-pub enum BannerEvent {
-    /// A dialog with fields is shown: its first field wants the keyboard.
-    WantsKeyboard(FocusHandle),
-    /// The person answered: the page may have the keyboard back.
-    Answered,
-}
-
 /// The banner (see the module docs). It redraws whenever the browser changes.
 pub struct DialogBanner {
     browser: Entity<Browser>,
@@ -234,11 +247,11 @@ pub struct DialogBanner {
     second: Option<Entity<TextInput>>,
     _inputs: Vec<Subscription>,
     _browser: Subscription,
-    /// When the shown dialog appeared (`click_counts`).
+    /// When the shown dialog came on screen (`click_counts`).
     shown_at: Instant,
+    /// The pill's width.
+    width: f32,
 }
-
-impl EventEmitter<BannerEvent> for DialogBanner {}
 
 impl DialogBanner {
     pub fn new(browser: Entity<Browser>, cx: &mut Context<DialogBanner>) -> DialogBanner {
@@ -252,6 +265,28 @@ impl DialogBanner {
             _inputs: Vec::new(),
             _browser: observed,
             shown_at: Instant::now(),
+            width: ask_bar::MAX_W,
+        }
+    }
+
+    pub fn set_width(&mut self, width: f32) {
+        self.width = width;
+    }
+
+    /// The dialog comes on screen (new, or back from behind an agent's ask): the click guard starts
+    /// now. Its first field, if it has one, wants the keyboard.
+    pub fn appeared(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        self.sync(window, cx);
+        self.shown_at = Instant::now();
+        let first = self.first.as_ref()?;
+        Some(first.read(cx).focus_handle().clone())
+    }
+
+    /// The fields follow the browser's shown dialog.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.browser.read(cx).state().shown_dialog().cloned();
+        if now.as_ref().map(|d| d.id) != self.shown.as_ref().map(|d| d.id) {
+            self.show(now, window, cx);
         }
     }
 
@@ -292,10 +327,6 @@ impl DialogBanner {
                 );
                 self._inputs.push(sub);
             }
-        }
-        if let Some(first) = &self.first {
-            let focus = first.read(cx).focus_handle().clone();
-            cx.emit(BannerEvent::WantsKeyboard(focus));
         }
         self.shown = dialog;
         self.shown_at = Instant::now();
@@ -344,7 +375,6 @@ impl DialogBanner {
         drop((first, second));
         self.clear_fields(cx);
         with_browser(&self.browser, cx, |b, cx| b.ui("dialog.answer", params, cx));
-        cx.emit(BannerEvent::Answered);
     }
 
     fn button(
@@ -356,16 +386,7 @@ impl DialogBanner {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
-            .id(("dialog-button", n))
-            .flex_none()
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if primary { theme.accent } else { theme.rule })
-            .text_color(if primary { theme.accent } else { theme.ink })
-            .hover(|s| s.bg(theme.tab_hover))
+        ask_bar::button(("dialog-button", n), label, primary, theme)
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -376,7 +397,6 @@ impl DialogBanner {
                     });
                 }),
             )
-            .child(label)
             .into_any_element()
     }
 }
@@ -384,49 +404,61 @@ impl DialogBanner {
 impl Render for DialogBanner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let now = self.browser.read(cx).state().shown_dialog().cloned();
-        if now.as_ref().map(|d| d.id) != self.shown.as_ref().map(|d| d.id) {
-            self.show(now, window, cx);
-        }
+        self.sync(window, cx);
         let Some(dialog) = self.shown.clone() else {
             return div().into_any_element();
         };
         let look = look(&dialog, self.app.as_deref());
-        let mut text = div()
+        let tone = if look.warning {
+            Tone::Alert
+        } else {
+            Tone::Site
+        };
+        // Every line wraps: a site's name is never cut, or its end (who it really is) could be.
+        let words = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(2.))
+            .gap(px(1.))
             .child(
+                ask_bar::title(look.title.clone()).when(look.warning, |d| d.text_color(theme.warn)),
+            )
+            .child(
+                // The site and a short note share a line; what does not fit goes under it.
                 div()
-                    .text_color(if look.warning { theme.warn } else { theme.ink })
-                    .child(look.title.clone()),
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(6.))
+                    .children(look.site.clone().map(|site| div().max_w_full().child(site)))
+                    .children(
+                        look.detail.clone().map(|detail| {
+                            div().max_w_full().text_color(theme.ink_dim).child(detail)
+                        }),
+                    ),
             );
-        if let Some(detail) = look.detail.clone() {
-            text = text.child(div().text_color(theme.ink_dim).child(detail));
-        }
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .min_h(px(44.))
-            .px(px(12.))
-            .py(px(6.))
-            .bg(theme.panel)
-            .border_b_1()
-            .border_color(if look.warning { theme.warn } else { theme.rule })
-            .text_size(px(12.))
-            .child(text);
+        let mut fields = div().flex().flex_wrap().gap(px(8.)).pt(px(6.));
         for input in [&self.first, &self.second].into_iter().flatten() {
-            row = row.child(input.clone());
+            fields = fields.child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        trampoline::guard(ask_bar::take_keyboard);
+                    })
+                    .child(input.clone()),
+            );
         }
+        let has_fields = self.first.is_some();
+        let words = words.when(has_fields, |d| d.child(fields));
         let last = look.buttons.len().saturating_sub(1);
+        let mut buttons = div();
         for (n, (label, choice)) in look.buttons.iter().enumerate() {
-            row = row.child(self.button(n, label, *choice, n == last, theme, cx));
+            buttons = buttons.child(self.button(n, label, *choice, n == last, theme, cx));
         }
-        row.into_any_element()
+        ask_bar::layout(
+            ask_bar::badge(look.icon, tone, theme),
+            words.into_any_element(),
+            buttons,
+            has_fields || self.width < ask_bar::STACK_W,
+        )
+        .into_any_element()
     }
 }
 
@@ -446,7 +478,8 @@ mod download_look {
             origin: SiteUrl::parse("https://files.example/").unwrap(),
         };
         let look = look(&dialog, None);
-        assert!(look.title.contains("files.example") && look.title.contains("x.bin"));
+        assert_eq!(look.title, "Download \u{201c}x.bin\u{201d}?");
+        assert_eq!(look.site.as_deref(), Some("files.example"));
         assert_eq!(look.buttons.last(), Some(&("Download", Choice::Accept)));
     }
 
@@ -462,10 +495,8 @@ mod download_look {
             origin: SiteUrl::parse("https://meet.google.com/").unwrap(),
         };
         let look = look(&dialog, None);
-        assert_eq!(
-            look.title,
-            "meet.google.com wants to use your camera and microphone"
-        );
+        assert_eq!(look.title, "Use your camera and microphone?");
+        assert_eq!(look.site.as_deref(), Some("meet.google.com"));
         assert_eq!(
             look.buttons,
             [

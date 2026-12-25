@@ -29,12 +29,17 @@
 //!   <client> (<mode>)" and **Stop**.
 //! - **The toolbar's indicator** (`indicator`): every live session's client and mode, and **Stop**.
 //!
-//! They are in the window's chrome, above the page slot, like the dialog banner: a page is a native
-//! view and covers anything GPUI paints over it, and it can paint nothing here.
+//! The three asks are drawn in the asking pill (`ask_bar`), an overlay window that grows out of the
+//! address bar; the banner and the indicator in the window's chrome, above the page slot. A page is a
+//! native view: it covers anything GPUI paints over it in the window, and it can paint nothing here.
+//!
+//! **Options.** The approval sheet always shows who asks (name, signature, pid, path), the mode with
+//! its sentence, the spaces in scope, every warning and the three buttons (ADR-010 decision 3). The
+//! two pickers, for a lower mode and for more spaces, are behind **Options**.
 //!
 //! **Agent input never reaches this.** An approval is made only by `Browser::agent_decided`, which
 //! takes a `PersonsClick`; one is built only here, in the sheet's own mouse-up and key-down
-//! listeners, which GPUI calls only for events AppKit delivered to Emblem's GPUI view: real input
+//! listeners, which GPUI calls only for events the OS delivered to a GPUI view of Emblem's: real input
 //! (or `NSApp sendEvent:`, which nothing in Emblem calls). The input an agent causes is delivered
 //! as method calls on one page's `WKWebView` (`emblem_web_wk::agent_input`, `mouseDown:` straight
 //! to the web view) or through WebView2's CDP `Input.*` into one page, so it never passes GPUI's
@@ -49,14 +54,16 @@ use emblem_domain::spaces::{AGENT_SPACE_ICON, AGENT_SPACE_NAME};
 use emblem_engine::agent_access::AgentMode;
 use emblem_primitives::{ReplyId, SpaceId, TabId};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Subscription, Window, div,
+    prelude::*, px,
 };
 
 use crate::agent_session::{self, AgentBoard, Choice, Waiting};
 use crate::app::{Browser, with_browser};
 use crate::platform::sys::trampoline;
+use crate::ui::ask_bar::{self, Tone};
 use crate::ui::dialog_banner::click_counts;
+use crate::ui::icons::{Icon, icon};
 use crate::ui::os_copy;
 use crate::ui::theme::Theme;
 
@@ -335,15 +342,6 @@ pub fn indicator_words(board: &AgentBoard) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// What the sheet tells the window.
-#[derive(Clone)]
-pub enum SheetEvent {
-    /// An ask is shown: the sheet wants the keyboard (Esc denies).
-    WantsKeyboard(FocusHandle),
-    /// The person answered: the page may have the keyboard back.
-    Answered,
-}
-
 /// The approval sheet (see the module docs). It redraws whenever the browser changes.
 pub struct AgentSheet {
     browser: Entity<Browser>,
@@ -353,10 +351,12 @@ pub struct AgentSheet {
     shown_at: Instant,
     /// The kind of the ask shown: Esc denies it with its own kind's answer.
     shown_kind: Kind,
+    /// The person opened **Options** for the ask shown.
+    options: bool,
+    /// The pill's width.
+    width: f32,
     _browser: Subscription,
 }
-
-impl EventEmitter<SheetEvent> for AgentSheet {}
 
 impl AgentSheet {
     pub fn new(browser: Entity<Browser>, cx: &mut Context<AgentSheet>) -> AgentSheet {
@@ -367,7 +367,31 @@ impl AgentSheet {
             shown: None,
             shown_at: Instant::now(),
             shown_kind: Kind::Session,
+            options: false,
+            width: ask_bar::MAX_W,
             _browser: observed,
+        }
+    }
+
+    pub fn set_width(&mut self, width: f32) {
+        self.width = width;
+    }
+
+    /// The ask comes on screen: the click guard starts now. The sheet wants the keyboard (Esc
+    /// denies).
+    pub fn appeared(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        self.sync(cx);
+        self.shown_at = Instant::now();
+        self.focus.clone()
+    }
+
+    /// The sheet follows the board's oldest waiting ask.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let now = self.browser.read(cx).agents().front().map(Waiting::reply);
+        if now != self.shown {
+            self.shown = now;
+            self.shown_at = Instant::now();
+            self.options = false;
         }
     }
 
@@ -382,7 +406,6 @@ impl AgentSheet {
             Answer::Origin(allow) => b.origin_decided(click, reply, allow, cx),
             Answer::Confirm(allow) => b.confirm_decided(click, reply, allow, cx),
         });
-        cx.emit(SheetEvent::Answered);
     }
 
     /// The person clicked the chip of `space` in the shown session ask (MCP 3d-ii). Called only
@@ -413,17 +436,7 @@ impl AgentSheet {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let strong = choice.strong();
-        div()
-            .id(("agent-sheet-button", n))
-            .flex_none()
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if strong { theme.accent } else { theme.rule })
-            .text_color(if strong { theme.accent } else { theme.ink })
-            .hover(|s| s.bg(theme.tab_hover))
+        ask_bar::button(("agent-sheet-button", n), label, choice.strong(), theme)
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -434,7 +447,6 @@ impl AgentSheet {
                     });
                 }),
             )
-            .child(label)
             .into_any_element()
     }
 
@@ -451,9 +463,9 @@ impl AgentSheet {
         let chip_div = div()
             .id(("agent-sheet-space", n))
             .flex_none()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(px(5.))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded_full()
             .border_1()
             .border_color(if on { theme.accent } else { theme.rule })
             .text_color(if on { theme.accent } else { theme.ink_dim })
@@ -482,9 +494,9 @@ impl AgentSheet {
         div()
             .id(("agent-sheet-mode", mode_index(mode)))
             .flex_none()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(px(5.))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded_full()
             .border_1()
             .border_color(if chosen { theme.accent } else { theme.rule })
             .text_color(if chosen { theme.accent } else { theme.ink_dim })
@@ -528,20 +540,13 @@ fn mode_index(mode: AgentMode) -> usize {
 impl Render for AgentSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
+        self.sync(cx);
         let browser = self.browser.read(cx);
         let board = browser.agents();
-        let now = board.front().map(Waiting::reply);
         let state = browser.state();
         let origin = origin_look(board, state);
         let confirm = confirm_look(board, state);
         let look = look(board, &state.spaces, state.settings.flags.spaces);
-        if now != self.shown {
-            self.shown = now;
-            self.shown_at = Instant::now();
-            if now.is_some() {
-                cx.emit(SheetEvent::WantsKeyboard(self.focus.clone()));
-            }
-        }
         self.shown_kind = if confirm.is_some() {
             Kind::Confirm
         } else if origin.is_some() {
@@ -552,7 +557,7 @@ impl Render for AgentSheet {
         let Some(reply) = self.shown else {
             return div().into_any_element();
         };
-        let (text, buttons, warning) = match (look, origin, confirm) {
+        let inside = match (look, origin, confirm) {
             (Some(look), _, _) => self.session_parts(reply, look, theme, cx),
             (None, Some(origin), _) => self.origin_parts(origin, theme, cx),
             (None, None, Some(confirm)) => self.confirm_parts(confirm, theme, cx),
@@ -568,179 +573,192 @@ impl Render for AgentSheet {
                     }
                 });
             }))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(12.))
-            .px(px(12.))
-            .py(px(8.))
-            .bg(theme.panel)
-            .border_b_1()
-            .border_color(if warning { theme.warn } else { theme.accent })
-            .text_size(px(12.))
-            .child(text)
-            .child(buttons)
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                trampoline::guard(ask_bar::take_keyboard);
+            })
+            .child(inside)
             .into_any_element()
     }
 }
 
+/// A dim line of the sheet. It wraps: nothing that says who asks is cut.
+fn dim(words: impl Into<gpui::SharedString>, theme: Theme) -> gpui::Div {
+    div().text_color(theme.ink_dim).child(words.into())
+}
+
 impl AgentSheet {
-    /// The approval sheet's text and buttons for the session ask `reply`, and whether the bar is
-    /// drawn as a warning (an unsigned or unknown peer).
+    /// The approval sheet for the session ask `reply`: who asks, what for, in which spaces; the
+    /// pickers under **Options**; the three buttons.
     fn session_parts(
         &self,
         reply: ReplyId,
         look: Look,
         theme: Theme,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, AnyElement, bool) {
-        let mut picker = div()
+    ) -> AnyElement {
+        let scope = scope_words(&look);
+        let mut words = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(ask_bar::title(look.title))
+            .child(
+                div()
+                    .text_color(if look.warning {
+                        theme.attention
+                    } else {
+                        theme.ink_dim
+                    })
+                    .child(look.signing),
+            )
+            .child(dim(look.process, theme))
+            .child(div().pt(px(4.)).child(scope))
+            .child(dim(look.allows, theme));
+        for warning in look.space_warnings {
+            words = words.child(div().text_color(theme.attention).child(warning));
+        }
+        if self.options {
+            let mut picker = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .pt(px(8.))
+                .child(dim("Mode", theme).w(px(48.)));
+            for (mode, chosen) in &look.modes {
+                picker = picker.child(self.mode_chip(reply, *mode, *chosen, theme));
+            }
+            let mut space_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .pt(px(6.))
+                .child(dim("Spaces", theme).w(px(48.)));
+            for (n, chip) in look.spaces.iter().enumerate() {
+                space_row = space_row.child(self.space_chip(n, chip, theme, cx));
+            }
+            words = words
+                .child(picker.children(look.asked.map(|asked| dim(asked, theme))))
+                .child(space_row)
+                .children(look.spaces_hint.map(|hint| dim(hint, theme).pt(px(4.))));
+        }
+        let mut buttons = div()
+            .w_full()
+            .child(self.options_button(theme, cx))
+            .child(div().flex_1())
+            .children(look.waiting.map(|waiting| dim(waiting, theme)));
+        for (n, (label, choice)) in BUTTONS.iter().enumerate() {
+            buttons = buttons.child(self.button(n, label, Answer::Session(*choice), theme, cx));
+        }
+        ask_bar::layout(
+            ask_bar::badge(Icon::Agent, Tone::Agent, theme),
+            words.into_any_element(),
+            buttons,
+            true,
+        )
+        .into_any_element()
+    }
+
+    /// Opens and closes the pickers. It answers nothing.
+    fn options_button(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("agent-sheet-options")
             .flex()
             .flex_none()
             .items_center()
             .gap(px(4.))
-            .child(div().text_color(theme.ink_dim).child("Mode"));
-        for (mode, chosen) in &look.modes {
-            picker = picker.child(self.mode_chip(reply, *mode, *chosen, theme));
-        }
-        let mut allows = div()
-            .flex()
-            .gap(px(4.))
+            .h(px(32.))
+            .px(px(12.))
+            .rounded_full()
+            .cursor_pointer()
             .text_color(theme.ink_dim)
-            .child(look.allows);
-        if let Some(asked) = look.asked.clone() {
-            allows = allows.child(asked);
-        }
-        let mut space_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.))
-            .child(div().text_color(theme.ink_dim).child("Spaces:"));
-        for (n, chip) in look.spaces.iter().enumerate() {
-            space_row = space_row.child(self.space_chip(n, chip, theme, cx));
-        }
-        let mut space_notes = div().flex().flex_col().gap(px(2.));
-        for warning in &look.space_warnings {
-            space_notes = space_notes.child(div().text_color(theme.warn).child(warning.clone()));
-        }
-        if let Some(hint) = &look.spaces_hint {
-            space_notes = space_notes.child(div().text_color(theme.ink_dim).child(hint.clone()));
-        }
-        let text = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(3.))
-            .child(div().text_color(theme.ink).child(look.title.clone()))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_color(theme.ink_dim)
-                            .truncate()
-                            .child(look.process.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(if look.warning {
-                                theme.warn
-                            } else {
-                                theme.ink_dim
-                            })
-                            .child(look.signing.clone()),
-                    ),
+            .hover(|s| s.bg(theme.tab_hover))
+            .when(self.options, |d| d.bg(theme.tab_hover))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    trampoline::guard(|| {
+                        this.options = !this.options;
+                        // The buttons move under the pointer: their guard starts again.
+                        this.shown_at = Instant::now();
+                        cx.notify();
+                    });
+                }),
             )
-            .child(picker)
-            .child(allows)
-            .child(space_row)
-            .child(space_notes);
-        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
-        if let Some(waiting) = look.waiting.clone() {
-            buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
-        }
-        for (n, (label, choice)) in BUTTONS.iter().enumerate() {
-            buttons = buttons.child(self.button(n, label, Answer::Session(*choice), theme, cx));
-        }
-        (
-            text.into_any_element(),
-            buttons.into_any_element(),
-            look.warning,
-        )
+            .child("Options")
+            .child(icon(Icon::ChevronDown, px(12.), theme.ink_dim.into()))
+            .into_any_element()
     }
 
-    /// The grant prompt's text and buttons (ADR-010 decision 4): who wants what on which origin,
-    /// the tab, what the grant allows; **Deny** and **Allow for this session**.
-    fn origin_parts(
-        &self,
-        look: OriginLook,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> (AnyElement, AnyElement, bool) {
-        let text = div()
+    /// The grant prompt (ADR-010 decision 4): who wants what on which origin, the tab, what the
+    /// grant allows; **Deny** and **Allow for this session**.
+    fn origin_parts(&self, look: OriginLook, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let words = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(3.))
-            .child(div().text_color(theme.ink).truncate().child(look.title))
-            .child(div().text_color(theme.ink_dim).truncate().child(look.tab))
-            .child(div().text_color(theme.ink_dim).child(look.allows));
-        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
-        if let Some(waiting) = look.waiting {
-            buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
-        }
+            .gap(px(1.))
+            .child(ask_bar::title(look.title))
+            .child(dim(look.tab, theme))
+            .child(dim(look.allows, theme))
+            .children(look.waiting.map(|waiting| dim(waiting, theme)));
+        let mut buttons = div();
         for (n, (label, allow)) in ORIGIN_BUTTONS.iter().enumerate() {
             buttons = buttons.child(self.button(n, label, Answer::Origin(*allow), theme, cx));
         }
-        (text.into_any_element(), buttons.into_any_element(), false)
+        ask_bar::layout(
+            ask_bar::badge(Icon::Agent, Tone::Agent, theme),
+            words.into_any_element(),
+            buttons,
+            self.width < ask_bar::STACK_W,
+        )
+        .into_any_element()
     }
-}
 
-impl AgentSheet {
-    /// The confirmation bar's text and buttons (ADR-010 decision 5): who wants to do what where,
-    /// the element, the tab; **Deny** and **Allow once**. Drawn as a warning: the call does
-    /// something the person may not undo.
-    fn confirm_parts(
-        &self,
-        look: ConfirmLook,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> (AnyElement, AnyElement, bool) {
-        let mut text = div()
+    /// The confirmation bar (ADR-010 decision 5): who wants to do what where, the element, the tab;
+    /// **Deny** and **Allow once**.
+    fn confirm_parts(&self, look: ConfirmLook, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let element = (!look.element.is_empty()).then_some(look.element);
+        let words = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(3.))
-            .child(div().text_color(theme.ink).truncate().child(look.title));
-        if !look.element.is_empty() {
-            text = text.child(
-                div()
-                    .text_color(theme.ink_dim)
-                    .truncate()
-                    .child(look.element),
-            );
-        }
-        if let Some(tab) = look.tab {
-            text = text.child(div().text_color(theme.ink_dim).truncate().child(tab));
-        }
-        if let Some(touch_id) = look.touch_id {
-            text = text.child(div().text_color(theme.warn).truncate().child(touch_id));
-        }
-        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
-        if let Some(waiting) = look.waiting {
-            buttons = buttons.child(div().text_color(theme.ink_dim).child(waiting));
-        }
+            .gap(px(1.))
+            .child(ask_bar::title(look.title))
+            .children(element)
+            .children(look.tab.map(|tab| dim(tab, theme)))
+            .children(
+                look.touch_id
+                    .map(|proof| div().text_color(theme.attention).child(proof)),
+            )
+            .children(look.waiting.map(|waiting| dim(waiting, theme)));
+        let mut buttons = div();
         for (n, (label, allow)) in CONFIRM_BUTTONS.iter().enumerate() {
             buttons = buttons.child(self.button(n, label, Answer::Confirm(*allow), theme, cx));
         }
-        (text.into_any_element(), buttons.into_any_element(), true)
+        ask_bar::layout(
+            ask_bar::badge(Icon::Agent, Tone::Agent, theme),
+            words.into_any_element(),
+            buttons,
+            self.width < ask_bar::STACK_W,
+        )
+        .into_any_element()
     }
+}
+
+/// "Act in 🤖 Agent (signed out), 💼 Work": the chosen mode and every space in scope.
+fn scope_words(look: &Look) -> String {
+    let mode = look
+        .modes
+        .iter()
+        .find(|(_, chosen)| *chosen)
+        .map_or("", |(mode, _)| mode_label(*mode));
+    let spaces: Vec<&str> = look
+        .spaces
+        .iter()
+        .filter(|s| s.on)
+        .map(|s| s.label.as_str())
+        .collect();
+    format!("{mode} in {}", spaces.join(", "))
 }
 
 /// A **Stop** button for `session`.
@@ -881,6 +899,7 @@ mod tests {
         );
         assert_eq!(l.allows, agent_session::mode_sentence(AgentMode::Act));
         assert_eq!(l.asked, None);
+        assert_eq!(scope_words(&l), "Act in \u{1F916} Agent (signed out)");
         assert_eq!(l.waiting.as_deref(), Some("1 more waiting"));
         // Lowered: the picker and the sentence follow, and it says what was asked.
         board.lower(ReplyId(1), AgentMode::Observe);
@@ -947,6 +966,10 @@ mod tests {
         board.toggle_space(ReplyId(1), SpaceId::from_raw(2));
         let l = look(&board, &no_agent, true).unwrap();
         assert!(l.spaces[2].on && !l.spaces[1].on);
+        assert_eq!(
+            scope_words(&l),
+            "Act in \u{1F916} Agent (signed out), \u{1F4BC} Work"
+        );
         assert_eq!(
             l.space_warnings,
             ["The agent can use your sign-ins in Work.".to_owned()]

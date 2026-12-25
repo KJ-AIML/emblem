@@ -67,10 +67,10 @@ use serde_json::json;
 
 use crate::app::{Browser, BrowserEvent, with_browser};
 use crate::menu::CardKind;
-use crate::ui::agent_sheet::{self, AgentSheet, SheetEvent};
+use crate::ui::agent_sheet;
+use crate::ui::ask_bar;
 use crate::ui::blocked_popups;
 use crate::ui::bookmarks_bar::{self, BookmarksBar};
-use crate::ui::dialog_banner::{BannerEvent, DialogBanner};
 use crate::ui::field::{Field, FieldEvent, FieldMode, FieldStyle};
 use crate::ui::find_bar::{FindBar, FindEvent};
 use crate::ui::foot;
@@ -107,6 +107,9 @@ const PANEL_GAP: f32 = 4.;
 /// of suggestions needs (it shrinks to 140 pt in a narrow window), so the panel is left-aligned to
 /// the pill and reaches out over the page.
 const PANEL_MIN_W: f32 = 420.;
+
+/// The toolbar's height with the tabs across the top.
+const TOP_BAR_H: f32 = 40.;
 
 /// `DRAWABLES` on a GPUI window.
 pub(crate) fn limit_drawables(window: &Window) {
@@ -261,6 +264,47 @@ fn peek_panel_top(top: f32, window_height: f32) -> f32 {
 /// where there is no toolbar).
 fn toolbar_bottom(plan: &layout::Plan) -> f32 {
     plan.toolbar.map_or(0., |t| t.y + t.h)
+}
+
+/// The toolbar the asking pill grows from (`ask_bar::place`): the card's with the tabs on the left,
+/// the one under the strip with the tabs across the top. A card too low for a toolbar has one of no
+/// height at its top.
+fn ask_bar_place(
+    plan: &layout::Plan,
+    left: bool,
+    window_w: f32,
+    state: &BrowserState,
+) -> ask_bar::Bar {
+    if !left {
+        return ask_bar::Bar {
+            x: 0.,
+            y: TOP_HEIGHT + 1.,
+            w: window_w,
+            h: TOP_BAR_H,
+            // Its padding, and back, forward and reload with their gaps.
+            left: 8. + 3. * 26. + 2. * 4.,
+            right: 0.,
+        };
+    }
+    let card = plan.card;
+    let bar = plan.toolbar.unwrap_or(layout::Rect { h: 1., ..card });
+    let reserve = plan.toolbar_right_reserve;
+    let place = toolbar::geometry_with_right(
+        bar.w,
+        plan.toolbar_inset() + plan.toolbar_leading_w,
+        reserve,
+    );
+    let split_on =
+        crate::ui::split_view::shown(&state.strip, state.settings.flags.split_view).is_some();
+    ask_bar::Bar {
+        x: bar.x,
+        y: bar.y,
+        w: bar.w,
+        h: bar.h,
+        left: place.buttons_end,
+        right: reserve
+            + toolbar::split_buttons_room(split_on, bar.w, place.buttons_end, place.pill, reserve),
+    }
 }
 
 /// The peek panel's rectangle `(x, y, width, height)` in the window: `width` wide, from under the
@@ -709,10 +753,8 @@ struct Planned {
 pub struct WindowView {
     browser: Entity<Browser>,
     field: Entity<Field>,
-    /// The selected tab's waiting dialog, over the top of the page slot.
-    banner: Entity<DialogBanner>,
-    /// The approval sheet for agent sessions (ADR-010 decision 3).
-    agent_sheet: Entity<AgentSheet>,
+    /// The agent ask that last ended an edit of the address field, so that each does it once.
+    agent_ask: Option<ask_bar::Ask>,
     /// The find bar (⌘F), between the dialog banner and the page slot while it is open.
     find: Entity<FindBar>,
     /// The offer list (P4), beside the find bar.
@@ -886,8 +928,6 @@ impl WindowView {
         cx: &mut Context<WindowView>,
     ) -> WindowView {
         let field = cx.new(|cx| Field::new(browser.clone(), cx));
-        let banner = cx.new(|cx| DialogBanner::new(browser.clone(), cx));
-        let agent_sheet = cx.new(|cx| AgentSheet::new(browser.clone(), cx));
         let find = cx.new(|cx| FindBar::new(browser.clone(), window, cx));
         let offer_list = cx.new(|cx| OfferList::new(browser.clone(), cx));
         let history = cx.new(|cx| HistoryPage::new(browser.clone(), cx));
@@ -899,33 +939,6 @@ impl WindowView {
             cx.new(|cx| WelcomePage::new(browser.clone(), host.clone(), slot_focus.clone(), cx));
         let bar = cx.new(|cx| BookmarksBar::new(browser.clone(), cx));
         let subscriptions = vec![
-            cx.subscribe_in(&banner, window, |this, _, e: &BannerEvent, window, cx| {
-                trampoline::guard(|| match e {
-                    // A prompt or a sign-in: its field takes the keyboard from the page.
-                    BannerEvent::WantsKeyboard(focus) => {
-                        this.leave_field(cx);
-                        window.focus(focus, cx);
-                        this.with_host(|host| host.focus_gpui());
-                    }
-                    BannerEvent::Answered => this.focus_page(window, cx),
-                });
-            }),
-            // An agent asks: the sheet takes the keyboard (Esc denies); answered, the page has it
-            // back.
-            cx.subscribe_in(
-                &agent_sheet,
-                window,
-                |this, _, e: &SheetEvent, window, cx| {
-                    trampoline::guard(|| match e {
-                        SheetEvent::WantsKeyboard(focus) => {
-                            this.leave_field(cx);
-                            window.focus(focus, cx);
-                            this.with_host(|host| host.focus_gpui());
-                        }
-                        SheetEvent::Answered => this.focus_page(window, cx),
-                    });
-                },
-            ),
             // Every engine notify (a command, a web event, a timer, the pressure, the tick):
             // pages the engine dropped leave the window now, not at the next paint, which a
             // hidden window never gets (I1), and an edit of the address field that began on
@@ -978,8 +991,7 @@ impl WindowView {
         WindowView {
             browser,
             field,
-            banner,
-            agent_sheet,
+            agent_ask: None,
             find,
             offer_list,
             history,
@@ -1384,6 +1396,11 @@ impl WindowView {
                 }
             });
         });
+    }
+
+    /// The asking pill left with the keyboard: the page has it back.
+    pub(super) fn ask_left(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        self.focus_page(window, cx);
     }
 
     /// The page gets the keyboard: GPUI focus on the slot, the selected page first responder (on
@@ -2232,6 +2249,20 @@ impl Render for WindowView {
             });
         }
 
+        // The asking pill waits while the address is being edited; a new agent ask, which runs out by
+        // itself, ends the edit instead (once).
+        let ask = ask_bar::current(self.browser.read(cx));
+        let editing = self.field.read(cx).is_editing();
+        if matches!(ask, Some(ask_bar::Ask::Agent(_))) && ask != self.agent_ask && editing {
+            cx.defer_in(window, |this, window, cx| {
+                trampoline::guard(|| {
+                    this.leave_field(cx);
+                    this.focus_page(window, cx);
+                });
+            });
+        }
+        self.agent_ask = ask;
+
         // The bottom bar of the sidebar (P6): this window's view of it, made before the frame reads
         // the state (it needs the app mutably). It exists on every left-tabs window, with the flag
         // on or off (off: the downloads button alone), and None with the tabs across the top; with
@@ -2341,6 +2372,8 @@ impl Render for WindowView {
             self.tab_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
 
+        let ask_bar_at = ask_bar_place(&plan, left, window_size.0, state);
+
         let field_focused = self.field.read(cx).focus_handle().is_focused(window);
         let rows = if field_focused { self.lines.len() } else { 0 };
         let field = field_box(
@@ -2356,14 +2389,21 @@ impl Render for WindowView {
             .map(|n| notice::bar(n, card_theme, &self.browser));
         let bookmarks_bar = bookmarks_bar::visible(state).then(|| self.bar.clone());
         let blocked = blocked_popups::bar(state, card_theme, &self.browser);
-        let banner = self.banner.clone();
-        // ADR-010: the approval sheet, the selected tab's agent banner and the toolbar's indicator,
-        // all in the chrome (never in the page).
-        let agent_sheet = self.agent_sheet.clone();
+        // ADR-010: the selected tab's agent banner and the toolbar's indicator, in the chrome (never
+        // in the page). The asks themselves are in the asking pill (`ask_bar`), below.
         let agents = self.browser.read(cx).agents();
         let agent_banner =
             agent_sheet::banner(state.strip.selected, card_theme, &self.browser, agents);
         let agent_indicator = agent_sheet::indicator(theme, &self.browser, agents);
+        let asks = ask_bar::anchor(
+            &self.browser,
+            &self.host,
+            ask_bar::Anchor {
+                bar: ask_bar_at,
+                trailing: agent_indicator.is_some(),
+                editing,
+            },
+        );
         // The page's ground is the card's in the Left window (the toolbar is its top), the page
         // colour in the Top one.
         let ground: Hsla = if left {
@@ -2466,7 +2506,8 @@ impl Render for WindowView {
                     },
                     toolbar::Slots {
                         leading: folded_menu,
-                        field: pill.shown.then(|| field.into_any_element()),
+                        field: (pill.shown && !ask_bar::covers_field())
+                            .then(|| field.into_any_element()),
                         trailing: agent_indicator,
                     },
                 )
@@ -2482,12 +2523,10 @@ impl Render for WindowView {
                 .rounded(px(plan.radius))
                 .bg(colours.card)
                 .children(bar)
-                .child(agent_sheet)
                 .children(agent_banner)
                 .children(notice)
                 .children(bookmarks_bar)
                 .children(blocked)
-                .child(banner)
                 .child(self.find.clone())
                 .child(self.offer_list.clone())
                 .child(page)
@@ -2703,6 +2742,7 @@ impl Render for WindowView {
                             })
                     }),
                 )
+                .child(asks)
         } else {
             // The strip across the top: the lights' room first, then the row, which moves the
             // window by its empty parts; under it the toolbar with the field.
@@ -2749,14 +2789,20 @@ impl Render for WindowView {
                 .flex_none()
                 .items_center()
                 .gap(px(4.))
-                .h(px(40.))
+                .h(px(TOP_BAR_H))
                 .px(px(8.))
                 .bg(theme.chrome)
                 .border_b_1()
                 .border_color(if loading { theme.accent } else { theme.rule })
                 .children(nav_buttons(&self.browser, theme, theme.tab_hover))
                 .child(field)
-                .children(agent_indicator);
+                .children(agent_indicator.map(|i| {
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(i)
+                        .child(ask_bar::measure_trailing())
+                }));
             root.flex_col()
                 .child(
                     div()
@@ -2769,15 +2815,14 @@ impl Render for WindowView {
                         .children(captions),
                 )
                 .child(toolbar)
-                .child(agent_sheet)
                 .children(agent_banner)
                 .children(notice)
                 .children(bookmarks_bar)
                 .children(blocked)
-                .child(banner)
                 .child(self.find.clone())
                 .child(self.offer_list.clone())
                 .child(page)
+                .child(asks)
         }
     }
 }
@@ -3378,9 +3423,12 @@ mod tests {
         assert!(hand.contains("cx.defer_in(window,"), "{hand}");
         assert!(hand.contains("this.leave_field(cx);"), "{hand}");
         assert!(hand.contains("this.focus_page(window, cx);"), "{hand}");
+        let squeezed: String = render.split_whitespace().collect();
         assert!(
-            render.contains("pill.shown.then(|| field.into_any_element()),"),
-            "the toolbar must be handed the field only where the pill is shown"
+            squeezed.contains(
+                "field:(pill.shown&&!ask_bar::covers_field()).then(||field.into_any_element()),"
+            ),
+            "the toolbar must be handed the field only where the pill is shown, and not under a question"
         );
         assert!(!render.contains("Some(field.into_any_element())"));
     }
