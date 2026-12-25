@@ -295,7 +295,8 @@ impl ForeignVault for SearchItems {
     }
 }
 
-/// Touch ID, the watch or the Mac's password (the real world).
+/// Touch ID, the watch or the Mac's password; on Windows, Windows Hello or the Windows password (the
+/// real world).
 struct MacAuth;
 
 impl Authenticator for MacAuth {

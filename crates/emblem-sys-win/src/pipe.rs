@@ -181,12 +181,18 @@ fn sid_text(sid: PSID) -> io::Result<String> {
 /// The user running this process, as a SID string.
 pub fn our_user() -> io::Result<String> {
     let mut token = HANDLE::default();
-    // SAFETY: the pseudo handle of this process, and a place for the token, which is then ours.
-    let token = unsafe {
+    // SAFETY: the pseudo handle of this process, and a place for the token.
+    unsafe {
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token)
             .map_err(|e| io_error(&e))?;
-        OwnedHandle::from_raw_handle(token.0)
-    };
+    }
+    user_of(token)
+}
+
+/// The user `token` is for, as a SID string. `token` must be the caller's own; it is closed here.
+pub(crate) fn user_of(token: HANDLE) -> io::Result<String> {
+    // SAFETY: an open token the caller hands over.
+    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
     // `TOKEN_USER` and the SID it points to: at most 84 bytes, and aligned as the struct needs.
     let mut memory = [0_u64; 16];
     let size = u32::try_from(size_of_val(&memory)).unwrap_or(0);

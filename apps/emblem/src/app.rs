@@ -1285,7 +1285,7 @@ impl Browser {
             .to_owned();
         let reason = ask.ask.auth_reason(&client);
         log(&format!(
-            "agent session {} on a high-risk site: asking for Touch ID or the password",
+            "agent session {} on a high-risk site: asking for a proof (Touch ID, Windows Hello or the password)",
             ask.session
         ));
         let auth = self
@@ -1321,8 +1321,8 @@ impl Browser {
             "agent held call on a high-risk site: {}",
             match proof {
                 Proof::Allowed => "proved",
-                Proof::Denied => "declined at Touch ID",
-                Proof::NotPossible => "this Mac can't ask for Touch ID or the password",
+                Proof::Denied => "declined when asked to prove it",
+                Proof::NotPossible => "this computer can't ask for a proof",
             }
         ));
         self.web_event(WebEvent::AgentConfirmProved { reply, proof }, cx);

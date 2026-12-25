@@ -57,6 +57,7 @@ use crate::agent_session::{self, AgentBoard, Choice, Waiting};
 use crate::app::{Browser, with_browser};
 use crate::platform::sys::trampoline;
 use crate::ui::dialog_banner::click_counts;
+use crate::ui::os_copy;
 use crate::ui::theme::Theme;
 
 /// Proof that the person clicked a button of the approval sheet (or pressed Esc in it). The field
@@ -138,7 +139,11 @@ pub fn confirm_look(
         title: held.ask.title(client),
         element: held.ask.element.clone(),
         tab,
-        touch_id: held.ask.risk.line(),
+        touch_id: held
+            .ask
+            .risk
+            .line()
+            .map(|line| os_copy::proof_words(line, os_copy::IS_WINDOWS)),
         waiting: match board.waiting() {
             0 => None,
             n => Some(format!("{n} more waiting")),
@@ -1203,8 +1208,9 @@ mod tests {
             let l = confirm_look(&board, &state).unwrap();
             assert_eq!(
                 l.touch_id,
-                Some(format!(
-                    "\u{1f512} {words}: Touch ID or your password is needed"
+                Some(os_copy::proof_words(
+                    format!("\u{1f512} {words}: Touch ID or your password is needed"),
+                    os_copy::IS_WINDOWS
                 ))
             );
             assert_eq!(l.element, "button \u{201c}Place order\u{201d}");

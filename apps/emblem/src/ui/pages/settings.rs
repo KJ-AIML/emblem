@@ -79,7 +79,7 @@ pub const RESTART: &str = "Takes effect after you restart Emblem";
 /// Every word of the query must be in the label or the OS-adapted help, in either case; an empty
 /// query matches every field.
 pub fn matches_for(field: &'static FieldMeta, query: &str, pc: bool) -> bool {
-    let label = field.label.to_lowercase();
+    let label = crate::ui::os_copy::field_label(field, pc).to_lowercase();
     let help = crate::ui::os_copy::field_help(field, pc).to_lowercase();
     query
         .to_lowercase()
@@ -292,7 +292,7 @@ pub fn row_with(field: &'static FieldMeta, settings: &Value, avail: Availability
     }
     Row {
         key: field.key,
-        label: field.label,
+        label: crate::ui::os_copy::field_label(field, avail.pc),
         help: crate::ui::os_copy::field_help(field, avail.pc),
         control,
         dimmed,
