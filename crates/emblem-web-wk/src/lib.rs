@@ -539,6 +539,15 @@ impl WkEngine {
             .ok_or_else(|| WebError::new(format!("tab {} has no view", tab.0)))
     }
 
+    /// `tab`'s view for an agent operation. A tab never put in a window has no size yet, and so
+    /// nothing in its page has a place: it gets one before any script reads or aims at the page
+    /// (#153). The window gives it its own size when it is shown.
+    fn agent_view(&self, tab: TabId) -> Result<&View, WebError> {
+        let view = self.view(tab)?;
+        agent_input::ensure_layout_frame(&view.web);
+        Ok(view)
+    }
+
     /// `tab`'s view for a load the engine asks for. What its page waits on is answered with a
     /// cancel first: a page held by an `alert` cannot go anywhere, so the load would never commit.
     fn view_for_load(&self, tab: TabId) -> Result<&View, WebError> {
@@ -945,7 +954,7 @@ impl WebEngine for WkEngine {
                 reply,
                 max_units,
             } => {
-                let view = self.view(*tab)?;
+                let view = self.agent_view(*tab)?;
                 agent_frames::snapshot_tab(
                     &view.web,
                     &view.delegate,
@@ -973,7 +982,7 @@ impl WebEngine for WkEngine {
                 reply,
                 max_units,
             } => {
-                let view = self.view(*tab)?;
+                let view = self.agent_view(*tab)?;
                 agent_frames::act_on_tab(
                     &view.web,
                     &view.delegate,
@@ -998,7 +1007,7 @@ impl WebEngine for WkEngine {
                 reply,
                 max_units,
             } => {
-                let view = self.view(*tab)?;
+                let view = self.agent_view(*tab)?;
                 agent_frames::facts_on_tab(
                     &view.web,
                     &view.delegate,
@@ -1019,7 +1028,7 @@ impl WebEngine for WkEngine {
                 reply,
                 max_units,
             } => {
-                let view = self.view(*tab)?;
+                let view = self.agent_view(*tab)?;
                 agent_frames::fill_form_on_tab(
                     &view.web,
                     &view.delegate,
@@ -1042,7 +1051,7 @@ impl WebEngine for WkEngine {
                 reply,
                 max_units,
             } => {
-                let view = self.view(*tab)?;
+                let view = self.agent_view(*tab)?;
                 agent_frames::wait_for_on_tab(
                     &view.web,
                     &view.delegate,
@@ -1065,7 +1074,7 @@ impl WebEngine for WkEngine {
                 reply,
                 max_units,
             } => {
-                let view = self.view(*tab)?;
+                let view = self.agent_view(*tab)?;
                 agent_frames::find_refs_on_tab(
                     &view.web,
                     &view.delegate,
@@ -1166,7 +1175,7 @@ impl WebEngine for WkEngine {
                 ref_id,
                 reply,
             } => {
-                let view = self.view(*tab)?;
+                let view = self.agent_view(*tab)?;
                 agent_frames::screenshot_with_marks(
                     &view.web,
                     &self.content_world,

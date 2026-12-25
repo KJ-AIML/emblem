@@ -61,50 +61,108 @@
 
   const urlBefore = String(location.href || "");
 
+  /** What a refusal calls the element that is in the way. */
+  function describeHit(hit) {
+    const cached = state.elToRef && state.elToRef.get(hit);
+    if (cached) return cached.role + (cached.name ? ' "' + cached.name + '"' : "");
+    const tag = String(hit.tagName || "element").toLowerCase();
+    const id = hit.id ? "#" + hit.id : "";
+    const role = hit.getAttribute ? hit.getAttribute("role") || "" : "";
+    const ariaLabel = hit.getAttribute ? hit.getAttribute("aria-label") || "" : "";
+    if (role && ariaLabel) return role + ' "' + ariaLabel + '"';
+    if (role) return role + " (" + tag + id + ")";
+    return tag + id;
+  }
+
+  /** The innermost element drawn at a viewport point, through open shadow roots. */
+  function hitAt(x, y) {
+    let hit = document.elementFromPoint(x, y);
+    for (let depth = 0; hit && hit.shadowRoot && depth < 16; depth += 1) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  }
+
+  /**
+   * Does a click that lands on `hit` go to `el`? It does on `el`, on anything inside it (its
+   * shadow tree included), and on a label of `el`, but not on another control in that label: a
+   * link in "I accept the terms" opens the terms.
+   */
+  function reachesEl(hit) {
+    let ownControl = false;
+    for (let node = hit; node; node = node.parentNode || node.host) {
+      if (node === el) return true;
+      if (node.tagName === "LABEL" && node.control === el) return !ownControl;
+      if (node.matches && node.matches("a[href],button,input,select,textarea")) ownControl = true;
+    }
+    return false;
+  }
+
+  /**
+   * Where a person would click `el`: `{x, y}`, or `{covered: <what is over it>}`, or
+   * `{hidden: true}` when there is nothing of it in the view. Every click is aimed here first,
+   * native or scripted, so none lands on what a person could not have clicked (#153).
+   */
+  function aim() {
+    const hasSize = (r) => r.width > 0 && r.height > 0;
+    const places = [el].concat(Array.from(el.labels || []));
+    if (!hasSize(el.getBoundingClientRect())) {
+      // No box of its own (`display: contents`, a link round a float): what is in it has one.
+      places.push(...Array.from(el.querySelectorAll("*")).slice(0, 32));
+    }
+    let covered = null;
+    for (const place of places) {
+      if (!hasSize(place.getBoundingClientRect())) continue;
+      place.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      // The middle, then the middle of each line (the middle of a wrapped link can be beside it);
+      // on each, its start too: the middle of "I accept the terms" can be the link to the terms.
+      const rects = [place.getBoundingClientRect()].concat(
+        Array.from(place.getClientRects()).slice(0, 8)
+      );
+      for (const rect of rects) {
+        if (!hasSize(rect)) continue;
+        const y = rect.top + rect.height / 2;
+        for (const inset of [rect.width / 2, Math.min(6, rect.width / 4)]) {
+          const x = rect.left + inset;
+          const hit = hitAt(x, y);
+          if (!hit) continue;
+          if (reachesEl(hit)) return { x, y };
+          covered = covered || describeHit(hit);
+        }
+      }
+    }
+    return covered ? { covered } : { hidden: true };
+  }
+
+  /** The refusal for a click aimed at `at`, or null when it can be made. */
+  function refusal(at) {
+    if (at.covered) return JSON.stringify({ error: "obscured: " + at.covered });
+    if (at.hidden) {
+      return JSON.stringify({ error: "not visible: " + describeEl(el) + " has nothing to click in the view" });
+    }
+    return null;
+  }
+
   if (locateOnly) {
     if (action === "press" && (!keys || keys.length === 0)) {
       return JSON.stringify({ error: "invalid-action: press requires keys" });
     }
-    try {
-      if (typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      }
-    } catch (_) {}
-    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-    if (!rect || rect.width <= 0 || rect.height <= 0) {
-      return JSON.stringify({ fallback: true });
-    }
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    if (action === "click" || action === "dblclick" || action === "hover") {
-      let hit = typeof document.elementFromPoint === "function" ? document.elementFromPoint(cx, cy) : null;
-      let depth = 0;
-      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 16) {
-        const inner = hit.shadowRoot.elementFromPoint(cx, cy);
-        if (!inner || inner === hit) break;
-        hit = inner;
-        depth += 1;
-      }
-      if (!hit) {
+    let at;
+    if (action === "press") {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
         return JSON.stringify({ fallback: true });
       }
-      const isLabelForTarget = hit.tagName === "LABEL" && hit.control === el;
-      if (hit !== el && !el.contains(hit) && !isLabelForTarget) {
-        const cached = state.elToRef && state.elToRef.get(hit);
-        let desc = "";
-        if (cached) {
-          desc = cached.role + (cached.name ? ' "' + cached.name + '"' : "");
-        } else {
-          const tag = String(hit.tagName || "element").toLowerCase();
-          const id = hit.id ? "#" + hit.id : "";
-          const role = hit.getAttribute ? (hit.getAttribute("role") || "") : "";
-          const ariaLabel = hit.getAttribute ? (hit.getAttribute("aria-label") || "") : "";
-          if (role && ariaLabel) desc = role + ' "' + ariaLabel + '"';
-          else if (role) desc = role + " (" + tag + id + ")";
-          else desc = tag + id;
-        }
-        return JSON.stringify({ error: "obscured: " + desc });
+      at = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    } else {
+      at = aim();
+      if (at.hidden && action === "hover") {
+        return JSON.stringify({ fallback: true });
       }
+      const refused = refusal(at);
+      if (refused) return refused;
     }
     let locateSummary = "";
     if (action === "click") {
@@ -123,22 +181,25 @@
     }
     return JSON.stringify({
       ok: true,
-      x: cx,
-      y: cy,
+      x: at.x,
+      y: at.y,
       summary: locateSummary,
       url_before: urlBefore,
     });
   }
 
+  // Where the scripted click is said to be: where it was aimed, else the middle of `el`.
+  let aimed = null;
+
   function mouseOpts() {
-    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    const rect = el.getBoundingClientRect();
     return {
       bubbles: true,
       cancelable: true,
       composed: true,
       view: window,
-      clientX: rect.left + rect.width / 2,
-      clientY: rect.top + rect.height / 2,
+      clientX: aimed ? aimed.x : rect.left + rect.width / 2,
+      clientY: aimed ? aimed.y : rect.top + rect.height / 2,
       button: 0,
       buttons: 1,
     };
@@ -190,11 +251,17 @@
   try {
     switch (action) {
       case "click": {
+        aimed = aim();
+        const refused = refusal(aimed);
+        if (refused) return refused;
         fireClick();
         summary = "clicked " + describeEl(el);
         break;
       }
       case "dblclick": {
+        aimed = aim();
+        const refused = refusal(aimed);
+        if (refused) return refused;
         fireClick();
         fireClick();
         el.dispatchEvent(new MouseEvent("dblclick", mouseOpts()));
@@ -294,6 +361,10 @@
         } else {
           const cur = el.getAttribute("aria-checked") === "true";
           if (cur !== target) {
+            // Any element can be named here, a button too: aimed like a click.
+            aimed = aim();
+            const refused = refusal(aimed);
+            if (refused) return refused;
             fireClick();
           }
           summary = (target ? "checked " : "unchecked ") + describeEl(el);

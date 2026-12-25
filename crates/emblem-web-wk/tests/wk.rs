@@ -194,6 +194,7 @@ const TESTS: &[&str] = &[
     "agent_act_js_path_form_combobox_shadow_and_payment_mask",
     "agent_trusted_input_offscreen_spike",
     "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs",
+    "agent_never_clicks_what_a_person_could_not",
     "agent_screenshot_host_marks_pixel_test",
     "agent_element_facts_read_twice_agree",
 ];
@@ -290,6 +291,15 @@ fn answer(mut stream: TcpStream) {
             &mut stream,
             emblem_testkit::agent_fixtures::OBSCURED_FIXTURE,
         );
+    }
+    if path.starts_with("/agent/covered-frame") {
+        return reply(
+            &mut stream,
+            emblem_testkit::agent_fixtures::COVERED_FRAME_FIXTURE,
+        );
+    }
+    if path.starts_with("/agent/covered") {
+        return reply(&mut stream, emblem_testkit::agent_fixtures::COVERED_FIXTURE);
     }
     if path.starts_with("/agent/wait-dialog") {
         return reply(
@@ -5363,6 +5373,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs" => {
             agent_slice_1e_obscured_fill_form_wait_dialog_and_find_refs(mtm, port, r)
         }
+        "agent_never_clicks_what_a_person_could_not" => {
+            agent_never_clicks_what_a_person_could_not(mtm, port, r)
+        }
         "agent_screenshot_host_marks_pixel_test" => {
             agent_screenshot_host_marks_pixel_test(mtm, port, r)
         }
@@ -6368,6 +6381,151 @@ fn agent_trusted_input_offscreen_spike(mtm: MainThreadMarker, port: u16, r: &mut
         h.engine.capabilities().agent_trusted_input,
         format!("{:?}", h.engine.capabilities()),
     );
+}
+
+/// #153: an agent's click reaches only what a person could click. A button under a banner, one with
+/// no size and one outside the view are refused and never clicked, in the page and in a frame, in
+/// a tab on screen and in one never shown (an agent's own tab: no window, no size). What can be
+/// clicked still is: a clear button, a checkbox drawn by its label, a custom element.
+fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, r: &mut Report) {
+    use emblem_engine::cmds::{AgentAction, DEFAULT_SNAPSHOT_CHARS, SnapshotMode};
+
+    fn answer_of(h: &mut H, reply: ReplyId) -> serde_json::Value {
+        let got = h.wait(
+            5000,
+            |e| matches!(e, WebEvent::EvalResult { reply: got, .. } if *got == reply),
+        );
+        match got {
+            Some(WebEvent::EvalResult { value: Ok(s), .. }) => {
+                serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)
+            }
+            other => serde_json::json!({ "no_answer": format!("{other:?}") }),
+        }
+    }
+    fn act(h: &mut H, tab: TabId, ref_id: &str, action: AgentAction) -> serde_json::Value {
+        h.next_reply += 1;
+        let reply = ReplyId(h.next_reply);
+        let _ = h.apply(Effect::AgentAct {
+            tab,
+            ref_id: ref_id.to_owned(),
+            action,
+            value: None,
+            keys: None,
+            checked: None,
+            max_chars: DEFAULT_SNAPSHOT_CHARS,
+            reply,
+            max_units: TEST_EVAL_UNITS,
+        });
+        answer_of(h, reply)
+    }
+
+    let Some(mut h) = H::new(mtm, port, r) else {
+        return;
+    };
+    for (tab, place) in [(T1, "on screen"), (T2, "never shown")] {
+        if tab == T1 {
+            let _ = h.open(tab, "/agent/covered", false);
+        } else {
+            let url = h.url("/agent/covered");
+            let _ = h.apply(Effect::CreateView {
+                tab,
+                url: Some(url),
+                private: false,
+                share_store_with: None,
+                store: StoreKey::World,
+            });
+            let _ = h.wait(5000, |e| *e == WebEvent::LoadFinished { tab });
+        }
+        // The frame says it is ready on its own time.
+        h.spin(400);
+        h.next_reply += 1;
+        let reply = ReplyId(h.next_reply);
+        let _ = h.apply(Effect::AgentSnapshot {
+            tab,
+            mode: SnapshotMode::Interactive,
+            ref_id: None,
+            frame: None,
+            max_chars: DEFAULT_SNAPSHOT_CHARS,
+            reply,
+            max_units: TEST_EVAL_UNITS,
+        });
+        let snap = answer_of(&mut h, reply);
+        let mut tree = snap["main"]["tree"].as_str().unwrap_or_default().to_owned();
+        for frame in snap["frames"].as_array().into_iter().flatten() {
+            tree.push('\n');
+            tree.push_str(frame["snapshot"]["tree"].as_str().unwrap_or_default());
+        }
+        let ref_of = |name: &str| -> String {
+            tree.lines()
+                .find(|l| l.contains(&format!("\"{name}\"")))
+                .and_then(|l| l.split_once("[ref="))
+                .and_then(|(_, rest)| rest.split(']').next())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let log = |h: &mut H| {
+            h.eval(
+                tab,
+                "(() => { const s = document.createElement('script'); \
+                 s.textContent = \"document.body.dataset.log = log.join() + '|' + \
+                 frames[0].log.join()\"; document.body.append(s); s.remove(); \
+                 return document.body.dataset.log; })()",
+            )
+            .unwrap_or_else(|e| e)
+        };
+        let said = |got: &serde_json::Value| format!("{} {}", got["error"], got["act"]);
+
+        for (name, why) in [
+            ("Pay now", "obscured:"),
+            ("Ghost", "not visible"),
+            ("Parked", "not visible"),
+            ("Pay in frame", "obscured:"),
+        ] {
+            for action in [
+                AgentAction::Click,
+                AgentAction::Dblclick,
+                AgentAction::Check,
+            ] {
+                let ref_id = ref_of(name);
+                let got = act(&mut h, tab, &ref_id, action);
+                r.check(
+                    &format!("{place}: {action:?} on {name} is refused"),
+                    got["error"].as_str().is_some_and(|e| e.starts_with(why)),
+                    format!("ref={ref_id:?} {}", said(&got)),
+                );
+            }
+        }
+        let clicked = log(&mut h);
+        r.check(
+            &format!("{place}: none of them was clicked"),
+            clicked == "|",
+            clicked,
+        );
+
+        for (name, trusted) in [
+            ("Go on", true),
+            ("Subscribe", true),
+            ("OK to all of the terms and more", true),
+            ("Boxless", true),
+            ("Custom", true),
+            ("Go in frame", false),
+        ] {
+            let ref_id = ref_of(name);
+            let got = act(&mut h, tab, &ref_id, AgentAction::Click);
+            r.check(
+                &format!("{place}: {name} is clicked"),
+                got["act"]["is_trusted"].as_bool() == Some(trusted),
+                format!("ref={ref_id:?} {}", said(&got)),
+            );
+        }
+        let clicked = log(&mut h);
+        // WebKit may or may not call the click a label passes on trusted: only the order counts.
+        r.check(
+            &format!("{place}: each got one click"),
+            clicked.replace("-true", "").replace("-false", "") == "go,sub,terms,boxless,host|go",
+            clicked,
+        );
+    }
 }
 
 /// ADR-009 Slice 1e live WebKit verification:

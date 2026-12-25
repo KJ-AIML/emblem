@@ -261,6 +261,56 @@ pub const OBSCURED_FIXTURE: &str = r#"<!doctype html>
 </html>
 "#;
 
+/// Clicks an agent must not make, and ones it must (#153): a button under a cookie banner, one with
+/// no size, one parked outside the view; a clear button, a checkbox with no size of its own that is
+/// drawn by its label, one whose label is mostly a link, a button with no box of its own, and a
+/// custom element whose button is in its shadow tree. `window.log` lists
+/// what was clicked. The same covered button is in a frame ([`COVERED_FRAME_FIXTURE`]).
+pub const COVERED_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Covered</title></head>
+<body style="margin:0">
+  <button id="pay" style="position:fixed;left:40px;top:40px">Pay now</button>
+  <div style="position:fixed;left:0;top:0;width:300px;height:150px;background:#eee">Cookies</div>
+  <button id="ghost" style="position:fixed;left:400px;top:40px;width:0;height:0;padding:0;border:0;overflow:hidden">Ghost</button>
+  <button id="parked" style="position:fixed;left:-5000px;top:40px">Parked</button>
+  <button id="go" style="position:fixed;left:400px;top:100px">Go on</button>
+  <label style="position:fixed;left:400px;top:160px"><input id="sub" type="checkbox" style="appearance:none;position:absolute;width:0;height:0;margin:0">Subscribe</label>
+  <label style="position:fixed;left:40px;top:300px"><input id="terms" type="checkbox" style="appearance:none;position:absolute;width:0;height:0;margin:0">OK <a href="/second">to all of the terms and more</a></label>
+  <div style="position:fixed;left:40px;top:360px"><button id="boxless" style="display:contents"><span>Boxless</span></button></div>
+  <x-button id="host" role="button" aria-label="Custom" style="position:fixed;left:400px;top:220px"></x-button>
+  <iframe title="Frame" src="/agent/covered-frame" style="position:fixed;left:400px;top:280px;width:320px;height:200px"></iframe>
+  <script>
+    window.log = [];
+    for (const id of ["pay", "ghost", "parked", "go", "sub", "terms", "boxless"]) {
+      document.getElementById(id).addEventListener("click", (e) => log.push(id + "-" + e.isTrusted));
+    }
+    const host = document.getElementById("host");
+    host.attachShadow({ mode: "open" }).innerHTML = "<button>Inner</button>";
+    host.addEventListener("click", (e) => log.push("host-" + e.isTrusted));
+  </script>
+</body>
+</html>
+"#;
+
+/// The frame of [`COVERED_FIXTURE`]: a covered button and a clear one.
+pub const COVERED_FRAME_FIXTURE: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Covered frame</title></head>
+<body style="margin:0">
+  <button id="pay" style="position:fixed;left:20px;top:20px">Pay in frame</button>
+  <div style="position:fixed;left:0;top:0;width:200px;height:80px;background:#eee">Cookies</div>
+  <button id="go" style="position:fixed;left:20px;top:120px">Go in frame</button>
+  <script>
+    window.log = [];
+    for (const id of ["pay", "go"]) {
+      document.getElementById(id).addEventListener("click", () => log.push(id));
+    }
+  </script>
+</body>
+</html>
+"#;
+
 /// Fixture for Slice 1e `agent.waitFor` (`load`, `text`, `ref_visible`, `ref_gone`,
 /// `network_idle`) and `agent.handleDialog` (`alert`, `confirm`, `prompt`).
 pub const WAIT_AND_DIALOG_FIXTURE: &str = r#"<!doctype html>
