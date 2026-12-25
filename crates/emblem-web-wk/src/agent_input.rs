@@ -49,7 +49,7 @@ pub(crate) fn can_use_native(action: AgentAction, ref_id: &str) -> bool {
 }
 
 /// Ensures a detached `WKWebView` has a non-zero frame without touching any attached view.
-fn ensure_layout_frame(web: &WKWebView) {
+pub(crate) fn ensure_layout_frame(web: &WKWebView) {
     let bounds = web.bounds();
     // SAFETY: `web` is a live `WKWebView` on the main thread; reading its `superview` is
     // memory-safe and returns an optional retained `NSView`.
@@ -107,7 +107,6 @@ pub(crate) fn dispatch_mouse(web: &WKWebView, action: AgentAction, css_x: f64, c
     if !css_x.is_finite() || !css_y.is_finite() {
         return false;
     }
-    ensure_layout_frame(web);
     // SAFETY: `web` is a live `WKWebView` on the main thread; `pageZoom` returns a `CGFloat`.
     let zoom = unsafe { web.pageZoom() };
     let scale = if zoom.is_finite() && zoom > 0.0 {

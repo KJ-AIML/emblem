@@ -561,7 +561,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses obscured click targets with an error instead of clicking an overlay. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1182,6 +1182,15 @@ impl Tools {
                 text.push('\n');
                 text.push_str(&self.block(message));
                 return text;
+            }
+            // An aimed click that could not be made (#153). The agent needs to know which: the
+            // sentence is ours, and what the page calls the thing in the way goes in a block.
+            if code == &"web-engine" && message.starts_with("obscured: ") {
+                let text = "Emblem refused: something on the page covers the target, so nothing was clicked. Deal with what covers it first (close it, or answer it), then try again. What covers it is in the block below.\n";
+                return format!("{text}{}", self.block(message));
+            }
+            if code == &"web-engine" && message.starts_with("not visible: ") {
+                return "Emblem refused: the target has nothing in view to click, so nothing was clicked. Take a new snapshot; it may have to be opened or scrolled to first.".to_owned();
             }
             if let Some(hint) = session::hint(message) {
                 return format!("Emblem refused: {code}: {message}. {hint}");

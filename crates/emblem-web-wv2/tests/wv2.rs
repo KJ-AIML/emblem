@@ -309,7 +309,15 @@ mod win {
                  <input id=box aria-label='Name box' style='position:fixed;left:400px;top:400px'>\
                  <button id=pay style='position:fixed;left:40px;top:40px'>Pay now</button>\
                  <div style='position:fixed;left:0;top:0;width:300px;height:150px;background:#eee'>\
-                 Cookies</div><script>window.log=[];window.vis=[];\
+                 Cookies</div>\
+                 <button id=ghost style='position:fixed;left:400px;top:40px;width:0;height:0;\
+                 padding:0;border:0;overflow:hidden'>Ghost</button>\
+                 <button id=parked style='position:fixed;left:-5000px;top:40px'>Parked</button>\
+                 <label style='position:fixed;left:400px;top:200px'><input id=sub type=checkbox \
+                 style='appearance:none;position:absolute;width:0;height:0;margin:0'>Subscribe</label>\
+                 <script>window.log=[];window.vis=[];\
+                 ghost.onclick=e=>log.push('ghost');parked.onclick=e=>log.push('parked');\
+                 sub.onclick=e=>log.push('sub');\
                  document.onvisibilitychange=()=>vis.push(document.visibilityState);\
                  box.onmouseenter=e=>log.push('over-'+e.isTrusted);\
                  go.onclick=e=>log.push('go-'+e.isTrusted);\
@@ -3579,10 +3587,24 @@ mod win {
                     covered.contains("obscured: "),
                     &format!("a covered button is not clicked: {covered:.160}"),
                 );
+                // #153: nor is one with no size, or outside the view, by a script's click.
+                for name in ["Ghost", "Parked"] {
+                    let hidden = act(&mut h, name, AgentAction::Click, None);
+                    r.check(
+                        hidden.contains("not visible: "),
+                        &format!("{name} is not clicked: {hidden:.160}"),
+                    );
+                }
                 let click = act(&mut h, "Go on", AgentAction::Click, None);
                 r.check(
                     click.contains(r#""is_trusted":true"#),
                     &format!("a click is trusted: {click:.160}"),
+                );
+                // A checkbox with no size of its own is clicked through its label.
+                let label = act(&mut h, "Subscribe", AgentAction::Click, None);
+                r.check(
+                    label.contains(r#""is_trusted":true"#),
+                    &format!("a label's click is trusted: {label:.160}"),
                 );
                 let press = act(&mut h, "Name box", AgentAction::Press, Some("a"));
                 r.check(
@@ -3595,7 +3617,7 @@ mod win {
                     &format!("a hover is trusted: {hover:.160}"),
                 );
                 let took = started.elapsed().as_millis();
-                println!("  four actions took {took} ms");
+                println!("  seven actions took {took} ms");
                 // These change nothing on the page: a second picture of it would never come.
                 let again = Instant::now();
                 for _ in 0..3 {
@@ -3607,10 +3629,11 @@ mod win {
                     &format!("three idle key presses took {again} ms"),
                 );
                 // Each click used to wait 5 s for a frame that a hidden page never makes.
-                r.check(took < 5_000, &format!("four actions took {took} ms"));
+                r.check(took < 5_000, &format!("seven actions took {took} ms"));
                 let log = h.eval(T1, "log.join(',')");
                 r.check(
-                    log.as_deref() == Ok("go-true,key-true,over-true,key-true,key-true,key-true"),
+                    log.as_deref()
+                        == Ok("go-true,sub,key-true,over-true,key-true,key-true,key-true"),
                     &format!("what the page saw: {log:?}"),
                 );
                 // A `hidden` in the list is the tab being made; `visible` would be our doing.
