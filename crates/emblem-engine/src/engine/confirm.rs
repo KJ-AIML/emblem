@@ -729,7 +729,7 @@ fn recheck_note(shown: &[ElementFacts], read: &Result<Vec<ElementFacts>, EngineE
     format!("agent held call recheck: {what}")
 }
 
-/// "this site needs Touch ID or your password, and this Mac can't ask: submit a form on
+/// "this site needs Touch ID, Windows Hello or your password, and this computer can't ask: submit a form on
 /// https://bank.example".
 fn cant_prove(ask: &ConfirmAsk) -> EngineError {
     EngineError::new(

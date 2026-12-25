@@ -282,6 +282,18 @@ mod tests {
         );
     }
 
+    /// #136: what an agent session's log, its answers and the updater say names no other system.
+    #[test]
+    fn an_agent_sessions_words_name_no_mac_on_windows() {
+        use emblem_domain::{agent_activity::SessionEnd, update::UpdateFailure};
+        // An agent reads this one: it names both systems' ways to prove who you are.
+        assert!(!emblem_engine::cmds::AGENT_CONFIRM_CANT_PROVE.contains("Mac"));
+        assert_no_mac_words("a session's end", SessionEnd::Away.words());
+        for why in UpdateFailure::ALL {
+            assert_no_mac_words("an update that failed", why.sentence());
+        }
+    }
+
     /// #28 (D-06, D-20): the split-view switch names the PC's own menu and key; the Mac keeps
     /// the blueprint's ⌥⌘N text.
     #[test]

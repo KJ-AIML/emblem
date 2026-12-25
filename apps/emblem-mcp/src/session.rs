@@ -49,7 +49,8 @@ pub const DECLINED: &str = "the person declined";
 /// `emblem_engine::cmds::AGENT_CONFIRM_PAGE_CHANGED`.
 pub const PAGE_CHANGED: &str = "the page changed while the person was asked; ask again";
 /// `emblem_engine::cmds::AGENT_CONFIRM_CANT_PROVE`.
-pub const CANT_PROVE: &str = "this site needs Touch ID or your password, and this Mac can't ask";
+pub const CANT_PROVE: &str =
+    "this site needs Touch ID, Windows Hello or your password, and this computer can't ask";
 /// The start of `emblem_engine::cmds::AGENT_ORIGIN_DENIED`'s sentence.
 pub const ORIGIN_DENIED: &str = "the person denied";
 
@@ -114,7 +115,7 @@ pub fn ended_by(message: &str) -> Option<String> {
         || message.starts_with(CONFIRM_SESSION_ENDED)
         || message.starts_with(ORIGIN_SESSION_ENDED)
     {
-        "Emblem no longer holds this session (Stop, 30 minutes without a call, the Mac slept, or Allow once was spent)"
+        "Emblem no longer holds this session (Stop, 30 minutes without a call, the computer slept or was locked, or Allow once was spent)"
     } else if message.starts_with(PROFILE_CHANGED) {
         "the person switched profiles in Emblem"
     } else {

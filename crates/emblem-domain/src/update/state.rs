@@ -115,7 +115,7 @@ impl UpdateFailure {
             UpdateFailure::Archive => {
                 "The download wasn't a safe update package and was not installed."
             }
-            UpdateFailure::Disk => "Emblem couldn't save the update on this Mac.",
+            UpdateFailure::Disk => "Emblem couldn't save the update on this computer.",
             UpdateFailure::Busy => "An update is already being fetched.",
             UpdateFailure::NotWritable => NOT_WRITABLE_SENTENCE,
             UpdateFailure::Tried => {

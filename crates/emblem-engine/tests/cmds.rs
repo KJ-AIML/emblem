@@ -14921,7 +14921,7 @@ fn a_high_risk_submit_runs_only_after_allow_and_touch_id() -> Res<()> {
 }
 
 /// Touch ID failed or cancelled (both `Denied`), and its timer: "the person declined: …", as Deny
-/// does. A Mac that can't ask: "this site needs Touch ID or your password, and this Mac can't ask:
+/// does. A Mac that can't ask: "this site needs Touch ID, Windows Hello or your password, and this computer can't ask:
 /// …". Never a run, never the check that comes before one.
 #[test]
 fn touch_id_failed_cancelled_or_impossible_declines_the_call() -> Res<()> {
@@ -14959,7 +14959,7 @@ fn touch_id_failed_cancelled_or_impossible_declines_the_call() -> Res<()> {
     assert_eq!(err.code, ErrorCode::Unavailable);
     assert_eq!(
         err.message,
-        "this site needs Touch ID or your password, and this Mac can't ask: \
+        "this site needs Touch ID, Windows Hello or your password, and this computer can't ask: \
          submit a form on https://www.paypal.com"
     );
     assert!(err.message.starts_with(cmds::AGENT_CONFIRM_CANT_PROVE));

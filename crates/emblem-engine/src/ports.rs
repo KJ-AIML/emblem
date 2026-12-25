@@ -411,7 +411,7 @@ pub enum WebEvent {
     /// The authenticator's answer to an `Effect::ProveAgentConfirm` (ADR-010 decision 5, MCP
     /// 3e-ii), from the app's own callback of `Authenticator::authenticate`: only `Allowed` lets
     /// the held call of a high-risk site go on (after the same check as **Allow once**); `Denied`
-    /// declines it and `NotPossible` declines it as "this Mac can't ask". An answer for a reply
+    /// declines it and `NotPossible` declines it as "this computer can't ask". An answer for a reply
     /// that is not waiting for one does nothing.
     AgentConfirmProved { reply: ReplyId, proof: Proof },
     /// The delay of an `Effect::Timer` has passed. The app delivers it; it is not a page event,

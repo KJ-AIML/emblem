@@ -394,7 +394,7 @@ pub fn definitions_for(access: Access) -> Value {
 fn session_note(name: &str) -> Option<&'static str> {
     match name {
         "act" | "fill_form" => Some(
-            "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
+            "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID or Windows Hello on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
         ),
         "handle_dialog" => Some(
             "This session must hold an act grant for the tab's site first: call request_origin. A dialog in a tab that is not on screen is cancelled by Emblem at once, so there may be none to answer.",
@@ -1120,7 +1120,7 @@ impl Tools {
             let ended = match &out {
                 Err(CallError::Engine { message, .. }) => session::ended_by(message),
                 Err(_) if self.link.lost() => Some(
-                    "Emblem closed the session's connection (Stop, Settings › Agent access turned off, 30 minutes without a call, the Mac slept, or Emblem quit)"
+                    "Emblem closed the session's connection (Stop, Settings › Agent access turned off, 30 minutes without a call, the computer slept or was locked, or Emblem quit)"
                         .to_owned(),
                 ),
                 _ => None,

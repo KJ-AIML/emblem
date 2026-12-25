@@ -347,7 +347,7 @@ pub const AGENT_CONFIRM_DECLINED: &str = "the person declined";
 /// What a held call on a high-risk site answers when the person allowed it but the Mac can't ask
 /// for Touch ID or the password (MCP 3e-ii): a decline, never a run.
 pub const AGENT_CONFIRM_CANT_PROVE: &str =
-    "this site needs Touch ID or your password, and this Mac can't ask";
+    "this site needs Touch ID, Windows Hello or your password, and this computer can't ask";
 
 /// What a held call answers when the element it acts on is not what the person was shown by the
 /// time they allowed it (the page changed while the bar showed).
