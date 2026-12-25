@@ -163,7 +163,7 @@ impl SessionEnd {
             SessionEnd::Stop => "the person pressed Stop",
             SessionEnd::Idle => "30 minutes without a call",
             SessionEnd::OnceSpent => "its one call (Allow once) is done",
-            SessionEnd::Away => "the Mac slept or its screen locked",
+            SessionEnd::Away => "the computer slept or its screen locked",
             SessionEnd::ProfileSwitch => "the profile changed",
             SessionEnd::AccessOff => "Agent access was turned off",
             SessionEnd::Closed => "its connection closed",
@@ -238,7 +238,7 @@ impl ConfirmOutcome {
             ConfirmOutcome::TimedOut => "no answer in time",
             ConfirmOutcome::TouchIdAllowed => "Touch ID allowed",
             ConfirmOutcome::TouchIdDeclined => "Touch ID declined",
-            ConfirmOutcome::CantAsk => "this Mac can't ask for Touch ID",
+            ConfirmOutcome::CantAsk => "this computer can't ask for Touch ID",
             ConfirmOutcome::PageChanged => "the page changed, so it did not run",
         }
     }

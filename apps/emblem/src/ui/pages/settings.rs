@@ -1060,7 +1060,10 @@ impl SettingsPage {
                                 .min_w_0()
                                 .text_size(px(12.))
                                 .text_color(theme.ink)
-                                .child(entry.what.clone()),
+                                .child(crate::ui::os_copy::proof_words(
+                                    entry.what.clone(),
+                                    crate::ui::os_copy::IS_WINDOWS,
+                                )),
                         )
                         .child(
                             div()
