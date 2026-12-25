@@ -110,7 +110,7 @@ const AGENT_PAGE_INFO_JS: &str = include_str!("agent_page_info.js");
 const AGENT_SNAPSHOT_JS: &str = include_str!("agent_snapshot.js");
 
 /// Isolated-world JS action dispatcher for `agent.act` (ADR-009 Slice 1c).
-const AGENT_ACT_JS: &str = include_str!("agent_act.js");
+pub(super) const AGENT_ACT_JS: &str = include_str!("agent_act.js");
 
 fn agent_test_world_only(s: &BrowserState) -> Result<(), DisabledReason> {
     // A test world (ADR-009), or the real profile with Agent access on (ADR-010): there the
