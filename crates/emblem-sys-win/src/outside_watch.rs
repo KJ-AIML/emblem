@@ -23,11 +23,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::trampoline;
 
-type Told = Rc<dyn Fn()>;
+/// What happened outside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outside {
+    /// The wheel turned.
+    Wheel,
+    /// A button went down in the window's owner: what is there is about to get the press.
+    PressInOwner,
+    /// A button went down anywhere else.
+    PressElsewhere,
+}
+
+type Told = Rc<dyn Fn(Outside)>;
 
 struct Watching {
     hook: HHOOK,
     window: HWND,
+    owner: HWND,
     told: Told,
 }
 
@@ -49,9 +61,13 @@ impl Drop for OutsideWatch {
     }
 }
 
-/// Calls `told` for every press and wheel turn outside `window`, on this thread, until the answer is
-/// dropped. `None` when one is running already or Windows gives no hook.
-pub(crate) fn watch(window: HWND, told: impl Fn() + 'static) -> Option<OutsideWatch> {
+/// Calls `told` for every press and wheel turn outside `window` (a popup of `owner`), on this thread,
+/// until the answer is dropped. `None` when one is running already or Windows gives no hook.
+pub(crate) fn watch(
+    window: HWND,
+    owner: HWND,
+    told: impl Fn(Outside) + 'static,
+) -> Option<OutsideWatch> {
     WATCHING.with(|w| {
         let mut w = w.try_borrow_mut().ok()?;
         if w.is_some() {
@@ -62,25 +78,25 @@ pub(crate) fn watch(window: HWND, told: impl Fn() + 'static) -> Option<OutsideWa
         *w = Some(Watching {
             hook,
             window,
+            owner,
             told: Rc::new(told),
         });
         Some(OutsideWatch(()))
     })
 }
 
-/// Does message `msg` end a menu when it happens outside it?
-fn ends(msg: u32) -> bool {
-    matches!(
-        msg,
-        WM_LBUTTONDOWN
-            | WM_RBUTTONDOWN
-            | WM_MBUTTONDOWN
-            | WM_XBUTTONDOWN
-            | WM_NCLBUTTONDOWN
-            | WM_NCRBUTTONDOWN
-            | WM_MOUSEWHEEL
-            | WM_MOUSEHWHEEL
-    )
+/// What message `msg` means when it happens outside the window, in its owner or not. `None`: nothing.
+fn meaning(msg: u32, in_owner: bool) -> Option<Outside> {
+    match msg {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(Outside::Wheel),
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN
+        | WM_NCRBUTTONDOWN => Some(if in_owner {
+            Outside::PressInOwner
+        } else {
+            Outside::PressElsewhere
+        }),
+        _ => None,
+    }
 }
 
 fn within(at: POINT, r: RECT) -> bool {
@@ -88,19 +104,25 @@ fn within(at: POINT, r: RECT) -> bool {
 }
 
 fn seen(msg: u32, at: POINT) {
-    if !ends(msg) {
+    if meaning(msg, false).is_none() {
         return;
     }
     let told = WATCHING.with(|w| {
         let w = w.try_borrow().ok()?;
         let w = w.as_ref()?;
-        let mut rect = RECT::default();
-        // SAFETY: `GetWindowRect` accepts any `HWND`; `rect` lives for the call.
-        let known = unsafe { GetWindowRect(w.window, &raw mut rect) }.is_ok();
-        (!known || !within(at, rect)).then(|| Rc::clone(&w.told))
+        let holds = |window: HWND| {
+            let mut rect = RECT::default();
+            // SAFETY: `GetWindowRect` accepts any `HWND`; `rect` lives for the call.
+            let known = unsafe { GetWindowRect(window, &raw mut rect) }.is_ok();
+            known && within(at, rect)
+        };
+        if holds(w.window) {
+            return None;
+        }
+        Some((Rc::clone(&w.told), meaning(msg, holds(w.owner))?))
     });
-    if let Some(told) = told {
-        told();
+    if let Some((told, what)) = told {
+        told(what);
     }
 }
 
@@ -131,11 +153,13 @@ mod tests {
 
     #[test]
     fn a_press_or_a_wheel_ends_a_menu_and_a_move_does_not() {
-        for msg in [WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MOUSEWHEEL] {
-            assert!(ends(msg));
+        for msg in [WM_LBUTTONDOWN, WM_RBUTTONDOWN] {
+            assert_eq!(meaning(msg, true), Some(Outside::PressInOwner));
+            assert_eq!(meaning(msg, false), Some(Outside::PressElsewhere));
         }
+        assert_eq!(meaning(WM_MOUSEWHEEL, true), Some(Outside::Wheel));
         for msg in [WM_MOUSEMOVE, WM_LBUTTONUP] {
-            assert!(!ends(msg));
+            assert_eq!(meaning(msg, true), None);
         }
     }
 
@@ -160,13 +184,13 @@ mod tests {
         let times = Rc::new(Cell::new(0));
         let (held_in, times_in) = (Rc::clone(&held), Rc::clone(&times));
         // No window: every point is outside.
-        let first = watch(HWND::default(), move || {
+        let first = watch(HWND::default(), HWND::default(), move |_| {
             times_in.set(times_in.get() + 1);
             held_in.borrow_mut().take();
         });
         assert!(first.is_some());
         *held.borrow_mut() = first;
-        assert!(watch(HWND::default(), || {}).is_none());
+        assert!(watch(HWND::default(), HWND::default(), |_| {}).is_none());
         seen(WM_MOUSEMOVE, POINT::default());
         assert_eq!(times.get(), 0);
         seen(WM_MOUSEWHEEL, POINT::default());

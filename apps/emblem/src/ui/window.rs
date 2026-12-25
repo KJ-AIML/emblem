@@ -1266,9 +1266,12 @@ impl WindowView {
                                 let _gone = weak_menu.update(cx, |root, cx| {
                                     let Some(main) = root.main else { return };
                                     let (host, size) = (root.host.clone(), root.window_size);
+                                    let browser = root.browser.clone();
                                     root.leave_field(cx);
                                     cx.defer(move |cx| {
-                                        crate::ui::page_menu::show(menu, &host, main, size, cx);
+                                        crate::ui::page_menu::show(
+                                            menu, &host, &browser, main, size, cx,
+                                        );
                                     });
                                 });
                             });
@@ -1439,6 +1442,20 @@ impl WindowView {
     #[cfg(windows)]
     pub(crate) fn page_menu_left(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
         self.focus_page(window, cx);
+    }
+
+    /// A press in this window closed the page's menu, and has done what it does. When it gave nothing
+    /// the keyboard (an empty place in the sidebar), the page has it again.
+    #[cfg(windows)]
+    pub(crate) fn page_menu_pressed(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        let taken = window
+            .focused(cx)
+            .is_some_and(|focus| focus != self.slot_focus);
+        // Not a new menu, for one: a right click elsewhere in the page opens it.
+        let ours = self.with_host_value(HostView::gpui_has_focus) == Some(true);
+        if window.is_window_active() && !taken && ours {
+            self.focus_page(window, cx);
+        }
     }
 
     /// The selected tab's page takes the keyboard: its web view, or GPUI for an internal page

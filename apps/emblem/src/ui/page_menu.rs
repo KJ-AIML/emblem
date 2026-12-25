@@ -7,8 +7,8 @@
 //! - **Pure part:** `Menu` (which panels are open, what the pointer and the keys do), `place_root`
 //!   and `place_sub` (where a panel goes), `label_of` (Windows' `&` access keys).
 //! - **One overlay** holds the menu and its open submenus. It has the keyboard while it is open.
-//! - **It closes** on Esc, on a press or a wheel turn outside it (`Overlay::watch_outside`), and when
-//!   it loses the keyboard. Closed with nothing picked, the answer is dropped, which tells WebView2
+//! - **It closes** on Esc, on a press or a wheel turn outside it (`Overlay::watch_outside`), when it
+//!   loses the keyboard, when Alt goes down, and when another tab comes up. Closed with nothing picked, the answer is dropped, which tells WebView2
 //!   so. No menu, no window (idle cost 0).
 //! - **A pick** gives the page the keyboard back before WebView2 hears of it: Copy and Paste act on
 //!   what has it.
@@ -17,15 +17,19 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Bounds, BoxShadow, Context, Div, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Render, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TextRun, Window, WindowHandle, div,
-    point, prelude::FluentBuilder as _, px, size,
+    App, AppContext as _, Bounds, BoxShadow, Context, Div, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    Render, ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TextRun, Window, WindowHandle, div, point,
+    prelude::FluentBuilder as _, px, size,
 };
 
+use emblem_primitives::SurfaceId;
+
+use crate::app::Browser;
 use crate::platform::context_menu::{MenuAnswer, PageMenu, Row};
-use crate::platform::sys::outside_watch::OutsideWatch;
+use crate::platform::sys::outside_watch::{Outside, OutsideWatch};
 use crate::platform::sys::{Overlay, trampoline};
 use crate::ui::guarded;
 use crate::ui::offer_list::Frame;
@@ -53,6 +57,9 @@ const RING_BOTTOM: f32 = 32.;
 /// How long the pointer rests on a row before a submenu opens or closes: on the way to a submenu it
 /// crosses other rows.
 const SETTLE: Duration = Duration::from_millis(180);
+/// How long a press outside the menu may take to give something the keyboard, before the page has it
+/// back.
+const PRESSED: Duration = Duration::from_millis(200);
 const CHEVRON: &str = "\u{203a}";
 
 /// One row, as it is drawn.
@@ -213,13 +220,17 @@ struct Level {
 
 /// The open panels: the menu, then the submenu open from it, and so on. Every level but the last has
 /// the focus on the row its submenu opened from, except while the pointer crosses other rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Menu {
     levels: Vec<Level>,
     /// The row each submenu opened from: `opened[n]` is in `levels[n]`.
     opened: Vec<usize>,
     /// The level the keys work.
     at: usize,
+    /// Where the pointer was last seen over a row, in points of the main window.
+    pointer: Option<(f32, f32)>,
+    /// Counts what the pointer and the keys did: only the last of it settles.
+    moves: usize,
 }
 
 impl Menu {
@@ -228,6 +239,8 @@ impl Menu {
             levels: vec![Level { lines, focus: None }],
             opened: Vec::new(),
             at: 0,
+            pointer: None,
+            moves: 0,
         }
     }
 
@@ -268,17 +281,29 @@ impl Menu {
         Did::Changed
     }
 
-    /// The pointer is over a row. True when the focus moved: `settle` is due once it rests there.
-    fn hover(&mut self, level: usize, row: usize) -> bool {
+    /// The pointer is over a row, at `at` in the main window. When that moved the focus: what to
+    /// `settle` once it has rested there.
+    ///
+    /// The overlay moves when a submenu opens to the left or reaches above the menu, and Windows then
+    /// tells of a pointer that has not moved at a new place *in the overlay*. That is no move: the
+    /// keyboard keeps its row.
+    fn hover(&mut self, level: usize, row: usize, at: (f32, f32)) -> Option<usize> {
+        let moved = self
+            .pointer
+            .is_none_or(|p| (p.0 - at.0).abs() >= 1. || (p.1 - at.1).abs() >= 1.);
+        if !moved {
+            return None;
+        }
+        self.pointer = Some(at);
         if !self
             .levels
             .get(level)
             .and_then(|l| l.lines.get(row))
             .is_some_and(Line::selectable)
         {
-            return false;
+            return None;
         }
-        let before = self.clone();
+        let before = (self.at, self.focused());
         // It got here through the rows these submenus opened from, whatever it crossed since.
         for (l, &from) in self.levels.iter_mut().zip(&self.opened).take(level) {
             l.focus = Some(from);
@@ -287,12 +312,24 @@ impl Menu {
             l.focus = Some(row);
         }
         self.at = level;
-        *self != before
+        if (self.at, self.focused()) == before {
+            return None;
+        }
+        self.moves = self.moves.wrapping_add(1);
+        Some(self.moves)
     }
 
-    /// The pointer has rested: the submenu of the row under it opens, any other closes. True when
-    /// something did.
-    fn settle(&mut self) -> bool {
+    /// The row with the focus, at every level.
+    fn focused(&self) -> Vec<Option<usize>> {
+        self.levels.iter().map(|l| l.focus).collect()
+    }
+
+    /// The pointer has rested since `hover` answered `due`: the submenu of the row under it opens,
+    /// any other closes. True when something did.
+    fn settle(&mut self, due: usize) -> bool {
+        if due != self.moves {
+            return false;
+        }
         let level = self.at;
         let Some(row) = self.levels.get(level).and_then(|l| l.focus) else {
             return false;
@@ -322,6 +359,8 @@ impl Menu {
     }
 
     fn key(&mut self, key: Key) -> Did {
+        // The row the pointer rested on is not the keyboard's.
+        self.moves = self.moves.wrapping_add(1);
         let level = self.at;
         let Some(this) = self.levels.get(level) else {
             return Did::Nothing;
@@ -472,6 +511,7 @@ struct Open {
     answer: MenuAnswer,
     main: WindowHandle<WindowView>,
     _watch: Option<OutsideWatch>,
+    _tabs: Subscription,
 }
 
 thread_local! {
@@ -482,12 +522,16 @@ thread_local! {
 pub fn show(
     menu: PageMenu,
     host: &SharedHost,
+    browser: &Entity<Browser>,
     main: WindowHandle<WindowView>,
     window: (f32, f32),
     cx: &mut App,
 ) {
     let PageMenu {
-        at, rows, answer, ..
+        surface,
+        at,
+        rows,
+        answer,
     } = menu;
     finish(None, false, cx);
     let opened = {
@@ -525,12 +569,30 @@ pub fn show(
     });
     overlay.make_key();
     let app = cx.to_async();
-    let watch = overlay.watch_outside(move || {
+    let watch = overlay.watch_outside(move |what| {
         // Deferred: this is a hook, and may run inside a GPUI update.
         app.spawn(async move |cx| {
-            trampoline::guard(|| cx.update(|cx| finish(None, true, cx)));
+            if what != Outside::PressInOwner {
+                trampoline::guard(|| cx.update(|cx| finish(None, true, cx)));
+                return;
+            }
+            // The press is still on its way, to the address field maybe. WebView2 takes the keyboard
+            // in its own time: given to the page now, it would come back out of that field.
+            trampoline::guard(|| cx.update(|cx| finish(None, false, cx)));
+            cx.background_executor().timer(PRESSED).await;
+            trampoline::guard(|| {
+                let _gone = main.update(cx, |root, window, cx| root.page_menu_pressed(window, cx));
+            });
         })
         .detach();
+    });
+    let was = selected_surface(browser, cx);
+    let tabs = cx.observe(browser, move |browser, cx| {
+        trampoline::guard(|| {
+            if left(surface, was, selected_surface(&browser, cx)) {
+                cx.defer(|cx| finish(None, false, cx));
+            }
+        });
     });
     OPEN.with(|o| {
         if let Ok(mut o) = o.try_borrow_mut() {
@@ -539,9 +601,21 @@ pub fn show(
                 answer,
                 main,
                 _watch: watch,
+                _tabs: tabs,
             });
         }
     });
+}
+
+fn selected_surface(browser: &Entity<Browser>, cx: &App) -> Option<SurfaceId> {
+    let tab = browser.read(cx).state().strip.selected_tab();
+    tab.and_then(|t| t.surface)
+}
+
+/// Has another tab come up since the menu of page `menu` opened, with `was` selected? (A right click
+/// in the other half of a split selects that half: its menu stays.)
+fn left(menu: SurfaceId, was: Option<SurfaceId>, now: Option<SurfaceId>) -> bool {
+    now != was && now != Some(menu)
 }
 
 /// Closes the menu, if one is open, and answers it: `picked`, or nothing. `to_page` gives the page
@@ -555,6 +629,7 @@ fn finish(picked: Option<i32>, to_page: bool, cx: &mut App) {
         answer,
         main,
         _watch,
+        _tabs,
     } = open;
     let had_keyboard = overlay.is_key();
     overlay.give_key_back();
@@ -574,10 +649,15 @@ struct MenuView {
     /// Where each level's panel is, in points of the main window.
     panels: Vec<Frame>,
     scrolls: Vec<ScrollHandle>,
+    /// The rows the panels in `panels` opened from (`Menu::opened`, when they were placed).
+    placed: Vec<usize>,
+    /// Where the overlay is, in points of the main window.
+    origin: (f32, f32),
     window: (f32, f32),
+    /// Esc is down: nothing is drawn any more, and the menu closes when it is let go. A page in full
+    /// screen that got the release would leave it.
+    closing: bool,
     focus: FocusHandle,
-    /// Counts the pointer's moves from row to row: only the last one settles.
-    moves: usize,
     _activation: Subscription,
     _focus_out: Subscription,
 }
@@ -602,13 +682,17 @@ impl MenuView {
             trampoline::guard(|| cx.defer(|cx| finish(None, false, cx)));
         });
         let size = fitted(content_width(&lines, window), natural_height(&lines), main);
+        let panels = vec![place_root(at, size, main)];
+        let all = around(&panels);
         MenuView {
             menu: Menu::new(lines),
-            panels: vec![place_root(at, size, main)],
+            panels,
             scrolls: vec![ScrollHandle::new()],
+            placed: Vec::new(),
+            origin: (all.x, all.y),
             window: main,
+            closing: false,
             focus,
-            moves: 0,
             _activation: activation,
             _focus_out: focus_out,
         }
@@ -624,7 +708,14 @@ impl MenuView {
         let before = around(&self.panels);
         // The first level never closes; a submenu may have been swapped for another.
         self.panels.truncate(1);
-        self.scrolls.truncate(self.menu.levels.len());
+        let kept = self
+            .placed
+            .iter()
+            .zip(&self.menu.opened)
+            .take_while(|(was, is)| was == is)
+            .count();
+        self.scrolls.truncate(kept + 1);
+        self.placed.clone_from(&self.menu.opened);
         for (level, from) in self.menu.opened.iter().enumerate() {
             let (Some(&parent), Some(above), Some(this)) = (
                 self.panels.get(level),
@@ -647,11 +738,11 @@ impl MenuView {
             self.panels
                 .push(place_sub(parent, row_y, size, self.window));
         }
-        while self.scrolls.len() < self.menu.levels.len() {
-            self.scrolls.push(ScrollHandle::new());
-        }
+        self.scrolls
+            .resize_with(self.menu.levels.len(), ScrollHandle::new);
         let now = around(&self.panels);
         if now != before {
+            let this = cx.entity().downgrade();
             let handle = window.window_handle();
             cx.defer(move |cx| {
                 OPEN.with(|o| {
@@ -661,6 +752,7 @@ impl MenuView {
                         open.overlay.show_at(bounds_of(now));
                     }
                 });
+                let _closed = this.update(cx, |view, _| view.origin = (now.x, now.y));
                 let _gone = handle.update(cx, |_, window, cx| {
                     window.bounds_changed(cx);
                     window.refresh();
@@ -683,7 +775,10 @@ impl MenuView {
                     scroll.scroll_to_item(row);
                 }
             }
-            Did::Close => cx.defer(|cx| finish(None, true, cx)),
+            Did::Close => {
+                self.closing = true;
+                cx.notify();
+            }
             Did::Pick(id) => cx.defer(move |cx| finish(Some(id), true, cx)),
         }
     }
@@ -692,20 +787,23 @@ impl MenuView {
         &mut self,
         level: usize,
         row: usize,
+        at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<MenuView>,
     ) {
-        if !self.menu.hover(level, row) {
+        let at = (
+            self.origin.0 + f32::from(at.x),
+            self.origin.1 + f32::from(at.y),
+        );
+        let Some(due) = self.menu.hover(level, row, at) else {
             return;
-        }
+        };
         cx.notify();
-        self.moves = self.moves.wrapping_add(1);
-        let this_move = self.moves;
         cx.spawn_in(window, async move |view, cx| {
             cx.background_executor().timer(SETTLE).await;
             trampoline::guard(|| {
                 let _gone = view.update_in(cx, |view, window, cx| {
-                    if view.moves == this_move && view.menu.settle() {
+                    if view.menu.settle(due) {
                         view.arrange(window, cx);
                     }
                 });
@@ -776,10 +874,10 @@ impl MenuView {
             })
             .on_mouse_move(cx.listener(guarded(
                 move |view: &mut MenuView,
-                      _: &MouseMoveEvent,
+                      e: &MouseMoveEvent,
                       window: &mut Window,
                       cx: &mut Context<MenuView>| {
-                    view.hovered(level, row, window, cx);
+                    view.hovered(level, row, e.position, window, cx);
                 },
             )))
             .on_mouse_up(
@@ -900,7 +998,7 @@ impl Render for MenuView {
                  window: &mut Window,
                  cx: &mut Context<MenuView>| {
                     let held = e.keystroke.modifiers;
-                    if held.control || held.platform {
+                    if held.control || held.alt || held.platform || view.closing {
                         return;
                     }
                     if let Some(key) = Key::named(&e.keystroke.key) {
@@ -908,6 +1006,27 @@ impl Render for MenuView {
                         view.did(did, window, cx);
                     }
                     cx.stop_propagation();
+                },
+            )))
+            // Alt ends a menu, as it ends Windows' own: Alt+F4 is for the window below.
+            .on_modifiers_changed(cx.listener(guarded(
+                move |view: &mut MenuView,
+                      e: &ModifiersChangedEvent,
+                      _: &mut Window,
+                      cx: &mut Context<MenuView>| {
+                    if e.modifiers.alt && !e.modifiers.control {
+                        outside(view, cx);
+                    }
+                },
+            )))
+            .on_key_up(cx.listener(guarded(
+                move |view: &mut MenuView,
+                      e: &KeyUpEvent,
+                      _: &mut Window,
+                      cx: &mut Context<MenuView>| {
+                    if view.closing && e.keystroke.key == "escape" {
+                        outside(view, cx);
+                    }
                 },
             )))
             .on_scroll(cx.listener(guarded(
@@ -931,7 +1050,7 @@ impl Render for MenuView {
                 )),
             );
         }
-        root.children(panels)
+        root.when(!self.closing, |d| d.children(panels))
     }
 }
 
@@ -1042,26 +1161,65 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_goes_when_another_tab_comes_up() {
+        let (a, b, c) = (SurfaceId(1), SurfaceId(2), SurfaceId(3));
+        assert!(!left(a, Some(a), Some(a)));
+        assert!(left(a, Some(a), Some(b)));
+        assert!(left(a, Some(a), None), "a sleeping tab, or a page of ours");
+        // The other half of a split: selected by the click that opened the menu.
+        assert!(!left(b, Some(a), Some(b)));
+        assert!(!left(b, Some(a), Some(a)));
+        assert!(left(b, Some(a), Some(c)));
+    }
+
+    #[test]
     fn a_submenu_waits_for_the_pointer_to_rest() {
         let mut m = menu();
-        assert!(!m.hover(0, 0), "a disabled row");
-        assert!(!m.hover(0, 2), "a rule");
-        assert!(m.hover(0, 3));
-        assert!(!m.hover(0, 3), "still there");
+        assert_eq!(m.hover(0, 0, (50., 10.)), None, "a disabled row");
+        assert_eq!(m.hover(0, 2, (50., 60.)), None, "a rule");
+        let due = m.hover(0, 3, (50., 70.)).unwrap();
+        assert_eq!(m.hover(0, 3, (52., 72.)), None, "still there");
         assert_eq!(m.levels.len(), 1);
-        assert!(m.settle());
+        assert!(m.settle(due));
         assert_eq!(m.levels.len(), 2);
-        assert!(!m.settle());
-        // On the way to the submenu it crosses Print: nothing closes, and the row it opened from
-        // has the focus again.
-        assert!(m.hover(0, 4));
-        assert!(m.hover(1, 1));
+        assert!(!m.settle(due));
+        // On the way to the submenu the pointer crosses Print: only the last rest counts.
+        let crossed = m.hover(0, 4, (150., 100.)).unwrap();
+        let due = m.hover(1, 1, (250., 100.)).unwrap();
+        assert!(!m.settle(crossed));
         assert_eq!(focus(&m), [Some(3), Some(1)]);
-        assert!(!m.settle());
-        // Resting on Print closes it.
-        assert!(m.hover(0, 4));
-        assert!(m.settle());
-        assert_eq!(focus(&m), [Some(4)]);
+        assert!(!m.settle(due));
+        assert_eq!(m.levels.len(), 2);
+        let due = m.hover(0, 4, (50., 100.)).unwrap();
+        assert!(m.settle(due));
+        assert_eq!(m.levels.len(), 1);
+    }
+
+    /// A submenu that opens to the left moves the overlay under a pointer that rests: Windows tells
+    /// of it as a move, at the same place in the main window.
+    #[test]
+    fn a_pointer_that_has_not_moved_leaves_the_keyboard_its_row() {
+        let mut m = menu();
+        let due = m.hover(0, 4, (50., 100.)).unwrap();
+        m.settle(due);
+        m.key(Key::Up);
+        assert_eq!(m.key(Key::Right), Did::Changed);
+        let open = m.clone();
+        // Rounding to whole pixels may shift it by a part of a point.
+        assert_eq!(m.hover(0, 4, (50.4, 99.7)), None);
+        assert_eq!(m, open);
+        assert!(m.hover(0, 4, (50., 98.)).is_some(), "a real move");
+    }
+
+    #[test]
+    fn a_key_ends_the_wait_of_the_row_the_pointer_was_on() {
+        let mut m = menu();
+        let due = m.hover(0, 1, (50., 40.)).unwrap();
+        // Down goes to "More tools" before the pointer's rest is over: its submenu stays shut.
+        m.key(Key::Down);
+        assert_eq!(focus(&m), [Some(3)]);
+        assert!(!m.settle(due));
+        assert_eq!(m.levels.len(), 1);
     }
 
     #[test]

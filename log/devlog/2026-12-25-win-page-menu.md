@@ -28,24 +28,41 @@ Branch `win/154-context-menu`, from `main` 0722fdf. Windows agent. Design:
 No change: it keeps macOS's own menu (`G-09`). Two OS branches more in shared code, both `G-09`
 (`ui/mod.rs`, `ui/window.rs`).
 
+## After the Mac side's review
+- **The keyboard kept its row only sometimes** when a submenu opened to the left: the overlay moves
+  under a resting pointer, and Windows tells of that as a move. Seen 1 time in 3 with a real mouse.
+  `Menu::hover` now compares the pointer's place in the main window. 8 of 8 with the fix.
+- **A key ends the wait** of the row the pointer was on, so its submenu no longer opens unasked.
+- **A click in the address field lost the keyboard** to the page, and the typed text with it: WebView2
+  takes the focus in its own time. A press in our own window now closes the menu without that; the page
+  has the keyboard back after 200 ms only if nothing took it.
+- **Esc over a full-screen video left full screen**: the page got the key's release. The menu is gone
+  when Esc goes down, and closes when it is let go.
+- **Alt+F4 did nothing** with a menu open. Alt now ends the menu, as it ends Windows' own.
+- The menu closes when another tab comes up. A swapped submenu starts at its top.
+
 ## Checked in the running app
-In a test world, with messages posted to the windows (not a real mouse):
-- The page, a link, an image, a text field and a video, dark. The page's menu with a submenu also light
-  and with tabs on top. An image and a field in a 520 pt wide window. Submenus to the right, and to the
-  left at the right and bottom edges.
-- Down, Enter on a link opens it in a background tab. Select all and Paste (by its letter) act on the
-  field. Esc closes. The wheel inside the menu leaves it open.
-- The light look came from a build whose menu alone was told "light"; Windows itself stayed dark.
+With real input (`SendInput`) in a test world:
+- A press on the page, on the sidebar, in another program, and a wheel turn close it. A right click
+  elsewhere moves it. Afterwards the page has the keyboard.
+- Typing right after a click in the address field, tabs on top and on the left: 8 of 8.
+- Copy on selected words. Save link as by mouse and by keys, and cancelled in the picker.
+- Ctrl+Tab, Ctrl+T, Ctrl+W. Alt+F4, the X button and a system close with a menu open: the app ends.
+- A full-screen `<video>`: the menu is on top, and Esc closes it and stays in full screen.
+
+With posted messages: a page, a link, an image, a text field and a video, dark; the page's menu also
+light (a build whose menu alone was told "light") and with tabs on top; a 520 pt wide window; submenus at
+both edges.
 
 ## Still open
-- By hand, with a real mouse: a press or a wheel turn outside closes the menu, a right click elsewhere
-  moves it, another window taking the focus closes it. Copy on selected words.
-- Picking a Save item in the new menu (it opens Windows' own Save As picker).
+- Typed within a millisecond or so of the click, the first letter does not reach the address field. The
+  same without a menu.
+- After a system close, WebView2's own processes sometimes take from 7 to about 30 s to end. The same
+  without a menu.
 - A menu taller than the window scrolls; no menu met here was that tall.
+- The Save picker on this PC was another program that stands in for Windows' own.
 
 ## Numbers
-- `ci-local.ps1`: 3,287 passed, 0 failed, 31 ignored.
-- Live WebView2 suite: 28 tests, 298 checks, 0 failed; the new one is
-  `the_app_draws_the_page_menu_and_answers_it` (12 checks).
+- `ci-local.ps1`: 3,296 passed, 0 failed, 32 ignored. The live WebView2 suite's number is on PR #165.
 - From the right click to the menu's window, release build: 94 ms the first time, then 19 to 21 ms
-  (debug: about 270 ms).
+  (debug: about 270 ms). Measured before the review's changes.

@@ -758,6 +758,12 @@ impl HostView {
         unsafe { IsWindow(Some(hwnd)).as_bool() && SetFocus(Some(hwnd)).is_ok() }
     }
 
+    /// Does the main window itself hold the keyboard: no page in it, and no overlay above it?
+    pub fn gpui_has_focus(&self) -> bool {
+        // SAFETY: `GetFocus` returns the calling thread's focused window (or null).
+        unsafe { GetFocus() == self.hwnd }
+    }
+
     /// The page surface that currently holds Win32 keyboard focus (its container or any WebView2
     /// descendant window inside it).
     pub fn page_has_focus(&self) -> Option<SurfaceId> {
