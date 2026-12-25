@@ -107,7 +107,7 @@ Legend: ✅ done and driven at least once · 🟡 done in code, not driven with 
 | Right-click menu of a page | ✅ (adjusted) | 🟡 (adjusted via `ContextMenuRequested`; background tabs on `Ctrl`/middle-click) | G-09 |
 | Installer, uninstall, shortcuts | ✅ (a zip you drop in `/Applications`) | 🟡 (setup exe and zip, per user; SmartScreen warns) | D-17 |
 | Update notice from the daily check | ✅ (new in 0.1.1) | ⬜ | G-04 |
-| Split view (flag, off by default; #28, plan `docs/plans/2026-12-11-emblem-split-view-plan.md`) | 🟡 (Task 0 skeleton: flag, keys, menu items, commands answer "not built yet") | 🟡 (same shared code; Ctrl+Alt+N, App Menu rows; host-view work is Stream C) | D-06 |
+| Split view (flag, off by default; #28, plan `docs/plans/2026-12-11-emblem-split-view-plan.md`) | 🟡 (Task 0 skeleton: flag, keys, menu items, commands answer "not built yet") | 🟡 (same shared code; Ctrl+Alt+N, App Menu rows; clicks and element full screen with two pages work, #102; the keys are not yet checked by hand) | D-06 |
 | New Tab customisation (drawer, backgrounds, local wallpaper, pinned and hidden shortcuts) | ✅ (driven on the Mac 2026-12-02) | 🟡 (follow-ups from #42 resolved: classic 2×4 at rest, legible dark pill over photos, 8192×8192 header check) | Shared code, PR #60 |
 
 **What is shared is written once; Mac has had five full manual passes, while Windows has now completed its first scripted & visual desktop QA pass plus live WebView2 suite (`docs/emblem/windows-qa-2026-12-03.md`), with physical keyboard/mouse/IME desktop checks still waiting on an unlocked user session (issue #55).**

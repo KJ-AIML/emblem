@@ -29,12 +29,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClientRect, GetPropW, GetWindowLongPtrW, GetWindowPlacement, HWND_TOP, IsChild,
-    IsWindow, IsWindowVisible, RemovePropW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetParent, SetPropW,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_GETOBJECT, WM_MOUSEMOVE, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_PARENTNOTIFY,
-    WM_SIZE, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_MAXIMIZE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, RemovePropW, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SetParent, SetPropW, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_DESTROY, WM_DISPLAYCHANGE, WM_GETOBJECT,
+    WM_MOUSEMOVE, WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_PARENTNOTIFY, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::w;
 
@@ -186,6 +187,49 @@ struct SavedWindowFrame {
     had_non_rude: bool,
 }
 
+/// A page's place in its parent's client area, in physical pixels: x, y, width, height.
+type PageRect = (i32, i32, i32, i32);
+
+/// The page under the point (`x`, `y`) of the parent's client area: the first of `pages`, given
+/// front to back, that holds it. `None` between two pages and beside them.
+fn page_at(pages: &[(SurfaceId, PageRect)], x: i32, y: i32) -> Option<SurfaceId> {
+    let holds = |&(px, py, w, h): &PageRect| {
+        x >= px && y >= py && x < px.saturating_add(w) && y < py.saturating_add(h)
+    };
+    pages.iter().find(|(_, rect)| holds(rect)).map(|(s, _)| *s)
+}
+
+/// The point in the `lparam` of a mouse message: two signed 16-bit numbers, x in the low one.
+fn point_of(lparam: LPARAM) -> (i32, i32) {
+    let bytes = lparam.0.to_le_bytes();
+    (
+        i32::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+        i32::from(i16::from_le_bytes([bytes[2], bytes[3]])),
+    )
+}
+
+/// What happens to the placed pages.
+#[derive(Debug, Clone, Copy)]
+enum PageChange<'a> {
+    /// A page was placed, this one or the one beside it.
+    Placed,
+    /// Hidden or removed.
+    Gone(SurfaceId),
+    /// Only these stay.
+    Pruned(&'a BTreeSet<SurfaceId>),
+}
+
+/// Does `change` end the element full screen of the page `full`? Only when that page itself goes
+/// from the screen: with two pages side by side, the other one is placed on every frame. A tab
+/// switch hides the old page, so it still ends it.
+fn ends_fullscreen(full: Option<SurfaceId>, change: PageChange<'_>) -> bool {
+    full.is_some_and(|full| match change {
+        PageChange::Placed => false,
+        PageChange::Gone(surface) => surface == full,
+        PageChange::Pruned(live) => !live.contains(&full),
+    })
+}
+
 /// Active HTML5 element fullscreen state owned by [`HostView`].
 struct ElementFullscreen {
     surface: SurfaceId,
@@ -208,7 +252,7 @@ struct SubclassState {
 /// One placed page: the container `HWND` owned by `emblem-web-wv2` and its last physical placement.
 struct Page {
     hwnd: HWND,
-    last_rect: Option<(i32, i32, i32, i32)>,
+    last_rect: Option<PageRect>,
     last_rgn: Option<(i32, i32, i32, bool)>,
 }
 
@@ -363,12 +407,24 @@ unsafe extern "system" fn host_subclass_proc(
                         && let Ok(cb) = state.on_click.try_borrow()
                         && let Some(on_click) = cb.as_ref()
                     {
+                        let full = state
+                            .element_fullscreen
+                            .try_borrow()
+                            .ok()
+                            .and_then(|fs| fs.as_ref().map(|e| e.surface));
                         let clicked = state.pages.try_borrow().ok().and_then(|pages| {
-                            pages.iter().find_map(|(surface, page)| {
-                                // SAFETY: `IsWindowVisible` accepts any `HWND`.
-                                let vis = unsafe { IsWindowVisible(page.hwnd).as_bool() };
-                                vis.then_some(*surface)
-                            })
+                            let mut shown: Vec<(SurfaceId, PageRect)> = pages
+                                .iter()
+                                .filter(|(_, page)| {
+                                    // SAFETY: `IsWindowVisible` accepts any `HWND`.
+                                    unsafe { IsWindowVisible(page.hwnd).as_bool() }
+                                })
+                                .filter_map(|(surface, page)| Some((*surface, page.last_rect?)))
+                                .collect();
+                            // A full-screen page covers the others.
+                            shown.sort_by_key(|(surface, _)| Some(*surface) != full);
+                            let (x, y) = point_of(lparam);
+                            page_at(&shown, x, y)
                         });
                         if let Some(surface) = clicked {
                             on_click(surface);
@@ -473,6 +529,21 @@ impl HostView {
         self.paint_gate.note_activity(Instant::now());
     }
 
+    /// The page in element full screen.
+    fn fullscreen_surface(&self) -> Option<SurfaceId> {
+        self.element_fullscreen
+            .borrow()
+            .as_ref()
+            .map(|fs| fs.surface)
+    }
+
+    /// Leaves element full screen when `change` ends it (`ends_fullscreen`).
+    fn leave_fullscreen_on(&self, change: PageChange<'_>) {
+        if ends_fullscreen(self.fullscreen_surface(), change) {
+            self.exit_element_fullscreen(true);
+        }
+    }
+
     /// Reparents and positions `view` (owned by `emblem-web-wv2`) for `surface` at `bounds`.
     pub fn place(&mut self, surface: SurfaceId, view: HWND, bounds: Bounds<Pixels>) {
         self.note_activity();
@@ -480,23 +551,19 @@ impl HostView {
         if !unsafe { IsWindow(Some(view)).as_bool() } {
             return;
         }
-        // Switching to a different tab exits any active HTML5 element fullscreen cleanly.
-        let fs_surface = self
-            .element_fullscreen
-            .borrow()
-            .as_ref()
-            .map(|fs| fs.surface);
-        if let Some(active_fs) = fs_surface
-            && active_fs != surface
-        {
-            self.exit_element_fullscreen(true);
-        }
+        self.leave_fullscreen_on(PageChange::Placed);
 
         let scale = dpi_scale(self.hwnd);
         let rect = physical_rect(bounds, scale);
         let (x, y, w, h) = rect;
 
+        let full = self.fullscreen_surface();
         let mut pages = self.pages.borrow_mut();
+        // The page beside a full-screen one goes under it, never over the video.
+        let behind = full
+            .filter(|full| *full != surface)
+            .and_then(|full| pages.get(&full))
+            .map_or(HWND_TOP, |page| page.hwnd);
         let needs_reparent = match pages.get(&surface) {
             Some(existing) if existing.hwnd == view => false,
             Some(existing) => {
@@ -520,12 +587,7 @@ impl HostView {
 
         // While this surface is in HTML5 element fullscreen, keep it covering 100% of the
         // window's client area (over sidebar, toolbar, and borders) with square corners.
-        let is_this_fs = self
-            .element_fullscreen
-            .borrow()
-            .as_ref()
-            .is_some_and(|fs| fs.surface == surface);
-        if is_this_fs {
+        if full == Some(surface) {
             drop(pages);
             sync_fullscreen_child(self.hwnd, &self.pages, surface);
             return;
@@ -536,7 +598,7 @@ impl HostView {
                 // Position/resize without `SWP_SHOWWINDOW` so `ShowWindow` below always delivers
                 // `WM_SHOWWINDOW` to `emblem-web-wv2` when a hidden container first becomes visible.
                 // SAFETY: `view` is a live child window of `self.hwnd` on the UI thread.
-                let _ok = unsafe { SetWindowPos(view, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE) };
+                let _ok = unsafe { SetWindowPos(view, Some(behind), x, y, w, h, SWP_NOACTIVATE) };
                 page.last_rect = Some(rect);
             }
             let radius_px = px_i32(self.corner_radius * f64::from(scale)).max(0);
@@ -610,14 +672,7 @@ impl HostView {
     /// Hides `surface`'s container child window (stays placed until removed or pruned).
     pub fn hide(&mut self, surface: SurfaceId) {
         self.note_activity();
-        if self
-            .element_fullscreen
-            .borrow()
-            .as_ref()
-            .is_some_and(|fs| fs.surface == surface)
-        {
-            self.exit_element_fullscreen(true);
-        }
+        self.leave_fullscreen_on(PageChange::Gone(surface));
         if let Some(page) = self.pages.borrow().get(&surface) {
             hide_if_valid(page.hwnd);
         }
@@ -626,14 +681,7 @@ impl HostView {
     /// Removes `surface` from the host and hides its container `HWND`.
     pub fn remove(&mut self, surface: SurfaceId) {
         self.note_activity();
-        if self
-            .element_fullscreen
-            .borrow()
-            .as_ref()
-            .is_some_and(|fs| fs.surface == surface)
-        {
-            self.exit_element_fullscreen(true);
-        }
+        self.leave_fullscreen_on(PageChange::Gone(surface));
         if let Some(page) = self.pages.borrow_mut().remove(&surface) {
             hide_if_valid(page.hwnd);
         }
@@ -642,14 +690,7 @@ impl HostView {
     /// Removes every placed page whose surface is not in `live`.
     pub fn prune(&mut self, live: &BTreeSet<SurfaceId>) {
         self.note_activity();
-        if self
-            .element_fullscreen
-            .borrow()
-            .as_ref()
-            .is_some_and(|fs| !live.contains(&fs.surface))
-        {
-            self.exit_element_fullscreen(true);
-        }
+        self.leave_fullscreen_on(PageChange::Pruned(live));
         let gone: Vec<HWND> = {
             let mut pages = self.pages.borrow_mut();
             let dead: Vec<SurfaceId> = pages
@@ -866,6 +907,7 @@ impl HostView {
         let Some(fs) = self.element_fullscreen.borrow_mut().take() else {
             return false;
         };
+        let had_frame = fs.saved_window.is_some();
         if let Some(saved) = fs.saved_window {
             crate::dock::mark_fullscreen(self.hwnd, false);
             if saved.had_non_rude {
@@ -914,6 +956,9 @@ impl HostView {
                         | SWP_NOACTIVATE,
                 )
             };
+        }
+        if had_frame {
+            tell_size_again(self.hwnd);
         }
         for page in self.pages.borrow_mut().values_mut() {
             page.last_rect = None;
@@ -988,6 +1033,40 @@ fn sync_fullscreen_child(parent_hwnd: HWND, pages: &Pages, surface: SurfaceId) {
         // SAFETY: `page.hwnd` is live on the UI thread.
         let _was = unsafe { ShowWindow(page.hwnd, SW_SHOWNOACTIVATE) };
     }
+}
+
+/// Posts `hwnd` its own size. A tab switch ends full screen from inside a GPUI frame, and GPUI drops
+/// the resize that comes then: it would go on drawing, and placing pages, at the full-screen size.
+fn tell_size_again(hwnd: HWND) {
+    let mut rc = RECT::default();
+    // SAFETY: reads the client rect of a window handle; a dead one gives an error.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    // SAFETY: `IsZoomed` accepts any `HWND`.
+    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+    let kind = if zoomed {
+        SIZE_MAXIMIZED
+    } else {
+        SIZE_RESTORED
+    };
+    let wparam = WPARAM(usize::try_from(kind).unwrap_or(0));
+    // SAFETY: posts a plain message with no pointers; it is handled after the current one.
+    let _ok = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SIZE,
+            wparam,
+            size_lparam(rc.right, rc.bottom),
+        )
+    };
+}
+
+/// A client size as `WM_SIZE` carries it: the width in the low 16 bits, the height above.
+fn size_lparam(w: i32, h: i32) -> LPARAM {
+    let word = |v: i32| u16::try_from(v.max(0)).unwrap_or(u16::MAX);
+    let both = (u32::from(word(h)) << 16) | u32::from(word(w));
+    LPARAM(isize::try_from(both).unwrap_or(0))
 }
 
 /// Ensures `child` has `WS_CHILD | WS_CLIPSIBLINGS` (not `WS_POPUP`) and is parented to `parent`.
@@ -1091,6 +1170,77 @@ mod tests {
         assert_eq!(physical_rect(zero, 1.5), (15, 15, 1, 1));
         assert_eq!(physical_rect(zero, f32::NAN), (10, 10, 1, 1));
         assert_eq!(physical_rect(zero, 0.0), (10, 10, 1, 1));
+    }
+
+    /// Two pages side by side with the 8 pt gap, at `scale`.
+    fn side_by_side(scale: f32) -> [(SurfaceId, PageRect); 2] {
+        let page = |x: f32| Bounds::new(point(px(x), px(36.0)), size(px(400.0), px(600.0)));
+        [
+            (SurfaceId(1), physical_rect(page(200.0), scale)),
+            (SurfaceId(2), physical_rect(page(608.0), scale)),
+        ]
+    }
+
+    #[test]
+    fn a_click_is_of_the_page_under_it() {
+        let pages = side_by_side(1.0);
+        assert_eq!(page_at(&pages, 200, 36), Some(SurfaceId(1)));
+        assert_eq!(page_at(&pages, 599, 635), Some(SurfaceId(1)));
+        assert_eq!(page_at(&pages, 608, 300), Some(SurfaceId(2)));
+        // The gap, the toolbar above, the sidebar and the edge past the right page.
+        for (x, y) in [(600, 300), (607, 300), (300, 35), (199, 300), (1008, 300)] {
+            assert_eq!(page_at(&pages, x, y), None, "{x},{y}");
+        }
+        assert_eq!(page_at(&[], 300, 300), None);
+    }
+
+    #[test]
+    fn a_click_is_found_at_every_dpi() {
+        for scale in [1.25_f32, 1.5, 2.0] {
+            let pages = side_by_side(scale);
+            let at = |x: f32| page_at(&pages, px_i32(f64::from(x * scale)), 200);
+            assert_eq!(at(300.0), Some(SurfaceId(1)), "{scale}");
+            assert_eq!(at(604.0), None, "{scale}");
+            assert_eq!(at(700.0), Some(SurfaceId(2)), "{scale}");
+        }
+    }
+
+    #[test]
+    fn a_full_screen_page_in_front_takes_the_click() {
+        let [left, right] = side_by_side(1.0);
+        let full = (right.0, (0, 0, 1920, 1080));
+        assert_eq!(page_at(&[full, left], 300, 300), Some(SurfaceId(2)));
+    }
+
+    #[test]
+    fn a_mouse_point_is_signed() {
+        assert_eq!(point_of(LPARAM(0x0024_00C8)), (200, 36));
+        assert_eq!(point_of(LPARAM(0xFFFE_FFFF)), (-1, -2));
+    }
+
+    #[test]
+    fn a_size_message_carries_width_then_height() {
+        assert_eq!(size_lparam(1184, 792), LPARAM(0x0318_04A0));
+        assert_eq!(size_lparam(40_000, 1), LPARAM(0x0001_9C40));
+        assert_eq!(size_lparam(-5, 70_000), LPARAM(0xFFFF_0000));
+    }
+
+    #[test]
+    fn only_its_own_page_going_ends_full_screen() {
+        let (left, right) = (SurfaceId(1), SurfaceId(2));
+        let full = Some(right);
+        assert!(!ends_fullscreen(full, PageChange::Placed));
+        assert!(!ends_fullscreen(full, PageChange::Gone(left)));
+        assert!(ends_fullscreen(full, PageChange::Gone(right)));
+        assert!(!ends_fullscreen(
+            full,
+            PageChange::Pruned(&BTreeSet::from([right]))
+        ));
+        assert!(ends_fullscreen(
+            full,
+            PageChange::Pruned(&BTreeSet::from([left]))
+        ));
+        assert!(!ends_fullscreen(None, PageChange::Gone(left)));
     }
 
     #[test]
