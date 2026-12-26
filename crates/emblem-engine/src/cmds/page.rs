@@ -349,13 +349,17 @@ impl Command for PageScreenshot {
             if !ctx.state().world_is_test {
                 return Err(CmdError::new(
                     ErrorCode::Unavailable,
-                    super::AGENT_TEST_WORLD_ONLY,
+                    if ctx.state().settings.agent_access {
+                        super::AGENT_CANT_MARK_HERE
+                    } else {
+                        super::AGENT_TEST_WORLD_ONLY
+                    },
                 ));
             }
             if !ctx.caps().agent_screenshot_marks {
                 return Err(CmdError::new(
                     ErrorCode::Unavailable,
-                    "screenshot marks are not supported by this engine",
+                    super::AGENT_CANT_MARK_HERE,
                 ));
             }
             if let Some(ref rid) = p.ref_id

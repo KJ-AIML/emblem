@@ -533,7 +533,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "capabilities",
-            "description": "Reports the browser engine, operating system, mode (test) and per-capability flags supported by this Emblem instance.",
+            "description": "Call this first. Says in `pages` whether you can act in pages here or only read them, and gives the browser engine, operating system, mode (test or real) and each capability flag.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -820,6 +820,26 @@ pub fn session_tools(mode: Mode) -> &'static [&'static str] {
         Mode::Observe => &OBSERVE,
         Mode::Act => &ACT,
         Mode::Dev => &DEV,
+    }
+}
+
+/// What works on pages here, in plain words, from Emblem's flags: said at the start, before a
+/// tool is refused half way through a form.
+fn pages_words(caps: &Map<String, Value>) -> &'static str {
+    let on = |flag: &str| caps.get(flag).and_then(Value::as_bool).unwrap_or(false);
+    match (
+        on("agent_snapshot"),
+        on("agent_js_input") || on("agent_trusted_input"),
+    ) {
+        (true, true) => {
+            "Reading and acting both work: snapshot, find with refs, act, fill_form, wait_for, handle_dialog. In an approved session, changing a page also needs act mode and the person's grant for the site (request_origin)."
+        }
+        (true, false) => {
+            "Reading works (read_page, snapshot, find with refs, wait_for). Acting does not work here yet: act and fill_form will be refused."
+        }
+        (false, _) => {
+            "Reading works (read_page, and find without refs). Acting does not work here yet: snapshot, refs, act, fill_form and wait_for will be refused."
+        }
     }
 }
 
@@ -1187,6 +1207,12 @@ impl Tools {
             // sentence is ours, and what the page calls the thing in the way goes in a block.
             if code == &"web-engine" && message.starts_with("obscured: ") {
                 let text = "Emblem refused: something on the page covers the target, so nothing was clicked. Deal with what covers it first (close it, or answer it), then try again. What covers it is in the block below.\n";
+                return format!("{text}{}", self.block(message));
+            }
+            // A key goes to what has the focus: Emblem will not press it there and say it pressed
+            // it on the target.
+            if code == &"web-engine" && message.starts_with("not focused: ") {
+                let text = "Emblem refused: the target cannot take the keyboard, and something else on the page has it, so no key was pressed. Take the ref of the field or button itself from a new snapshot, or click the target first. What has the keyboard is in the block below.\n";
                 return format!("{text}{}", self.block(message));
             }
             if code == &"web-engine" && message.starts_with("not visible: ") {
@@ -1609,6 +1635,7 @@ impl Tools {
             "os": os,
             "mode": mode,
             "capabilities": caps,
+            "pages": pages_words(caps),
         });
         if let Some(asked) = self.asked_mode() {
             body["session"] = match &self.state {

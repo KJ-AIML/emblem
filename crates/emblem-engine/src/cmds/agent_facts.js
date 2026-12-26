@@ -4,11 +4,11 @@
  * Runs in `WKContentWorld` "Emblem" (macOS) or the CDP isolated world "Emblem" (WebView2), in the
  * frame that holds the refs. For each ref it reads what the element is, never what it holds: the
  * tag, the `type` and `autocomplete` attributes, the address of the form it belongs to, its
- * accessible name or visible text (trimmed, at most 80 characters), and for a link its address and
- * whether it has `download`. It never reads a field's value. It changes nothing in the page.
+ * accessible name or visible text (trimmed, at most 80 characters), whether a person can edit its
+ * text in place, and for a link its address and whether it has `download`. It never reads a field's value. It changes nothing in the page.
  *
  * The element a click lands on decides: a ref to something inside a button or a link is read as
- * that button or link, and a label as the control it labels.
+ * that button or link, and a label as the control it labels. A text box inside a label is itself.
  */
 (function (opts) {
   "use strict";
@@ -88,7 +88,10 @@
       const outer = el.closest("a[href], area[href], button, input, label");
       if (outer) target = outer;
     }
-    if (target.tagName === "LABEL" && target.control) target = target.control;
+    if (target.tagName === "LABEL") {
+      const ownText = el.isContentEditable || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+      target = ownText ? el : target.control || el;
+    }
     return target;
   }
 
@@ -114,6 +117,7 @@
       name: cut(nameOf(el), MAX_NAME),
       href: isLink ? cut(String(el.href || ""), MAX_ADDRESS) : null,
       download: isLink && el.hasAttribute("download"),
+      editable: Boolean(el.isContentEditable),
     });
   }
   return JSON.stringify({ facts: facts });

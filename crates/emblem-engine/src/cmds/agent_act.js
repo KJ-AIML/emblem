@@ -234,6 +234,30 @@
     return null;
   }
 
+  /**
+   * The element a key goes to when it is not `el`, or null. A native key goes to whatever has the
+   * focus, and an element that cannot take it leaves it where it was: on a submit button, or in a
+   * password field. Nothing focused (the page itself) is not "something else".
+   */
+  function focusElsewhere() {
+    let node = document.activeElement;
+    for (let depth = 0; node && depth < 16; depth += 1) {
+      if (node === el) return null;
+      const inner = node.shadowRoot && node.shadowRoot.activeElement;
+      if (!inner) break;
+      node = inner;
+    }
+    if (!node || node === document.body || node === document.documentElement) return null;
+    // `el` hands the focus on to a part of its own shadow tree.
+    for (let up = node; up; up = up.parentNode || up.host) {
+      if (up.host === el) return null;
+    }
+    return node;
+  }
+
+  /** Keys that only move or close: they are let through wherever the focus is. */
+  const MOVING_KEYS = /^(tab|escape|esc|pageup|pagedown)$/i;
+
   if (locateOnly) {
     if (action === "press" && (!keys || keys.length === 0)) {
       return JSON.stringify({ error: "invalid-action: press requires keys" });
@@ -267,6 +291,8 @@
       try {
         if (typeof el.focus === "function") el.focus({ preventScroll: true });
       } catch (_) {}
+      const other = MOVING_KEYS.test(parseChord(keys).key) ? null : focusElsewhere();
+      if (other) return JSON.stringify({ error: "not focused: " + describeHit(other) });
       locateSummary = "pressed " + keys + " on " + describeEl(el);
     } else if (action !== "check") {
       return JSON.stringify({ fallback: true });

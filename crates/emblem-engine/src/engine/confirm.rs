@@ -5,9 +5,10 @@
 //! agent, decides whether it is consequential, from facts it reads in the page itself:
 //!
 //! 1. **Plan** (`plan`): what the call would do. `agent.act` click and double click are a click,
-//!    press with Enter is Enter, fill is typing; `agent.fillForm` types into every field it names;
-//!    `tab.navigate` and `tab.new` with an address open that address. Anything else (hover,
-//!    scroll, focus, select, check, a dialog answer, every read) is never held.
+//!    check is a tick (a click on anything but a real checkbox), press is Enter, Space or a key that
+//!    writes, fill is typing; `agent.fillForm` types into every field it names; `tab.navigate` and
+//!    `tab.new` with an address open that address. Anything else (hover, scroll, focus, select, a
+//!    key that only moves, a dialog answer, every read) is never held.
 //!
 //!    An address (a navigation, a new tab, a link clicked) is judged by ADR-011's exfiltration
 //!    budget (`emblem_domain::consequence::DataBudget`, kept in the session's `SessionOrigins`):
@@ -129,11 +130,21 @@ enum Plan {
     },
 }
 
-/// Is the chord `keys` (`agent.act` press: `"Enter"`, `"Shift+Enter"`) the Enter key?
-fn is_enter(keys: &str) -> bool {
-    keys.rsplit('+')
-        .next()
-        .is_some_and(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return"))
+/// What the chord `keys` of an `agent.act` press (`"Enter"`, `"Shift+Enter"`, `"a"`) does to the
+/// element it is pressed on; `None` for a key that only moves or closes (Tab, Escape, an arrow).
+fn press_gesture(keys: &str) -> Option<Gesture> {
+    // The last part names the key, as the page's script and the engines read it.
+    let key = keys.split('+').rfind(|k| !k.is_empty()).unwrap_or(keys);
+    let is = |name: &str| key.eq_ignore_ascii_case(name);
+    if is("enter") || is("return") || is("numpadenter") {
+        Some(Gesture::Enter)
+    } else if is("space") || is("spacebar") || key == " " {
+        Some(Gesture::Space)
+    } else if key.chars().count() == 1 || is("backspace") || is("delete") {
+        Some(Gesture::Key)
+    } else {
+        None
+    }
 }
 
 fn tab_param(params: &Value) -> Option<TabId> {
@@ -149,13 +160,14 @@ fn plan(id: &str, params: &Value) -> Plan {
     match id {
         "agent.act" => {
             let gesture = match (text("action"), text("keys")) {
-                (Some("click" | "dblclick"), _) => Gesture::Click,
-                (Some("press"), Some(keys)) if is_enter(keys) => Gesture::Enter,
-                (Some("fill"), _) => Gesture::Type,
-                _ => return Plan::Nothing,
+                (Some("click" | "dblclick"), _) => Some(Gesture::Click),
+                (Some("check"), _) => Some(Gesture::Tick),
+                (Some("press"), Some(keys)) => press_gesture(keys),
+                (Some("fill"), _) => Some(Gesture::Type),
+                _ => None,
             };
-            match (tab_param(params), text("ref_id")) {
-                (Some(tab), Some(r)) => Plan::Elements {
+            match (tab_param(params), text("ref_id"), gesture) {
+                (Some(tab), Some(r), Some(gesture)) => Plan::Elements {
                     tab,
                     refs: vec![r.to_owned()],
                     gesture,
@@ -433,11 +445,11 @@ impl Engine {
                     return self.run_held(held, web, host);
                 };
                 // ADR-012: a link to an address with a user name is never followed for an agent.
-                if gesture == Gesture::Click
-                    && facts
-                        .iter()
-                        .filter_map(ElementFacts::link_target)
-                        .any(|url| url.has_credentials())
+                // Any gesture on a link may follow it: Enter and Space as much as a click.
+                if facts
+                    .iter()
+                    .filter_map(ElementFacts::link_target)
+                    .any(|url| url.has_credentials())
                 {
                     self.audit_decision(held.outer, Decision::Refused);
                     return self.deliver(host, held.outer, Err(userinfo_error()));
@@ -448,11 +460,9 @@ impl Engine {
                 });
                 match found {
                     None => {
-                        // A link it clicks unasked is an address sent (ADR-011).
-                        if gesture == Gesture::Click {
-                            for url in facts.iter().filter_map(ElementFacts::link_target) {
-                                self.charge(&held.grant, &url);
-                            }
+                        // A link it follows unasked is an address sent (ADR-011).
+                        for url in facts.iter().filter_map(ElementFacts::link_target) {
+                            self.charge(&held.grant, &url);
                         }
                         self.run_held(held, web, host);
                     }
@@ -866,8 +876,20 @@ mod tests {
         assert_eq!(act("fill", None), Some(Gesture::Type));
         assert_eq!(act("press", Some("Enter")), Some(Gesture::Enter));
         assert_eq!(act("press", Some("Shift+enter")), Some(Gesture::Enter));
-        assert_eq!(act("press", Some("Tab")), None);
-        for never in ["hover", "scroll", "focus", "select", "check"] {
+        for enter in ["return", "Ctrl+Enter", "NumpadEnter"] {
+            assert_eq!(act("press", Some(enter)), Some(Gesture::Enter), "{enter}");
+        }
+        for space in ["Space", " ", "Shift+space"] {
+            assert_eq!(act("press", Some(space)), Some(Gesture::Space), "{space:?}");
+        }
+        for key in ["a", "7", "Shift+A", "Backspace", "Delete", "\u{0e01}", "+"] {
+            assert_eq!(act("press", Some(key)), Some(Gesture::Key), "{key}");
+        }
+        assert_eq!(act("check", None), Some(Gesture::Tick));
+        for moves in ["Tab", "Escape", "ArrowDown", "PageUp", "Home"] {
+            assert_eq!(act("press", Some(moves)), None, "{moves}");
+        }
+        for never in ["hover", "scroll", "focus", "select"] {
             assert_eq!(act(never, None), None, "{never}");
         }
         assert_eq!(
