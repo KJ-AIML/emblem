@@ -171,6 +171,7 @@ mod tests {
         use emblem_engine::cmds;
         assert_eq!(SESSION_DENIED, cmds::AGENT_SESSION_DENIED);
         assert!(cmds::STALE_REF_MESSAGE.starts_with(STALE_REF));
+        assert!(hint(cmds::STALE_REF_MESSAGE).is_some_and(|h| h.contains("new snapshot")));
         assert_eq!(NEEDS_SESSION, cmds::AGENT_NEEDS_SESSION);
         assert_eq!(ACCESS_IS_OFF, cmds::AGENT_TEST_WORLD_ONLY);
         assert_eq!(ACCESS_TURNED_OFF, cmds::AGENT_ACCESS_OFF);
