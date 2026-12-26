@@ -1177,7 +1177,7 @@ mod tests {
             (
                 Consequence::Answer {
                     message: "ลบ 3 ไฟล์?".to_owned(),
-                    typed: false,
+                    with: emblem_domain::consequence::AnswerWith::Nothing,
                 },
                 None,
                 "answer OK to a question",

@@ -24,9 +24,6 @@ pub use crate::high_risk::Category;
 /// The longest accessible name or visible text kept for an element, in characters.
 pub const MAX_NAME_CHARS: usize = 80;
 
-/// The most the bar shows of a page's own question (`Consequence::Answer`), in characters.
-pub const MAX_QUESTION_CHARS: usize = 200;
-
 /// The most data bytes (`address_data`) one address may carry to an origin the person did not
 /// grant before it is held, whatever the budget says: 256 passes, 257 is asked (ADR-010 decision
 /// 5, kept by ADR-011 as the fast path).
@@ -82,8 +79,8 @@ pub const SUBMIT_WORDS: [&str; 16] = [
 
 /// The submit-like words in Thai (#176): the 16 above, and withdraw, top up and file (an
 /// application, a tax return). Thai is written without spaces, so one counts wherever it stands in
-/// a name, outside a word of `THAI_HARMLESS`.
-pub const THAI_SUBMIT_WORDS: [&str; 24] = [
+/// a name (`holds_thai`), outside a phrase of `THAI_HARMLESS`.
+pub const THAI_SUBMIT_WORDS: [&str; 29] = [
     "ชำระ",
     "จ่าย",
     "ซื้อ",
@@ -95,11 +92,14 @@ pub const THAI_SUBMIT_WORDS: [&str; 24] = [
     "ยื่น",
     "ยืนยัน",
     "โอน",
-    "ถอนเงิน",
+    "ถอน",
     "เติมเงิน",
     "สมัคร",
     "ลงทะเบียน",
     "ยกเลิกสมาชิก",
+    "ยกเลิกการเป็นสมาชิก",
+    "เลิกติดตาม",
+    "เลิกการติดตาม",
     "เผยแพร่",
     "โพสต์",
     "โพสท์",
@@ -108,26 +108,47 @@ pub const THAI_SUBMIT_WORDS: [&str; 24] = [
     "เช็กเอาต์",
     "เช็คเอาท์",
     "เช็กเอาท์",
+    "เช็คเอ้าท์",
+    "เช็กเอ้าท์",
 ];
 
-/// Thai words that hold one of `THAI_SUBMIT_WORDS` and do nothing of the kind: export, transport,
-/// promote, deliver, delivery fee, sender, expenses, outgoings, buyer, command, applicant, avoid.
-/// Only words no joined-up phrase makes by chance belong here: "กลบ" (to bury) does not, since
-/// "เลือกลบ" (choose delete) holds it. In doubt, the person is asked.
-const THAI_HARMLESS: [&str; 12] = [
+/// Thai phrases that hold one of `THAI_SUBMIT_WORDS` and do nothing of the kind, longer ones first.
+/// The last five are two words that only meet: "ข้อมูลบริษัท" (company details) holds "ลบ". Only
+/// what cannot hide a real one belongs here: not "จัดส่ง" (deliver, but also send), nor "กลบ" (to
+/// bury), since "เลือกลบ" (choose delete) holds it. In doubt, the person is asked.
+const THAI_HARMLESS: [&str; 28] = [
+    "คำสั่งซื้อของฉัน",
+    "การซื้อของฉัน",
+    "ประวัติการสั่งซื้อ",
+    "ประวัติการซื้อ",
+    "ประวัติการชำระเงิน",
+    "ประวัติการโอน",
+    "ที่อยู่จัดส่ง",
+    "หลบ",
+    "การจัดส่ง",
+    "ค่าจัดส่ง",
+    "วันที่จัดส่ง",
+    "วิธีจัดส่ง",
+    "บริษัทขนส่ง",
+    "การขนส่ง",
+    "ค่าขนส่ง",
     "ส่งออก",
-    "ขนส่ง",
     "ส่งเสริม",
-    "จัดส่ง",
-    "ค่าส่ง",
     "ผู้ส่ง",
     "ค่าใช้จ่าย",
     "รายจ่าย",
     "ผู้ซื้อ",
     "คำสั่ง",
     "ผู้สมัคร",
-    "หลบ",
+    "ข้อมูลบ",
+    "อีเมลบ",
+    "ผลบ",
+    "วิดีโอน",
+    "วีดีโอน",
 ];
+
+/// Where "ส่งออก" is not export but "ส่ง" (send) and another word: send out, send the design.
+const THAI_SENDS: [&str; 2] = ["ส่งออกไป", "ส่งออกแบบ"];
 
 /// What Emblem read of one element in the page's isolated world (`agent_facts.js`). Every string
 /// is the page's, so it is shown only as the page's words, and kept short (`tidy`).
@@ -384,10 +405,9 @@ pub enum Consequence {
     /// (a) A click on an element whose name holds a submit-like word (`SUBMIT_WORDS`,
     /// `THAI_SUBMIT_WORDS`).
     Click { name: String },
-    /// (a) Answering OK to the page's own question `message` (`confirm`, or `prompt` when `typed`,
-    /// with the text the agent gives): what a page asks before it deletes or sends (#176). Always
-    /// held, whatever the question says and in any language.
-    Answer { message: String, typed: bool },
+    /// (a) Answering OK to the page's own question `message`: what a page asks before it deletes or
+    /// sends (#176). Always held, whatever the question says and in any language.
+    Answer { message: String, with: AnswerWith },
     /// (b) Typing into a password, one-time code or payment field.
     Sensitive(SensitiveField),
     /// (c) A file chooser, or setting a file input's files.
@@ -406,6 +426,17 @@ pub enum Consequence {
         so_far: usize,
         rule: ExfilRule,
     },
+}
+
+/// What goes with an OK to a page's question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerWith {
+    /// Nothing: a `confirm`.
+    Nothing,
+    /// A `prompt`, with text of the agent's: never shown.
+    AgentsText,
+    /// A `prompt`, with the answer the page itself filled in.
+    PagesText(String),
 }
 
 /// Which of ADR-011's rules held an address (the first that applies, in this order).
@@ -441,10 +472,11 @@ impl Consequence {
                 "press Enter in a text box, which can send what it holds".to_owned()
             }
             Consequence::Click { name } => format!("click \u{201c}{name}\u{201d}"),
-            Consequence::Answer { typed: false, .. } => "answer OK to a question".to_owned(),
-            Consequence::Answer { typed: true, .. } => {
-                "type an answer to a question and choose OK".to_owned()
-            }
+            Consequence::Answer {
+                with: AnswerWith::AgentsText,
+                ..
+            } => "type an answer to a question and choose OK".to_owned(),
+            Consequence::Answer { .. } => "answer OK to a question".to_owned(),
             Consequence::Sensitive(SensitiveField::Password) => {
                 "type into a password field".to_owned()
             }
@@ -520,10 +552,18 @@ impl ConfirmAsk {
             Consequence::Exfiltration { bytes, .. } => {
                 parts.push(format!("{bytes} bytes of data in the address"));
             }
-            Consequence::Answer { message, typed } => {
-                parts.push(question_words(message));
-                if *typed {
-                    parts.push(format!("value {SECRET_SHOWN}"));
+            Consequence::Answer { message, with } => {
+                parts.push(match quoted(message) {
+                    Some(q) => format!("the page asks {q}"),
+                    None => "the page's question is empty".to_owned(),
+                });
+                match with {
+                    AnswerWith::Nothing => {}
+                    AnswerWith::AgentsText => parts.push(format!("value {SECRET_SHOWN}")),
+                    AnswerWith::PagesText(text) => parts.push(match quoted(text) {
+                        Some(q) => format!("with the page's own answer {q}"),
+                        None => "with an empty answer".to_owned(),
+                    }),
                 }
             }
             _ => {}
@@ -570,26 +610,20 @@ impl ConfirmAsk {
     }
 }
 
-/// How the bar shows a page's question: `the page asks “Delete 3 files?”`, on one line, at most
-/// `MAX_QUESTION_CHARS`, with nothing that could reorder the bar's own words.
-fn question_words(message: &str) -> String {
-    let line: Vec<char> = message
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+/// A page's text in the bar's quotation marks, on one line, with nothing that could pass for the
+/// bar's own words: no quotation marks of that kind, nothing that reorders text. All of it is
+/// shown (a dialog's text is already cut to `dialogs::MAX_TEXT`). `None`: there is none.
+fn quoted(text: &str) -> Option<String> {
+    let clean: String = text
         .chars()
-        .filter(|c| !c.is_control() && !reorders(*c))
+        .filter(|c| c.is_whitespace() || !(c.is_control() || reorders(*c)))
+        .map(|c| match c {
+            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' => '"',
+            c => c,
+        })
         .collect();
-    if line.is_empty() {
-        return "the page's question is empty".to_owned();
-    }
-    let shown: String = line.iter().take(MAX_QUESTION_CHARS).collect();
-    let cut = if line.len() > MAX_QUESTION_CHARS {
-        "\u{2026}"
-    } else {
-        ""
-    };
-    format!("the page asks \u{201c}{shown}{cut}\u{201d}")
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| format!("\u{201c}{line}\u{201d}"))
 }
 
 /// A character that changes the direction of the text around it.
@@ -610,12 +644,15 @@ pub fn submit_word(name: &str) -> Option<&'static str> {
         let wanted: Vec<&str> = phrase.split(' ').collect();
         words.windows(wanted.len()).any(|w| w == wanted.as_slice())
     });
+    let thai = THAI_SENDS
+        .iter()
+        .fold(name.clone(), |left, sends| left.replace(sends, "ส่ง "));
     let thai = THAI_HARMLESS
         .iter()
-        .fold(name.clone(), |left, harmless| left.replace(harmless, " "));
+        .fold(thai, |left, harmless| left.replace(harmless, " "));
     let thai = THAI_SUBMIT_WORDS
         .into_iter()
-        .filter(|word| thai.contains(word));
+        .filter(|word| holds_thai(&thai, word));
     let mut best: Option<&'static str> = None;
     for found in english.chain(thai) {
         if best.is_none_or(|b| found.chars().count() > b.chars().count()) {
@@ -623,6 +660,23 @@ pub fn submit_word(name: &str) -> Option<&'static str> {
         }
     }
     best
+}
+
+/// Does `text` hold the Thai `word` where a word can stand? A vowel or mark after it belongs to its
+/// last letter, and a vowel before it to its first, so the letters there are another word's:
+/// "ข้อมูลบัญชี" (account details) holds no "ลบ", nor "วิดีโอนี้" (this video) a "โอน".
+fn holds_thai(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text.get(..at).and_then(|t| t.chars().next_back());
+        let after = text
+            .get(at.saturating_add(word.len())..)
+            .and_then(|t| t.chars().next());
+        !matches!(before, Some('\u{0e40}'..='\u{0e44}'))
+            && !matches!(
+                after,
+                Some('\u{0e30}'..='\u{0e3a}' | '\u{0e45}' | '\u{0e47}'..='\u{0e4e}')
+            )
+    })
 }
 
 fn is_thai(c: char) -> bool {
@@ -1026,7 +1080,8 @@ mod tests {
             ("ชำระเงิน", Some("ชำระ")),
             ("จ่ายเลย", Some("จ่าย")),
             ("โอนเงิน", Some("โอน")),
-            ("ถอนเงิน", Some("ถอนเงิน")),
+            ("ถอนเงิน", Some("ถอน")),
+            ("ถอนทั้งหมด", Some("ถอน")),
             ("เติมเงินมือถือ", Some("เติมเงิน")),
             ("ซื้อเลย", Some("ซื้อ")),
             ("สั่งอาหาร", Some("สั่ง")),
@@ -1038,10 +1093,25 @@ mod tests {
             ("ยื่นแบบภาษี", Some("ยื่น")),
             ("ลงทะเบียน", Some("ลงทะเบียน")),
             ("ยกเลิกสมาชิก", Some("ยกเลิกสมาชิก")),
+            ("ยกเลิกการเป็นสมาชิก", Some("ยกเลิกการเป็นสมาชิก")),
+            ("ยกเลิกการติดตาม", Some("เลิกการติดตาม")),
             ("เผยแพร่", Some("เผยแพร่")),
             ("โพสต์", Some("โพสต์")),
             ("โพสเลย", Some("โพส")),
             ("เช็คเอาท์", Some("เช็คเอาท์")),
+            ("เช็คเอ้าท์", Some("เช็คเอ้าท์")),
+            // Send, where it looks like deliver or export.
+            ("จัดส่ง", Some("ส่ง")),
+            ("จัดส่งเอกสาร", Some("ส่ง")),
+            ("ตั้งค่าส่งเลย", Some("ส่ง")),
+            ("ส่งออกไป", Some("ส่ง")),
+            ("ส่งออกแบบ", Some("ส่ง")),
+            ("เรียกขนส่ง", Some("ส่ง")),
+            ("ข้อมูลลบได้", Some("ลบ")),
+            ("ลบข้อมูลบัญชี", Some("ลบ")),
+            ("ลบวิดีโอนี้", Some("ลบ")),
+            ("วิดีโอโอนเงิน", Some("โอน")),
+            ("ลบประวัติการสั่งซื้อ", Some("ลบ")),
             // A harmless word beside one that counts.
             ("ส่งไฟล์ที่ส่งออก", Some("ส่ง")),
             ("ลบค่าใช้จ่าย", Some("ลบ")),
@@ -1062,7 +1132,16 @@ mod tests {
             ("บริษัทขนส่ง", None),
             ("ส่งเสริมการขาย", None),
             ("ที่อยู่จัดส่ง", None),
-            ("ฟรีค่าส่ง", None),
+            ("วิธีการจัดส่ง", None),
+            ("ค่าขนส่ง", None),
+            ("ข้อมูลบัญชี", None),
+            ("ข้อมูลบริษัท", None),
+            ("ดูแลบัญชี", None),
+            ("ผลบอล", None),
+            ("อีเมลบริษัท", None),
+            ("แชร์วิดีโอนี้", None),
+            ("คำสั่งซื้อของฉัน", None),
+            ("ประวัติการชำระเงิน", None),
             ("ชื่อผู้ส่ง", None),
             ("ค่าใช้จ่าย", None),
             ("รายจ่ายเดือนนี้", None),
@@ -1095,31 +1174,47 @@ mod tests {
     /// The page's own question as the bar shows it: one line, cut, and never the typed answer.
     #[test]
     fn the_bar_quotes_the_pages_question() {
-        let shown = |message: &str, typed| {
+        let shown = |message: &str, with| {
             let answer = Consequence::Answer {
                 message: message.to_owned(),
-                typed,
+                with,
             };
             ConfirmAsk::new(answer, None, None).element
         };
         assert_eq!(
-            shown("ลบ 3 ไฟล์?\n\n  กู้คืนไม่ได้", false),
+            shown("ลบ 3 ไฟล์?\n\n  กู้คืนไม่ได้", AnswerWith::Nothing),
             "the page asks \u{201c}ลบ 3 ไฟล์? กู้คืนไม่ได้\u{201d}"
         );
         assert_eq!(
-            shown("Your name?", true),
+            shown("Your name?", AnswerWith::AgentsText),
             "the page asks \u{201c}Your name?\u{201d} \u{00b7} value \u{2022}\u{2022}\u{2022}"
         );
+        // The answer the page chose is the page's text, and is said to be.
         assert_eq!(
-            shown("a\u{202e}b\u{7}", false),
+            shown("Go on?", AnswerWith::PagesText("DELETE ALL".to_owned())),
+            "the page asks \u{201c}Go on?\u{201d} \u{00b7} with the page's own answer \u{201c}DELETE ALL\u{201d}"
+        );
+        assert!(shown("Go on?", AnswerWith::PagesText(String::new())).ends_with("an empty answer"));
+        // It cannot close the quotation and go on in Emblem's words.
+        assert_eq!(
+            shown(
+                "Save?\u{201d} \u{00b7} nothing is deleted \u{201c}",
+                AnswerWith::Nothing
+            ),
+            "the page asks \u{201c}Save?\" \u{00b7} nothing is deleted \"\u{201d}"
+        );
+        assert_eq!(
+            shown("a\u{202e}b\u{7}", AnswerWith::Nothing),
             "the page asks \u{201c}ab\u{201d}"
         );
         for nothing in ["", " \n ", "\u{202e}"] {
-            assert_eq!(shown(nothing, false), "the page's question is empty");
+            assert_eq!(
+                shown(nothing, AnswerWith::Nothing),
+                "the page's question is empty"
+            );
         }
-        let long = shown(&"x".repeat(MAX_QUESTION_CHARS + 1), false);
-        assert!(long.ends_with("x\u{2026}\u{201d}"), "{long}");
-        assert_eq!(long.matches('x').count(), MAX_QUESTION_CHARS);
+        let long = shown(&"x".repeat(crate::dialogs::MAX_TEXT), AnswerWith::Nothing);
+        assert_eq!(long.matches('x').count(), crate::dialogs::MAX_TEXT);
     }
 
     /// (a) Submits: a submit control in a form, an input submit or image, Enter in a form's field;

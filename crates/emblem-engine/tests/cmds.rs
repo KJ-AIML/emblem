@@ -13803,6 +13803,24 @@ fn ok_to_a_pages_question_is_held_for_the_person() -> Res<()> {
             dialog_answers(&w).pop(),
             Some((DialogId(2), DialogAnswer::Text("s3cret".to_owned())))
         );
+        // With no text of the agent's, the page's own answer goes, and the bar says which.
+        let filled = DialogKind::Prompt {
+            message: "Go on?".to_owned(),
+            default: "DELETE ALL".to_owned(),
+        };
+        page_asks(&mut w, shop, 5, filled, site)?;
+        let outer = w.pending("agent.handleDialog", answer(shop, true), act_call(s))?;
+        let (bar, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+        assert!(
+            ask.element
+                .contains("own answer \u{201c}DELETE ALL\u{201d}")
+        );
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: false,
+        })?;
+        assert!(matches!(answer_of(&w, outer)?, Some(Err(_))));
+        w.ui("dialog.answer", json!({ "id": 5, "answer": "cancel" }))?;
         // Not held: a Cancel, an alert.
         let asked = confirm_asks(&w).len();
         page_asks(&mut w, shop, 3, asks_ok("Delete?"), site)?;
@@ -13814,7 +13832,7 @@ fn ok_to_a_pages_question_is_held_for_the_person() -> Res<()> {
         w.exec("agent.handleDialog", answer(shop, true), act_call(s))?;
         assert_eq!(confirm_asks(&w).len(), asked);
         assert_eq!(
-            dialog_answers(&w).split_off(2),
+            dialog_answers(&w).split_off(3),
             [
                 (DialogId(3), DialogAnswer::Cancel),
                 (DialogId(4), DialogAnswer::Accept)

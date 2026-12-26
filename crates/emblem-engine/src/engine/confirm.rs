@@ -56,8 +56,8 @@ use std::collections::BTreeSet;
 
 use emblem_domain::agent_activity::{ConfirmOutcome, Decision};
 use emblem_domain::consequence::{
-    ConfirmAsk, Consequence, DataBudget, ElementFacts, Gesture, Navigation, Risk, classify_element,
-    classify_pick,
+    AnswerWith, ConfirmAsk, Consequence, DataBudget, ElementFacts, Gesture, Navigation, Risk,
+    classify_element, classify_pick,
 };
 use emblem_domain::dialogs::{DialogKind, MAX_ANSWER};
 use emblem_domain::high_risk::risk_of;
@@ -367,11 +367,14 @@ impl Engine {
                 let consequence = match &dialog.kind {
                     DialogKind::Confirm { message } => Consequence::Answer {
                         message: message.clone(),
-                        typed: false,
+                        with: AnswerWith::Nothing,
                     },
-                    DialogKind::Prompt { message, .. } => Consequence::Answer {
+                    DialogKind::Prompt { message, default } => Consequence::Answer {
                         message: message.clone(),
-                        typed: true,
+                        with: match params.get("text") {
+                            None | Some(Value::Null) => AnswerWith::PagesText(default.clone()),
+                            Some(_) => AnswerWith::AgentsText,
+                        },
                     },
                     _ => return None,
                 };
