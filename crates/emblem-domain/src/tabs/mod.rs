@@ -7,7 +7,7 @@ pub mod recent;
 pub mod split;
 pub mod strip;
 
-use emblem_primitives::{Millis, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{Millis, ReplyId, SiteUrl, SurfaceId, TabId};
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
@@ -85,8 +85,17 @@ impl Life {
 pub struct Hold {
     /// The page is playing audio (or in a call).
     pub audio: bool,
+    /// The sound stopped: `audio` goes when the timer of this reply fires, unless it plays again
+    /// first (a gap between two songs).
+    pub quiet: Option<ReplyId>,
+    /// The page uses the camera or the microphone, or may (a web engine that cannot say when a
+    /// capture ends holds a page that was let use them until it loads another).
+    pub capture: bool,
     /// The page has form text that was not sent.
     pub form_dirty: bool,
+    /// The page left the screen and was asked what it holds (`Effect::AskLiveWork`), and this
+    /// question is not answered yet. Nobody knows, so it counts as held.
+    pub asking: Option<ReplyId>,
     /// The person asked to keep this tab awake.
     pub keep_awake: bool,
 }
@@ -94,7 +103,16 @@ pub struct Hold {
 impl Hold {
     /// Is any hold set?
     pub fn any(self) -> bool {
-        self.audio || self.form_dirty || self.keep_awake
+        self.audio || self.capture || self.form_dirty || self.asking.is_some() || self.keep_awake
+    }
+
+    /// What is left when the page itself is gone (another document, no view): what the person
+    /// asked for, and nothing of what the page did.
+    pub fn without_page(self) -> Hold {
+        Hold {
+            keep_awake: self.keep_awake,
+            ..Hold::default()
+        }
     }
 }
 
@@ -663,7 +681,15 @@ mod tests {
                 ..Hold::default()
             },
             Hold {
+                capture: true,
+                ..Hold::default()
+            },
+            Hold {
                 form_dirty: true,
+                ..Hold::default()
+            },
+            Hold {
+                asking: Some(ReplyId(3)),
                 ..Hold::default()
             },
             Hold {
@@ -673,6 +699,14 @@ mod tests {
         ] {
             assert!(hold.any());
         }
+        // The timer of a sound that stopped holds nothing by itself: `audio` does until it fires.
+        assert!(
+            !Hold {
+                quiet: Some(ReplyId(3)),
+                ..Hold::default()
+            }
+            .any()
+        );
     }
 
     #[test]

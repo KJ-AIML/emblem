@@ -40,7 +40,10 @@
 //!    for a call that passed steps 1 to 5, so a refused call leaves no trace (Task 14 M-5);
 //! 11. when the call moved the selection off a tab to another one and the `float_on_leave` flag is
 //!     on, the internal command `pip.leave` for the tab that was left (`float_what_was_left`): it
-//!     asks that page to start floating its video. With the flag off nothing is looked at.
+//!     asks that page to start floating its video. With the flag off nothing is looked at;
+//! 12. before step 11, for every page the call took off the screen, the internal command
+//!     `tab.askLiveWork` (`ask_what_left_the_screen`): the page is held and asked whether it has text
+//!     typed and not sent, or floats a video. Nothing without `Capabilities::live_work`.
 //!
 //! What `run` collected (events, effects, pendings, the advanced id generator) is applied only
 //! after it returned `Ok`: on an error or a panic all of it is dropped, so a failed command
@@ -121,6 +124,9 @@ const PIP_FINISH_COMMAND: &str = "pip.finish";
 /// The internal command `float_on_leave` runs: after a call that moved the selection off a tab, with
 /// the flag on, it asks that tab's page to start floating its video.
 const PIP_LEAVE_COMMAND: &str = "pip.leave";
+
+/// The command that asks a page that left the screen what it holds (#114).
+const ASK_LIVE_WORK_COMMAND: &str = "tab.askLiveWork";
 
 /// The internal command that `on_web_event` runs when the app (or the timer) answers an update step
 /// (`Wait::UpdateFeed`, `Wait::UpdateStage`): it moves the updater's state, and its answer is the
@@ -498,7 +504,9 @@ impl Engine {
             }
         }
         let before = self.state.strip.selected;
+        let on_screen = self.tabs_on_screen();
         self.commit(out, web, host);
+        self.ask_what_left_the_screen(&on_screen, web, host);
         self.float_what_was_left(before, web, host);
         if let (Some(grant), Some(params)) = (call.agent(), agent_params.as_ref()) {
             self.saw_origin(grant, id, params, &outcome);
@@ -941,6 +949,46 @@ impl Engine {
                     },
                     host,
                 );
+            }
+        }
+    }
+
+    /// The tabs whose pages are on screen: the selected one, and the other page of its pair.
+    fn tabs_on_screen(&self) -> Vec<TabId> {
+        let strip = &self.state.strip;
+        strip
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| self.state.on_screen(*id))
+            .collect()
+    }
+
+    /// The call took pages of `before` off the screen, whatever way (another tab, another space, a
+    /// pair taken apart, a move to a space that is not shown): each is asked once what it holds
+    /// (`tab.askLiveWork`), since nobody types into a page they cannot see. Nothing at all without
+    /// `Capabilities::live_work`, and for a tab whose view went with the call.
+    fn ask_what_left_the_screen(
+        &mut self,
+        before: &[TabId],
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        if self.registry.get(ASK_LIVE_WORK_COMMAND).is_none() {
+            return;
+        }
+        for tab in before {
+            let left = !self.state.on_screen(*tab)
+                && self
+                    .state
+                    .strip_holding(*tab)
+                    .and_then(|strip| strip.get(*tab))
+                    .is_some_and(crate::cmds::can_be_asked);
+            if left && web.capabilities().live_work {
+                let params = serde_json::json!({ "tab": tab });
+                // A refusal is not news: nobody asked for this.
+                let _quiet =
+                    self.run_command(ASK_LIVE_WORK_COMMAND, params, Call::internal(), web, host);
             }
         }
     }
@@ -1448,6 +1496,7 @@ impl Engine {
             | Effect::StartPick { tab, .. }
             | Effect::EndPick { tab }
             | Effect::PictureInPicture { tab, .. }
+            | Effect::AskLiveWork { tab, .. }
             | Effect::StartDownload { tab, .. }
             | Effect::KillContentForTest { tab } => (*tab, None),
             _ => return None,
@@ -2655,6 +2704,9 @@ impl Engine {
             | WebEvent::DownloadFinished { .. }
             | WebEvent::DownloadFailed { .. }
             | WebEvent::PipChanged { .. }
+            | WebEvent::Sound { .. }
+            | WebEvent::Capturing { .. }
+            | WebEvent::LiveWork { .. }
             | WebEvent::Dialog { .. }
             | WebEvent::SignInField { .. }
             | WebEvent::SignInFieldLeft { .. }

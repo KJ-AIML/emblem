@@ -53,6 +53,8 @@
 //!   the page floats its video; `pip.toggleForTest`, test worlds; the engine's own `pip.finish`, run
 //!   on the page's answer, and `pip.leave`, run after a tab switch when the `float_on_leave` flag is
 //!   on): the tabs that float a video are kept awake by the sleeper (`Tab::pip`, R1);
+//! - `live_work`: what keeps a page's tab awake (`Hold`): sound, camera and microphone, typed text;
+//!   the engine's own `tab.askLiveWork` asks a page that left the screen;
 //! - `spaces` and `profiles` (P5, behind the `spaces` flag): the space commands (`space.*`,
 //!   `tab.moveToSpace`) and the profile commands (`profile.new`, `rename`, `switch`,
 //!   `delete`: UI and SCRIPT; a switch destroys the leaving profile's views and hands over to the app,
@@ -93,6 +95,7 @@ mod field;
 mod find;
 mod history;
 mod internal;
+mod live_work;
 mod page;
 mod page_tools;
 mod pip;
@@ -160,6 +163,7 @@ pub use agent_marks::{
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;
+pub(crate) use live_work::can_be_asked;
 pub(crate) use page::text_answer;
 pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, page_text_script};
 pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
@@ -204,6 +208,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         reader::all(),
         curtain::all(),
         pip::all(),
+        live_work::all(),
         update::all(),
         popup::all(),
         dialog::all(),
@@ -566,9 +571,9 @@ mod tests {
     #[test]
     fn every_module_of_commands_has_its_group() {
         // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`,
-        // #28 `split`, ADR-009 `agent`): a module whose `all()` is left out of `all()` has no
+        // #28 `split`, ADR-009 `agent`, #114 `live_work`): a module whose `all()` is left out of `all()` has no
         // command.
-        assert_eq!(all().len(), 27);
+        assert_eq!(all().len(), 28);
     }
 
     #[test]

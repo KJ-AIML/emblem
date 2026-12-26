@@ -4434,6 +4434,8 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("pip.toggleForTest", &[Surface::Script]),
     ("pip.finish", &[Surface::Internal]),
     ("pip.leave", &[Surface::Internal]),
+    // #114: the engine asks a page that left the screen what it holds.
+    ("tab.askLiveWork", &[Surface::Internal]),
     // P3 Task 15: the signed updater. `update.start`, `update.check` and `update.finish` are the
     // engine's own; the two ForTest presses are the bench's way to the buttons, in test worlds only.
     ("update.start", &[Surface::Internal]),

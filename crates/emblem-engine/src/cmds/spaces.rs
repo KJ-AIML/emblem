@@ -181,7 +181,13 @@ fn arrive(ctx: &mut Ctx<'_>, space: &Space, sleep_pins: bool, pick: Pick) -> Opt
     let now = ctx.now();
     if sleep_pins {
         for t in lifecycle::sleep_on_leave(&st.strip, &st.settings) {
-            if let Transition::Sleep(id) = t {
+            // A pin that is on screen until now is asked first (`live_work`).
+            if let Transition::Sleep(id) = t
+                && !st
+                    .strip
+                    .get(id)
+                    .is_some_and(|tab| super::live_work::unasked(ctx, tab))
+            {
                 ctx.emit(Event::TabLife {
                     id,
                     life: Life::Sleeping,
@@ -963,8 +969,9 @@ impl Command for TabMoveToSpace {
                 tab: tab.id,
                 snapshot: false,
             });
-        } else if tab.pinned && tab.life.has_view() {
-            // A pin in a space that is not shown sleeps at once, as the pins of a space left do.
+        } else if tab.pinned && tab.life.has_view() && !super::live_work::unasked(ctx, tab) {
+            // A pin in a space that is not shown sleeps at once, as the pins of a space left do
+            // (one that was on screen is asked first).
             let alone = Strip {
                 tabs: vec![tab.clone()],
                 ..Strip::default()

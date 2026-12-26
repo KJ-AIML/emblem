@@ -47,6 +47,8 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+emblem-blueprint.workspace = true
+emblem-testkit.workspace = true
 tempfile.workspace = true
 
 # WebView2 needs an STA UI thread and Win32 message loop, which libtest worker threads are not;

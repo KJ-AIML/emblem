@@ -716,8 +716,9 @@ impl BrowserState {
                         tab.loading = false;
                         tab.load_began = None;
                         tab.dialogs.clear();
-                        // The floating window went with the view.
+                        // The floating window went with the view, and so did what the page held.
                         tab.pip = false;
+                        tab.hold = tab.hold.without_page();
                         tab.failed = None;
                         // The picker lived in the view's page.
                         self.picks.remove(id);
