@@ -1001,6 +1001,8 @@ impl WebEngine for WkEngine {
                 );
                 Ok(None)
             }
+            // Its scripts run to their end in one turn: nothing is left to stop.
+            Effect::AgentCancel { .. } => Ok(None),
             Effect::AgentElementFacts {
                 tab,
                 refs,

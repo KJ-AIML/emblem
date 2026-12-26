@@ -481,8 +481,14 @@ fn act_native_with_fallback(
     events: crate::Events,
 ) {
     let locate_script = agent_act_locate_script(req.ref_id, req.action, req.keys);
-    let fallback_script =
-        agent_act_script(req.ref_id, req.action, req.value, req.keys, req.checked);
+    let fallback_script = agent_act_script(
+        req.ref_id,
+        req.action,
+        req.value,
+        req.keys,
+        req.checked,
+        None,
+    );
     let action = req.action;
     let keys_owned = req.keys.map(str::to_owned);
     let ctx = ActContext {
@@ -574,7 +580,14 @@ fn act_js_path(
         None
     };
 
-    let act_script = agent_act_script(req.ref_id, req.action, req.value, req.keys, req.checked);
+    let act_script = agent_act_script(
+        req.ref_id,
+        req.action,
+        req.value,
+        req.keys,
+        req.checked,
+        None,
+    );
     let ctx = ActContext {
         web: web.clone(),
         delegate: delegate.clone(),
@@ -724,7 +737,7 @@ pub(crate) fn fill_form_on_tab(
         None
     };
 
-    let script = agent_fill_form_script(req.fields);
+    let script = agent_fill_form_script(req.fields, None);
     let ctx = ActContext {
         web: web.clone(),
         delegate: delegate.clone(),

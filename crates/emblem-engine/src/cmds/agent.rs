@@ -11,7 +11,7 @@
 
 use emblem_domain::dialogs::MAX_ANSWER;
 use emblem_domain::{BrowserState, DialogAnswer, DialogKind, Event};
-use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, ReplyId, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +129,8 @@ pub const MIN_WAIT_FOR_TIMEOUT_MS: u64 = 50;
 pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 30_000;
 
 const AGENT_FILL_FORM_JS: &str = include_str!("agent_fill_form.js");
+/// Puts text into a field and reads it back, for the two scripts that fill (`typer`).
+const AGENT_TYPE_JS: &str = include_str!("agent_type.js");
 const AGENT_WAIT_FOR_JS: &str = include_str!("agent_wait_for.js");
 const AGENT_FIND_REFS_JS: &str = include_str!("agent_find_refs.js");
 const AGENT_SHIM_JS: &str = include_str!("agent_shim.js");
@@ -391,6 +393,10 @@ pub const AGENT_ADDRESS_USERINFO: &str = "addresses with a user name are not ope
 /// profile switch, Agent access off).
 pub const AGENT_CONFIRM_SESSION_ENDED: &str =
     "session ended: the agent session ended before the person answered";
+
+/// What a call answers when its session ended while it was changing the page.
+pub const AGENT_STOPPED: &str =
+    "session ended: stopped while it was working in the page, so part of it may be done";
 
 /// What a session's ask answers while another ask of the same session waits for the person (an
 /// origin prompt or a confirmation bar, ADR-011 decision 2): refused at once, never queued. The
@@ -992,14 +998,24 @@ pub(crate) struct RawActResult {
     pub navigated: bool,
 }
 
+fn call_token(settle: Option<ReplyId>) -> String {
+    settle.map_or_else(|| "null".to_owned(), |reply| reply.0.to_string())
+}
+
 /// Builds the isolated-world JavaScript invocation for `agent.act`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
+///
+/// `settle`: `Some(the call's reply)` when the engine awaits the promise the script then answers. It
+/// gives the page time to take the text and draw it before the field is read back, and
+/// `agent_cancel_script` stops it. `None` for an engine that cannot await it (WebKit's
+/// `evaluateJavaScript`): it answers at once, and rich text is set the old way.
 pub fn agent_act_script(
     ref_id: &str,
     action: AgentAction,
     value: Option<&str>,
     keys: Option<&str>,
     checked: Option<bool>,
+    settle: Option<ReplyId>,
 ) -> String {
     let opts = serde_json::json!({
         "refId": ref_id,
@@ -1008,7 +1024,19 @@ pub fn agent_act_script(
         "keys": keys,
         "checked": checked,
     });
-    format!("({AGENT_ACT_JS})({opts})")
+    format!(
+        "({AGENT_ACT_JS})({opts},({AGENT_TYPE_JS})({}))",
+        call_token(settle)
+    )
+}
+
+/// Tells the script of the call `reply` (`agent_act_script`, `agent_fill_form_script`) in this
+/// frame to do nothing more, also when it has not started (`Effect::AgentCancel`).
+pub fn agent_cancel_script(reply: ReplyId) -> String {
+    format!(
+        "(globalThis.__emblemAgentStopped ??= new Set()).add({}); ''",
+        reply.0
+    )
 }
 
 /// Builds the isolated-world JavaScript invocation that resolves a ref, scrolls it into view,
@@ -1263,13 +1291,16 @@ pub struct AgentFillFormOutput {
 
 /// Builds the isolated-world JavaScript invocation for `agent.fillForm`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
-pub fn agent_fill_form_script(fields: &[(String, String)]) -> String {
+pub fn agent_fill_form_script(fields: &[(String, String)], settle: Option<ReplyId>) -> String {
     let list: Vec<serde_json::Value> = fields
         .iter()
         .map(|(ref_id, value)| serde_json::json!({ "ref_id": ref_id, "value": value }))
         .collect();
     let opts = serde_json::json!({ "fields": list });
-    format!("({AGENT_FILL_FORM_JS})({opts})")
+    format!(
+        "({AGENT_FILL_FORM_JS})({opts},({AGENT_TYPE_JS})({}))",
+        call_token(settle)
+    )
 }
 
 /// Parses the `{ fill, snapshot }` JSON envelope returned by `Effect::AgentFillForm`.

@@ -1206,6 +1206,7 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
     sc.rt.engine.end_agent_session(
         sc.s,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut sc.rt.web,
         &mut sc.rt.host,
     );
     let old = sc.rt.attempt(

@@ -771,7 +771,7 @@ impl Engine {
     }
 
     /// The session `session` ended: each call of it still held (its facts being read, or the bar
-    /// showing) is answered "session ended". A call already running is left to finish.
+    /// showing) is answered "session ended". One already running is stopped by `stop_running_of`.
     pub(super) fn end_held_of(&mut self, session: u64, host: &mut dyn Host) {
         let doomed: Vec<ReplyId> = self
             .held

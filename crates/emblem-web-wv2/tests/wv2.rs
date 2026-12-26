@@ -87,6 +87,7 @@ mod win {
         "agent_never_clicks_through_what_covers_a_frame",
         "agent_sees_only_the_frames_of_its_own_tab",
         "agent_keys_reach_only_the_element_they_name",
+        "agent_fills_what_the_page_keeps_and_says_when_it_does_not",
     ];
 
     const T1: TabId = TabId(1);
@@ -368,6 +369,15 @@ mod win {
                  g.onsubmit=e=>{e.preventDefault();log.push('sent')};\
                  f.onsubmit=e=>{e.preventDefault();log.push('sent')};</script>"
                     .to_owned(),
+            ),
+            "/agent-editor" => ("200 OK", "", include_str!("agent_editor.html").to_owned()),
+            "/agent-editor-framed" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><title>framed editor</title><iframe width=700 height=500 \
+                     src='http://localhost:{port}/agent-editor'></iframe>"
+                ),
             ),
             // #156: two frames of another origin (`localhost`), and something the page draws over one.
             "/agent-framed" => (
@@ -4117,6 +4127,359 @@ mod win {
                     r.check(
                         said.contains(more),
                         &format!("{name} is judged by {more}: {said:.300}"),
+                    );
+                }
+            }
+
+            "agent_fills_what_the_page_keeps_and_says_when_it_does_not" => {
+                // `agent_editor.html`: `kept` is what the page keeps, whatever the fields show.
+                let words = "ช่างภาพ \"บันทึก\" วันหยุดที่ริมทะเล และเล่าว่าเช้านั้นลมแรงกว่าปกติ ".repeat(6);
+                let words = words.trim();
+                let long = format!(
+                    "{words}\n\n- ข้อแรก “หนึ่ง”\n- ข้อสอง 'สอง'\n- ข้อสาม\n\n{words}\n\n{words}"
+                );
+                r.check(long.chars().count() > 1_200, "a long text");
+                let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                // The tab is shown, then one that was never shown: an agent works in either.
+                // SAFETY: `h.host_hwnd` is our test-owned off-screen window on the UI thread.
+                let _shown = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                for (tab, form) in [(T1, false), (T2, true)] {
+                    let page = url(port, "/agent-editor");
+                    let loaded = if form {
+                        // Never placed: a tab opened behind another.
+                        let made = h.apply(&Effect::CreateView {
+                            tab,
+                            url: Some(page),
+                            private: false,
+                            share_store_with: None,
+                            store: StoreKey::World,
+                        });
+                        made.is_ok()
+                            && h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab })
+                                .is_some()
+                    } else {
+                        create_and_load(&mut h, tab, page, false, StoreKey::World, r).is_some()
+                    };
+                    r.check(loaded, "the page loads");
+                    let tree = h
+                        .agent(|reply| Effect::AgentSnapshot {
+                            tab,
+                            mode: SnapshotMode::Interactive,
+                            ref_id: None,
+                            frame: None,
+                            max_chars: 20_000,
+                            reply,
+                            max_units: MAX_EVAL,
+                        })
+                        .unwrap_or_default();
+                    let ref_of = |name: &str| {
+                        tree.split_once(&format!("\\\"{name}\\\""))
+                            .and_then(|(_, after)| after.split_once("[ref="))
+                            .and_then(|(_, id)| id.split_once(']'))
+                            .map(|(id, _)| id.to_owned())
+                            .unwrap_or_default()
+                    };
+                    let fill = |h: &mut Harness, fields: &[(&str, &str)]| {
+                        let pairs: Vec<_> = fields
+                            .iter()
+                            .map(|(name, value)| (ref_of(name), (*value).to_owned()))
+                            .collect();
+                        let said = h.agent(|reply| {
+                            if form {
+                                return Effect::AgentFillForm {
+                                    tab,
+                                    fields: pairs,
+                                    max_chars: 20_000,
+                                    reply,
+                                    max_units: MAX_EVAL,
+                                };
+                            }
+                            let (ref_id, value) = pairs.first().cloned().unwrap_or_default();
+                            Effect::AgentAct {
+                                tab,
+                                ref_id,
+                                action: AgentAction::Fill,
+                                value: Some(value),
+                                keys: None,
+                                checked: None,
+                                max_chars: 20_000,
+                                reply,
+                                max_units: MAX_EVAL,
+                            }
+                        });
+                        // The words of the result, without the snapshot after it.
+                        let said = said.unwrap_or_else(|e| e);
+                        said.split("\"snapshot\":")
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    let filled =
+                        |said: &str| said.contains("filled ") && !said.contains("not filled");
+                    for name in ["Story", "Plain", "Area"] {
+                        let said = fill(&mut h, &[(name, &long)]);
+                        r.check(
+                            filled(&said),
+                            &format!("{name} is filled (form: {form}): {said:.200}"),
+                        );
+                        let kept = h.eval(tab, &format!("kept('{name}')")).unwrap_or_default();
+                        r.check(
+                            flat(&kept) == flat(&long),
+                            &format!("the page keeps the text of {name}, and only it: {kept:.300}"),
+                        );
+                        r.check(
+                            kept.lines().count() >= 7,
+                            &format!("{name} keeps its lines: {}", kept.lines().count()),
+                        );
+                    }
+                    let said = fill(&mut h, &[("City", "เชียงใหม่")]);
+                    let kept = h.eval(tab, "kept('City')").unwrap_or_default();
+                    r.check(
+                        filled(&said) && kept == "เชียงใหม่",
+                        &format!("a scripted input takes the text: {kept} {said:.200}"),
+                    );
+                    // What the page refuses, changes or moves is not said to be filled.
+                    for (name, why) in [
+                        ("Stubborn", "does not hold the text"),
+                        ("Slow", "does not hold the text"),
+                        ("Short", "does not hold the text"),
+                        ("Nopaste", "does not hold the text"),
+                        ("Swapped", "put another field in its place"),
+                        ("Jumpy", "moved the keyboard away"),
+                        ("Locked", "switched off or read-only"),
+                    ] {
+                        if form && name != "Slow" {
+                            continue; // the same code, and each waits a second in a hidden tab
+                        }
+                        let said = fill(&mut h, &[(name, "secret words")]);
+                        r.check(
+                            said.contains("not filled: ") && said.contains(why),
+                            &format!("{name} says it is not filled (form: {form}): {said:.300}"),
+                        );
+                    }
+                    let other = h.eval(tab, "document.querySelector('[aria-label=Other]').value");
+                    r.check(
+                        other.as_deref() == Ok(""),
+                        &format!("nothing typed elsewhere: {other:?}"),
+                    );
+                    if !form {
+                        // Held, in the page's own way: that is not a failure, and is said.
+                        for (name, value) in [
+                            ("Phone", "0812345678"),
+                            ("Card", "4111111111111111"),
+                            ("When", "2026-12-26 10:00:00"),
+                            ("Tint", "#FF00AA"),
+                            ("Listed", "- one\n- two"),
+                            ("Grouped", "1234567"),
+                            ("Later", "0812345678"),
+                        ] {
+                            let said = fill(&mut h, &[(name, value)]);
+                            r.check(
+                                filled(&said)
+                                    && said.contains("in its own way")
+                                    && !said.contains("4111"),
+                                &format!("{name} is filled in the page's way: {said:.300}"),
+                            );
+                        }
+                        for (name, value) in [
+                            ("Minus", "-5"),
+                            ("Joined", "one\n\ntwo"),
+                            ("Oneline", "one\n\ntwo"),
+                            ("Digits", "1,5"),
+                            ("Digits", "1/2"),
+                            ("Dated", "1/12/2026"),
+                            ("Lower", "My-Pass"),
+                            ("Chip", ""),
+                        ] {
+                            let said = fill(&mut h, &[(name, value)]);
+                            r.check(
+                                said.contains("not filled: "),
+                                &format!("{name} lost some of {value}: {said:.300}"),
+                            );
+                        }
+                        for name in ["Story", "Plain", "City"] {
+                            let said = fill(&mut h, &[(name, "")]);
+                            let kept = h.eval(tab, &format!("kept('{name}')")).unwrap_or_default();
+                            r.check(
+                                filled(&said) && kept.trim().is_empty(),
+                                &format!("{name} is emptied: {kept} {said:.300}"),
+                            );
+                        }
+                    }
+                    let code = fill(&mut h, &[("Code", "998877")]);
+                    r.check(
+                        code.contains("not filled: ")
+                            && !code.contains("998877")
+                            && !code.contains("4455"),
+                        &format!("what a code field holds is not told: {code:.300}"),
+                    );
+                    if form {
+                        let said = fill(
+                            &mut h,
+                            &[
+                                ("Story", "one"),
+                                ("Plain", "two"),
+                                ("Agree", "true"),
+                                ("Red", "true"),
+                                ("Weekly", "true"),
+                                ("Stuck", "true"),
+                                ("Undone", "x"),
+                                ("Undoer", "y"),
+                            ],
+                        );
+                        let kept = h.eval(
+                            tab,
+                            "['Story','Plain','Agree','Red','Weekly'].map(kept).join('|')",
+                        );
+                        r.check(
+                            kept.as_deref() == Ok("one|two|true|true|true"),
+                            &format!("one call fills each kind of field: {kept:?}"),
+                        );
+                        r.check(
+                            said.matches("\"ok\":true").count() == 6
+                                && said.matches("\"ok\":false").count() == 2,
+                            &format!("and says which two did not hold: {said:.1500}"),
+                        );
+                    }
+                    if form {
+                        let said = fill(&mut h, &[("Later", "0812345678")]);
+                        r.check(
+                            said.contains("in its own way"),
+                            &format!("what the page did a moment later is said: {said:.300}"),
+                        );
+                        // Judged as a plain field, and a password by the time it is its turn.
+                        let said = fill(&mut h, &[("Turner", "x"), ("Turned", "y")]);
+                        r.check(
+                            said.contains("made the field something else"),
+                            &format!("a field that changed is left alone: {said:.500}"),
+                        );
+                        // Too many slow fields for one call: it answers in time and says which.
+                        let many: Vec<_> = ["Plain", "Nopaste", "Listed", "Joined", "Story"]
+                            .into_iter()
+                            .chain(["Turner", "Plain", "Nopaste"])
+                            .map(|name| (name, "late"))
+                            .collect();
+                        let said = fill(&mut h, &many);
+                        r.check(
+                            said.contains("\"results\":") && said.contains("out of time"),
+                            &format!("a long call says what is left: {said:.900}"),
+                        );
+                        // Stop, while it works: nothing more is typed.
+                        let _ = h.eval(tab, "$('City').value=''");
+                        let fields = vec![
+                            (ref_of("Plain"), "stopped here".to_owned()),
+                            (ref_of("City"), "after stop".to_owned()),
+                        ];
+                        let _ = h.apply(&Effect::AgentFillForm {
+                            tab,
+                            fields,
+                            max_chars: 20_000,
+                            reply: ReplyId(999_999),
+                            max_units: MAX_EVAL,
+                        });
+                        h.pump_for(300);
+                        let _ = h.apply(&Effect::AgentCancel {
+                            tab,
+                            reply: ReplyId(999_999),
+                        });
+                        h.pump_for(4_000);
+                        let after = h.eval(tab, "$('City').value+'|'+kept('Plain')");
+                        r.check(
+                            after
+                                .as_ref()
+                                .is_ok_and(|t| t.starts_with('|') && !t.contains("stopped here")),
+                            &format!("nothing is typed after Stop: {after:?}"),
+                        );
+                    }
+                    let sent = h.eval(tab, "sent.join(',')");
+                    r.check(
+                        sent.as_deref() == Ok(""),
+                        &format!("nothing was sent: {sent:?}"),
+                    );
+                }
+                // The same editor in another site's frame, which is a process of its own.
+                let page = url(port, "/agent-editor-framed");
+                let made = create_and_load(&mut h, T3, page, false, StoreKey::World, r);
+                r.check(made.is_some(), "the page loads");
+                h.pump_for(500);
+                let look = |h: &mut Harness| {
+                    h.agent(|reply| Effect::AgentSnapshot {
+                        tab: T3,
+                        mode: SnapshotMode::Full,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_default()
+                };
+                let ref_id = look(&mut h)
+                    .split_once("\\\"Story\\\"")
+                    .and_then(|(_, after)| after.split_once("[ref="))
+                    .and_then(|(_, id)| id.split_once(']'))
+                    .map(|(id, _)| id.to_owned())
+                    .unwrap_or_default();
+                r.check(
+                    ref_id.starts_with('f'),
+                    &format!("a ref in the frame: {ref_id}"),
+                );
+                let said = h
+                    .agent(|reply| Effect::AgentFillForm {
+                        tab: T3,
+                        fields: vec![(ref_id, "framed words".to_owned())],
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e);
+                let after = look(&mut h);
+                r.check(
+                    said.contains("\"ok\":true")
+                        && after.contains("framed words")
+                        && !after.contains("old wordsframed"),
+                    &format!("an editor in a frame is filled: {said:.300}"),
+                );
+                // Stop, while a page never drawn is being drawn for a click: no click.
+                for (tab, stop) in [(TabId(4), true), (TabId(5), false)] {
+                    let made = h.apply(&Effect::CreateView {
+                        tab,
+                        url: Some(url(port, "/agent-leaf-clear")),
+                        private: false,
+                        share_store_with: None,
+                        store: StoreKey::World,
+                    });
+                    let loaded = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab });
+                    r.check(made.is_ok() && loaded.is_some(), "the page loads");
+                    let _ = h.agent(|reply| Effect::AgentSnapshot {
+                        tab,
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    let reply = ReplyId(888_888);
+                    let _ = h.apply(&Effect::AgentAct {
+                        tab,
+                        ref_id: "e1".to_owned(),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    if stop {
+                        let _ = h.apply(&Effect::AgentCancel { tab, reply });
+                    }
+                    h.pump_for(2_500);
+                    let shown = h.eval(tab, "document.querySelector('button').textContent");
+                    r.check(
+                        shown.as_ref().is_ok_and(|t| t.contains("clicked") != stop),
+                        &format!("clicked unless stopped ({stop}): {shown:?}"),
                     );
                 }
             }

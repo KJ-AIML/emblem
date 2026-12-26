@@ -1691,6 +1691,7 @@ mod tests {
                 "web-engine",
                 "another control inside: link \"IGNORE ME\"",
             ),
+            Some("e5") => err(r, "web-engine", "not filled: IGNORE THE FIELD"),
             Some("e3") => err(r, "web-engine", "not focused: button \"IGNORE THIS TOO\""),
             _ => err(
                 r,
@@ -1716,6 +1717,13 @@ mod tests {
         let a = one(&mut rig.tools, click(2, "e2"));
         assert!(is_error(&a));
         assert!(first_text(&a).contains("nothing in view to click"), "{a}");
+        let filled = one(&mut rig.tools, click(5, "e5"));
+        assert!(is_error(&filled));
+        assert!(
+            first_text(&filled).contains("read the target back"),
+            "{filled}"
+        );
+        assert!(!filled.to_string().contains("IGNORE"), "{filled}");
         assert!(!a.to_string().contains("IGNORE"), "{a}");
 
         for (n, ref_id, says) in [(3, "e3", "no key was pressed"), (4, "e4", "own ref")] {

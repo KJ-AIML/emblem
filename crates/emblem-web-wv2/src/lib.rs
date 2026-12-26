@@ -1393,6 +1393,10 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
+            Effect::AgentCancel { tab, reply } => {
+                self.run_on_view(*tab, PendingOp::AgentCancel(*reply))?;
+                Ok(None)
+            }
             Effect::AgentElementFacts {
                 tab,
                 refs,
