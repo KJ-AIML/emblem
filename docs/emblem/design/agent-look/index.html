@@ -1,0 +1,67 @@
+<!doctype html><html lang="th"><meta charset="utf-8"><title>Emblem: หน้าตาตอน Claude ทำงาน</title>
+<meta name="viewport" content="width=device-width">
+<style>
+*{box-sizing:border-box;margin:0}
+:root{--sans:"Segoe UI Variable Text","Segoe UI","Leelawadee UI",system-ui,sans-serif}
+body{font:14px/1.55 var(--sans);background:#e9e9ec;color:#1d1d1f;padding:36px;min-width:1360px}
+h1{font-size:24px;font-weight:600;line-height:1.3}h2{font-size:18px;font-weight:600;line-height:1.35}
+.lead{margin:6px 0 26px;color:#55555b;max-width:760px}
+section{margin-bottom:34px}.head{display:flex;align-items:center;gap:14px;margin-bottom:12px}
+.head p{color:#55555b;max-width:820px}.sizes{display:flex;align-items:center;gap:12px;margin-left:auto}
+.rec{font-size:12px;font-weight:600;color:#0a64d8;margin-left:8px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.win{--frame:#131313;--chrome:#232326;--page:#1b1b1d;--rule:#3a3a3f;--ink:#f2f2f4;--dim:#9a9aa0;--panel:#2c2c30;--sel:#3a3a3f;--accent:#4c9bff;--fill:#1f6fe0;--warn:#ff6b5b;--att:#ffb454;
+ --paper1:#fff8ea;--paper2:#ebddc2;--flap1:#2647d8;--flap2:#5b82ff;--cut:#2647d8;
+ position:relative;height:236px;border-radius:12px;background:var(--frame);color:var(--ink);font-size:12px;display:flex;overflow:hidden;box-shadow:0 10px 28px #0003}
+.light .win{--frame:#f4f4f4;--chrome:#f2f2f4;--page:#fff;--rule:#d9d9de;--ink:#1d1d1f;--dim:#65656b;--panel:#fff;--sel:#fff;--accent:#0a64d8;--fill:#0a64d8;--warn:#c0392b;--att:#8a5000;
+ --paper1:#2f56f0;--paper2:#1c33b8;--flap1:#7c9bff;--flap2:#c8d7ff;--cut:#fff}
+.side{width:148px;padding:12px 8px;display:flex;flex-direction:column;gap:3px;flex:none}
+.tab{height:28px;border-radius:7px;display:flex;align-items:center;gap:7px;padding:0 8px;white-space:nowrap;overflow:hidden}
+.tab.on{background:var(--sel)}.tab i{width:14px;height:14px;border-radius:4px;background:#808b23;flex:none}.tab b{font-weight:400;overflow:hidden;text-overflow:ellipsis}
+.grp{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:11px;margin:12px 8px 3px}
+.main{flex:1;min-width:0;margin:8px 8px 8px 0;border-radius:10px;background:var(--page);overflow:hidden;display:flex;flex-direction:column;border:1px solid #8882}
+.bar{height:34px;flex:none;display:flex;align-items:center;gap:8px;padding:0 8px;background:var(--chrome);border-bottom:1px solid var(--rule)}
+.nav{color:var(--dim);letter-spacing:7px;font-size:13px}.url{flex:1;height:24px;border-radius:12px;background:var(--panel);display:flex;align-items:center;justify-content:center;color:var(--dim);min-width:0}
+.ind{display:flex;align-items:center;gap:6px;font-size:11px;white-space:nowrap}
+.ban{height:32px;flex:none;display:flex;align-items:center;gap:8px;padding:0 8px 0 10px;background:var(--chrome);border-bottom:1px solid var(--rule)}
+.ban span{color:var(--dim)}.ban .btn,.ind .btn{margin-left:auto}
+.btn{height:22px;padding:0 10px;border-radius:11px;border:1px solid var(--rule);display:inline-flex;align-items:center;font-size:11px;font-weight:500;white-space:nowrap}
+.btn.l{height:32px;border-radius:16px;padding:0 14px;font-size:12px}.btn.f{background:var(--fill);border-color:var(--fill);color:#fff}
+.page{flex:1;padding:22px 26px}.page u{display:block;text-decoration:none;height:9px;border-radius:5px;background:var(--ink);opacity:.1;margin-bottom:11px}
+.pill{position:absolute;left:158px;right:18px;top:12px;border-radius:24px;background:var(--panel);border:1px solid var(--rule);box-shadow:0 4px 12px #0004;padding:8px;z-index:2}
+.pill .r{display:flex;gap:10px;align-items:flex-start;padding-right:8px}.pill strong{font-size:13px;font-weight:600;display:block;margin-top:1px}.pill .d{color:var(--dim)}
+.pill .b{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
+.badge{width:32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;flex:none;position:relative}
+.dot{position:absolute;right:-5px;top:-4px;width:9px;height:9px;border-radius:50%;background:var(--att);border:2px solid var(--panel);box-sizing:content-box}
+.o0 .ind,.o0 .ban{color:var(--warn)}.o0 .ban{border-color:var(--warn)}
+.o0 .badge{background:color-mix(in srgb,var(--att) 18%,transparent);color:var(--att)}
+.o2 .badge{border:1px solid var(--rule)}
+.o3 .ban{background:linear-gradient(100deg,#3d64f5,#2647d8 60%,#1a2e9e);border:0;color:#fff8ea}.o3 .ban span{color:#dfe5ff}.o3 .ban .btn{background:#fff8ea;border-color:#fff8ea;color:#1a2e9e}
+.o3 .pill{background:linear-gradient(135deg,#3d64f5,#2647d8 55%,#1a2e9e);border-color:#5b82ff;color:#fff8ea}.o3 .pill .d{color:#dfe5ff}.o3 .pill .btn{border-color:#fff8ea77}.o3 .pill .btn.f{background:#fff8ea;border-color:#fff8ea;color:#1a2e9e}
+.o3 .dot{background:#ffb454;border-color:#2f55e6}
+svg{display:block;flex:none}
+</style>
+<h1>หน้าตาตอน Claude ทำงานใน Emblem</h1>
+<p class="lead">ซ้ายคือตอนขออนุญาต ขวาคือตอนกำลังทำงานอยู่ในแท็บ</p>
+<main></main>
+<script>
+const q=new URLSearchParams(location.search);if(q.get('t')==='light')document.body.className='light';
+let n=0;
+const body='M672,252.3 A305,305 0 1 0 672,771.7 Z',flap='M672,252.3 Q425.5,512 672,771.7 Z',T='translate(12 12) rotate(45 512 512)';
+const arrow='M352,322 L352,650 L436,574 L492,700 L552,673 L496,549 L610,540 Z';
+const ic=[
+ s=>`<svg width="${s}" height="${s}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.75" y="5.5" width="10.5" height="8" rx="2.5"/><path d="M8 5.5V2.5M6 9v1M10 9v1"/></svg>`,
+ (s,c)=>{const i=++n,p=c?['#fff8ea','#ebddc2','#5b82ff','#b4c8ff','#2647d8']:['var(--paper1)','var(--paper2)','var(--flap1)','var(--flap2)','var(--cut)'];
+  return `<svg width="${s}" height="${s}" viewBox="207 207 634 634"><defs><linearGradient id="p${i}" x1="0" y1="0" x2="1" y2="1"><stop style="stop-color:${p[0]}"/><stop offset="1" style="stop-color:${p[1]}"/></linearGradient></defs><path transform="${T}" d="${body}" fill="url(#p${i})"/><path transform="${T}" d="${flap}" style="fill:${p[3]}"/><path d="${arrow}" transform="translate(-14 -36)" style="fill:${p[4]}"/></svg>`},
+ s=>`<svg width="${s}" height="${s}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 13.4A5.75 5.75 0 1 1 13.4 9.6"/><path d="M13.4 9.6C10.6 9.4 9.4 10.6 9.6 13.4Z"/></svg>`,
+ s=>{const i=++n;return `<svg width="${s}" height="${s}" viewBox="0 0 32 32"><defs><linearGradient id="c${i}" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#5b82ff"/><stop offset="1" stop-color="#2647d8"/></linearGradient><linearGradient id="d${i}" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff8ea"/><stop offset="1" stop-color="#ebddc2"/></linearGradient></defs><circle cx="11.5" cy="12" r="9.5" fill="url(#c${i})" stroke="#c8d7ff" stroke-width="1.4"/><path d="M29.6 18.2A9.5 9.5 0 1 0 19.4 28.7Z" transform="rotate(0)" fill="url(#d${i})"/><path d="M29.6 18.2Q20.5 19.4 19.4 28.7Z" fill="#b4c8ff"/></svg>`}];
+const O=[
+ {t:'ตอนนี้',p:'หน้าหุ่นยนต์ อีโมจิ และตัวหนังสือแดงทั้งแถบ แดงของ Emblem แปลว่ามีอะไรผิดปกติ แต่ตรงนี้ไม่มี',ban:'<b style="font-weight:400">Controlled by claude-code (act)</b>',ind:'claude-code · act',g:'🤖 Agent'},
+ {t:'ก. สติกเกอร์',rec:1,p:'Claude คือสติกเกอร์อีกแผ่นที่คุณแปะไว้บนแท็บ กระดาษครีมและมุมลอกแบบเดียวกับไอคอนแอป มีลูกศรเมาส์บอกว่ามันกดได้ แถบเป็นสีกลาง จุดเหลืองขึ้นเฉพาะตอนรอคุณตอบ',ban:'<b style="font-weight:600">claude-code is using this tab</b><span>Can click and type</span>',ind:'claude-code',g:'Agent'},
+ {t:'ข. เส้นเงียบ',p:'ใช้เส้น 1.5 เหมือนไอคอนอื่นในแถบเครื่องมือ ไม่มีสีเลย กลมกลืนที่สุด แต่มองผ่านง่ายว่า Claude กำลังทำงานอยู่',ban:'<b style="font-weight:600">claude-code is using this tab</b><span>Can click and type</span>',ind:'claude-code',g:'Agent'},
+ {t:'ค. แถบโคบอลต์',p:'ยกพื้นน้ำเงินจากหน้า Welcome มาทั้งแถบ สติกเกอร์สองแผ่นคือคุณกับ Claude เห็นชัดที่สุดว่าใครคุมแท็บ แต่แย่งสายตาจากหน้าเว็บ',ban:'<b style="font-weight:600">claude-code is using this tab</b><span>Can click and type</span>',ind:'claude-code',g:'Agent'}];
+const page='<div class="page"><u style="width:46%;height:16px"></u><u style="width:88%"></u><u style="width:93%"></u><u style="width:71%"></u><u style="width:84%"></u></div>';
+const side=(k,on)=>`<div class="side"><div class="tab"><i></i><b>Inbox</b></div><div class="tab ${on?'':'on'}"><i style="background:#2c964f"></i><b>รุ่งสางโภชนา</b></div><div class="grp">${k?ic[k](14):''}<span>${O[k].g}</span></div><div class="tab ${on?'on':''}"><i style="background:#eb6b0a"></i><b>Flight search</b></div></div>`;
+const win=(k,work)=>{const o=O[k];return `<div class="win">${side(k,work)}<div class="main"><div class="bar"><span class="nav">‹›</span><div class="url">${work?'flights.example':'rungsang.example'}</div>${work?`<div class="ind">${k?ic[k](16):''}${o.ind}<span class="btn">Stop</span></div>`:''}</div>${work?`<div class="ban">${k?ic[k](18,k==1&&0):''}${o.ban}<div class="btn">Stop</div></div>`:''}${page}</div>${work?'':`<div class="pill"><div class="r"><div class="badge">${ic[k](k==0?17:k==2?18:32)}${k?'<div class="dot"></div>':''}</div><div><strong>${k?'claude-code wants to use Emblem':'“claude-code” 2.1.358 wants to use Emblem'}</strong><div class="d">${k?'It can click, type, open and close tabs on sites you allow.':'act: click, type, open and close tabs, on the sites you allow.'}</div><div class="d">emblem-mcp.exe · unsigned · pid 4120</div><div class="d">Spaces: ${k?'':'🤖 '}Agent (signed out)</div></div></div><div class="b"><div class="btn l">Deny</div><div class="btn l">Allow once</div><div class="btn l f">Allow for this session</div></div></div>`}</div>`};
+document.querySelector('main').innerHTML=O.map((o,k)=>`<section class="o${k}" id="o${k}"><div class="head"><div><h2>${o.t}${o.rec?'<span class="rec">แนะนำ</span>':''}</h2><p>${o.p}</p></div><div class="sizes ${''}" >${[64,32,16].map(s=>`<div class="win" style="height:auto;padding:10px;border-radius:10px;box-shadow:none;background:var(--chrome)">${ic[k](s)}</div>`).join('')}</div></div><div class="pair">${win(k,0)}${win(k,1)}</div></section>`).join('');
+</script></html>
