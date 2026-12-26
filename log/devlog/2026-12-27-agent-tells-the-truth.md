@@ -16,7 +16,11 @@ From an agent's report after real use: `find` with refs answered "0 matches" for
 - The shared parts apply to it. It does not wait after a click (G-14). `emblem-web-wk` was edited without a compiler: see "Needs Mac verify" in `docs/emblem/windows-status.md`.
 
 ## Numbers
-NUMBERS
+- `ci-local`: ok, 3,320 passed, 0 failed, 36 ignored.
+- Live WebView2: 32 of 33 tests in the whole run. `the_app_draws_the_page_menu_and_answers_it` got no right-click menu there and passed 3 of 3 alone, on the same code.
+- 12 breakages on purpose, all caught (one by a test the script's filter had left out; run by hand).
+- `agent_acts_on_a_tab_never_shown`, limit 5 s: 1.4 to 1.5 s with the PC quiet. While the PC was busy, 0.9 to 4.2 s without the wait and 5.0 s with a wait of 400 ms.
+- Two independent reviews. The fixes to the second were not reviewed again.
 
 ## `[decided-by-agent]`
 - 250 ms: a click that moves nothing answers that much later. 400 ms was tried first and broke the time limit of `agent_acts_on_a_tab_never_shown` (5 s) on a busy PC.
