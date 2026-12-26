@@ -75,7 +75,7 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **The Agent Space**: the agent's tabs open there, in the background, signed out of everything (its
   own cookies and storage). Your own spaces are invisible to it unless you turn them on in the bar;
   private tabs and Emblem's own pages (`emblem://`) never are. With Spaces off in Settings, its tabs
-  show after yours in the sidebar, under "🤖 Agent".
+  show after yours in the sidebar, under "Agent" with the agent mark.
 - **Site prompts**: before the agent may click, type or answer dialogs on a site, it must ask for that
   site (scheme, host and port), and Emblem asks you: "… wants to act on https://example.com". A grant
   lasts until the session ends.

@@ -56,10 +56,11 @@ pub enum RowKind {
     Rule,
 }
 
-/// What stands before a row's label: a space's emoji.
+/// What stands before a row's label: a space's emoji, or the agent's mark (the Agent Space).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lead {
     Emoji(String),
+    Agent,
 }
 
 /// One row of a menu; `A` is what choosing it asks for.
@@ -525,7 +526,7 @@ pub fn panel(left: f32, width: f32, bottom: f32, max_h: f32, theme: Theme) -> Di
 }
 
 /// What leads a row: its emoji in a 20 pt cell.
-fn lead_element(lead: &Lead) -> gpui::AnyElement {
+fn lead_element(lead: &Lead, theme: Theme) -> gpui::AnyElement {
     let cell = div()
         .flex()
         .flex_none()
@@ -534,6 +535,7 @@ fn lead_element(lead: &Lead) -> gpui::AnyElement {
         .w(px(LEAD_W));
     match lead {
         Lead::Emoji(emoji) => cell.text_size(px(13.)).child(emoji.clone()),
+        Lead::Agent => cell.child(crate::ui::mark::agent_mark(px(14.), theme.dark)),
     }
     .into_any_element()
 }
@@ -605,7 +607,7 @@ pub fn menu<A>(
                                 .child(if row.checked { "\u{2713}" } else { "" }),
                         )
                     })
-                    .children(row.lead.as_ref().map(lead_element))
+                    .children(row.lead.as_ref().map(|l| lead_element(l, theme)))
                     .child(
                         div()
                             .flex_1()
