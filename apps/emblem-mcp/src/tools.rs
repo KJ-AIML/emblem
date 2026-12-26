@@ -507,7 +507,7 @@ fn all_definitions() -> Value {
         {
             "name": "find",
             "description": format!(
-                "Counts the places a text appears on a page (plain text of at most {MAX_FIND_CHARS} characters; highlights are removed before answering). Or set `refs: true` to search interactive snapshot refs across frames by role, accessible name, or non-secret text/value (returning matches inside an untrusted block; never matches or echoes password/OTP/payment plaintext)."
+                "Counts the places a text appears on a page (plain text of at most {MAX_FIND_CHARS} characters; highlights are removed before answering). Or set `refs: true` to search the interactive elements the page has now, across frames, by role, accessible name, or non-secret text/value; no `snapshot` is needed first, and the refs it returns work in `act` and `fill_form` (returning matches inside an untrusted block; never matches or echoes password/OTP/payment plaintext)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -561,7 +561,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. A page may still move later: if you expect that, use `wait_for`. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -6435,7 +6435,13 @@ fn agent_snapshot_lifecycle_validation_and_truncation() -> Res<()> {
         .as_ref()
         .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::NotFound);
-    assert_eq!(stale_err.message, cmds::STALE_REF_MESSAGE);
+    assert_eq!(
+        stale_err.message,
+        format!(
+            "{}. The element is no longer on the page the tab shows, https://example.test/",
+            cmds::STALE_REF_MESSAGE
+        )
+    );
 
     // 5. Host-side max_chars backstop truncates and adds marker.
     let Outcome::Pending(cut_reply) = w.engine.execute(
@@ -6864,8 +6870,88 @@ fn agent_act_lifecycle_validation_and_diff() -> Res<()> {
         .as_ref()
         .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::NotFound);
-    assert_eq!(stale_err.message, cmds::STALE_REF_MESSAGE);
+    assert!(
+        stale_err.message.starts_with(cmds::STALE_REF_MESSAGE)
+            && stale_err.message.contains("https://example.test/"),
+        "{}",
+        stale_err.message
+    );
 
+    // 5. The tab went to another page: the snapshots are of a page that is gone, and it says so.
+    w.web_event(WebEvent::Committed {
+        tab: TabId(tab_id),
+        url: SiteUrl::parse("https://example.test/dashboard")?,
+    })?;
+    let gone = w.pending(
+        "agent.act",
+        json!({ "id": tab_id, "ref_id": "e1", "action": "click" }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::EvalResult {
+        reply: gone,
+        value: Ok(json!({ "error": cmds::STALE_REF_MESSAGE }).to_string()),
+    })?;
+    assert_eq!(
+        answer_of(&w, gone)?
+            .ok_or("no answer")?
+            .expect_err("stale")
+            .message,
+        format!(
+            "{}. There is no snapshot of the page the tab shows now, https://example.test/dashboard",
+            cmds::STALE_REF_MESSAGE
+        )
+    );
+
+    Ok(())
+}
+
+/// `agent.act` says where the tab was when it answered: a page that changed its address after the
+/// click was looked at is `navigated`, one still on its way is `loading`, and a frame's address
+/// before the click is not the tab's.
+#[test]
+fn an_act_says_where_the_tab_is_when_it_answers() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    let before = "https://shop.example/checkout";
+    for (url_before, now, moved) in [
+        (json!(before), before, false),
+        (json!(before), "https://shop.example/edit", true),
+        (Value::Null, "https://shop.example/edit", false),
+    ] {
+        for loading in [false, true] {
+            w.pending(
+                "agent.act",
+                json!({ "id": shop.0, "ref_id": "e1", "action": "hover" }),
+                act_call(s),
+            )
+            .map(|outer| {
+                let reply = acts_sent(&w).last().map(|(reply, _)| *reply);
+                (outer, reply)
+            })
+            .map_err(Into::into)
+            .and_then(|(outer, reply)| -> Res<()> {
+                if loading {
+                    w.web_event(WebEvent::Committed {
+                        tab: shop,
+                        url: SiteUrl::parse(before)?,
+                    })?;
+                } else {
+                    w.web_event(WebEvent::LoadFinished { tab: shop })?;
+                }
+                let mut said: Value = serde_json::from_str(&act_payload("hovered"))?;
+                said["act"]["url_before"] = url_before.clone();
+                said["snapshot"]["url"] = json!(now);
+                w.web_event(WebEvent::EvalResult {
+                    reply: reply.ok_or("not sent")?,
+                    value: Ok(said.to_string()),
+                })?;
+                let got = answer_of(&w, outer)?.ok_or("no answer")??;
+                assert_eq!(got["navigated"], moved, "{url_before} {now}");
+                assert_eq!(got["url"], now);
+                assert_eq!(got["loading"], loading);
+                Ok(())
+            })?;
+        }
+    }
     Ok(())
 }
 

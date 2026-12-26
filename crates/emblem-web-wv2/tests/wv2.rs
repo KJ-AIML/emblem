@@ -88,6 +88,7 @@ mod win {
         "agent_sees_only_the_frames_of_its_own_tab",
         "agent_keys_reach_only_the_element_they_name",
         "agent_fills_what_the_page_keeps_and_says_when_it_does_not",
+        "agent_finds_without_a_snapshot_and_hears_where_the_tab_went",
     ];
 
     const T1: TabId = TabId(1);
@@ -316,6 +317,19 @@ mod win {
                  <a href='/second' style='position:fixed;left:20px;top:20px;width:200px;\
                  height:40px'>Second</a>"
                     .to_owned(),
+            ),
+            // Draws itself: an address and a button of its own a moment after the click.
+            "/agent-moves" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><title>moves</title><body><button id=go>Open editor</button>\
+                     <button>Stay here</button><a href='/second'>Leave</a>\
+                     <iframe src='http://localhost:{port}/agent-leaf-clear'></iframe>\
+                     <script>go.onclick=()=>setTimeout(()=>{{history.pushState(0,'','/agent-moves/edit');\
+                     const b=document.createElement('button');b.textContent='Publish draft';\
+                     document.body.append(b);go.remove()}},150)</script>"
+                ),
             ),
             "/agent-cover" => (
                 "200 OK",
@@ -4131,6 +4145,77 @@ mod win {
                 }
             }
 
+            "agent_finds_without_a_snapshot_and_hears_where_the_tab_went" => {
+                let page = url(port, "/agent-moves");
+                let made = create_and_load(&mut h, T1, page, false, StoreKey::World, r);
+                r.check(made.is_some(), "the page loads");
+                h.pump_for(500);
+                let find = |h: &mut Harness, query: &str| {
+                    h.agent(|reply| Effect::AgentFindRefs {
+                        tab: T1,
+                        query: query.to_owned(),
+                        max_results: 20,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                let ref_in = |found: &str| {
+                    found
+                        .split_once("\"ref_id\":\"")
+                        .and_then(|(_, after)| after.split_once('"'))
+                        .map(|(id, _)| id.to_owned())
+                        .unwrap_or_default()
+                };
+                let click = |h: &mut Harness, ref_id: &str| {
+                    let started = Instant::now();
+                    let said = h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id: ref_id.to_owned(),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    (said.unwrap_or_else(|e| e), started.elapsed())
+                };
+                // No snapshot was ever taken.
+                let open = find(&mut h, "open editor");
+                r.check(
+                    ref_in(&open).starts_with('e'),
+                    &format!("found: {open:.300}"),
+                );
+                let framed = find(&mut h, "clear");
+                r.check(
+                    ref_in(&framed).starts_with("f1:e"),
+                    &format!("found in a frame, by the frame's name: {framed:.300}"),
+                );
+                let (stayed, took) = click(&mut h, &ref_in(&find(&mut h, "stay here")));
+                r.check(
+                    stayed.contains("\"navigated\":false") && took < Duration::from_secs(2),
+                    &format!("a click that goes nowhere ({took:?}): {stayed:.200}"),
+                );
+                let (moved, _) = click(&mut h, &ref_in(&open));
+                r.check(
+                    moved.contains("\"url_before\":")
+                        && moved.contains("/agent-moves/edit")
+                        && moved.contains("Publish draft"),
+                    &format!("the page is read after it moved: {moved:.600}"),
+                );
+                let publish = find(&mut h, "publish");
+                r.check(
+                    publish.contains("\"count\":1"),
+                    &format!("what the page added since is found: {publish:.300}"),
+                );
+                let (gone, _) = click(&mut h, &ref_in(&open));
+                r.check(
+                    gone.contains("stale-ref"),
+                    &format!("a gone button: {gone:.200}"),
+                );
+            }
             "agent_fills_what_the_page_keeps_and_says_when_it_does_not" => {
                 // `agent_editor.html`: `kept` is what the page keeps, whatever the fields show.
                 let words = "ช่างภาพ \"บันทึก\" วันหยุดที่ริมทะเล และเล่าว่าเช้านั้นลมแรงกว่าปกติ ".repeat(6);

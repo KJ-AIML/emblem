@@ -678,49 +678,56 @@ fn wait_for_a_move(
     });
 }
 
-fn finish_act_with_snapshot(
-    webview: ICoreWebView2,
-    frames: AgentFrames,
+/// How an action's answer is made.
+#[derive(Clone, Copy)]
+struct ActEnd {
+    /// Can it have changed the tab's address (`may_move_the_page`)?
     may_move: bool,
-    act_json: String,
     max_chars: usize,
     reply: ReplyId,
     max_units: usize,
+}
+
+/// The action is done (`act_json`): the page is read, once it has had time to move.
+fn finish_act_with_snapshot(
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    end: ActEnd,
+    act_json: String,
     events: Events,
 ) {
-    if may_move {
-        let act = act_json.clone();
-        after_the_page_moved(webview, &act_json, move |webview| {
-            finish_act_with_snapshot(
-                webview, frames, false, act, max_chars, reply, max_units, events,
-            );
+    let act = act_json.clone();
+    let read = move |webview: ICoreWebView2| {
+        let outer = Rc::clone(&events);
+        let combined: Events = Rc::new(move |ev| {
+            if let WebEvent::EvalResult { value, .. } = ev {
+                let wrapped = value
+                    .map(|snap_json| format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#));
+                outer(WebEvent::EvalResult {
+                    reply: end.reply,
+                    value: wrapped,
+                });
+            }
         });
-        return;
+        snapshot_tab(
+            &webview,
+            &frames,
+            SnapshotRequest {
+                mode: SnapshotMode::Interactive,
+                ref_id: None,
+                frame: None,
+                max_chars: end.max_chars,
+                reply: end.reply,
+                max_units: end.max_units,
+            },
+            combined,
+        );
+    };
+    if end.may_move {
+        after_the_page_moved(webview, &act, read);
+    } else {
+        read(webview);
     }
-    let outer = Rc::clone(&events);
-    let combined: Events = Rc::new(move |ev| {
-        if let WebEvent::EvalResult { value, .. } = ev {
-            let wrapped =
-                value.map(|snap_json| format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#));
-            outer(WebEvent::EvalResult {
-                reply,
-                value: wrapped,
-            });
-        }
-    });
-    snapshot_tab(
-        &webview,
-        &frames,
-        SnapshotRequest {
-            mode: SnapshotMode::Interactive,
-            ref_id: None,
-            frame: None,
-            max_chars,
-            reply,
-            max_units,
-        },
-        combined,
-    );
 }
 
 fn dispatch_cdp_sequence(
@@ -962,9 +969,13 @@ pub(crate) fn act_on_tab(
     events: Events,
 ) {
     let reply = req.reply;
-    let max_chars = req.max_chars;
     let max_units = req.max_units;
-    let may_move = may_move_the_page(req.action, req.keys.as_deref());
+    let end = ActEnd {
+        may_move: may_move_the_page(req.action, req.keys.as_deref()),
+        max_chars: req.max_chars,
+        reply,
+        max_units,
+    };
 
     // Subframe ref (`f<M>:e<N>`) -> JS path in the tracked child frame.
     if let Some((fid, _)) = req.ref_id.split_once(':') {
@@ -1010,16 +1021,7 @@ pub(crate) fn act_on_tab(
                             });
                             return;
                         }
-                        finish_act_with_snapshot(
-                            wv_after,
-                            frames_after,
-                            may_move,
-                            act_json,
-                            max_chars,
-                            reply,
-                            max_units,
-                            events_run,
-                        );
+                        finish_act_with_snapshot(wv_after, frames_after, end, act_json, events_run);
                     }
                 },
             );
@@ -1109,16 +1111,7 @@ pub(crate) fn act_on_tab(
                             });
                             return;
                         }
-                        finish_act_with_snapshot(
-                            wv_after,
-                            frames_after,
-                            may_move,
-                            act_json,
-                            max_chars,
-                            reply,
-                            max_units,
-                            events,
-                        );
+                        finish_act_with_snapshot(wv_after, frames_after, end, act_json, events);
                     }
                 },
             );
@@ -1174,11 +1167,8 @@ pub(crate) fn act_on_tab(
                                 finish_act_with_snapshot(
                                     wv_done,
                                     frames_owned,
-                                    may_move,
+                                    end,
                                     act_json,
-                                    max_chars,
-                                    reply,
-                                    max_units,
                                     events,
                                 );
                             };
@@ -1221,11 +1211,8 @@ pub(crate) fn act_on_tab(
                                     finish_act_with_snapshot(
                                         wv_fb,
                                         frames_owned,
-                                        may_move,
+                                        end,
                                         act_json,
-                                        max_chars,
-                                        reply,
-                                        max_units,
                                         events,
                                     );
                                 }
@@ -1257,11 +1244,8 @@ pub(crate) fn act_on_tab(
                                     finish_act_with_snapshot(
                                         wv_fb,
                                         frames_owned,
-                                        may_move,
+                                        end,
                                         act_json,
-                                        max_chars,
-                                        reply,
-                                        max_units,
                                         events,
                                     );
                                 }
