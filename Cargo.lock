@@ -1304,6 +1304,7 @@ dependencies = [
  "emblem-domain",
  "emblem-engine",
  "emblem-primitives",
+ "emblem-testkit",
  "serde_json",
  "tempfile",
  "webview2-com",
