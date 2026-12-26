@@ -249,11 +249,21 @@ fn an_approved_session_can_fill_a_form_on_the_real_profile() -> Res<()> {
             // Emblem reads what the element is first; an ordinary one is not held.
             real.page_says(&fact("input", "text", true, "Name"))?;
         }
+        if id == "agent.handleDialog" {
+            // OK to the page's own question is the person's to allow (#176).
+            assert_eq!(real.changed(), before, "{id} did not wait");
+            let (reply, _) = real.bar().ok_or("not held")?;
+            real.event(WebEvent::AgentConfirmDecided {
+                reply,
+                allowed: true,
+            })?;
+        } else {
+            assert!(real.bar().is_none(), "{id} did not need the person");
+        }
         if CHANGE_A_PAGE.contains(&id) {
             assert_eq!(real.changed(), before + 1, "{id} did not reach the page");
         }
     }
-    assert!(real.bar().is_none(), "nothing here needed the person");
     Ok(())
 }
 

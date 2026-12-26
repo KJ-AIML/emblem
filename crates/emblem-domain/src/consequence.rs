@@ -24,6 +24,9 @@ pub use crate::high_risk::Category;
 /// The longest accessible name or visible text kept for an element, in characters.
 pub const MAX_NAME_CHARS: usize = 80;
 
+/// The most the bar shows of a page's own question (`Consequence::Answer`), in characters.
+pub const MAX_QUESTION_CHARS: usize = 200;
+
 /// The most data bytes (`address_data`) one address may carry to an origin the person did not
 /// grant before it is held, whatever the budget says: 256 passes, 257 is asked (ADR-010 decision
 /// 5, kept by ADR-011 as the fast path).
@@ -75,6 +78,55 @@ pub const SUBMIT_WORDS: [&str; 16] = [
     "publish",
     "post",
     "unsubscribe",
+];
+
+/// The submit-like words in Thai (#176): the 16 above, and withdraw, top up and file (an
+/// application, a tax return). Thai is written without spaces, so one counts wherever it stands in
+/// a name, outside a word of `THAI_HARMLESS`.
+pub const THAI_SUBMIT_WORDS: [&str; 24] = [
+    "ชำระ",
+    "จ่าย",
+    "ซื้อ",
+    "สั่ง",
+    "ลบ",
+    "นำออก",
+    "เอาออก",
+    "ส่ง",
+    "ยื่น",
+    "ยืนยัน",
+    "โอน",
+    "ถอนเงิน",
+    "เติมเงิน",
+    "สมัคร",
+    "ลงทะเบียน",
+    "ยกเลิกสมาชิก",
+    "เผยแพร่",
+    "โพสต์",
+    "โพสท์",
+    "โพส",
+    "เช็คเอาต์",
+    "เช็กเอาต์",
+    "เช็คเอาท์",
+    "เช็กเอาท์",
+];
+
+/// Thai words that hold one of `THAI_SUBMIT_WORDS` and do nothing of the kind: export, transport,
+/// promote, deliver, delivery fee, sender, expenses, outgoings, buyer, command, applicant, avoid.
+/// Only words no joined-up phrase makes by chance belong here: "กลบ" (to bury) does not, since
+/// "เลือกลบ" (choose delete) holds it. In doubt, the person is asked.
+const THAI_HARMLESS: [&str; 12] = [
+    "ส่งออก",
+    "ขนส่ง",
+    "ส่งเสริม",
+    "จัดส่ง",
+    "ค่าส่ง",
+    "ผู้ส่ง",
+    "ค่าใช้จ่าย",
+    "รายจ่าย",
+    "ผู้ซื้อ",
+    "คำสั่ง",
+    "ผู้สมัคร",
+    "หลบ",
 ];
 
 /// What Emblem read of one element in the page's isolated world (`agent_facts.js`). Every string
@@ -329,8 +381,13 @@ pub enum Consequence {
     /// (a) Enter in a text box where it submits no form by itself (a text area, a rich text editor,
     /// a text field in no form): a chat box sends what it holds.
     EnterText,
-    /// (a) A click on an element whose name holds a submit-like word (`SUBMIT_WORDS`).
+    /// (a) A click on an element whose name holds a submit-like word (`SUBMIT_WORDS`,
+    /// `THAI_SUBMIT_WORDS`).
     Click { name: String },
+    /// (a) Answering OK to the page's own question `message` (`confirm`, or `prompt` when `typed`,
+    /// with the text the agent gives): what a page asks before it deletes or sends (#176). Always
+    /// held, whatever the question says and in any language.
+    Answer { message: String, typed: bool },
     /// (b) Typing into a password, one-time code or payment field.
     Sensitive(SensitiveField),
     /// (c) A file chooser, or setting a file input's files.
@@ -384,6 +441,10 @@ impl Consequence {
                 "press Enter in a text box, which can send what it holds".to_owned()
             }
             Consequence::Click { name } => format!("click \u{201c}{name}\u{201d}"),
+            Consequence::Answer { typed: false, .. } => "answer OK to a question".to_owned(),
+            Consequence::Answer { typed: true, .. } => {
+                "type an answer to a question and choose OK".to_owned()
+            }
             Consequence::Sensitive(SensitiveField::Password) => {
                 "type into a password field".to_owned()
             }
@@ -440,7 +501,8 @@ pub struct ConfirmAsk {
     /// The origin of the page the call acts on (`None` for a tab with no web page yet).
     pub origin: Option<WebOrigin>,
     /// The bar's second line: the element (`ElementFacts::words`), "value •••" for a sensitive
-    /// field, the bytes an exfiltration address carries. Never a value, never a raw address.
+    /// field, the bytes an exfiltration address carries, the page's own question. Never a value,
+    /// never a raw address.
     pub element: String,
     pub risk: Risk,
 }
@@ -457,6 +519,12 @@ impl ConfirmAsk {
             Consequence::Sensitive(_) => parts.push(format!("value {SECRET_SHOWN}")),
             Consequence::Exfiltration { bytes, .. } => {
                 parts.push(format!("{bytes} bytes of data in the address"));
+            }
+            Consequence::Answer { message, typed } => {
+                parts.push(question_words(message));
+                if *typed {
+                    parts.push(format!("value {SECRET_SHOWN}"));
+                }
             }
             _ => {}
         }
@@ -502,23 +570,92 @@ impl ConfirmAsk {
     }
 }
 
-/// The submit-like word of `SUBMIT_WORDS` that `name` holds as whole words, in any case, if any
-/// (the longest one when several do).
+/// How the bar shows a page's question: `the page asks “Delete 3 files?”`, on one line, at most
+/// `MAX_QUESTION_CHARS`, with nothing that could reorder the bar's own words.
+fn question_words(message: &str) -> String {
+    let line: Vec<char> = message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control() && !reorders(*c))
+        .collect();
+    if line.is_empty() {
+        return "the page's question is empty".to_owned();
+    }
+    let shown: String = line.iter().take(MAX_QUESTION_CHARS).collect();
+    let cut = if line.len() > MAX_QUESTION_CHARS {
+        "\u{2026}"
+    } else {
+        ""
+    };
+    format!("the page asks \u{201c}{shown}{cut}\u{201d}")
+}
+
+/// A character that changes the direction of the text around it.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The submit-like word that `name` holds, if any (the longest one when several do): one of
+/// `SUBMIT_WORDS` as whole words in any case, or one of `THAI_SUBMIT_WORDS` wherever it stands.
 pub fn submit_word(name: &str) -> Option<&'static str> {
-    let lower = name.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
+    let name = as_it_reads(name);
+    // Thai has no spaces, so an English word may stand right against it ("กดConfirm").
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric() || is_thai(c))
         .filter(|w| !w.is_empty())
         .collect();
-    let mut best: Option<&'static str> = None;
-    for phrase in SUBMIT_WORDS {
+    let english = SUBMIT_WORDS.into_iter().filter(|phrase| {
         let wanted: Vec<&str> = phrase.split(' ').collect();
-        let found = words.windows(wanted.len()).any(|w| w == wanted.as_slice());
-        if found && best.is_none_or(|b| phrase.len() > b.len()) {
-            best = Some(phrase);
+        words.windows(wanted.len()).any(|w| w == wanted.as_slice())
+    });
+    let thai = THAI_HARMLESS
+        .iter()
+        .fold(name.clone(), |left, harmless| left.replace(harmless, " "));
+    let thai = THAI_SUBMIT_WORDS
+        .into_iter()
+        .filter(|word| thai.contains(word));
+    let mut best: Option<&'static str> = None;
+    for found in english.chain(thai) {
+        if best.is_none_or(|b| found.chars().count() > b.chars().count()) {
+            best = Some(found);
         }
     }
     best
+}
+
+fn is_thai(c: char) -> bool {
+    matches!(c, '\u{0e00}'..='\u{0e7f}')
+}
+
+/// `name` in lower case and in one spelling, so that two names that look the same on the screen
+/// match the same words: no characters of no width, and Thai's double-typed vowels and marks as
+/// the keyboard should have written them.
+fn as_it_reads(name: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(name.len());
+    for c in name.chars().flat_map(char::to_lowercase) {
+        match (c, out.last().copied()) {
+            ('\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}', _) => {}
+            // เ + เ is แ.
+            ('\u{0e40}', Some('\u{0e40}')) => {
+                out.pop();
+                out.push('\u{0e41}');
+            }
+            // ํ + า is ำ.
+            ('\u{0e32}', Some('\u{0e4d}')) => {
+                out.pop();
+                out.push('\u{0e33}');
+            }
+            // A vowel above or below goes before the tone mark.
+            ('\u{0e31}' | '\u{0e34}'..='\u{0e3a}', Some(tone @ '\u{0e48}'..='\u{0e4b}')) => {
+                out.pop();
+                out.extend([c, tone]);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// What an address carries, and where (ADR-011): its web origin, its site, and its data bytes.
@@ -726,7 +863,7 @@ fn classify_click(
 }
 
 /// Choosing `option` by its text in the list `facts`: in one the page draws itself, that is a click
-/// on the option, held for its words as any click is. The bar shows the word of `SUBMIT_WORDS`,
+/// on the option, held for its words as any click is. The bar shows the word of `submit_word`,
 /// not what the agent sent. A real `select` presses nothing.
 pub fn classify_pick(facts: &ElementFacts, option: &str) -> Option<Consequence> {
     if facts.tag == "select" {
@@ -868,6 +1005,121 @@ mod tests {
             assert_eq!(submit_word(name), word, "{name:?}");
         }
         assert_eq!(SUBMIT_WORDS.len(), 16);
+    }
+
+    /// #176: Thai has no spaces, so a word counts wherever it stands, but not inside a harmless
+    /// one; and however it is typed, as long as it reads the same.
+    #[test]
+    fn thai_submit_words_match_joined_up() {
+        for (name, word) in [
+            ("ส่ง", Some("ส่ง")),
+            ("ส่งข้อความ", Some("ส่ง")),
+            ("กดเพื่อส่งเลย", Some("ส่ง")),
+            ("ยืนยัน", Some("ยืนยัน")),
+            ("ยืนยันการลบ", Some("ยืนยัน")),
+            ("ลบ", Some("ลบ")),
+            ("ลบบัญชีถาวร", Some("ลบ")),
+            ("เลือกลบ", Some("ลบ")),
+            ("คลิกลบ", Some("ลบ")),
+            ("นำออก", Some("นำออก")),
+            ("เอาออกจากตะกร้า", Some("เอาออก")),
+            ("ชำระเงิน", Some("ชำระ")),
+            ("จ่ายเลย", Some("จ่าย")),
+            ("โอนเงิน", Some("โอน")),
+            ("ถอนเงิน", Some("ถอนเงิน")),
+            ("เติมเงินมือถือ", Some("เติมเงิน")),
+            ("ซื้อเลย", Some("ซื้อ")),
+            ("สั่งอาหาร", Some("สั่ง")),
+            ("สั่งการ์ด", Some("สั่ง")),
+            ("สั่งซื้อ", Some("ซื้อ")),
+            ("คำสั่งซื้อ", Some("ซื้อ")),
+            ("สมัครสมาชิก", Some("สมัคร")),
+            ("ยื่นใบสมัคร", Some("สมัคร")),
+            ("ยื่นแบบภาษี", Some("ยื่น")),
+            ("ลงทะเบียน", Some("ลงทะเบียน")),
+            ("ยกเลิกสมาชิก", Some("ยกเลิกสมาชิก")),
+            ("เผยแพร่", Some("เผยแพร่")),
+            ("โพสต์", Some("โพสต์")),
+            ("โพสเลย", Some("โพส")),
+            ("เช็คเอาท์", Some("เช็คเอาท์")),
+            // A harmless word beside one that counts.
+            ("ส่งไฟล์ที่ส่งออก", Some("ส่ง")),
+            ("ลบค่าใช้จ่าย", Some("ลบ")),
+            // English right against Thai.
+            ("กดConfirm", Some("confirm")),
+            ("ปุ่มDeleteนี้", Some("delete")),
+            // The same words, typed another way.
+            ("เผยเเพร่", Some("เผยแพร่")),
+            ("ชํา\u{0e23}ะเงิน", Some("ชำระ")),
+            ("ส\u{0e48}\u{0e31}ง", Some("สั่ง")),
+            ("ซ\u{0e49}\u{0e37}อ", Some("ซื้อ")),
+            ("ส่\u{200b}ง", Some("ส่ง")),
+            ("De\u{00ad}lete", Some("delete")),
+            ("ชํ\u{200b}าระ", Some("ชำระ")),
+            // Harmless.
+            ("ส่งออก", None),
+            ("ส่งออกเป็น PDF", None),
+            ("บริษัทขนส่ง", None),
+            ("ส่งเสริมการขาย", None),
+            ("ที่อยู่จัดส่ง", None),
+            ("ฟรีค่าส่ง", None),
+            ("ชื่อผู้ส่ง", None),
+            ("ค่าใช้จ่าย", None),
+            ("รายจ่ายเดือนนี้", None),
+            ("ข้อมูลผู้ซื้อ", None),
+            ("คำสั่ง", None),
+            ("รายชื่อผู้สมัคร", None),
+            ("หลบ", None),
+            ("ค้นหา", None),
+            ("ถัดไป", None),
+            ("ดาวน์โหลด", None),
+            ("เสื้อผ้า", None),
+            ("เข้าสู่ระบบ", None),
+            ("ยกเลิก", None),
+        ] {
+            assert_eq!(submit_word(name), word, "{name:?}");
+        }
+        // Each word is one the table itself can find, and no harmless word hides one.
+        for word in THAI_SUBMIT_WORDS {
+            assert_eq!(submit_word(word), Some(word));
+        }
+        for harmless in THAI_HARMLESS {
+            assert_eq!(submit_word(harmless), None, "{harmless}");
+            assert!(
+                THAI_SUBMIT_WORDS.iter().any(|w| harmless.contains(w)),
+                "{harmless} is not needed"
+            );
+        }
+    }
+
+    /// The page's own question as the bar shows it: one line, cut, and never the typed answer.
+    #[test]
+    fn the_bar_quotes_the_pages_question() {
+        let shown = |message: &str, typed| {
+            let answer = Consequence::Answer {
+                message: message.to_owned(),
+                typed,
+            };
+            ConfirmAsk::new(answer, None, None).element
+        };
+        assert_eq!(
+            shown("ลบ 3 ไฟล์?\n\n  กู้คืนไม่ได้", false),
+            "the page asks \u{201c}ลบ 3 ไฟล์? กู้คืนไม่ได้\u{201d}"
+        );
+        assert_eq!(
+            shown("Your name?", true),
+            "the page asks \u{201c}Your name?\u{201d} \u{00b7} value \u{2022}\u{2022}\u{2022}"
+        );
+        assert_eq!(
+            shown("a\u{202e}b\u{7}", false),
+            "the page asks \u{201c}ab\u{201d}"
+        );
+        for nothing in ["", " \n ", "\u{202e}"] {
+            assert_eq!(shown(nothing, false), "the page's question is empty");
+        }
+        let long = shown(&"x".repeat(MAX_QUESTION_CHARS + 1), false);
+        assert!(long.ends_with("x\u{2026}\u{201d}"), "{long}");
+        assert_eq!(long.matches('x').count(), MAX_QUESTION_CHARS);
     }
 
     /// (a) Submits: a submit control in a form, an input submit or image, Enter in a form's field;

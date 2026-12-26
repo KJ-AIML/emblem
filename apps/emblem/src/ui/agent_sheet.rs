@@ -1175,6 +1175,15 @@ mod tests {
                 "link \u{201c}Report\u{201d}",
             ),
             (
+                Consequence::Answer {
+                    message: "ลบ 3 ไฟล์?".to_owned(),
+                    typed: false,
+                },
+                None,
+                "answer OK to a question",
+                "the page asks \u{201c}ลบ 3 ไฟล์?\u{201d}",
+            ),
+            (
                 Consequence::Permission,
                 None,
                 "answer a permission prompt",
