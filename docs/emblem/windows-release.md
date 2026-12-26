@@ -25,7 +25,7 @@ Options:
 - `-ReleaseTag <tag>`: GitHub pre-release tag used in release notes and the printed `gh release create` command (defaults to `v<version>-win-preview.1`, e.g. `v0.1.0-win-preview.1`).
 
 The script performs these checks before producing output:
-1. Confirms `cargo tree --locked -e features -p emblem` does not enable `bench-seed`.
+1. Confirms `cargo tree --locked -e features -p emblem` does not enable `bench-seed`, and runs `Test-InstallRegistry.ps1` (the installer leaves other apps' registry entries alone).
 2. Builds `cargo build --release --locked -p emblem`.
 3. Verifies the PE subsystem is `2` (`IMAGE_SUBSYSTEM_WINDOWS_GUI`), `ProductName` is `Emblem`, `ProductVersion` matches `Cargo.toml`, and the embedded icon extracts cleanly.
 4. Packages `dist\Emblem-<version>-win-x64.zip` (top-level `Emblem\` folder containing `emblem.exe`, `Install-Emblem.cmd/.ps1`, `Uninstall-Emblem.cmd/.ps1`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.txt`) and enforces the `<= 20 MiB` ZIP size budget.
