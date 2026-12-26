@@ -494,7 +494,13 @@ impl Engine {
             Stage::Resolving => {
                 let facts = match read {
                     Ok(facts) => facts,
-                    Err(e) => return self.deliver(host, held.outer, Err(e)),
+                    Err(e) => {
+                        let e = match held.tab {
+                            Some(tab) => self.with_stale_reason(tab, Err(e)),
+                            None => Err(e),
+                        };
+                        return self.deliver(host, held.outer, e);
+                    }
                 };
                 let Some(gesture) = held.gesture else {
                     return self.run_held(held, web, host);

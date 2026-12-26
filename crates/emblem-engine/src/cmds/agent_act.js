@@ -595,6 +595,8 @@
       summary,
       is_trusted: false,
       navigated: String(location.href || "") !== urlBefore,
+      // A frame's address is not the tab's.
+      url_before: refId.includes(":") ? null : urlBefore,
     });
   }
 

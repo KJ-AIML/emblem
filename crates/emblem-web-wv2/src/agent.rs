@@ -634,15 +634,69 @@ fn parse_cdp_key_chord(spec: &str) -> Option<CdpKeyChord> {
     })
 }
 
+/// Can `action` (with these keys) follow a link or press a button?
+fn may_move_the_page(action: AgentAction, keys: Option<&str>) -> bool {
+    match action {
+        AgentAction::Click | AgentAction::Dblclick => true,
+        AgentAction::Press => keys
+            .and_then(|k| k.split('+').rfind(|part| !part.is_empty()))
+            .is_some_and(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("space")),
+        _ => false,
+    }
+}
+
+/// Runs `then` when the tab's address is no longer the one of before the action in `act_json`, or
+/// after `MOVE_LIMIT_MS`: a page that draws itself changes it a moment after the click.
+fn after_the_page_moved(
+    webview: ICoreWebView2,
+    act_json: &str,
+    then: impl FnOnce(ICoreWebView2) + 'static,
+) {
+    let before = serde_json::from_str::<Value>(act_json)
+        .ok()
+        .and_then(|act| Some(act.get("url_before")?.as_str()?.to_owned()))
+        .filter(|before| !before.is_empty());
+    match before {
+        Some(before) => wait_for_a_move(webview, before, MOVE_LIMIT_MS / MOVE_LOOK_MS, then),
+        None => then(webview),
+    }
+}
+
+fn wait_for_a_move(
+    webview: ICoreWebView2,
+    before: String,
+    looks: u32,
+    then: impl FnOnce(ICoreWebView2) + 'static,
+) {
+    let moved = view::read_source_url(&webview).is_none_or(|now| now.as_str() != before);
+    if moved || looks == 0 {
+        then(webview);
+        return;
+    }
+    crate::later::run_in(MOVE_LOOK_MS, move || {
+        wait_for_a_move(webview, before, looks.saturating_sub(1), then);
+    });
+}
+
 fn finish_act_with_snapshot(
     webview: ICoreWebView2,
     frames: AgentFrames,
+    may_move: bool,
     act_json: String,
     max_chars: usize,
     reply: ReplyId,
     max_units: usize,
     events: Events,
 ) {
+    if may_move {
+        let act = act_json.clone();
+        after_the_page_moved(webview, &act_json, move |webview| {
+            finish_act_with_snapshot(
+                webview, frames, false, act, max_chars, reply, max_units, events,
+            );
+        });
+        return;
+    }
     let outer = Rc::clone(&events);
     let combined: Events = Rc::new(move |ev| {
         if let WebEvent::EvalResult { value, .. } = ev {
@@ -699,6 +753,10 @@ fn is_mouse_move(params: &Value) -> bool {
 type AfterDraw = Box<dyn FnOnce(bool)>;
 
 /// How long an action waits for a page to be drawn.
+/// How long an action waits for the tab to show another address, and how often it looks.
+const MOVE_LIMIT_MS: u32 = 400;
+const MOVE_LOOK_MS: u32 = 40;
+
 const DRAW_LIMIT_MS: u32 = 1_500;
 
 /// Draws a page that is not on screen, by taking a picture nobody keeps, then runs `then(drawn)`.
@@ -906,6 +964,7 @@ pub(crate) fn act_on_tab(
     let reply = req.reply;
     let max_chars = req.max_chars;
     let max_units = req.max_units;
+    let may_move = may_move_the_page(req.action, req.keys.as_deref());
 
     // Subframe ref (`f<M>:e<N>`) -> JS path in the tracked child frame.
     if let Some((fid, _)) = req.ref_id.split_once(':') {
@@ -954,6 +1013,7 @@ pub(crate) fn act_on_tab(
                         finish_act_with_snapshot(
                             wv_after,
                             frames_after,
+                            may_move,
                             act_json,
                             max_chars,
                             reply,
@@ -1052,6 +1112,7 @@ pub(crate) fn act_on_tab(
                         finish_act_with_snapshot(
                             wv_after,
                             frames_after,
+                            may_move,
                             act_json,
                             max_chars,
                             reply,
@@ -1108,10 +1169,12 @@ pub(crate) fn act_on_tab(
                                     .map(|u| u.as_str().to_owned())
                                     .unwrap_or_default();
                                 let navigated = !url_after.is_empty() && url_after != url_before;
-                                let act_json = format_agent_act_result(&summary, true, navigated);
+                                let act_json =
+                                    format_agent_act_result(&summary, true, navigated, &url_before);
                                 finish_act_with_snapshot(
                                     wv_done,
                                     frames_owned,
+                                    may_move,
                                     act_json,
                                     max_chars,
                                     reply,
@@ -1158,6 +1221,7 @@ pub(crate) fn act_on_tab(
                                     finish_act_with_snapshot(
                                         wv_fb,
                                         frames_owned,
+                                        may_move,
                                         act_json,
                                         max_chars,
                                         reply,
@@ -1193,6 +1257,7 @@ pub(crate) fn act_on_tab(
                                     finish_act_with_snapshot(
                                         wv_fb,
                                         frames_owned,
+                                        may_move,
                                         act_json,
                                         max_chars,
                                         reply,
@@ -1468,7 +1533,7 @@ pub(crate) fn find_refs_on_tab(
         reply,
         max_units,
     } = req;
-    let script = agent_find_refs_script(&query, max_results);
+    let script = agent_find_refs_script(&query, max_results, "");
     let children = frames.list();
     let wv = webview.clone();
 
@@ -1544,29 +1609,21 @@ pub(crate) fn find_refs_on_tab(
         }));
 
         let c_main = Rc::clone(&collector);
-        eval_agent_str(
-            &wv,
-            &main_id,
-            None,
-            script.clone(),
-            false,
-            max_units,
-            move |res| {
-                if let Ok(mut c) = c_main.try_borrow_mut() {
-                    c.main = Some(res);
-                    c.remaining = c.remaining.saturating_sub(1);
-                    c.maybe_finish();
-                }
-            },
-        );
+        eval_agent_str(&wv, &main_id, None, script, false, max_units, move |res| {
+            if let Ok(mut c) = c_main.try_borrow_mut() {
+                c.main = Some(res);
+                c.remaining = c.remaining.saturating_sub(1);
+                c.maybe_finish();
+            }
+        });
 
-        for (idx, (_fid, target)) in children.into_iter().enumerate() {
+        for (idx, (fid, target)) in children.into_iter().enumerate() {
             let c_child = Rc::clone(&collector);
             eval_agent_str(
                 &wv,
                 &target.frame_id,
                 target.session_id.as_deref(),
-                script.clone(),
+                agent_find_refs_script(&query, max_results, &format!("{fid}:")),
                 false,
                 max_units,
                 move |res| {

@@ -986,7 +986,15 @@ pub struct AgentActOutput {
     pub snapshot_id: String,
     pub diff: String,
     pub changed: bool,
+    /// The tab's address was already another one when the call answered. A page may still move
+    /// later: `url` and `loading` say where it was then.
     pub navigated: bool,
+    /// The tab's address when the call answered.
+    #[serde(default)]
+    pub url: String,
+    /// The tab was loading a page when the call answered.
+    #[serde(default)]
+    pub loading: bool,
     pub dialog_opened: bool,
 }
 
@@ -996,6 +1004,9 @@ pub(crate) struct RawActResult {
     pub summary: String,
     pub is_trusted: bool,
     pub navigated: bool,
+    /// The tab's address before the action; none from a frame, whose address is not the tab's.
+    #[serde(default)]
+    pub url_before: Option<String>,
 }
 
 fn call_token(settle: Option<ReplyId>) -> String {
@@ -1101,11 +1112,17 @@ pub fn parse_agent_act_locate(raw: &str) -> LocateOutcome {
 }
 
 /// Serializes the `act` object of the `{ act, snapshot }` envelope returned by `Effect::AgentAct`.
-pub fn format_agent_act_result(summary: &str, is_trusted: bool, navigated: bool) -> String {
+pub fn format_agent_act_result(
+    summary: &str,
+    is_trusted: bool,
+    navigated: bool,
+    url_before: &str,
+) -> String {
     serde_json::json!({
         "summary": summary,
         "is_trusted": is_trusted,
         "navigated": navigated,
+        "url_before": url_before,
     })
     .to_string()
 }
@@ -1760,14 +1777,18 @@ pub struct AgentFindRefsOutput {
     pub truncated: bool,
 }
 
-/// Builds the isolated-world JavaScript invocation for `agent.findRefs`.
-/// Arguments are serialized as JSON data, never hand-spliced into code.
-pub fn agent_find_refs_script(query: &str, max_results: usize) -> String {
+/// Builds the isolated-world JavaScript invocation for `agent.findRefs`: it maps the page as it is
+/// now (`agent_snapshot.js`, with the frame's `ref_prefix`), then searches that map, so it finds
+/// what no snapshot has named yet. Arguments are serialized as JSON data, never hand-spliced into
+/// code.
+pub fn agent_find_refs_script(query: &str, max_results: usize, ref_prefix: &str) -> String {
     let opts = serde_json::json!({
         "query": query,
         "maxResults": max_results,
     });
-    format!("({AGENT_FIND_REFS_JS})({opts})")
+    let map = agent_snapshot_script_for_frame(SnapshotMode::Interactive, None, 1, ref_prefix);
+    // One expression: the engines take what it evaluates to.
+    format!("({map}, ({AGENT_FIND_REFS_JS})({opts}))")
 }
 
 /// Parses the single-frame or multi-frame `{ main, frames }` JSON returned by `Effect::AgentFindRefs`.
