@@ -4321,7 +4321,9 @@ mod win {
                     let (sent, took) = click(&mut h, &ref_in(&send));
                     r.check(
                         sent.contains("\"navigated\":true"),
-                        &format!("a new page at the same address ({took:?}): {sent:.200} {send:.300}"),
+                        &format!(
+                            "a new page at the same address ({took:?}): {sent:.200} {send:.300}"
+                        ),
                     );
                     h.pump_for(300);
                 }
