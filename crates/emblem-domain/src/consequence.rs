@@ -116,21 +116,18 @@ pub const THAI_SUBMIT_WORDS: [&str; 29] = [
 /// The last five are two words that only meet: "ข้อมูลบริษัท" (company details) holds "ลบ". Only
 /// what cannot hide a real one belongs here: not "จัดส่ง" (deliver, but also send), nor "กลบ" (to
 /// bury), since "เลือกลบ" (choose delete) holds it. In doubt, the person is asked.
-const THAI_HARMLESS: [&str; 28] = [
-    "คำสั่งซื้อของฉัน",
-    "การซื้อของฉัน",
+const THAI_HARMLESS: [&str; 25] = [
     "ประวัติการสั่งซื้อ",
     "ประวัติการซื้อ",
     "ประวัติการชำระเงิน",
     "ประวัติการโอน",
     "ที่อยู่จัดส่ง",
     "หลบ",
-    "การจัดส่ง",
+    "วิธีการจัดส่ง",
     "ค่าจัดส่ง",
     "วันที่จัดส่ง",
     "วิธีจัดส่ง",
     "บริษัทขนส่ง",
-    "การขนส่ง",
     "ค่าขนส่ง",
     "ส่งออก",
     "ส่งเสริม",
@@ -146,6 +143,10 @@ const THAI_HARMLESS: [&str; 28] = [
     "วิดีโอน",
     "วีดีโอน",
 ];
+
+/// Thai names that do nothing, but only as the whole name: my orders, my purchases, delivery,
+/// transport. "ยกเลิกคำสั่งซื้อของฉัน" cancels one, and "ดำเนินการจัดส่ง" ships it.
+const THAI_HARMLESS_NAMES: [&str; 4] = ["คำสั่งซื้อของฉัน", "การซื้อของฉัน", "การจัดส่ง", "การขนส่ง"];
 
 /// Where "ส่งออก" is not export but "ส่ง" (send) and another word: send out, send the design.
 const THAI_SENDS: [&str; 2] = ["ส่งออกไป", "ส่งออกแบบ"];
@@ -349,10 +350,9 @@ impl ElementFacts {
             _ if self.editable => "text box",
             (tag, _) => tag,
         };
-        if self.name.is_empty() {
-            what.to_owned()
-        } else {
-            format!("{what} \u{201c}{}\u{201d}", self.name)
+        match quoted(&self.name) {
+            Some(name) => format!("{what} {name}"),
+            None => what.to_owned(),
         }
     }
 }
@@ -471,7 +471,7 @@ impl Consequence {
             Consequence::EnterText => {
                 "press Enter in a text box, which can send what it holds".to_owned()
             }
-            Consequence::Click { name } => format!("click \u{201c}{name}\u{201d}"),
+            Consequence::Click { name } => format!("click {}", quoted(name).unwrap_or_default()),
             Consequence::Answer {
                 with: AnswerWith::AgentsText,
                 ..
@@ -616,14 +616,28 @@ impl ConfirmAsk {
 fn quoted(text: &str) -> Option<String> {
     let clean: String = text
         .chars()
-        .filter(|c| c.is_whitespace() || !(c.is_control() || reorders(*c)))
+        .filter(|c| c.is_whitespace() || !(c.is_control() || reorders(*c) || is_blank(*c)))
         .map(|c| match c {
-            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{201f}' => '"',
+            '\u{201c}'..='\u{201f}'
+            | '\u{275d}'
+            | '\u{275e}'
+            | '\u{301d}'..='\u{301f}'
+            | '\u{ff02}' => '"',
+            '\u{2018}'..='\u{201b}' | '\u{275b}' | '\u{275c}' => '\'',
             c => c,
         })
         .collect();
     let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     (!line.is_empty()).then(|| format!("\u{201c}{line}\u{201d}"))
+}
+
+/// A character that takes no ink: a question of these alone is empty.
+fn is_blank(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}' | '\u{115f}' | '\u{1160}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}'
+            | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+    )
 }
 
 /// A character that changes the direction of the text around it.
@@ -644,6 +658,7 @@ pub fn submit_word(name: &str) -> Option<&'static str> {
         let wanted: Vec<&str> = phrase.split(' ').collect();
         words.windows(wanted.len()).any(|w| w == wanted.as_slice())
     });
+    let whole = THAI_HARMLESS_NAMES.contains(&name.trim_matches(|c: char| !is_thai(c)));
     let thai = THAI_SENDS
         .iter()
         .fold(name.clone(), |left, sends| left.replace(sends, "ส่ง "));
@@ -652,7 +667,7 @@ pub fn submit_word(name: &str) -> Option<&'static str> {
         .fold(thai, |left, harmless| left.replace(harmless, " "));
     let thai = THAI_SUBMIT_WORDS
         .into_iter()
-        .filter(|word| holds_thai(&thai, word));
+        .filter(|word| !whole && holds_thai(&thai, word));
     let mut best: Option<&'static str> = None;
     for found in english.chain(thai) {
         if best.is_none_or(|b| found.chars().count() > b.chars().count()) {
@@ -1112,6 +1127,13 @@ mod tests {
             ("ลบวิดีโอนี้", Some("ลบ")),
             ("วิดีโอโอนเงิน", Some("โอน")),
             ("ลบประวัติการสั่งซื้อ", Some("ลบ")),
+            // What does nothing as a whole name, with a verb before it.
+            ("ยกเลิกคำสั่งซื้อของฉัน", Some("ซื้อ")),
+            ("ดำเนินการซื้อของฉัน", Some("ซื้อ")),
+            ("ดำเนินการจัดส่ง", Some("ส่ง")),
+            ("เริ่มการจัดส่ง", Some("ส่ง")),
+            ("ยกเลิกการจัดส่ง", Some("ส่ง")),
+            ("ทำการขนส่ง", Some("ส่ง")),
             // A harmless word beside one that counts.
             ("ส่งไฟล์ที่ส่งออก", Some("ส่ง")),
             ("ลบค่าใช้จ่าย", Some("ลบ")),
@@ -1143,6 +1165,10 @@ mod tests {
             ("อีเมลบริษัท", None),
             ("แชร์วิดีโอนี้", None),
             ("คำสั่งซื้อของฉัน", None),
+            ("คำสั่งซื้อของฉัน (3)", None),
+            ("การซื้อของฉัน", None),
+            ("การจัดส่ง", None),
+            ("การขนส่ง", None),
             ("ประวัติการชำระเงิน", None),
             ("ชื่อผู้ส่ง", None),
             ("ค่าใช้จ่าย", None),
@@ -1209,7 +1235,20 @@ mod tests {
             shown("a\u{202e}b\u{7}", AnswerWith::Nothing),
             "the page asks \u{201c}ab\u{201d}"
         );
-        for nothing in ["", " \n ", "\u{202e}"] {
+        assert_eq!(
+            shown(
+                "Save?\u{2019}\u{2019} \u{275e} \u{ff02}",
+                AnswerWith::Nothing
+            ),
+            "the page asks \u{201c}Save?'' \" \"\u{201d}"
+        );
+        // Nor can a button's name, in the bar's first line.
+        let name = "Send\u{201d} on https://bank.example \u{201c}".to_owned();
+        assert_eq!(
+            Consequence::Click { name }.action(),
+            "click \u{201c}Send\" on https://bank.example \"\u{201d}"
+        );
+        for nothing in ["", " \n ", "\u{202e}", "\u{200b}", "\u{3164}"] {
             assert_eq!(
                 shown(nothing, AnswerWith::Nothing),
                 "the page's question is empty"

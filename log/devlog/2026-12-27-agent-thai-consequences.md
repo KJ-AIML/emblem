@@ -16,7 +16,7 @@
 - Live WebView2 suite: 32 of 32, 437 checks. The run before it, same code, had two failures outside this change: the profile folder unlocked after 3.2 s, and a right-click menu that did not come.
 - Through the real `emblem-mcp` in a test world: "ส่งออก" ran unasked; "ส่งข้อความ" and OK to a `confirm` did nothing on Deny and ran once on Allow once; Cancel was not asked.
 - 13 breakages on purpose: every one failed a test, one of them only after the Thai table got two more names.
-- An independent review found seven points (Thai words too loose and too strict, what the bar says of a `prompt`); all are fixed. The fixes were not reviewed again.
+- Two independent reviews. The first found seven points (Thai words too loose and too strict, what the bar says of a `prompt`). The second, of those fixes, found that "ยกเลิกคำสั่งซื้อของฉัน" (cancel my order) had become unheld, and that a page could still seem to close the bar's quotation, in a button's name too. All are fixed; the last fixes were not reviewed again.
 
 ## `[decided-by-agent]`
 - The word list. Beyond the Thai for the 16: withdraw, top up, file (an application, a tax return), and stop following.
