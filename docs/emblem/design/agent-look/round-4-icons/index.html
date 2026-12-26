@@ -1,0 +1,37 @@
+<!doctype html><html lang="th"><meta charset="utf-8"><title>Emblem: ไอคอน agent</title><meta name="viewport" content="width=device-width">
+<style>*{box-sizing:border-box;margin:0}body{font:13px/1.45 "Segoe UI Variable Text","Segoe UI","Leelawadee UI",system-ui,sans-serif;background:#dcdce0;color:#1d1d1f;padding:32px}
+h1{font-size:24px;font-weight:600;margin-bottom:18px}h2{font-size:16px;font-weight:600;margin-bottom:8px}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(390px,1fr));gap:26px 20px}
+.k{display:grid;grid-template-columns:1fr 1fr;border-radius:12px;overflow:hidden;box-shadow:0 8px 22px #0002}
+.t{padding:20px 14px 12px;display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:center;gap:12px}
+.dk{background:#19191a;color:#f2f2f4;--p1:#fff8ea;--p2:#ebddc2;--f1:#5b82ff;--f2:#b4c8ff;--c:#2647d8;--e:#7f9fff;--bg:#19191a;--ln:#3a3a3f}
+.lt{background:#fff;--p1:#2f56f0;--p2:#1c33b8;--f1:#7c9bff;--f2:#c8d7ff;--c:#fff8ea;--e:#2647d8;--bg:#fff;--ln:#d9d9de}
+.row{width:100%;border-top:1px solid var(--ln);padding-top:10px;margin-top:4px;display:flex;align-items:center;gap:7px;font-weight:500}.row b{margin-left:auto;font-weight:700}svg{display:block;flex:none;overflow:visible}</style>
+<h1>ไอคอน: Emblem ผสม AI และการควบคุม</h1><main></main><script>
+let n=0;const T='scale(.15773) translate(-207 -207) translate(12 12) rotate(45 512 512)';
+const mk=(i,t='')=>`<g transform="${t}"><g transform="${T}"><path d="M672,252.3 A305,305 0 1 0 672,771.7 Z" fill="url(#a${i})"/><path d="M672,252.3 Q425.5,512 672,771.7 Z" fill="url(#b${i})"/></g></g>`;
+const star=(x,y,r,f)=>`<path d="M${x},${y-r} Q${x+r*.16},${y-r*.16} ${x+r},${y} Q${x+r*.16},${y+r*.16} ${x},${y+r} Q${x-r*.16},${y+r*.16} ${x-r},${y} Q${x-r*.16},${y-r*.16} ${x},${y-r} Z" fill="${f}"/>`;
+const cur=(x,y,s,f,o='')=>`<path transform="translate(${x} ${y}) scale(${s})" d="M0,0 L0,34 L9,26 L15.500,40 L22,37 L15.800,23.500 L27,22 Z" fill="${f}" ${o}/>`;
+const ln='fill="none" stroke-linecap="round" stroke-linejoin="round"';
+const I=[
+['ประกายบนสติกเกอร์',i=>mk(i)+star(39,39,27,'var(--c)')],
+['ลอกมุมแล้วเจอประกาย',i=>mk(i,'scale(.94)')+star(85,85,17,'var(--e)')],
+['สติกเกอร์กับเมาส์',i=>mk(i,'scale(.92)')+cur(54,52,1.2,'var(--e)','stroke="var(--bg)" stroke-width="5" paint-order="stroke" stroke-linejoin="round"')],
+['เมาส์กับประกาย',i=>mk(i,'scale(.94)')+cur(27,17,1.12,'var(--c)')+star(85,85,17,'var(--e)')],
+['ส่งสัญญาณระยะไกล',i=>mk(i,'scale(.72)')+`<g ${ln} stroke="var(--e)" stroke-width="7"><path d="M80,48 A44,44 0 0 1 48,80"/><path d="M97,54 A60,60 0 0 1 54,97"/></g>`],
+['รีโมต',i=>`<rect x="25" y="2" width="50" height="96" rx="17" fill="url(#c${i})"/>`+mk(i,'translate(32 9) scale(.36)')+'<g fill="var(--c)"><circle cx="40" cy="60" r="5.500"/><circle cx="60" cy="60" r="5.500"/><circle cx="40" cy="78" r="5.500"/><circle cx="60" cy="78" r="5.500"/></g>',1],
+['ปุ่มทิศทาง',i=>mk(i)+'<path d="M32,16 h15 v16 h16 v15 h-16 v16 h-15 v-16 h-16 v-15 h16 Z" fill="var(--c)" stroke="var(--c)" stroke-width="4" stroke-linejoin="round"/>'],
+['จอยเกม',i=>`<path d="M27,24 H73 C90,24 98,48 98,66 C98,84 82,86 74,72 L70,66 H30 L26,72 C18,86 2,84 2,66 C2,48 10,24 27,24 Z" fill="url(#c${i})"/><path d="M30,35 V55 M20,45 H40" ${ln} stroke="var(--c)" stroke-width="7"/>`+mk(i,'translate(57 32) scale(.27)'),1],
+['คันโยก',i=>`<path d="M50,50 V80" ${ln} stroke="var(--e)" stroke-width="9"/><rect x="14" y="78" width="72" height="19" rx="9" fill="var(--e)"/>`+mk(i,'translate(19 0) scale(.62)')],
+['สวิตช์',i=>`<rect x="0" y="22" width="100" height="56" rx="28" fill="url(#s${i})"/>`+mk(i,'translate(47 25) scale(.5)'),2],
+['เล็งเป้า',i=>`<path d="M4,24 V12 Q4,4 12,4 H24 M76,4 H88 Q96,4 96,12 V24 M96,76 V88 Q96,96 88,96 H76 M24,96 H12 Q4,96 4,88 V76" ${ln} stroke="var(--e)" stroke-width="7"/>`+mk(i,'translate(17 17) scale(.66)')],
+['มีตา',i=>mk(i)+'<g fill="var(--c)"><rect x="24" y="28" width="10" height="21" rx="5"/><rect x="46" y="28" width="10" height="21" rx="5"/></g>'],
+['พิมพ์คำสั่ง',i=>mk(i)+`<path d="M20,28 L34,41 L20,54 M39,55 H50" ${ln} stroke="var(--c)" stroke-width="7.500"/>`],
+['วงโคจร',i=>`<ellipse cx="50" cy="50" rx="50" ry="19" transform="rotate(-35 50 50)" ${ln} stroke="var(--e)" stroke-width="6"/>`+mk(i,'translate(19 19) scale(.62)')+`<path d="M9,78.700 A50,19 -35 0 0 91,21.300" ${ln} stroke="var(--bg)" stroke-width="13"/><path d="M9,78.700 A50,19 -35 0 0 91,21.300" ${ln} stroke="var(--e)" stroke-width="6"/>`],
+['ปลั๊กเชื่อมต่อ',i=>`<path d="M36,4 V22 M62,4 V22" ${ln} stroke="var(--e)" stroke-width="9"/><path d="M49,84 V98" ${ln} stroke="var(--e)" stroke-width="9"/>`+mk(i,'translate(14 16) scale(.72)')]];
+const gr=(id,a,b)=>`<linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop style="stop-color:${a}"/><stop offset="1" style="stop-color:${b}"/></linearGradient>`;
+// kind 1: the mark sits on a paper shape, so it takes the other colouring; kind 2: on a switch track
+const ic=(k,s,lt)=>{const i=++n,[,f,q]=I[k],cream=['#fff8ea','#ebddc2','#5b82ff','#b4c8ff'],blue=['#2f56f0','#1c33b8','#7c9bff','#c8d7ff'];const m=q==1?(lt?cream:blue):q==2?cream:(lt?blue:cream),c=lt?blue:cream;
+return `<svg width="${s}" height="${s}" viewBox="0 0 100 100"><defs>${gr('a'+i,m[0],m[1])}${gr('b'+i,m[2],m[3])}${gr('c'+i,c[0],c[1])}${gr('s'+i,'#3d64f5','#1f3bbd')}</defs>${f(i)}</svg>`};
+const tile=(k,lt)=>`<div class="t ${lt?'lt':'dk'}">${[84,32,16].map(s=>ic(k,s,lt)).join('')}<div class="row">${ic(k,18,lt)}claude-code<b>Stop</b></div></div>`;
+document.querySelector('main').innerHTML=I.map((x,k)=>`<div><h2>I${k+1} ${x[0]}</h2><div class="k">${tile(k,0)}${tile(k,1)}</div></div>`).join('');
+</script></html>

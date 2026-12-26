@@ -313,7 +313,7 @@ pub fn tab_row(
             .child("+")
     };
     // The tabs shown aside while the `spaces` flag is off (`sidebar::aside`): the Agent Space's
-    // after the person's, behind a "🤖 Agent" mark, whichever of the two is current.
+    // after the person's, behind a "Agent" mark, whichever of the two is current.
     let (before, after) = match crate::ui::sidebar::aside(state) {
         None => (Vec::new(), Vec::new()),
         Some(aside) => {
@@ -328,6 +328,12 @@ pub fn tab_row(
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.ink_dim)
+                .gap(px(5.))
+                .children(
+                    aside
+                        .marked
+                        .then(|| crate::ui::mark::agent_mark(px(14.), theme.dark)),
+                )
                 .child(aside.heading.clone())
                 .into_any_element();
             let tabs = aside.tabs.iter().enumerate().filter_map(|(index, id)| {

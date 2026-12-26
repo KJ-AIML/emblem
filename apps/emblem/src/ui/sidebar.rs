@@ -31,6 +31,7 @@ use gpui::{
 };
 use serde_json::json;
 
+use crate::agent_session;
 use crate::app::Browser;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::layout::{Chrome, Rect, SIDEBAR_W, TOOLBAR_H};
@@ -317,7 +318,7 @@ pub fn pin_row_to_scroll(last: Option<ScrollKey>, strip: &Strip) -> Option<usize
 
 /// Where the tabs shown aside go (`Aside`): after the current space's (the Agent Space's tabs,
 /// while the person is in their own space), or before them (the person's own, while they are in
-/// the Agent Space). The "🤖 Agent" heading is always just above the Agent Space's tabs, so the
+/// the Agent Space). The "Agent" heading is always just above the Agent Space's tabs, so the
 /// person's tabs come first and the agent's after, whichever is current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsidePlace {
@@ -326,7 +327,7 @@ pub enum AsidePlace {
 }
 
 /// What the sidebar (and the top strip) draws of the space shown aside while the `spaces` flag is
-/// off (`BrowserState::agent_aside`, MCP 3e follow-up): the Agent Space's tabs under "🤖 Agent"
+/// off (`BrowserState::agent_aside`, MCP 3e follow-up): the Agent Space's tabs under "Agent"
 /// after the person's, so an agent never works in a tab the person can't see and Stop (ADR-010
 /// decision 3). Only the Agent Space is ever shown this way.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,9 +335,11 @@ pub struct Aside {
     /// The space whose tabs these are (the Agent Space, or the first space while the person is in
     /// the Agent Space).
     pub space: SpaceId,
-    /// The heading over the Agent Space's tabs: its icon and name ("🤖 Agent"; the person may
+    /// The heading over the Agent Space's tabs: its icon and name ("Agent"; the person may
     /// have renamed it).
     pub heading: String,
+    /// The agent's mark is drawn before the heading (the space has the icon Emblem gave it).
+    pub marked: bool,
     /// The tabs, in their strip's order (its pins first, drawn as rows here), one row each.
     pub tabs: Vec<TabId>,
     pub place: AsidePlace,
@@ -349,7 +352,8 @@ pub fn aside(state: &BrowserState) -> Option<Aside> {
     let agent = state.spaces.get(at.agent)?;
     Some(Aside {
         space: at.aside,
-        heading: format!("{} {}", agent.icon, agent.name),
+        heading: agent_session::space_words(agent),
+        marked: agent_session::has_agent_mark(agent),
         tabs: state
             .parked
             .get(&at.aside)
@@ -370,13 +374,13 @@ pub enum ListFit {
     Fill,
     /// As tall as its rows, and shorter (it scrolls) when they don't fit: the Agent Space's tabs
     /// follow right under it (`AsidePlace::After`), and a spacer after them keeps the foot down.
-    /// Filling would push "🤖 Agent" to the bottom of the sidebar, far from the person's tabs,
+    /// Filling would push "Agent" to the bottom of the sidebar, far from the person's tabs,
     /// while in the Agent Space it sits right under them.
     Content,
 }
 
 /// How the live list is laid out with the tabs shown aside at `place`: as tall as its rows when
-/// the agent's tabs come after it, so "🤖 Agent" is directly under the person's tabs in both views.
+/// the agent's tabs come after it, so "Agent" is directly under the person's tabs in both views.
 pub fn list_fit(place: Option<AsidePlace>) -> ListFit {
     match place {
         Some(AsidePlace::After) => ListFit::Content,
@@ -546,7 +550,7 @@ pub struct Parts {
     root: WeakEntity<WindowView>,
 }
 
-/// The elements of the tabs shown aside (`Aside`): the "🤖 Agent" heading and the block of rows.
+/// The elements of the tabs shown aside (`Aside`): the "Agent" heading and the block of rows.
 pub struct AsidePart {
     pub place: AsidePlace,
     pub heading: AnyElement,
@@ -626,8 +630,8 @@ pub fn parts(
     }
 }
 
-/// The heading over the Agent Space's tabs ("🤖 Agent"), small and dim, where a row's title starts.
-pub fn aside_heading(text: &str, theme: Theme) -> gpui::Div {
+/// The heading over the Agent Space's tabs ("Agent"), small and dim, where a row's title starts.
+pub fn aside_heading(text: &str, marked: bool, theme: Theme) -> gpui::Div {
     div()
         .flex()
         .flex_none()
@@ -640,6 +644,8 @@ pub fn aside_heading(text: &str, theme: Theme) -> gpui::Div {
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.ink_dim)
+        .gap(px(6.))
+        .children(marked.then(|| mark::agent_mark(px(14.), theme.dark)))
         .child(div().min_w(px(0.)).truncate().child(text.to_owned()))
 }
 
@@ -686,7 +692,7 @@ fn aside_part(
         .collect();
     AsidePart {
         place: aside.place,
-        heading: aside_heading(&aside.heading, theme).into_any_element(),
+        heading: aside_heading(&aside.heading, aside.marked, theme).into_any_element(),
         rows: div()
             .id("aside-tabs")
             .flex()
@@ -1146,7 +1152,7 @@ pub fn sidebar(state: &BrowserState, theme: Theme, parts: Parts, frame: Frame) -
         .children(match motion {
             // At rest the pins and the list are the sidebar's own children, with the tabs shown
             // aside (the `spaces` flag is off, so nothing changes Space then): the person's first,
-            // the "🤖 Agent" heading, then the Agent Space's.
+            // the "Agent" heading, then the Agent Space's.
             None => {
                 let live = pins
                     .map(IntoElement::into_any_element)
@@ -1641,7 +1647,7 @@ mod tests {
     }
 
     /// A profile with the flag off: Personal (current) with a pin and two tabs, Work with one tab,
-    /// and the Agent Space ("🤖 Agent", space 3) with a pin and two tabs. Run through the real engine,
+    /// and the Agent Space ("Agent", space 3) with a pin and two tabs. Run through the real engine,
     /// so the click below is what the window's click does.
     fn agent_aside_engine() -> (
         emblem_engine::Engine,
@@ -1713,7 +1719,7 @@ mod tests {
     }
 
     /// MCP 3e follow-up: with the `spaces` flag off the sidebar shows the Agent Space's tabs after
-    /// the person's, under "🤖 Agent" (its icon and name), in their strip's order (its pin too).
+    /// the person's, under "Agent" (its icon and name), in their strip's order (its pin too).
     /// A click on one shows it (the engine enters the Agent Space with that tab on screen); the
     /// person's tabs are then the ones aside, before the heading, and a click on one goes back.
     /// Never another space; nothing aside with the flag on, nor with an Agent Space with no tab.
@@ -1725,7 +1731,8 @@ mod tests {
         assert!(!st.settings.flags.spaces);
         let a = aside(st).expect("the Agent Space's tabs are shown");
         assert_eq!(a.space, SpaceId::from_raw(3));
-        assert_eq!(a.heading, "\u{1F916} Agent");
+        assert_eq!(a.heading, "Agent");
+        assert!(a.marked, "the agent's mark is before it");
         assert_eq!(a.place, AsidePlace::After);
         assert_eq!(
             hosts_of(st, &a.tabs),
@@ -1753,7 +1760,7 @@ mod tests {
         assert_eq!(a.space, SpaceId::FIRST);
         assert_eq!(a.place, AsidePlace::Before);
         assert_eq!(
-            a.heading, "\u{1F916} Agent",
+            a.heading, "Agent",
             "the heading stays over the agent's tabs"
         );
         assert_eq!(hosts_of(st, &a.tabs), ["p.test", "a.test", "b.test"]);
@@ -1795,7 +1802,7 @@ mod tests {
         assert_eq!(aside(st), None);
     }
 
-    /// Owner's hand test: "🤖 Agent" moved. In the person's space it sat at the bottom of the
+    /// Owner's hand test: "Agent" moved. In the person's space it sat at the bottom of the
     /// sidebar (the list took all the height), in the Agent Space right under the person's tabs.
     /// Now it is directly under the person's tabs in both views: with the agent's tabs after the
     /// list, the list is as tall as its rows (shrinking and scrolling when they don't fit), and a

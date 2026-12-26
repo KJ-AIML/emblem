@@ -1,0 +1,64 @@
+<!doctype html><html lang="th"><meta charset="utf-8"><title>Emblem: ตอน Claude ทำงาน รอบ 2</title>
+<meta name="viewport" content="width=device-width">
+<style>
+*{box-sizing:border-box;margin:0}button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+body{font:13px/1.45 "Segoe UI Variable Text","Segoe UI","Leelawadee UI",system-ui,sans-serif;background:#dcdce0;color:#1d1d1f;padding:36px}
+h2{font-size:20px;font-weight:600}section{margin:0 0 44px}section>p{font-size:15px;color:#4b4b51;margin:4px 0 14px;max-width:900px}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(780px,1fr));gap:20px}
+.win{--frame:#131313;--chrome:#19191a;--rule:#3a3a3f;--ink:#f2f2f4;--dim:#9a9aa0;--panel:#2c2c30;--sel:#2e2e31;--fill:#1f6fe0;--link:#4c9bff;--m1:#fff8ea;--m2:#ebddc2;--f1:#2647d8;--f2:#5b82ff;
+ position:relative;height:470px;border-radius:12px;background:var(--frame);color:var(--ink);display:flex;overflow:hidden;box-shadow:0 14px 34px #0003}
+.light .win{--frame:#f1f1f2;--chrome:#fff;--rule:#d9d9de;--ink:#1d1d1f;--dim:#65656b;--panel:#f2f2f3;--sel:#dfdfe2;--fill:#0a64d8;--link:#0a64d8;--m1:#2f56f0;--m2:#1c33b8;--f1:#7c9bff;--f2:#c8d7ff}
+.side{width:186px;padding:44px 6px 0;flex:none}
+.tab{position:relative;height:34px;border-radius:9px;display:flex;align-items:center;gap:9px;padding:0 10px;margin-bottom:3px;white-space:nowrap}
+.tab.on{background:var(--sel)}.tab i{width:16px;height:16px;border-radius:50%;flex:none;color:#fff;font:600 9px/16px "Segoe UI";text-align:center}
+.tab b{font-weight:500;overflow:hidden;text-overflow:ellipsis}.tab em{font-style:normal;color:var(--dim);margin-left:auto;font-size:11px}.tab svg{margin-left:auto}
+.grp{color:var(--dim);font-size:12px;padding:14px 10px 6px}
+.main{position:relative;flex:1;margin:4px 6px 6px 0;border-radius:9px;overflow:hidden;background:var(--chrome)}
+.bar{height:36px;display:flex;align-items:center;padding:0 12px;border-bottom:1px solid var(--rule);position:relative}
+.nav{color:var(--dim);font-size:17px;letter-spacing:12px}
+.url{position:absolute;left:50%;top:5px;transform:translateX(-50%);width:330px;height:26px;border-radius:9px;background:var(--panel);border:1px solid var(--rule);display:flex;align-items:center;justify-content:center;font-weight:500}
+.who{margin-left:auto;font-weight:500}
+.page{position:absolute;inset:36px 0 0;background:#faf6ee;color:#1c1b19;padding:22px 52px}
+.page .n{display:flex;gap:22px;font-size:13px;color:#55524b;border-bottom:1px solid #e6dfcc;margin:0 -52px 40px;padding:0 52px 18px}.page .n b{color:#1c1b19;font-size:15px;margin-right:auto}
+.page h3{font:600 38px/1.15 Georgia,serif;margin-bottom:14px}.page p{font-size:15px;line-height:1.6;color:#45423c;max-width:470px;margin-bottom:12px}
+.over{position:absolute;z-index:3}.over svg{position:absolute;left:0;top:0;overflow:visible}.in{position:relative}
+.btn{white-space:nowrap;height:34px;padding:0 15px;border-radius:8px;font-weight:600;border:1px solid transparent}
+h4{font-size:20px;line-height:1.25;font-weight:700;letter-spacing:-.01em}
+.acts{display:flex;gap:8px;margin-top:16px}
+/* A */
+.lab{right:12px;top:44px;width:286px;height:38px;color:#1a2e9e;transition:transform .32s cubic-bezier(.2,0,0,1),opacity .32s;transform-origin:0 0}
+.lab .in{height:38px;display:flex;align-items:center;padding-left:14px;font-weight:600}.lab button{font-weight:700;margin-left:auto;margin-right:34px;padding:6px 8px;text-decoration:underline;text-underline-offset:3px}
+.gone .lab{transform:translate(26px,-46px) rotate(-14deg);opacity:0}
+.note{left:50%;top:10px;margin-left:-210px;width:420px;height:206px;color:#1a2e9e}.note .in{padding:22px 24px}.note p{color:#3a4684;margin-top:6px}
+.note .p,.lab .p{background:#2647d8;color:#fff8ea}.note .s{border-color:#1a2e9e55}
+/* B */
+.cob{left:50%;top:10px;margin-left:-298px;width:596px;height:206px;border-radius:14px;background:linear-gradient(135deg,#3d64f5,#2647d8 50%,#1a2e9e);color:#fff8ea;box-shadow:0 14px 30px #0005}
+.cob .in{padding:26px 24px 0 196px}.cob p{color:#d5ddff;margin-top:6px}.cob .p{background:#f6eedd;color:#1a2e9e}.cob .s{border-color:#fff8ea66}
+.fold{right:0;top:36px;width:112px;height:112px}.fold button{position:absolute;right:12px;top:14px;color:#fff8ea;font-weight:700;padding:5px}
+/* C */
+.o2 .url.w{width:430px;justify-content:space-between;padding:0 4px 0 12px;border-color:var(--link)}.url.w span{color:var(--dim);font-weight:400}.url.w button{color:var(--link);font-weight:600;padding:2px 8px}
+.plain{left:50%;top:5px;width:430px;margin-left:-215px;background:var(--panel);border:1px solid var(--rule);border-radius:12px;box-shadow:0 10px 26px #0004;padding:18px 20px}.plain h4{font-size:16px;font-weight:600}.plain p{color:var(--dim);margin-top:4px}.plain .p{background:var(--fill);color:#fff}.plain .s{border-color:var(--rule)}
+</style><main></main>
+<script>
+if(new URLSearchParams(location.search).get('t')==='light')document.body.className='light';
+let n=0;const T='translate(12 12) rotate(45 512 512)',B='M672,252.3 A305,305 0 1 0 672,771.7 Z',F='M672,252.3 Q425.5,512 672,771.7 Z',SH='M672,252.3 Q385,512 672,771.7 Z';
+const g=(i,a,b)=>`<linearGradient id="${i}" x1="0" y1="0" x2="1" y2="1"><stop style="stop-color:${a}"/><stop offset="1" style="stop-color:${b}"/></linearGradient>`;
+const mark=(s,big)=>{const i=++n,c=big?['#fff8ea','#ebddc2','#5b82ff','#b4c8ff']:['var(--m1)','var(--m2)','var(--f1)','var(--f2)'];return `<svg width="${s}" height="${s}" viewBox="207 207 634 634"><defs>${g('a'+i,c[0],c[1])}${g('b'+i,c[2],c[3])}</defs>${big?`<path transform="translate(14 22) ${T}" d="${B}" fill="#0c1a66" opacity=".45"/>`:''}<path transform="${T}" d="${B}" fill="url(#a${i})"/>${big?`<path transform="${T}" d="${SH}" fill="#6b5f43" opacity=".3"/>`:''}<path transform="${T}" d="${F}" fill="url(#b${i})"/></svg>`};
+// a paper rectangle whose bottom right corner is lifted
+const paper=(w,h,r,k)=>{const i=++n,p=`M${r},0 H${w-r} Q${w},0 ${w},${r} V${h-k} L${w-k},${h} H${r} Q0,${h} 0,${h-r} V${r} Q0,0 ${r},0 Z`;return `<svg width="${w}" height="${h}"><defs>${g('p'+i,'#fff8ea','#ebddc2')}${g('q'+i,'#b4c8ff','#5b82ff')}</defs><path d="${p}" transform="translate(2 4)" fill="#000" opacity=".22"/><path d="${p}" fill="url(#p${i})"/><path d="M${w},${h-k} Q${w-k*1.12},${h-k*1.12} ${w-k},${h} Z" fill="#6b5f43" opacity=".28"/><path d="M${w},${h-k} Q${w-k*.92},${h-k*.92} ${w-k},${h} Z" fill="url(#q${i})"/></svg>`};
+const fold=k=>{const i=++n;return `<svg width="${k}" height="${k}"><defs>${g('f'+i,'#3d64f5','#1a2e9e')}${g('h'+i,'#ebddc2','#fff8ea')}</defs><path d="M0,0 H${k} V${k} Z" fill="url(#f${i})"/><path d="M0,0 Q${k*.02},${k*.98} ${k},${k} Z" fill="#000" opacity=".16"/><path d="M0,0 Q${k*.12},${k*.88} ${k},${k} Z" fill="url(#h${i})"/></svg>`};
+const acts='<div class="acts"><button class="btn p">Allow for this session</button><button class="btn s">Allow once</button><button class="btn s">Deny</button></div>';
+const words='<h4>Let claude-code use Emblem?</h4><p>It can open and close tabs, click and type on sites you allow.<br>It works in the Agent Space, signed out.<br>emblem-mcp.exe, unsigned, pid 4120</p>'+acts;
+const O=[
+{t:'ง. ป้ายกระดาษ',p:'Claude แปะป้ายกระดาษไว้บนหน้าที่มันใช้อยู่ กด Stop แล้วป้ายลอกออก (ลองกดได้) ข้อเสียคือป้ายทับเมนูมุมบนขวาของเว็บ',
+ ask:`<div class="over note">${paper(420,206,12,46)}<div class="in">${words}</div></div>`,work:`<div class="over lab">${paper(286,38,7,22)}<div class="in">claude-code is working here<button>Stop</button></div></div>`,tab:mark(15)},
+{t:'จ. มุมหน้าถูกลอก',p:'ไม่มีแถบเลย มุมของหน้าเว็บถูกลอกขึ้น เห็นพื้นโคบอลต์ข้างใต้ ตอนขออนุญาตใช้ฉากเดียวกับหน้า Welcome สวยและจำง่ายที่สุด แต่บังมุมหน้าเว็บมากกว่า',
+ ask:`<div class="over cob"><div class="over" style="left:26px;top:34px">${mark(146,1)}</div><div class="in">${words}</div></div>`,work:`<div class="over fold">${fold(112)}<button>Stop</button></div>`,who:'claude-code',tab:mark(15)},
+{t:'ฉ. อยู่ในช่องที่อยู่',p:'ไม่มีป้าย ไม่มีรูป ช่องที่อยู่บอกเองว่าใครกำลังทำงาน ไม่บังหน้าเว็บเลย เรียบที่สุด แต่มีความเป็น Emblem น้อยที่สุด',
+ ask:`<div class="over plain">${words}</div>`,url:'<div class="url w">journal.example<span style="margin-left:auto">claude-code is working</span><button>Stop</button></div>',work:'',tab:'<em>working</em>'}];
+const tab=(c,l,t,on,x='')=>`<div class="tab ${on?'on':''}"><i style="background:${c}">${l}</i><b>${t}</b>${x}</div>`;
+const page='<div class="page"><div class="n"><b>Field Journal</b><span>Latest</span><span>Topics</span><span style="margin-right:120px">About</span></div><h3>The quiet art of<br>the morning walk</h3><p>Twenty minutes, no destination, nothing to check. A small habit that makes the rest of the day lighter.</p><p>There is a kind of walk that has no destination. You leave the door a little after six, the street still blue.</p></div>';
+const win=(o,w)=>`<div class="win"><div class="side">${tab('#2c964f','ร','รุ่งสางโภชนา',!w)}${tab('#2077e9','D','The Daily Ledger',0)}<div class="grp">Agent</div>${tab('#35694a','F','Field Journal',w,w?o.tab:'')}</div><div class="main"><div class="bar"><span class="nav">‹›</span>${w&&o.url||'<div class="url">journal.example</div>'}${w&&o.who?`<span class="who">${o.who}</span>`:''}</div>${page}${w?o.work:o.ask}</div></div>`;
+document.querySelector('main').innerHTML=O.map((o,k)=>`<section class="o${k}"><h2>${o.t}</h2><p>${o.p}</p><div class="pair">${win(o,0)}${win(o,1)}</div></section>`).join('');
+document.querySelector('.lab button').onclick=e=>{const w=e.target.closest('.win');w.classList.add('gone');setTimeout(()=>w.classList.remove('gone'),1600)};
+</script></html>

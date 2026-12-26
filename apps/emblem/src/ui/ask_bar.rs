@@ -503,8 +503,6 @@ impl Render for AskBar {
 pub enum Tone {
     /// A site asks: the accent.
     Site,
-    /// An agent asks: amber, "this needs you".
-    Agent,
     /// Something is wrong: red.
     Alert,
 }
@@ -513,7 +511,6 @@ impl Tone {
     fn colour(self, theme: Theme) -> Hsla {
         match self {
             Tone::Site => theme.accent.into(),
-            Tone::Agent => theme.attention.into(),
             Tone::Alert => theme.warn.into(),
         }
     }
@@ -531,6 +528,14 @@ pub fn badge(glyph: Icon, tone: Tone, theme: Theme) -> Div {
         .rounded_full()
         .bg(colour.opacity(0.18))
         .child(icon(glyph, px(17.), colour))
+}
+
+/// What stands there when an agent asks: the agent's mark, the same as on its tab and in the toolbar.
+pub fn agent_badge(theme: Theme) -> Div {
+    div()
+        .flex_none()
+        .size(px(32.))
+        .child(crate::ui::mark::agent_mark(px(32.), theme.dark))
 }
 
 /// The question, in the pill's strong line. It wraps: a long site name is never cut.

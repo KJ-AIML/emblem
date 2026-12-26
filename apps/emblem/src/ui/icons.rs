@@ -42,13 +42,11 @@ pub enum Icon {
     Microphone,
     /// A warning: a connection that is not private.
     Alert,
-    /// An agent asks (ADR-010).
-    Agent,
 }
 
 impl Icon {
     /// Every icon, in the order of the enum.
-    pub const ALL: [Icon; 21] = [
+    pub const ALL: [Icon; 20] = [
         Icon::Sidebar,
         Icon::Back,
         Icon::Forward,
@@ -69,7 +67,6 @@ impl Icon {
         Icon::Camera,
         Icon::Microphone,
         Icon::Alert,
-        Icon::Agent,
     ];
 
     /// The asset path GPUI loads the icon by (`Assets::load`).
@@ -95,7 +92,6 @@ impl Icon {
             Icon::Camera => "icons/camera.svg",
             Icon::Microphone => "icons/microphone.svg",
             Icon::Alert => "icons/alert.svg",
-            Icon::Agent => "icons/agent.svg",
         }
     }
 
@@ -122,7 +118,6 @@ impl Icon {
             Icon::Camera => include_bytes!("../../assets/icons/camera.svg"),
             Icon::Microphone => include_bytes!("../../assets/icons/microphone.svg"),
             Icon::Alert => include_bytes!("../../assets/icons/alert.svg"),
-            Icon::Agent => include_bytes!("../../assets/icons/agent.svg"),
         }
     }
 
@@ -172,7 +167,7 @@ mod tests {
 
     #[test]
     fn every_icon_has_an_svg_with_a_view_box_and_no_script() {
-        assert_eq!(Icon::ALL.len(), 21);
+        assert_eq!(Icon::ALL.len(), 20);
         for icon in Icon::ALL {
             let svg = text(icon);
             assert!(!svg.is_empty(), "{icon:?}: not UTF-8 or empty");
@@ -194,9 +189,9 @@ mod tests {
     #[test]
     fn each_icon_has_its_own_path_and_its_own_file() {
         let paths: BTreeSet<&str> = Icon::ALL.iter().map(|i| i.path()).collect();
-        assert_eq!(paths.len(), 21, "no path twice");
+        assert_eq!(paths.len(), 20, "no path twice");
         let sources: BTreeSet<&[u8]> = Icon::ALL.iter().map(|i| i.svg()).collect();
-        assert_eq!(sources.len(), 21, "no two icons draw the same");
+        assert_eq!(sources.len(), 20, "no two icons draw the same");
         for icon in Icon::ALL {
             assert!(icon.path().starts_with("icons/"), "{icon:?}");
             assert!(icon.path().ends_with(".svg"), "{icon:?}");
@@ -235,9 +230,9 @@ mod tests {
             }
         }
         let listed = |dir: &str| Assets.list(dir).map(|l| l.len()).unwrap_or(usize::MAX);
-        assert_eq!(listed("icons"), 21);
-        assert_eq!(listed("icons/"), 21);
-        assert_eq!(listed(""), 21);
+        assert_eq!(listed("icons"), 20);
+        assert_eq!(listed("icons/"), 20);
+        assert_eq!(listed(""), 20);
         assert_eq!(listed("icons/c"), 3, "camera, chevron-down, close");
         assert_eq!(listed("fonts"), 0);
     }
