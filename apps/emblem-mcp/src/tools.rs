@@ -561,7 +561,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. `loading` with `navigated` false: the next page has not arrived yet. A page may also move later: if you expect that, use `wait_for` with a text of the next page. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. After a move the old refs are gone: take a new `snapshot`. `loading`: this page, or the next one, had not finished. A page may also move later: if you expect that, use `wait_for` with a text of the next page. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1221,6 +1221,10 @@ impl Tools {
             if code == &"web-engine" && message.starts_with("not focused: ") {
                 let text = "Emblem refused: the target cannot take the keyboard, and something else on the page has it, so no key was pressed. Take the ref of the field or button itself from a new snapshot, or click the target first. What has the keyboard is in the block below.\n";
                 return format!("{text}{}", self.block(message));
+            }
+            // The action went through: said as a refusal, the agent would do it twice.
+            if code == &"web-engine" && message.starts_with(session::ACT_UNREAD) {
+                return "The action was done, but the page changed while Emblem read it, so there is no answer about the page. Do not do it again: take a new snapshot and see what happened.".to_owned();
             }
             // Emblem read the field back (`agent_type.js`): what it holds instead is not in here.
             if code == &"web-engine" && message.starts_with("not filled: ") {

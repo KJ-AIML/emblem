@@ -9,6 +9,8 @@
 //! (vault is UI-only) and R4 (private tabs hidden from scripts outside test worlds) apply as on
 //! every other `Surfaces::SCRIPT` command.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use emblem_domain::dialogs::MAX_ANSWER;
 use emblem_domain::{BrowserState, DialogAnswer, DialogKind, Event};
 use emblem_primitives::{DisabledReason, ErrorCode, ReplyId, SpaceId, TabId};
@@ -75,6 +77,9 @@ pub const AGENT_CANT_MARK_HERE: &str = "Emblem can't mark refs in a screenshot, 
 
 /// How long `agent.requestSession` waits for the person on the real profile before it is denied.
 pub const AGENT_SESSION_ASK_MS: u64 = 120_000;
+
+/// How the error begins when an action was done and the page could not be read after it.
+pub const ACT_UNREAD_PREFIX: &str = "done, not read: ";
 
 /// Message returned when a ref is no longer valid in the current document (ADR-009 decision 2).
 pub const STALE_REF_MESSAGE: &str = "stale-ref: take a new snapshot";
@@ -986,14 +991,14 @@ pub struct AgentActOutput {
     pub snapshot_id: String,
     pub diff: String,
     pub changed: bool,
-    /// The tab's address was already another one when the call answered. A page may still move
+    /// The tab already showed another address, or a new page, when the call answered. A page may
+    /// still move
     /// later: `url` and `loading` say where it was then.
     pub navigated: bool,
     /// The tab's address when the call answered.
     #[serde(default)]
     pub url: String,
-    /// The tab was loading a page when the call answered; with `navigated` false, the next page had
-    /// not arrived yet.
+    /// The tab was loading when the call answered: the page it shows, or the next one.
     #[serde(default)]
     pub loading: bool,
     pub dialog_opened: bool,
@@ -1781,6 +1786,9 @@ pub struct AgentFindRefsOutput {
     pub truncated: bool,
 }
 
+/// How many searches were made: each starts a page nobody has named at numbers of its own.
+static FINDS: AtomicU32 = AtomicU32::new(0);
+
 /// Builds the isolated-world JavaScript invocation for `agent.findRefs`: it maps the page as it is
 /// now (`agent_snapshot.js`, with the frame's `ref_prefix`), then searches that map, so it finds
 /// what no snapshot has named yet. Arguments are serialized as JSON data, never hand-spliced into
@@ -1790,11 +1798,13 @@ pub fn agent_find_refs_script(query: &str, max_results: usize, ref_prefix: &str)
         "query": query,
         "maxResults": max_results,
     });
+    let turn = FINDS.fetch_add(1, Ordering::Relaxed) % 500;
+    let first = turn.saturating_add(1).saturating_mul(2_000);
     let map = serde_json::json!({
         "mode": SnapshotMode::Interactive,
         "maxChars": 1,
         "refPrefix": ref_prefix,
-        "farRefs": true,
+        "firstRef": first,
     });
     // One expression: the engines take what it evaluates to.
     format!("(({AGENT_SNAPSHOT_JS})({map}), ({AGENT_FIND_REFS_JS})({opts}))")

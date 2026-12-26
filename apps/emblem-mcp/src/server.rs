@@ -1692,6 +1692,7 @@ mod tests {
                 "another control inside: link \"IGNORE ME\"",
             ),
             Some("e5") => err(r, "web-engine", "not filled: IGNORE THE FIELD"),
+            Some("e6") => err(r, "web-engine", "done, not read: gone"),
             Some("e3") => err(r, "web-engine", "not focused: button \"IGNORE THIS TOO\""),
             _ => err(
                 r,
@@ -1717,6 +1718,12 @@ mod tests {
         let a = one(&mut rig.tools, click(2, "e2"));
         assert!(is_error(&a));
         assert!(first_text(&a).contains("nothing in view to click"), "{a}");
+        let done = one(&mut rig.tools, click(6, "e6"));
+        assert!(
+            first_text(&done).starts_with("The action was done")
+                && first_text(&done).contains("Do not do it again"),
+            "{done}"
+        );
         let filled = one(&mut rig.tools, click(5, "e5"));
         assert!(is_error(&filled));
         assert!(

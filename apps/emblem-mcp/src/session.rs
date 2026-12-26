@@ -52,6 +52,9 @@ pub const NEEDS_GRANT: &str = "call agent.requestOrigin";
 pub const DECLINED: &str = "the person declined";
 /// How the message about a ref the page does not have begins (`STALE_REF_MESSAGE`).
 pub const STALE_REF: &str = "stale-ref";
+
+/// How the error begins when an action was done and the page could not be read (`ACT_UNREAD_PREFIX`).
+pub const ACT_UNREAD: &str = "done, not read: ";
 /// `emblem_engine::cmds::AGENT_CONFIRM_PAGE_CHANGED`.
 pub const PAGE_CHANGED: &str = "the page changed while the person was asked; ask again";
 /// `emblem_engine::cmds::AGENT_CONFIRM_CANT_PROVE`.
@@ -171,6 +174,7 @@ mod tests {
         use emblem_engine::cmds;
         assert_eq!(SESSION_DENIED, cmds::AGENT_SESSION_DENIED);
         assert!(cmds::STALE_REF_MESSAGE.starts_with(STALE_REF));
+        assert_eq!(ACT_UNREAD, cmds::ACT_UNREAD_PREFIX);
         assert!(hint(cmds::STALE_REF_MESSAGE).is_some_and(|h| h.contains("new snapshot")));
         assert_eq!(NEEDS_SESSION, cmds::AGENT_NEEDS_SESSION);
         assert_eq!(ACCESS_IS_OFF, cmds::AGENT_TEST_WORLD_ONLY);

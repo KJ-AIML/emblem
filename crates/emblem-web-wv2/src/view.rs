@@ -42,14 +42,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FocusChangedEventHandler, IsDefaultDownloadDialogOpenChangedEventHandler,
-    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
-    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    WindowCloseRequestedEventHandler, take_pwstr,
+    ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+    IsDefaultDownloadDialogOpenChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
+    SourceChangedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -1635,6 +1635,24 @@ fn register_event_handlers(
         let mut token = 0_i64;
         // SAFETY: registers guarded `SourceChanged` COM event handler on live `ICoreWebView2`.
         let _ok = unsafe { webview.add_SourceChanged(&handler, &mut token) };
+    }
+
+    // 2b. ContentLoading -> an agent's action hears of a new document, at the same address too
+    {
+        let weak = Rc::downgrade(rc);
+        let handler = ContentLoadingEventHandler::create(Box::new(move |_sender, _args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let inner = rc.borrow();
+                if !inner.inactive() {
+                    inner.agent_frames.shows_a_document();
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `ContentLoading` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_ContentLoading(&handler, &mut token) };
     }
 
     // 3. DocumentTitleChanged -> WebEvent::Title (deduplicated, suppressed when crashed)

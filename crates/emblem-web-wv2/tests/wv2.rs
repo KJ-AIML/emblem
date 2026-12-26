@@ -325,7 +325,7 @@ mod win {
             "/agent-slow" => (
                 "200 OK",
                 "",
-                "<!doctype html><title>slow</title><body><button>First</button>\
+                "<!doctype html><title>slow</title><body><a href='/agent-slow'>Send it</a>\
                  <button>Second</button><button>Arrived here</button>"
                     .to_owned(),
             ),
@@ -4219,13 +4219,27 @@ mod win {
                     ref_in(&other_site).starts_with("f2:e"),
                     &format!("found in another site's frame: {other_site:.300}"),
                 );
+                // Another frame is put before them: each keeps its name.
+                let put = h.eval(
+                    T1,
+                    "document.body.prepend(Object.assign(document.createElement('iframe'),\
+                     {src:'/menu'})),1",
+                );
+                h.pump_for(500);
+                let (still, new) = (find(&mut h, "whole tab"), find(&mut h, "second"));
+                r.check(
+                    put.is_ok()
+                        && ref_in(&still) == ref_in(&framed)
+                        && ref_in(&new).starts_with("f3:"),
+                    &format!("a frame keeps its name: {still:.200} {new:.300}"),
+                );
                 let like = find(&mut h, "like");
                 let (_, _) = click(&mut h, &ref_in(&like));
                 let (like, hidden) = (find(&mut h, "like"), find(&mut h, "remove it"));
                 r.check(
                     like.contains("Like 4")
-                        && !like.contains("Like 3")
-                        && hidden.contains("\"count\":0"),
+                        && like.contains("\"count\":1")
+                        && ref_in(&hidden).is_empty(),
                     &format!("only what the page shows now: {like:.300} {hidden:.100}"),
                 );
                 let stay = find(&mut h, "stay here");
@@ -4290,7 +4304,10 @@ mod win {
                 r.check(again.is_ok() && fin.is_some(), "the slow page loads again");
                 let there = find(&mut h, "arrived here");
                 r.check(
-                    ref_in(&there).starts_with('e') && ref_in(&there).len() == 5,
+                    ref_in(&there)
+                        .strip_prefix('e')
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|n| n > 2_000),
                     &format!("a page only `find` has seen has numbers of its own: {there:.300}"),
                 );
                 let (old, _) = click(&mut h, "e2");
@@ -4298,6 +4315,16 @@ mod win {
                     old.contains("stale-ref"),
                     &format!("a ref of the page before names nothing here: {old:.200}"),
                 );
+                // A link to the address the tab is on.
+                for _ in 0..2 {
+                    let send = find(&mut h, "send it");
+                    let (sent, took) = click(&mut h, &ref_in(&send));
+                    r.check(
+                        sent.contains("\"navigated\":true"),
+                        &format!("a new page at the same address ({took:?}): {sent:.200} {send:.300}"),
+                    );
+                    h.pump_for(300);
+                }
             }
             "agent_fills_what_the_page_keeps_and_says_when_it_does_not" => {
                 // `agent_editor.html`: `kept` is what the page keeps, whatever the fields show.

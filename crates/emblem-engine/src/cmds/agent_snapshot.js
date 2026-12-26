@@ -32,7 +32,7 @@
       doc: document,
       // `agent.findRefs` starts a page nobody has seen a snapshot of at a number of its own: its
       // answer names a few elements only, so a ref kept from the page before must stay stale.
-      nextRef: opts && opts.farRefs === true ? 1001 + Math.floor(Math.random() * 8000) : 1,
+      nextRef: opts && opts.firstRef > 0 ? opts.firstRef : 1,
       snapSeq: 0,
       elToRef: new WeakMap(),
       refToEl: new Map(),

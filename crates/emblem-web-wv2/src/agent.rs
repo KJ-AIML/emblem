@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim, FrameAimStep,
-    LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
+    ACT_UNREAD_PREFIX, AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim,
+    FrameAimStep, LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
     agent_act_script, agent_cancel_script, agent_facts_script, agent_fill_form_script,
     agent_find_refs_script, agent_marks_script, agent_snapshot_script_for_frame,
     agent_wait_for_body, crop_png_to_rect, facts_frame, format_agent_act_result,
@@ -57,6 +57,18 @@ pub(crate) struct AgentFrames {
     /// How many times the tab started to go to another page, and whether the last one is still on
     /// its way (nothing of it has arrived).
     leaving: Rc<Cell<(u32, bool)>>,
+    /// How many documents the tab has begun to show.
+    documents: Rc<Cell<u32>>,
+    names: Rc<RefCell<FrameNames>>,
+}
+
+/// The labels given to the frames of one document (its CDP loader id): a frame keeps its own when
+/// others come and go, and no other frame gets it, so `f1:e3` is never an element of another one.
+#[derive(Default)]
+struct FrameNames {
+    document: Option<String>,
+    /// CDP frame ids; the first is `f1`.
+    frames: Vec<String>,
 }
 
 impl AgentFrames {
@@ -69,6 +81,33 @@ impl AgentFrames {
     pub(crate) fn leaves(&self) {
         self.leaving
             .set((self.leaving.get().0.wrapping_add(1), true));
+    }
+
+    /// It begins to show a new document, at the same address too (`ContentLoading`).
+    pub(crate) fn shows_a_document(&self) {
+        self.documents.set(self.documents.get().wrapping_add(1));
+        self.arrived();
+    }
+
+    /// The labels start again when the tab shows another document.
+    fn names_of(&self, document: Option<String>) {
+        let mut names = self.names.borrow_mut();
+        if names.document != document || document.is_none() {
+            *names = FrameNames {
+                document,
+                frames: Vec::new(),
+            };
+        }
+    }
+
+    fn name(&self, frame_id: &str) -> String {
+        let frames = &mut self.names.borrow_mut().frames;
+        let known = frames.iter().position(|id| id == frame_id);
+        let at = known.unwrap_or_else(|| {
+            frames.push(frame_id.to_owned());
+            frames.len().saturating_sub(1)
+        });
+        format!("f{}", at.saturating_add(1))
     }
 
     /// It shows that page now, or will not.
@@ -242,12 +281,12 @@ fn discover_frames(
             return;
         };
 
+        frames1.names_of(tree_json.as_deref().and_then(cdp::main_loader_id));
         let mut base_list: Vec<(String, FrameTarget)> = same_proc
             .iter()
-            .enumerate()
-            .map(|(i, fid)| {
+            .map(|fid| {
                 (
-                    format!("f{}", i + 1),
+                    frames1.name(fid),
                     FrameTarget {
                         frame_id: fid.clone(),
                         session_id: None,
@@ -301,7 +340,7 @@ fn discover_frames(
                         if list.len() >= MAX_FRAMES_PER_TAB {
                             break;
                         }
-                        let label = format!("f{}", list.len() + 1);
+                        let label = self.frames.name(&target.frame_id);
                         list.push((label, target.clone()));
                     }
                     self.frames.replace(list.clone());
@@ -677,6 +716,8 @@ struct ActEnd {
     before: Option<String>,
     /// How often the tab had started for another page.
     starts: u32,
+    /// How many documents it had begun to show.
+    documents: u32,
     max_chars: usize,
     reply: ReplyId,
     max_units: usize,
@@ -697,7 +738,7 @@ fn tab_address(webview: &ICoreWebView2) -> Option<String> {
     view::read_source_url(webview).map(|url| url.as_str().to_owned())
 }
 
-/// Reads the page when the tab shows another address, when `MOVE_LIMIT` went by and it is not
+/// Reads the page when the tab shows another address or document, when `MOVE_LIMIT` went by and it is not
 /// on its way anywhere, or after `LEAVE_LIMIT`. By the clock: Windows may bring the timers of a
 /// program that is not in front much later than asked. A page that draws itself changes its address a
 /// moment after the click; a link's page comes when its server answers.
@@ -709,7 +750,7 @@ fn wait_for_a_move(
     since: Instant,
     events: Events,
 ) {
-    let moved = tab_address(&webview) != end.before;
+    let moved = tab_address(&webview) != end.before || frames.documents.get() != end.documents;
     let leaving = frames.is_leaving(end.starts);
     let limit = match (end.may_move, leaving) {
         (false, _) => Duration::ZERO,
@@ -717,7 +758,7 @@ fn wait_for_a_move(
         (true, true) => LEAVE_LIMIT,
     };
     if moved || since.elapsed() >= limit || frames.is_stopped(end.reply) {
-        let act = say_where_the_tab_went(act_json, &end, moved, leaving);
+        let act = say_where_the_tab_went(act_json, &end, moved, frames.leaving.get().1);
         read_after_act(webview, frames, end, act, true, events);
         return;
     }
@@ -775,9 +816,7 @@ fn read_after_act(
                 });
                 return;
             }
-            Err(e) => Err(format!(
-                "the action was done, but the page could not be read after it: take a new snapshot before anything else ({e})"
-            )),
+            Err(e) => Err(format!("{ACT_UNREAD_PREFIX}{e}")),
         };
         events(WebEvent::EvalResult {
             reply: end.reply,
@@ -1033,6 +1072,7 @@ pub(crate) fn act_on_tab(
         may_move: may_move_the_page(req.action, req.keys.as_deref()),
         before: tab_address(webview),
         starts: frames.leaving.get().0,
+        documents: frames.documents.get(),
         max_chars: req.max_chars,
         reply,
         max_units,
