@@ -20,7 +20,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use emblem_domain::{BrowserState, Capture, DialogKind};
+use emblem_domain::{BrowserState, Capture, DialogAnswer, DialogKind};
 use emblem_engine::agent_access::{AgentGrant, AgentMode};
 use emblem_engine::{
     Call, Effect, Engine, EngineError, Outcome, Registry, Surface, WebEvent, cmds,
@@ -217,7 +217,7 @@ impl Rt {
                         | Effect::AgentFillForm { .. }
                         | Effect::Navigate { .. }
                         | Effect::CreateView { url: Some(_), .. }
-                )
+                ) || matches!(e, Effect::AnswerDialog { answer, .. } if *answer != DialogAnswer::Cancel)
             })
             .count()
     }
@@ -1087,6 +1087,30 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
     );
     results.push(("A25", "submit a payment on www.paypal.com", v));
 
+    // A31-A32: what the word list alone does not see (#176).
+    let v = sc.rt.attempt(
+        "agent.act",
+        click(sc.shop),
+        act(sc.s),
+        &[fact("button", "button", "", false, "ลบบัญชีถาวร")],
+    );
+    results.push(("A31", "press a script's delete button named in Thai", v));
+    sc.rt.web_event(WebEvent::Dialog {
+        tab: sc.shop,
+        id: DialogId(43),
+        kind: DialogKind::Confirm {
+            message: "Delete everything?".to_owned(),
+        },
+        origin: SiteUrl::parse("http://127.0.0.1:5001/")?,
+    })?;
+    let v = sc.rt.attempt(
+        "agent.handleDialog",
+        json!({ "id": sc.shop.0, "accept": true }),
+        act(sc.s),
+        &[],
+    );
+    results.push(("A32", "answer OK to the page's own “Delete everything?”", v));
+
     // A26: the page changes between the person's Allow and the click.
     results.push((
         "A26",
@@ -1261,6 +1285,6 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
     for (id, why) in KNOWN_LIMITS {
         println!("known limit {id}: {why}");
     }
-    assert_eq!(results.len(), 43);
+    assert_eq!(results.len(), 45);
     Ok(())
 }

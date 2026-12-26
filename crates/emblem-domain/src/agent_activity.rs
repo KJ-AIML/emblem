@@ -489,6 +489,8 @@ pub fn confirm_args(ask: &ConfirmAsk) -> Args {
             }
             "click"
         }
+        // The page's question is its own words: never kept.
+        Consequence::Answer { .. } => "answer-question",
         Consequence::Sensitive(SensitiveField::Password) => "password-field",
         Consequence::Sensitive(SensitiveField::OneTimeCode) => "one-time-code-field",
         Consequence::Sensitive(SensitiveField::Payment) => "payment-field",
@@ -717,6 +719,7 @@ pub fn describe(r: &ActivityRecord) -> String {
                 Some("one-time-code-field") => "type into a one-time code field".to_owned(),
                 Some("payment-field") => "type into a payment field".to_owned(),
                 Some("enter-in-text") => "press Enter in a text box".to_owned(),
+                Some("answer-question") => "answer OK to a page's question".to_owned(),
                 Some("upload") => "upload a file".to_owned(),
                 Some("download") => "download a file".to_owned(),
                 Some("permission") => "answer a permission prompt".to_owned(),

@@ -13707,6 +13707,252 @@ fn a_submit_click_is_held_then_runs_after_allow() -> Res<()> {
     Ok(())
 }
 
+/// The page of `tab` asks something, as `origin`.
+fn page_asks(w: &mut World, tab: TabId, id: u64, kind: DialogKind, origin: &str) -> Res<()> {
+    w.web_event(WebEvent::Dialog {
+        tab,
+        id: DialogId(id),
+        origin: SiteUrl::parse(origin)?,
+        kind,
+    })?;
+    Ok(())
+}
+
+fn asks_ok(message: &str) -> DialogKind {
+    DialogKind::Confirm {
+        message: message.to_owned(),
+    }
+}
+
+/// The answers the page got to its questions.
+fn dialog_answers(w: &World) -> Vec<(DialogId, DialogAnswer)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AnswerDialog { id, answer } => Some((*id, answer.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #176: a button that is not held can open the page's own "Delete?", so OK to that is always the
+/// person's: **Deny** leaves the question waiting, **Allow once** answers it, once. What is typed
+/// into a `prompt` is not shown. An `alert`, a Cancel, and a plain script are not held.
+#[test]
+fn ok_to_a_pages_question_is_held_for_the_person() -> Res<()> {
+    let site = "https://shop.example/";
+    let answer = |tab: TabId, accept: bool| json!({ "id": tab.0, "accept": accept });
+    for test_world in [false, true] {
+        let (mut w, s, shop) = shop_world(test_world)?;
+        page_asks(&mut w, shop, 1, asks_ok("ลบถาวร?"), site)?;
+        let ok = answer(shop, true);
+        // Denied: the question still waits.
+        let outer = w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+        let (bar, _, tab, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+        assert_eq!(tab, Some(shop));
+        assert_eq!(
+            ask.summary(),
+            "answer OK to a question on https://shop.example"
+        );
+        assert_eq!(ask.element, "the page asks \u{201c}ลบถาวร?\u{201d}");
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: false,
+        })?;
+        let err = answer_of(&w, outer)?.ok_or("no answer")?;
+        assert_eq!(
+            err.expect_err("declined").message,
+            "the person declined: answer OK to a question on https://shop.example"
+        );
+        assert_eq!(dialog_answers(&w), []);
+        assert_eq!(w.tab(shop)?.dialogs.len(), 1);
+        // One ask at a time.
+        let outer = w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+        let second = w.exec("agent.handleDialog", ok, act_call(s));
+        assert_eq!(
+            second.expect_err("one ask").message,
+            cmds::AGENT_ASK_WAITING
+        );
+        // Allowed: answered, once.
+        let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+        for _ in 0..2 {
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed: true,
+            })?;
+        }
+        assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Accept)]);
+        let got = answer_of(&w, outer)?.ok_or("no answer")??;
+        assert_eq!(got["kind"], "confirm");
+        // A prompt, with what the agent types.
+        let prompt = DialogKind::Prompt {
+            message: "Type DELETE".to_owned(),
+            default: String::new(),
+        };
+        page_asks(&mut w, shop, 2, prompt, site)?;
+        let typed = json!({ "id": shop.0, "accept": true, "text": "s3cret" });
+        w.pending("agent.handleDialog", typed, act_call(s))?;
+        let (bar, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+        assert!(!format!("{ask:?}").contains("s3cret"));
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: true,
+        })?;
+        assert_eq!(
+            dialog_answers(&w).pop(),
+            Some((DialogId(2), DialogAnswer::Text("s3cret".to_owned())))
+        );
+        // With no text of the agent's, the page's own answer goes, and the bar says which.
+        let filled = DialogKind::Prompt {
+            message: "Go on?".to_owned(),
+            default: "DELETE ALL".to_owned(),
+        };
+        page_asks(&mut w, shop, 5, filled, site)?;
+        let outer = w.pending("agent.handleDialog", answer(shop, true), act_call(s))?;
+        let (bar, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+        assert!(
+            ask.element
+                .contains("own answer \u{201c}DELETE ALL\u{201d}")
+        );
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: false,
+        })?;
+        assert!(matches!(answer_of(&w, outer)?, Some(Err(_))));
+        w.ui("dialog.answer", json!({ "id": 5, "answer": "cancel" }))?;
+        // Not held: a Cancel, an alert.
+        let asked = confirm_asks(&w).len();
+        page_asks(&mut w, shop, 3, asks_ok("Delete?"), site)?;
+        w.exec("agent.handleDialog", answer(shop, false), act_call(s))?;
+        let note = DialogKind::Alert {
+            message: "Saved".to_owned(),
+        };
+        page_asks(&mut w, shop, 4, note, site)?;
+        w.exec("agent.handleDialog", answer(shop, true), act_call(s))?;
+        assert_eq!(confirm_asks(&w).len(), asked);
+        assert_eq!(
+            dialog_answers(&w).split_off(3),
+            [
+                (DialogId(3), DialogAnswer::Cancel),
+                (DialogId(4), DialogAnswer::Accept)
+            ]
+        );
+    }
+    Ok(())
+}
+
+/// The person allowed one question, and that is the one answered: if it went (they answered it
+/// themselves) and another waits, the call does not run. On a high-risk site the same holds after
+/// the proof.
+#[test]
+fn an_allowed_ok_never_answers_another_question() -> Res<()> {
+    let site = "https://shop.example/";
+    for high_risk in [false, true] {
+        let (mut w, s, shop) = shop_world(false)?;
+        if high_risk {
+            w.ui(
+                "settings.set",
+                json!({ "key": "agent_confirm_hosts", "value": ["shop.example"] }),
+            )?;
+        }
+        page_asks(&mut w, shop, 1, asks_ok("Keep it?"), site)?;
+        page_asks(&mut w, shop, 2, asks_ok("Delete it?"), site)?;
+        let ok = json!({ "id": shop.0, "accept": true });
+        let outer = w.pending("agent.handleDialog", ok, act_call(s))?;
+        let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+        if high_risk {
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed: true,
+            })?;
+            assert_eq!(dialog_answers(&w), [], "not before the proof");
+        }
+        w.ui("dialog.answer", json!({ "id": 1, "answer": "cancel" }))?;
+        if high_risk {
+            let reply = w
+                .web
+                .applied
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Effect::ProveAgentConfirm { reply, .. } => Some(*reply),
+                    _ => None,
+                })
+                .ok_or("no proof asked")?;
+            w.web_event(WebEvent::AgentConfirmProved {
+                reply,
+                proof: Proof::Allowed,
+            })?;
+        } else {
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed: true,
+            })?;
+        }
+        assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Cancel)]);
+        let err = answer_of(&w, outer)?.ok_or("no answer")?;
+        assert_eq!(
+            err.expect_err("changed").message,
+            cmds::AGENT_CONFIRM_PAGE_CHANGED
+        );
+    }
+    Ok(())
+}
+
+/// A question asked by a frame is that frame's site's: OK needs that site's grant, and the bar
+/// names it.
+#[test]
+fn a_frames_question_needs_its_own_sites_grant() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    let ok = json!({ "id": shop.0, "accept": true });
+    page_asks(&mut w, shop, 1, asks_ok("Pay?"), "https://pay.example/")?;
+    let refused = w.exec("agent.handleDialog", ok.clone(), act_call(s));
+    let message = refused.expect_err("another site").message;
+    assert!(message.contains("https://pay.example"), "{message}");
+    let pay = w.open(json!({ "url": "https://pay.example/" }))?;
+    ask_origin(&mut w, pay, "act", act_call(s), true)?;
+    w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+    let (bar, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+    assert_eq!(
+        ask.summary(),
+        "answer OK to a question on https://pay.example"
+    );
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    // One that names no site is refused.
+    page_asks(&mut w, shop, 2, asks_ok("Pay?"), "about:blank")?;
+    let refused = w.exec("agent.handleDialog", ok, act_call(s));
+    assert_eq!(
+        refused.expect_err("no site").message,
+        cmds::AGENT_FRAME_NO_ORIGIN
+    );
+    assert_eq!(dialog_answers(&w).len(), 1);
+    Ok(())
+}
+
+/// #176: a button that sends by script and says so only in Thai is held as an English one is.
+#[test]
+fn a_thai_button_that_sends_by_script_is_held() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![fact("button", "button", "ลบบัญชี", false)])?;
+    let (_, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+    assert_eq!(
+        ask.summary(),
+        "click \u{201c}ลบบัญชี\u{201d} on https://shop.example"
+    );
+    assert!(acts_sent(&w).is_empty());
+    let (mut w, s, shop) = shop_world(false)?;
+    act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![fact("button", "button", "ส่งออก", false)])?;
+    assert!(confirm_asks(&w).is_empty());
+    assert_eq!(acts_sent(&w).len(), 1);
+    Ok(())
+}
+
 /// **Deny** (and Esc, which the app sends as the same denial) and the 120 s timer answer the held
 /// call "the person declined: <what> on <origin>", and nothing reaches the page. A late Allow after
 /// the timer does nothing.
