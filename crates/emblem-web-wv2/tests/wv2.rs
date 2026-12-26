@@ -4246,6 +4246,7 @@ mod win {
                         ("Nopaste", "does not hold the text"),
                         ("Swapped", "put another field in its place"),
                         ("Jumpy", "moved the keyboard away"),
+                        ("Locked", "switched off or read-only"),
                     ] {
                         if form && name != "Slow" {
                             continue; // the same code, and each waits a second in a hidden tab
@@ -4261,6 +4262,39 @@ mod win {
                         other.as_deref() == Ok(""),
                         &format!("nothing typed elsewhere: {other:?}"),
                     );
+                    if !form {
+                        // Held, in the page's own way: that is not a failure, and is said.
+                        for (name, value) in [
+                            ("Phone", "0812345678"),
+                            ("Card", "4111111111111111"),
+                            ("When", "2026-12-26 10:00:00"),
+                            ("Tint", "#FF00AA"),
+                            ("Listed", "- one\n- two"),
+                        ] {
+                            let said = fill(&mut h, &[(name, value)]);
+                            r.check(
+                                filled(&said)
+                                    && said.contains("in its own way")
+                                    && !said.contains("4111"),
+                                &format!("{name} is filled in the page's way: {said:.300}"),
+                            );
+                        }
+                        for (name, value) in [("Minus", "-5"), ("Joined", "one\n\ntwo")] {
+                            let said = fill(&mut h, &[(name, value)]);
+                            r.check(
+                                said.contains("not filled: "),
+                                &format!("{name} lost some of it: {said:.300}"),
+                            );
+                        }
+                        for name in ["Story", "Plain", "City"] {
+                            let said = fill(&mut h, &[(name, "")]);
+                            let kept = h.eval(tab, &format!("kept('{name}')")).unwrap_or_default();
+                            r.check(
+                                filled(&said) && kept.trim().is_empty(),
+                                &format!("{name} is emptied: {kept} {said:.300}"),
+                            );
+                        }
+                    }
                     let code = fill(&mut h, &[("Code", "998877")]);
                     r.check(
                         code.contains("not filled: ")
@@ -4294,6 +4328,48 @@ mod win {
                             said.matches("\"ok\":true").count() == 6
                                 && said.matches("\"ok\":false").count() == 2,
                             &format!("and says which two did not hold: {said:.1500}"),
+                        );
+                    }
+                    if form {
+                        // Judged as a plain field, and a password by the time it is its turn.
+                        let said = fill(&mut h, &[("Turner", "x"), ("Turned", "y")]);
+                        r.check(
+                            said.contains("made the field something else"),
+                            &format!("a field that changed is left alone: {said:.500}"),
+                        );
+                        // Too many slow fields for one call: it answers in time and says which.
+                        let many: Vec<_> = ["Plain", "Nopaste", "Listed", "Joined", "Story"]
+                            .into_iter()
+                            .chain(["Turner", "Plain", "Nopaste"])
+                            .map(|name| (name, "late"))
+                            .collect();
+                        let said = fill(&mut h, &many);
+                        r.check(
+                            said.contains("\"results\":") && said.contains("out of time"),
+                            &format!("a long call says what is left: {said:.900}"),
+                        );
+                        // Stop, while it works: nothing more is typed.
+                        let _ = h.eval(tab, "$('City').value=''");
+                        let fields = vec![
+                            (ref_of("Plain"), "stopped here".to_owned()),
+                            (ref_of("City"), "after stop".to_owned()),
+                        ];
+                        let _ = h.apply(&Effect::AgentFillForm {
+                            tab,
+                            fields,
+                            max_chars: 20_000,
+                            reply: ReplyId(999_999),
+                            max_units: MAX_EVAL,
+                        });
+                        h.pump_for(300);
+                        let _ = h.apply(&Effect::AgentCancel { tab });
+                        h.pump_for(4_000);
+                        let after = h.eval(tab, "$('City').value+'|'+kept('Plain')");
+                        r.check(
+                            after
+                                .as_ref()
+                                .is_ok_and(|t| t.starts_with('|') && !t.contains("stopped here")),
+                            &format!("nothing is typed after Stop: {after:?}"),
                         );
                     }
                     let sent = h.eval(tab, "sent.join(',')");

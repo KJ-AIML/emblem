@@ -5515,6 +5515,7 @@ fn grants_end_with_their_session() -> Res<()> {
     w.engine.end_agent_session(
         s20,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     assert!(w.engine.agent_origins_of(s20).is_none());
@@ -6043,6 +6044,7 @@ fn a_sessions_scope_ends_with_it_and_survives_no_deleted_space() -> Res<()> {
     w.engine.end_agent_session(
         id,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     assert!(w.engine.agent_scope_of(id).is_none());
@@ -13762,6 +13764,7 @@ fn the_sessions_end_answers_its_held_call() -> Res<()> {
     w.engine.end_agent_session(
         s,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     for reply in [held, reading] {
@@ -15046,6 +15049,7 @@ fn the_sessions_end_answers_a_call_waiting_for_touch_id() -> Res<()> {
     w.engine.end_agent_session(
         s,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     let err = answer_of(&w, outer)?

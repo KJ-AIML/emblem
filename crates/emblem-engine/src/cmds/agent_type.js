@@ -14,12 +14,17 @@
   const REPLACED =
     "not filled: the page put another field in its place, so the text was not checked: take a new snapshot";
   const MOVED = "not filled: the page moved the keyboard away from the field";
+  const LOCKED = "not filled: the field is switched off or read-only";
+  const TURNED = "not filled: the page made the field something else meanwhile: take a new snapshot";
   const LATE = "not filled: out of time: fill this field in a call of its own";
 
-  const UNTICKED = "not filled: the box or choice did not change: take a new snapshot to see it";
+  const UNTICKED = "not filled: the box or choice did not change, or not yet: take a new snapshot to see it";
 
   /** The caller stops waiting after 10 seconds (`ACT_TIMEOUT_MS`), snapshot included. */
-  const deadline = performance.now() + 6000;
+  const deadline = performance.now() + 4500;
+  /** The session ended while this script waited (`AGENT_CANCEL_SCRIPT`). */
+  const stops = globalThis.__emblemAgentStops;
+  const STOPPED = JSON.stringify({ error: "stopped: the agent session ended" });
   /** An editor may take 100 ms to notice where the selection is (Slate does). */
   const NOTICE = 150;
   /** How long a page gets to take back what was filled. */
@@ -55,6 +60,7 @@
       let step = steps.next();
       while (!step.done) {
         await pause(step.value);
+        if (globalThis.__emblemAgentStops !== stops) return STOPPED;
         step = steps.next();
       }
       return step.value;
@@ -72,13 +78,52 @@
   }
 
   const isField = (el) => el.tagName === "INPUT" || el.tagName === "TEXTAREA";
-  // An editor draws blank lines its own way, so only where words and lines part is compared.
-  const words = (text) => text.replace(/[\s\u200b\ufeff]+/g, " ").trim();
+  const unseen = (text) => text.replace(/[\u200b\ufeff]/g, "").replace(/\r\n?/g, "\n");
+  /** Its lines without the blank ones: an editor draws those its own way. */
+  const lines = (text) =>
+    unseen(text)
+      .split("\n")
+      .map((line) => line.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+  /** One line as an editor may write it: a list's mark drawn, quotes curled, letters in capitals. */
+  const plain = (line) =>
+    line
+      .replace(/^([-*•–]|\d+[.)])\s+/, "")
+      .replace(/[“”„]/g, '"')
+      .replace(/[‘’]/g, "'")
+      .toLowerCase();
+  /** A value without what a mask puts between: a card or phone number, a list of addresses. */
+  const bare = (text) => text.replace(/[\s,()/:_-]/g, "").toLowerCase();
 
-  /** Does the field hold `value`? Its text never leaves here: it may be a secret. */
+  function heldText(el, value) {
+    if (value !== "") return el.innerText;
+    // Of an empty editor, only the words that ask to be written over are left.
+    const copy = el.cloneNode(true);
+    for (const node of copy.querySelectorAll("[contenteditable=false]")) node.remove();
+    return copy.textContent;
+  }
+
+  /**
+   * How the field holds `value`: "same", "own way" (the page wrote it as it writes such values), or
+   * "" for not. The field's text never leaves here: it may be a secret.
+   */
   function holds(el, value) {
-    if (isField(el)) return el.value.replace(/\r\n?/g, "\n").trim() === value.replace(/\r\n?/g, "\n").trim();
-    return words(el.innerText) === words(value);
+    if (!isField(el)) {
+      const now = lines(heldText(el, value));
+      const want = lines(value);
+      if (now.length !== want.length) return "";
+      if (now.every((line, i) => line === want[i])) return "same";
+      return now.every((line, i) => plain(line) === plain(want[i])) ? "own way" : "";
+    }
+    const now = unseen(el.value).trim();
+    const want = unseen(value).trim();
+    if (now === want) return "same";
+    // A number that lost its sign is another number.
+    if (bare(want) === "" || now.startsWith("-") !== want.startsWith("-")) return "";
+    // `10:00:00` is held as `10:00`, and a space between day and time as `T`.
+    const timed = /^(datetime-local|time)$/.test(el.type);
+    const given = timed ? want.replace(/(:\d\d):00(\.0+)?$/, "$1").replace(" ", "T") : want;
+    return bare(now) === bare(given) ? "own way" : "";
   }
 
   /** Why the field does not hold `value`, or null when it does. */
@@ -86,6 +131,14 @@
     if (!el.isConnected) return REPLACED;
     return holds(el, value) ? null : CHANGED;
   }
+
+  /** What to add to "filled …": nothing, or that the page wrote it its own way. */
+  const note = (el, value) =>
+    holds(el, value) === "own way" ? " (the page wrote it in its own way: check it)" : "";
+
+  /** What the field is, as far as Emblem judged it before the script ran. */
+  const kind = (el) =>
+    [el.tagName, el.type, el.getAttribute("autocomplete"), el.getAttribute("role")].join("|");
 
   function setNativeValue(node, text) {
     const proto =
@@ -135,7 +188,8 @@
     for (let tries = 0; tries < 3; tries += 1) {
       selection.selectAllChildren(el);
       yield NOTICE;
-      if (words(selection.toString()) === words(el.innerText)) break;
+      if (performance.now() >= deadline) break;
+      if (lines(selection.toString()).join() === lines(el.innerText).join()) break;
     }
     if (!el.isConnected) return REPLACED;
     if (!focused()) return MOVED;
@@ -155,6 +209,8 @@
       if (!focused()) return MOVED;
       document.execCommand("insertText", false, value);
     } else {
+      const event = { inputType: "deleteContentBackward", bubbles: true, cancelable: true, composed: true };
+      if (!el.dispatchEvent(new InputEvent("beforeinput", event)) || !focused()) return null;
       document.execCommand("delete");
     }
     return null;
@@ -165,13 +221,15 @@
    * may still change it back a little later: `SETTLE`, then `wrong`, is the last word.
    */
   function* fill(el, value) {
-    if (settle && performance.now() >= deadline) return LATE;
     if (isField(el)) {
+      if (el.readOnly || el.matches(":disabled")) return LOCKED;
       if (typeof el.focus === "function") el.focus();
       setNativeValue(el, value);
       sayInput(el, value);
       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
     } else if (settle) {
+      // Only rich text is slow; an input takes no time, whenever its turn comes.
+      if (performance.now() >= deadline) return LATE;
       const why = yield* typeInto(el, value);
       if (why) return why;
     } else {
@@ -186,5 +244,5 @@
     return wrong(el, value);
   }
 
-  return { run, until, fill, wrong, setNativeValue, settle, SETTLE, CHANGED, UNTICKED };
+  return { run, until, fill, wrong, note, kind, setNativeValue, settle, SETTLE, CHANGED, REPLACED, TURNED, UNTICKED };
 })

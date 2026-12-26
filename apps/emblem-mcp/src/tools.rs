@@ -584,7 +584,7 @@ fn all_definitions() -> Value {
         {
             "name": "fill_form",
             "description": format!(
-                "Fills up to {MAX_FILL_FORM_FIELDS} form controls by snapshot ref in one call (inputs, textareas, rich text, selects, checkboxes, radios, ARIA comboboxes) and returns per-field results plus a post-action diff inside a nonce-delimited untrusted block. Each field is read back: `ok: false` with an error means the page does not hold the value, even if the call itself worked. Password, OTP, and payment (`cc-*`) values are masked as `•••`."
+                "Fills up to {MAX_FILL_FORM_FIELDS} form controls by snapshot ref in one call (inputs, textareas, rich text, selects, checkboxes, radios, ARIA comboboxes) and returns per-field results plus a post-action diff inside a nonce-delimited untrusted block. Each field but an ARIA combobox is read back: `ok: false` with an error means the page does not hold the value, even if the call itself worked. A page may write a value its own way (a phone number with dashes): the summary says so. Password, OTP, and payment (`cc-*`) values are masked as `•••`."
             ),
             "inputSchema": {
                 "type": "object",

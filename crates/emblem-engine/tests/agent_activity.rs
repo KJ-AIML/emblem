@@ -446,7 +446,8 @@ fn an_approved_sessions_calls_and_events_are_recorded() -> Res<()> {
         // The session ends while a call is held: the call is stopped, then the session's end.
         click(&mut w, shop, act(s))?;
         w.facts(place_order())?;
-        w.engine.end_agent_session(s, SessionEnd::Stop, &mut w.host);
+        w.engine
+            .end_agent_session(s, SessionEnd::Stop, &mut w.web, &mut w.host);
         let got = w.take();
         assert_eq!(
             got.iter().map(gist).collect::<Vec<_>>(),
@@ -463,7 +464,7 @@ fn an_approved_sessions_calls_and_events_are_recorded() -> Res<()> {
         );
         // Ended once: another end of it, and a later call of it, write nothing.
         w.engine
-            .end_agent_session(s, SessionEnd::Closed, &mut w.host);
+            .end_agent_session(s, SessionEnd::Closed, &mut w.web, &mut w.host);
         let _ = w.run("window.probe", json!({}), act(s));
         assert!(w.take().is_empty());
         // Every record carries the session, the client and the mode.
@@ -802,7 +803,7 @@ fn agent_access_off_ends_each_session_once_and_answers_the_sheets_ask() -> Res<(
     // The app's Stop path for both sessions, as `Browser::agent_news` hands it over.
     for s in [a, b] {
         w.engine
-            .end_agent_session(s, SessionEnd::AccessOff, &mut w.host);
+            .end_agent_session(s, SessionEnd::AccessOff, &mut w.web, &mut w.host);
     }
     let ended: Vec<(u64, Option<String>)> = w
         .take()
@@ -853,7 +854,7 @@ fn in_a_test_world_the_apps_access_off_path_writes_the_one_ended_record() -> Res
     assert!(w.answer(waiting).is_none());
     w.engine.deny_agent_session_asks(&mut w.host);
     w.engine
-        .end_agent_session(s, SessionEnd::AccessOff, &mut w.host);
+        .end_agent_session(s, SessionEnd::AccessOff, &mut w.web, &mut w.host);
     let err = w
         .answer(waiting)
         .ok_or("not answered")?

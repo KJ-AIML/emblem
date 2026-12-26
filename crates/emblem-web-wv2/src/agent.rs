@@ -20,8 +20,8 @@ use std::rc::Rc;
 
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim, FrameAimStep,
-    LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
+    AGENT_CANCEL_SCRIPT, AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim,
+    FrameAimStep, LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
     agent_act_script, agent_facts_script, agent_fill_form_script, agent_find_refs_script,
     agent_marks_script, agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
     facts_frame, format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
@@ -1298,6 +1298,30 @@ pub(crate) fn fill_form_on_tab(
         eval_agent_str(&wv, &main_id, None, script, true, max_units, move |res| {
             finish_fill(wv_after, frames_owned, res, events);
         });
+    });
+}
+
+/// Executes `Effect::AgentCancel`: every frame's fill that is still waiting does nothing more.
+pub(crate) fn cancel_on_tab(webview: &ICoreWebView2, frames: &AgentFrames) {
+    let stop = |webview: &ICoreWebView2, frame_id: &str, session_id: Option<&str>| {
+        eval_agent_str(
+            webview,
+            frame_id,
+            session_id,
+            AGENT_CANCEL_SCRIPT.to_owned(),
+            false,
+            16,
+            |_| {},
+        );
+    };
+    for (_, frame) in frames.list() {
+        stop(webview, &frame.frame_id, frame.session_id.as_deref());
+    }
+    let wv = webview.clone();
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree| {
+        if let Some((main_id, _)) = tree.as_deref().and_then(cdp::collect_frame_tree) {
+            stop(&wv, &main_id, None);
+        }
     });
 }
 

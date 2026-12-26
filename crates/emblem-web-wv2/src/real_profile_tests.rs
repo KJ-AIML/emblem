@@ -315,6 +315,48 @@ fn a_frame_of_another_site_needs_that_sites_grant() -> Res<()> {
     Ok(())
 }
 
+/// Stop, while a fill is still working in the page: the page is told to do no more, and the agent
+/// hears that the session ended. Another session's call is left alone.
+#[test]
+fn stop_ends_a_fill_that_is_still_working() -> Res<()> {
+    let mut real = Real::new(true)?;
+    let form = real.open("https://form.example/", false)?;
+    let other = real.open("https://form.example/2", false)?;
+    let mut waiting = Vec::new();
+    for tab in [form, other] {
+        let s = real.approve(AgentMode::Act, &[SpaceId::FIRST])?;
+        real.allow_site(s, tab)?;
+        let fill = json!({ "id": tab.0, "fields": [{ "ref_id": "e1", "value": "x" }] });
+        let Outcome::Pending(outer) =
+            real.exec("agent.fillForm", fill, call(grant(s, AgentMode::Act)))?
+        else {
+            return Err("ran at once".into());
+        };
+        real.page_says(&fact("input", "text", true, "Name"))?;
+        waiting.push((s, outer));
+    }
+    let [(first, outer), (_, left)] = waiting[..] else {
+        return Err("two calls".into());
+    };
+    let why = emblem_domain::agent_activity::SessionEnd::Stop;
+    real.engine
+        .end_agent_session(first, why, &mut real.web, &mut real.host);
+    let stopped: Vec<_> = real
+        .web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AgentCancel { tab } => Some(*tab),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped, [form]);
+    let said = real.answer(outer).ok_or("no answer")?;
+    assert_eq!(said.expect_err("stopped").message, cmds::AGENT_STOPPED);
+    assert!(real.answer(left).is_none());
+    Ok(())
+}
+
 /// The bar names one thing, and **Allow once** is for that: a call that would also do another is
 /// refused, and one that does the same to several fields says how many.
 #[test]
@@ -392,7 +434,7 @@ fn nothing_acts_without_access_a_session_its_mode_and_the_site() -> Res<()> {
     // After Stop, and after Agent access goes off.
     real.allow_site(s, form)?;
     real.engine
-        .end_agent_session(s, SessionEnd::Stop, &mut real.host);
+        .end_agent_session(s, SessionEnd::Stop, &mut real.web, &mut real.host);
     real.all_refused(form, act, "no tab")?;
     let s = real.approve(AgentMode::Act, &[SpaceId::FIRST])?;
     real.allow_site(s, form)?;

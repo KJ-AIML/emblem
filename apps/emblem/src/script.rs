@@ -4508,8 +4508,10 @@ mod tests {
         // The app hands every `Ended` to the engine (`Browser::agent_news`).
         for news in router.take_news() {
             if let AgentNews::Ended { session, why } = news {
-                let EngineRuns { engine, host, .. } = &mut target.0;
-                engine.end_agent_session(session, why, host);
+                let EngineRuns {
+                    engine, web, host, ..
+                } = &mut target.0;
+                engine.end_agent_session(session, why, web, host);
             }
         }
         assert!(target.0.engine.agent_origins_of(session).is_none());
@@ -4689,8 +4691,10 @@ mod tests {
             for news in router.take_news() {
                 if let AgentNews::Ended { session, why } = news {
                     assert!(!board.ended(session), "the board still held {session}");
-                    let EngineRuns { engine, host, .. } = &mut target.0;
-                    engine.end_agent_session(session, why, host);
+                    let EngineRuns {
+                        engine, web, host, ..
+                    } = &mut target.0;
+                    engine.end_agent_session(session, why, web, host);
                 }
             }
             // The answers the engine gave (the sheet's ask, the origin ask) go to the router.

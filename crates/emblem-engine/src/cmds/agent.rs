@@ -394,6 +394,10 @@ pub const AGENT_ADDRESS_USERINFO: &str = "addresses with a user name are not ope
 pub const AGENT_CONFIRM_SESSION_ENDED: &str =
     "session ended: the agent session ended before the person answered";
 
+/// What a call answers when its session ended while it was changing the page.
+pub const AGENT_STOPPED: &str =
+    "session ended: stopped while it was working in the page, so part of it may be done";
+
 /// What a session's ask answers while another ask of the same session waits for the person (an
 /// origin prompt or a confirmation bar, ADR-011 decision 2): refused at once, never queued. The
 /// approval sheet is not a session's ask.
@@ -1017,6 +1021,11 @@ pub fn agent_act_script(
     });
     format!("({AGENT_ACT_JS})({opts},({AGENT_TYPE_JS})({settle}))")
 }
+
+/// Tells the scripts of `agent_act_script` and `agent_fill_form_script` still waiting in this frame
+/// to do nothing more (`Effect::AgentCancel`).
+pub const AGENT_CANCEL_SCRIPT: &str =
+    "globalThis.__emblemAgentStops = (globalThis.__emblemAgentStops || 0) + 1; ''";
 
 /// Builds the isolated-world JavaScript invocation that resolves a ref, scrolls it into view,
 /// and returns its viewport CSS center coordinates + summary for native trusted input dispatch

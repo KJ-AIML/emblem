@@ -236,6 +236,9 @@ pub struct Engine {
     /// Each live agent session's call rate (ADR-011 decision 2), by session id: memory only,
     /// dropped with the session's origins.
     agent_rates: BTreeMap<u64, crate::agent_access::CallRate>,
+    /// The calls of agent sessions that may still be changing a page, and whose they are: a fill
+    /// takes seconds. The session's end stops them (ADR-010 decision 3).
+    agent_running: BTreeMap<ReplyId, u64>,
     /// What each waiting `agent.requestOrigin` asked (`Wait::AgentOrigin`): the session, the
     /// origin and the level the person is shown. Read from the command's `Effect::AskAgentOrigin`
     /// when it commits, and gone with its wait.
@@ -279,6 +282,7 @@ impl Engine {
             agent_origins: BTreeMap::new(),
             agent_scopes: BTreeMap::new(),
             agent_rates: BTreeMap::new(),
+            agent_running: BTreeMap::new(),
             origin_asks: BTreeMap::new(),
             held: BTreeMap::new(),
             relay: BTreeMap::new(),
@@ -503,9 +507,19 @@ impl Engine {
         if let (Some(grant), Some(params)) = (call.agent(), agent_params.as_ref()) {
             self.saw_origin(grant, id, params, &outcome);
         }
+        if let (Some(grant), Outcome::Pending(reply)) = (call.agent(), &outcome) {
+            let waits = &self.waits;
+            self.agent_running.retain(|r, _| waits.contains_key(r));
+            if matches!(
+                waits.get(reply),
+                Some(Wait::AgentAct { .. } | Wait::AgentFillForm { .. })
+            ) {
+                self.agent_running.insert(*reply, grant.session());
+            }
+        }
         // Agent access turned off on the real profile ends what every session held.
         if !self.state.world_is_test && !self.state.settings.agent_access {
-            self.drop_agent_origins(host);
+            self.drop_agent_origins(web, host);
         }
         Ok(outcome)
     }
@@ -704,6 +718,7 @@ impl Engine {
         &mut self,
         session: u64,
         why: emblem_domain::agent_activity::SessionEnd,
+        web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) {
         self.agent_origins.remove(&session);
@@ -711,6 +726,7 @@ impl Engine {
         self.agent_rates.remove(&session);
         // ADR-010 decision 5: a call of it still held is answered "session ended".
         self.end_held_of(session, host);
+        self.stop_running_of(session, web, host);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -732,9 +748,33 @@ impl Engine {
         self.audit_ended(session, why, host);
     }
 
+    /// ADR-010 decision 3: the session's end cancels what it is still doing in a page. The page is
+    /// told first, then the caller.
+    fn stop_running_of(&mut self, session: u64, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let running: Vec<ReplyId> = self
+            .agent_running
+            .iter()
+            .filter(|(_, s)| **s == session)
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in running {
+            self.agent_running.remove(&reply);
+            let tab = match self.waits.get(&reply) {
+                Some(Wait::AgentAct { tab, .. } | Wait::AgentFillForm { tab, .. }) => *tab,
+                _ => continue,
+            };
+            self.run_effect_then(&Effect::AgentCancel { tab }, None, web, host);
+            self.fail_wait(
+                reply,
+                EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_STOPPED),
+                host,
+            );
+        }
+    }
+
     /// Every session's origins go, and every origin ask still waiting is answered as for a session
     /// that ended (Agent access off on the real profile).
-    fn drop_agent_origins(&mut self, host: &mut dyn Host) {
+    fn drop_agent_origins(&mut self, web: &mut dyn WebEngine, host: &mut dyn Host) {
         let sessions: Vec<u64> = self
             .agent_origins
             .keys()
@@ -743,11 +783,13 @@ impl Engine {
             .copied()
             .chain(self.origin_asks.values().map(|a| a.session))
             .chain(self.held.values().map(confirm::Held::session))
+            .chain(self.agent_running.values().copied())
             .collect();
         for session in sessions {
             self.end_agent_session(
                 session,
                 emblem_domain::agent_activity::SessionEnd::AccessOff,
+                web,
                 host,
             );
         }
@@ -1118,6 +1160,7 @@ impl Engine {
         self.agent_origins.clear();
         self.agent_scopes.clear();
         self.agent_rates.clear();
+        self.agent_running.clear();
         self.origin_asks.clear();
         // Every held call's stage was failed above (and answered its caller); nothing is left.
         self.held.clear();
@@ -1442,6 +1485,7 @@ impl Engine {
             | Effect::AgentPageShim { tab, .. }
             | Effect::AgentStorage { tab, .. }
             | Effect::AgentElementFacts { tab, .. }
+            | Effect::AgentCancel { tab }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }

@@ -461,7 +461,7 @@
           }
           if (why) return JSON.stringify({ error: why });
           const shown = isSecretField(el) ? "•••" : value;
-          summary = "filled " + describeEl(el) + " with " + JSON.stringify(shown);
+          summary = "filled " + describeEl(el) + " with " + JSON.stringify(shown) + typer.note(el, value);
           break;
         }
         case "select": {

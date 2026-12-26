@@ -31,6 +31,11 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Open (2026-12-26, Windows agent, `win/agent-rich-text`):** how a field is filled and read back.
+- `agent_type.js` (new), `agent_act.js`, `agent_fill_form.js`: every fill is read back; `fillForm` clicks boxes; read-only inputs are refused. `agent_act_script` and `agent_fill_form_script` take `settle`: `false` in `emblem-web-wk`, so rich text is set there as before.
+- `Effect::AgentCancel` and `Engine::end_agent_session(.., web, host)`: Stop ends a running fill. `emblem-web-wk` answers `Ok(None)`.
+- **Please check on the Mac:** `cargo test -p emblem-web-wk --test wk -- --ignored agent`; fill a phone field that adds dashes and one that refuses the text. Then try `callAsyncJavaScript` with `settle: true` against `crates/emblem-web-wv2/tests/agent_editor.html`.
+
 **Open (2026-12-26, Windows agent, `win/agent-real-profile`, #175):** shared page scripts and the held-call rules. No Mac flag changed.
 - `agent_act.js`: a native key is refused when something else has the focus; a click is refused when it would press another control inside the target; an option that is a button or a link is not chosen by `select`. `agent_fill_form.js`: the same for options.
 - `agent_facts.js`: three more facts (`editable`, `role`, `origin`) and the form around a web component's button.

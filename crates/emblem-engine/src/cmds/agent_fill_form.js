@@ -54,6 +54,11 @@
 
   /** Fills every field. It yields where it has to let the page work (`agent_type.js`). */
   function* fillAll() {
+    // Emblem judged what each field was. One may take a second, and the page may change the next.
+    const kinds = fields.map((entry) => {
+      const el = entry && state.refToEl.get(entry.ref_id);
+      return el ? typer.kind(el) : "";
+    });
     for (let i = 0; i < fields.length; i++) {
       const entry = fields[i];
       const refId = entry && typeof entry.ref_id === "string" ? entry.ref_id : "";
@@ -67,6 +72,11 @@
           summary: "",
           error: "stale-ref: take a new snapshot",
         });
+        continue;
+      }
+
+      if (typer.kind(el) !== kinds[i]) {
+        results.push({ ref_id: refId, ok: false, summary: "", error: typer.TURNED });
         continue;
       }
 
@@ -97,7 +107,7 @@
           el.selectedIndex = matched;
           el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
           el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-          checks.push([results.length, () => (chosen.selected ? null : typer.CHANGED)]);
+          checks.push([results.length, () => (!el.isConnected ? typer.REPLACED : chosen.selected ? null : typer.CHANGED)]);
           results.push({
             ref_id: refId,
             ok: true,
@@ -179,7 +189,7 @@
                 el.click();
               }
             }
-            checks.push([results.length, () => (Boolean(el.checked) === want ? null : typer.UNTICKED)]);
+            checks.push([results.length, () => (!el.isConnected ? typer.REPLACED : Boolean(el.checked) === want ? null : typer.UNTICKED)]);
           } else {
             const says = () => (el.getAttribute("aria-checked") === "true") === want;
             if (!says() && typeof el.click === "function") {
@@ -187,7 +197,7 @@
             }
             if (typer.settle) {
               yield* typer.until(says, 500);
-              checks.push([results.length, () => (says() ? null : typer.UNTICKED)]);
+              checks.push([results.length, () => (!el.isConnected ? typer.REPLACED : says() ? null : typer.UNTICKED)]);
             } else {
               el.setAttribute("aria-checked", want ? "true" : "false");
             }
@@ -205,7 +215,7 @@
           results.push({
             ref_id: refId,
             ok: !why,
-            summary: why ? "" : "filled " + describeEl(refId, el) + ' with "' + shown + '"',
+            summary: why ? "" : "filled " + describeEl(refId, el) + ' with "' + shown + '"' + typer.note(el, value),
             error: why,
           });
         } else {
