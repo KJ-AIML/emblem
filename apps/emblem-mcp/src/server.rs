@@ -2387,4 +2387,41 @@ mod tests {
         assert!(!cmds.contains(&"tab.select".to_owned()), "{cmds:?}");
         assert!(cmds.contains(&"page.screenshot".to_owned()));
     }
+
+    /// The agent skill (`.claude/skills/emblem-browser/SKILL.md`) names only what the server has, and
+    /// every tool that changes something or asks the person.
+    #[test]
+    fn the_agent_skill_names_the_tools_as_they_are() {
+        let skill = include_str!("../../../.claude/skills/emblem-browser/SKILL.md");
+        let listed = [Access::Plain, Access::Session(Mode::Dev)]
+            .map(|access| crate::tools::definitions_for(access).to_string())
+            .concat();
+        let coded = skill.split('`').skip(1).step_by(2);
+        let named: Vec<&str> = coded
+            .flat_map(|code| code.split(|c: char| !c.is_ascii_lowercase() && c != '_'))
+            .filter(|word| word.trim_matches('_').contains('_'))
+            .collect();
+        assert!(named.len() > 20, "{named:?}");
+        for word in &named {
+            assert!(listed.contains(word), "the server has no `{word}`");
+        }
+        for tool in [
+            "open_tab",
+            "navigate",
+            "act",
+            "fill_form",
+            "handle_dialog",
+            "close_tab",
+            "request_origin",
+            "request_session",
+            "page_hooks",
+        ] {
+            assert!(
+                skill.contains(&format!("`{tool}")),
+                "`{tool}` is not in the skill"
+            );
+        }
+        // The front matter a client reads to find it.
+        assert!(skill.starts_with("---\nname: emblem-browser\ndescription: "));
+    }
 }
