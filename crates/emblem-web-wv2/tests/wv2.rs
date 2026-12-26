@@ -85,6 +85,7 @@ mod win {
         "agent_acts_on_a_tab_never_shown",
         "the_app_draws_the_page_menu_and_answers_it",
         "agent_never_clicks_through_what_covers_a_frame",
+        "agent_sees_only_the_frames_of_its_own_tab",
     ];
 
     const T1: TabId = TabId(1);
@@ -352,7 +353,24 @@ mod win {
                      background:#eee'>Cookies</div>"
                 ),
             ),
-            "/agent-leaf-clear" | "/agent-leaf-under" => (
+            // Another site's frame, in it one of that site, in that one a frame of this site.
+            "/agent-nested" => (
+                "200 OK",
+                "",
+                format!("<!doctype html><title>nested</title><iframe src='http://localhost:{port}/agent-nested-1'></iframe>"),
+            ),
+            "/agent-nested-1" => (
+                "200 OK",
+                "",
+                "<!doctype html><button>outer</button><iframe src='/agent-nested-2'></iframe>"
+                    .to_owned(),
+            ),
+            "/agent-nested-2" => (
+                "200 OK",
+                "",
+                format!("<!doctype html><iframe src='http://127.0.0.1:{port}/agent-leaf-deep'></iframe>"),
+            ),
+            "/agent-leaf-clear" | "/agent-leaf-under" | "/agent-leaf-deep" => (
                 "200 OK",
                 "",
                 format!(
@@ -3903,6 +3921,65 @@ mod win {
                     after.contains("clear clicked") && !after.contains("under clicked"),
                     &format!("only the clear one was clicked: {after:.600}"),
                 );
+            }
+
+            "agent_sees_only_the_frames_of_its_own_tab" => {
+                // WebView2 lists the frames of every tab; a tab's answers may only hold its own.
+                for (tab, path, private) in [
+                    (T1, "/agent-nested", false),
+                    (T2, "/agent-framed", false),
+                    (T3, "/agent-framed", true),
+                    (TabId(4), "/second", false),
+                    (TabId(5), "/second", true),
+                ] {
+                    let page = url(port, path);
+                    let made = create_and_load(&mut h, tab, page, private, StoreKey::World, r);
+                    r.check(made.is_some(), "the page loads");
+                }
+                h.pump_for(1_000);
+                for (tab, mine) in [
+                    (T1, &["outer", "deep"][..]),
+                    (T2, &["clear", "under"]),
+                    (T3, &["clear", "under"]),
+                    (TabId(4), &[]),
+                    (TabId(5), &[]),
+                ] {
+                    let tree = h
+                        .agent(|reply| Effect::AgentSnapshot {
+                            tab,
+                            mode: SnapshotMode::Interactive,
+                            ref_id: None,
+                            frame: None,
+                            max_chars: 20_000,
+                            reply,
+                            max_units: MAX_EVAL,
+                        })
+                        .unwrap_or_else(|e| e);
+                    for name in ["outer", "deep", "clear", "under"] {
+                        let seen = tree.matches(&format!("button \\\"{name}")).count();
+                        let want = usize::from(mine.contains(&name));
+                        r.check(
+                            seen == want,
+                            &format!("{tab:?}: button {name} seen {seen} times, not {want}"),
+                        );
+                    }
+                    // A frame that is not its own cannot be named either.
+                    let act = h.agent(|reply| Effect::AgentAct {
+                        tab,
+                        ref_id: format!("f{}:e1", mine.len().saturating_add(1)),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    r.check(
+                        !act.as_ref().is_ok_and(|a| a.contains("clicked")),
+                        &format!("{tab:?}: no click in another tab's frame: {act:?}"),
+                    );
+                }
             }
 
             other => {
