@@ -405,11 +405,16 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         inspector: false,
         sign_in_forms: false,
         passkeys: false,
-        // ADR-009 (emblem-mcp v2): Phase 1 enabled in test worlds (Slice 1g); Phase 2 stays false.
-        agent_snapshot: world.is_test(),
-        agent_frames: world.is_test(),
-        agent_trusted_input: world.is_test(),
-        agent_js_input: world.is_test(),
+        // Mapping a page and acting in it: in every world. A flag says what this engine can do;
+        // who may use it on the real profile is `Engine::gates` (ADR-010: Agent access on, a
+        // session the person approved, its mode, the site's grant) and `engine::confirm` (submits,
+        // passwords, high-risk sites). `real_profile_tests` holds the two together.
+        agent_snapshot: true,
+        agent_frames: true,
+        agent_trusted_input: true,
+        agent_js_input: true,
+        // Test worlds only until the owner decides (ADR-009): the second locks in `apply`
+        // (`AgentNetworkBody`, `AgentStorage`) and `agent_diag` say the same.
         agent_screenshot_marks: world.is_test(),
         agent_network_bodies: world.is_test(),
         agent_console_native: world.is_test(),
@@ -1725,6 +1730,9 @@ impl WebEngine for WvEngine {
 }
 
 #[cfg(test)]
+mod real_profile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1737,11 +1745,13 @@ mod tests {
         assert!(!real.content_rules);
         assert!(!real.inspector);
         assert!(!real.sign_in_forms);
-        assert!(!real.agent_snapshot);
-        assert!(!real.agent_frames);
-        assert!(!real.agent_trusted_input);
-        assert!(!real.agent_js_input);
+        assert!(real.agent_snapshot);
+        assert!(real.agent_frames);
+        assert!(real.agent_trusted_input);
+        assert!(real.agent_js_input);
         assert!(!real.agent_screenshot_marks);
+        assert!(!real.agent_network_bodies);
+        assert!(!real.agent_console_native);
 
         let test_world = World::parse("b6test").unwrap();
         let test_caps = capabilities_for(&test_world);

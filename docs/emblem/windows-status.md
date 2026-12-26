@@ -31,6 +31,12 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Open (2026-12-26, Windows agent, `win/agent-real-profile`, #175):** shared page scripts and the held-call rules. No Mac flag changed.
+- `agent_act.js`: a native key is refused when something else has the focus; a click is refused when it would press another control inside the target; an option that is a button or a link is not chosen by `select`. `agent_fill_form.js`: the same for options.
+- `agent_facts.js`: three more facts (`editable`, `role`, `origin`) and the form around a web component's button.
+- `consequence.rs`, `engine/confirm.rs`: `check`, Space, Enter and `fillForm` on a button are judged as a click; Enter in a text box asks; a frame of another site needs that site's grant.
+- **Please check on the Mac:** `cargo test -p emblem-web-wk --test wk -- --ignored agent`, and Enter, Space and a letter pressed on a field, a button and something that takes no focus.
+
 **Open (2026-12-23, Windows agent, `win/136-script-pipe`, #136 step 1):** the script socket's server and both clients now go through one trait. The Mac's code moved and was not run: this PC cannot build it.
 - `apps/emblem/src/script_transport.rs` (new): `unix::Unix` holds what was `socket_path`, `bind`, `peer_uid`, `our_uid` and `close` in `script.rs`, unchanged but for their names.
 - `apps/emblem/src/script.rs`: no OS branch outside the tests; the tests only a socket file has are in `socket_tests::unix_only`.

@@ -131,6 +131,18 @@
           });
           continue;
         }
+        // Emblem judged the field, not its options: one that is a link, a button or a field is
+        // clicked by its own ref, and judged then (`agent_act.js`, `pressedOption`).
+        const real = "a[href],area[href],button";
+        if (picked.closest(real) || picked.querySelector(real + ",input[type=submit i],input[type=image i]")) {
+          results.push({
+            ref_id: refId,
+            ok: false,
+            summary: "",
+            error: "invalid-action: that option is a button or a link: click it by its own ref",
+          });
+          continue;
+        }
         for (let j = 0; j < optsList.length; j++) {
           optsList[j].setAttribute("aria-selected", optsList[j] === picked ? "true" : "false");
         }

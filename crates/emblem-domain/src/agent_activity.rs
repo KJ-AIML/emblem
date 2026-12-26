@@ -482,6 +482,7 @@ pub fn confirm_args(ask: &ConfirmAsk) -> Args {
     let mut args = Args::new();
     let action = match &ask.consequence {
         Consequence::Submit => "submit",
+        Consequence::EnterText => "enter-in-text",
         Consequence::Click { name } => {
             if let Some(word) = submit_word(name) {
                 args.insert("word".to_owned(), text(word));
@@ -715,6 +716,7 @@ pub fn describe(r: &ActivityRecord) -> String {
                 Some("password-field") => "type into a password field".to_owned(),
                 Some("one-time-code-field") => "type into a one-time code field".to_owned(),
                 Some("payment-field") => "type into a payment field".to_owned(),
+                Some("enter-in-text") => "press Enter in a text box".to_owned(),
                 Some("upload") => "upload a file".to_owned(),
                 Some("download") => "download a file".to_owned(),
                 Some("permission") => "answer a permission prompt".to_owned(),

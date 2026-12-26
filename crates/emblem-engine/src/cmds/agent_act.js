@@ -158,6 +158,21 @@
     return tag + id;
   }
 
+  /**
+   * Is there a control that a click at `x`, `y` presses in the shadow tree `root`? The text of
+   * `<x-button>Next</x-button>` is the component's own, so the page names the component there and
+   * not the button that is drawn round it.
+   */
+  function pressedIn(root, x, y) {
+    const at = (node) => {
+      const r = node.getBoundingClientRect();
+      return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    };
+    return Array.from(root.querySelectorAll("*")).some(
+      (node) => at(node) && (node.matches(PRESSED) || (node.shadowRoot && pressedIn(node.shadowRoot, x, y)))
+    );
+  }
+
   /** The innermost element drawn at a viewport point, through open shadow roots. */
   function hitAt(x, y) {
     let hit = document.elementFromPoint(x, y);
@@ -169,24 +184,48 @@
     return hit;
   }
 
+  /** What a click presses for itself, wherever it sits; not a text field or a checkbox. */
+  const PRESSED =
+    "a[href],area[href],button,iframe,frame,object,embed,input[type=submit i],input[type=image i]," +
+    "input[type=button i],input[type=reset i],input[type=file i]," +
+    "[role=button],[role=link],[role=menuitem],[role=switch]";
+
+  /** A page inside the page: what is pressed in it is not `el`. */
+  function isFrame(node) {
+    return /^(IFRAME|FRAME|OBJECT|EMBED)$/.test(node.tagName);
+  }
+
   /**
    * Does a click that lands on `hit` go to `el`? It does on `el`, on anything inside it (its
-   * shadow tree included), and on a label of `el`, but not on another control in that label: a
-   * link in "I accept the terms" opens the terms.
+   * shadow tree included), and on a label of `el`, but not on another control in either: a link in
+   * "I accept the terms" opens the terms, and a button inside a table cell or a web component is
+   * the one that is pressed, while Emblem judged `el` (`agent_facts.js`). `"inner"` for such a
+   * control inside `el`.
    */
-  function reachesEl(hit) {
+  function reachesEl(hit, x, y) {
+    // The text the page puts in a component is drawn inside `el`, a part of that component.
+    if (hit.shadowRoot && el.getRootNode() === hit.shadowRoot) {
+      const r = el.getBoundingClientRect();
+      if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return true;
+    }
     let ownControl = false;
-    for (let node = hit; node; node = node.parentNode || node.host) {
-      if (node === el) return true;
+    let pressed = isFrame(el);
+    for (let node = hit; node; node = node.assignedSlot || node.parentNode || node.host) {
+      if (node.shadowRoot && pressedIn(node.shadowRoot, x, y)) pressed = true;
+      if (node === el) return pressed ? "inner" : true;
       if (node.tagName === "LABEL" && node.control === el) return !ownControl;
-      if (node.matches && node.matches("a[href],button,input,select,textarea")) ownControl = true;
+      if (!node.matches) continue;
+      if (node.matches("a[href],button,input,select,textarea")) ownControl = true;
+      // What the label `el` is for is what was judged.
+      if (node.matches(PRESSED) && node !== el.control) pressed = true;
     }
     return false;
   }
 
   /**
    * Where a person would click `el`: `{x, y}`, or `{covered: <what is over it>}`, or
-   * `{hidden: true}` when there is nothing of it in the view. Every click is aimed here first,
+   * `{hidden: true}` when there is nothing of it in the view, or `{x, y, inner: <the control>}` when
+   * every such place is on another control inside `el`. Every click is aimed here first,
    * native or scripted, so none lands on what a person could not have clicked (#153).
    */
   function aim() {
@@ -197,6 +236,7 @@
       places.push(...Array.from(el.querySelectorAll("*")).slice(0, 32));
     }
     let covered = null;
+    let inner = null;
     for (const place of places) {
       if (!hasSize(place.getBoundingClientRect())) continue;
       place.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -212,12 +252,17 @@
           const x = rect.left + inset;
           const hit = hitAt(x, y);
           if (!hit) continue;
-          if (reachesEl(hit)) return { x, y };
+          const reached = reachesEl(hit, x, y);
+          if (reached === true) return { x, y };
+          if (reached) {
+            inner = inner || { x, y, inner: describeHit(hit) };
+            continue;
+          }
           covered = covered || describeHit(hit);
         }
       }
     }
-    return covered ? { covered } : { hidden: true };
+    return inner || (covered ? { covered } : { hidden: true });
   }
 
   /** A real checkbox or radio: `check` sets it, so it is not aimed. */
@@ -227,12 +272,36 @@
 
   /** The refusal for a click aimed at `at`, or null when it can be made. */
   function refusal(at) {
+    if (at.inner) return JSON.stringify({ error: "another control inside: " + at.inner });
     if (at.covered) return JSON.stringify({ error: "obscured: " + at.covered });
     if (at.hidden) {
       return JSON.stringify({ error: "not visible: " + describeEl(el) + " has nothing to click in the view" });
     }
     return null;
   }
+
+  /**
+   * The element a key goes to when it is not `el`, or null. A native key goes to whatever has the
+   * focus, and an element that cannot take it leaves it where it was: on a submit button, or in a
+   * password field. One that hands the focus to a field or button of its own shadow tree counts:
+   * that one takes the key, and it has a ref of its own. Nothing focused (the page itself) is not
+   * "something else".
+   */
+  function focusElsewhere() {
+    if (isFrame(el)) return el;
+    let node = document.activeElement;
+    for (let depth = 0; node && depth < 16; depth += 1) {
+      const inner = node.shadowRoot && node.shadowRoot.activeElement;
+      if (!inner) break;
+      node = inner;
+    }
+    if (!node || node === el) return null;
+    if (node === document.body || node === document.documentElement) return null;
+    return node;
+  }
+
+  /** Keys that only move or close: they are let through wherever the focus is. */
+  const MOVING_KEYS = /^(tab|escape|esc|pageup|pagedown)$/i;
 
   if (locateOnly) {
     if (action === "press" && (!keys || keys.length === 0)) {
@@ -253,7 +322,8 @@
       if (at.hidden && action === "hover") {
         return JSON.stringify({ fallback: true });
       }
-      const refused = refusal(at);
+      // A pointer over a cell is over the button in it too: a hover presses nothing.
+      const refused = action === "hover" && at.inner ? null : refusal(at);
       if (refused) return refused;
     }
     let locateSummary = "";
@@ -267,6 +337,8 @@
       try {
         if (typeof el.focus === "function") el.focus({ preventScroll: true });
       } catch (_) {}
+      const other = MOVING_KEYS.test(parseChord(keys).key) ? null : focusElsewhere();
+      if (other) return JSON.stringify({ error: "not focused: " + describeHit(other) });
       locateSummary = "pressed " + keys + " on " + describeEl(el);
     } else if (action !== "check") {
       return JSON.stringify({ fallback: true });
@@ -339,6 +411,14 @@
       else if (m === "shift") mods.shiftKey = true;
     }
     return { key, mods };
+  }
+
+  /**
+   * The link, button or field that choosing the option `option` would press, or null. Emblem judged
+   * the list, not its options: one that is a control is clicked by its own ref, and judged then.
+   */
+  function pressedOption(option) {
+    return option.closest("a[href],area[href],button") || option.querySelector(PRESSED);
   }
 
   let summary = "";
@@ -433,7 +513,13 @@
           const matched = opts.find(
             (o) => (o.textContent || "").trim() === want || o.getAttribute("data-value") === want
           );
+          if (matched && (matched.textContent || "").trim() !== want) {
+            // Emblem judged the words the agent gave: they have to be the ones the page shows.
+            return JSON.stringify({ error: "option not found: name it by the text it shows" });
+          }
           if (matched) {
+            const other = pressedOption(matched);
+            if (other) return JSON.stringify({ error: "another control inside: " + describeHit(other) });
             matched.click();
             summary = "selected " + JSON.stringify(want) + " in " + describeEl(el);
           } else {

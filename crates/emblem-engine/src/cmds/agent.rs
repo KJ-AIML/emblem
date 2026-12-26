@@ -44,6 +44,35 @@ pub const AGENT_SESSION_DENIED: &str = "the person denied this agent session";
 /// and, in the app, every request of a live session (the script router).
 pub const AGENT_ACCESS_OFF: &str = emblem_domain::agent_activity::SessionEnd::AccessOff.words();
 
+/// Message returned when one call would do two different things that a person must allow.
+pub const AGENT_ONE_ASK_PER_CALL: &str = "these fields need the person's yes for different things, and one yes covers one: send each of them in a call of its own";
+
+/// Message returned to a call on a frame whose origin cannot be told, or that has none.
+pub const AGENT_FRAME_NO_ORIGIN: &str =
+    "this page or frame has no site of its own (it is sandboxed), so the person cannot allow it";
+
+/// Message returned to a call on a frame of `origin`, for which the session holds no act grant. The
+/// tab's grant is for the site in its address, not for every site it embeds (ADR-010 decision 4).
+pub fn frame_needs_grant(origin: &emblem_primitives::WebOrigin) -> String {
+    format!(
+        "this frame is a page of {origin}, which the person has not allowed: open that address in a tab of its own and call agent.requestOrigin there"
+    )
+}
+
+/// Message returned by `agent.act` and `agent.fillForm` where the web engine's flags are off: what
+/// does not work, and what still does (the tools' names are `emblem-mcp`'s).
+pub const AGENT_CANT_ACT_HERE: &str = "Emblem can't act in pages on this profile yet. Reading them works: read_page, and find without refs";
+
+/// The same for `agent.snapshot`, `agent.findRefs` and `agent.waitFor`.
+pub const AGENT_CANT_MAP_HERE: &str = "Emblem can't give snapshots or refs, or wait for a page's parts, on this profile yet. Reading pages works: read_page, and find without refs";
+
+/// The same for a ref or a snapshot of a frame inside a page.
+pub const AGENT_CANT_FRAMES_HERE: &str =
+    "Emblem can't work in the frames of a page on this profile yet. The page around them works";
+
+/// The same for a `page.screenshot` with marks, or of one element.
+pub const AGENT_CANT_MARK_HERE: &str = "Emblem can't mark refs in a screenshot, or picture one element, on this profile yet. A plain screenshot works";
+
 /// How long `agent.requestSession` waits for the person on the real profile before it is denied.
 pub const AGENT_SESSION_ASK_MS: u64 = 120_000;
 
@@ -845,10 +874,7 @@ impl Command for AgentSnapshot {
         p: AgentSnapshotParams,
     ) -> Result<Outcome<AgentSnapshotOutput>, CmdError> {
         if !ctx.caps().agent_snapshot {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.snapshot is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_MAP_HERE));
         }
         if let Some(ref frame) = p.frame {
             if !is_valid_frame_id(frame) {
@@ -859,7 +885,7 @@ impl Command for AgentSnapshot {
             if frame != "main" && !ctx.caps().agent_frames {
                 return Err(CmdError::new(
                     ErrorCode::Unavailable,
-                    "agent.snapshot frames are not supported by this engine",
+                    AGENT_CANT_FRAMES_HERE,
                 ));
             }
         }
@@ -1127,10 +1153,7 @@ impl Command for AgentAct {
     fn run(ctx: &mut Ctx<'_>, p: AgentActParams) -> Result<Outcome<AgentActOutput>, CmdError> {
         let caps = ctx.caps();
         if !caps.agent_js_input && !caps.agent_trusted_input {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.act is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_ACT_HERE));
         }
         if !is_valid_ref(&p.ref_id) {
             return Err(CmdError::bad_params(
@@ -1140,7 +1163,7 @@ impl Command for AgentAct {
         if p.ref_id.contains(':') && !caps.agent_frames {
             return Err(CmdError::new(
                 ErrorCode::Unavailable,
-                "cross-frame agent.act is not supported by this engine",
+                AGENT_CANT_FRAMES_HERE,
             ));
         }
         if let Some(val) = p.value.as_deref()
@@ -1323,10 +1346,7 @@ impl Command for AgentFillForm {
     ) -> Result<Outcome<AgentFillFormOutput>, CmdError> {
         let caps = ctx.caps();
         if !caps.agent_js_input && !caps.agent_trusted_input {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.fillForm is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_ACT_HERE));
         }
         if p.fields.is_empty() || p.fields.len() > MAX_FILL_FORM_FIELDS {
             return Err(CmdError::bad_params(format!(
@@ -1343,7 +1363,7 @@ impl Command for AgentFillForm {
             if f.ref_id.contains(':') && !caps.agent_frames {
                 return Err(CmdError::new(
                     ErrorCode::Unavailable,
-                    "cross-frame agent.fillForm is not supported by this engine",
+                    AGENT_CANT_FRAMES_HERE,
                 ));
             }
             if f.value.len() > MAX_ACT_VALUE_BYTES {
@@ -1492,10 +1512,7 @@ impl Command for AgentWaitFor {
     ) -> Result<Outcome<AgentWaitForOutput>, CmdError> {
         let caps = ctx.caps();
         if !caps.agent_snapshot {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.waitFor is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_MAP_HERE));
         }
         match p.condition {
             AgentWaitCondition::Text => {
@@ -1522,7 +1539,7 @@ impl Command for AgentWaitFor {
                 if rid.contains(':') && !caps.agent_frames {
                     return Err(CmdError::new(
                         ErrorCode::Unavailable,
-                        "cross-frame agent.waitFor is not supported by this engine",
+                        AGENT_CANT_FRAMES_HERE,
                     ));
                 }
             }
@@ -1794,10 +1811,7 @@ impl Command for AgentFindRefs {
         p: AgentFindRefsParams,
     ) -> Result<Outcome<AgentFindRefsOutput>, CmdError> {
         if !ctx.caps().agent_snapshot {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.findRefs is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_MAP_HERE));
         }
         let trimmed = p.query.trim();
         if trimmed.is_empty() || trimmed.chars().count() > MAX_FIND_REFS_QUERY_CHARS {

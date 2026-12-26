@@ -102,6 +102,16 @@ pub struct ElementFacts {
     /// A link with a `download` attribute.
     #[serde(default)]
     pub download: bool,
+    /// The page lets a person edit its text in place (`isContentEditable`): a rich text editor.
+    #[serde(default)]
+    pub editable: bool,
+    /// The `role` attribute, lower case; empty when it has none.
+    #[serde(default)]
+    pub role: String,
+    /// The origin of the document it is in (`null` for a sandboxed one), which in a frame need not
+    /// be the tab's. `None`: the page did not say.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 impl ElementFacts {
@@ -149,7 +159,8 @@ impl ElementFacts {
         match self.tag.as_str() {
             "button" => self.form.is_some() && !matches!(self.kind.as_str(), "button" | "reset"),
             "input" => matches!(self.kind.as_str(), "submit" | "image"),
-            _ => false,
+            // A web component's button, which submits the form around it.
+            tag => tag.contains('-') && self.kind == "submit",
         }
     }
 
@@ -170,19 +181,67 @@ impl ElementFacts {
         None
     }
 
-    /// Enter in this element submits its form: an `input` in a form that takes text (implicit
-    /// submission), not a button, a file chooser or a hidden field.
+    /// Enter in this element submits its form (implicit submission): an `input` or a `select` in a
+    /// form, not a button, a file chooser or a hidden field. A checkbox and a radio button do too
+    /// in Chromium.
     fn enter_submits(&self) -> bool {
-        self.tag == "input"
-            && self.form.is_some()
-            && !matches!(
+        self.form.is_some()
+            && match self.tag.as_str() {
+                "input" => !matches!(self.kind.as_str(), "button" | "reset" | "file" | "hidden"),
+                "select" => true,
+                _ => false,
+            }
+    }
+
+    /// A real checkbox or radio button: turning it on or off sends nothing by itself.
+    fn is_tick_box(&self) -> bool {
+        self.tag == "input" && matches!(self.kind.as_str(), "checkbox" | "radio")
+    }
+
+    /// `fillForm` turns it on or off with a click: anything that says it is a checkbox, a radio
+    /// button or a switch, and is not a real one.
+    fn ticked_by_a_click(&self) -> bool {
+        self.tag != "input" && matches!(self.role.as_str(), "checkbox" | "radio" | "switch")
+    }
+
+    /// The web origin of the document it is in: `Err` when the page named one that is not a web
+    /// origin (a sandboxed frame's `null`), `Ok(None)` when it named none.
+    pub fn web_origin(&self) -> Result<Option<WebOrigin>, NoWebOrigin> {
+        match self.origin.as_deref() {
+            None => Ok(None),
+            Some(o) => SiteUrl::parse(o)
+                .ok()
+                .and_then(|u| u.web_origin())
+                .map(Some)
+                .ok_or(NoWebOrigin),
+        }
+    }
+
+    /// Keys typed here are text: a text field, a text area or a rich text editor.
+    fn takes_text(&self) -> bool {
+        match self.tag.as_str() {
+            "textarea" => true,
+            "input" => !matches!(
                 self.kind.as_str(),
-                "button" | "reset" | "file" | "hidden" | "checkbox" | "radio"
-            )
+                "button"
+                    | "submit"
+                    | "image"
+                    | "reset"
+                    | "checkbox"
+                    | "radio"
+                    | "file"
+                    | "hidden"
+                    | "range"
+                    | "color"
+            ),
+            // A button or a link inside an editor is still one.
+            "button" | "a" | "area" => false,
+            _ => self.editable,
+        }
     }
 
     /// The names of the fields in which `self` and `other` differ (`tag`, `type`, `autocomplete`,
-    /// `form`, `name`, `href`, `download`): what a log may say of a page that changed, never the
+    /// `form`, `name`, `href`, `download`, `editable`, `role`, `origin`): what a log may say of a page that changed, never the
     /// values.
     pub fn differs_in(&self, other: &ElementFacts) -> Vec<&'static str> {
         [
@@ -193,6 +252,9 @@ impl ElementFacts {
             ("name", self.name != other.name),
             ("href", self.href != other.href),
             ("download", self.download != other.download),
+            ("editable", self.editable != other.editable),
+            ("role", self.role != other.role),
+            ("origin", self.origin != other.origin),
         ]
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
@@ -211,6 +273,7 @@ impl ElementFacts {
             ("textarea", _) => "text box",
             ("select", _) => "list",
             ("", _) => "element",
+            _ if self.editable => "text box",
             (tag, _) => tag,
         };
         if self.name.is_empty() {
@@ -221,6 +284,10 @@ impl ElementFacts {
     }
 }
 
+/// A document that named an origin which is no web origin (`ElementFacts::web_origin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoWebOrigin;
+
 /// What a page-acting call does to its target element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
@@ -228,8 +295,19 @@ pub enum Gesture {
     Click,
     /// The Enter key (`agent.act` press with `Enter`).
     Enter,
+    /// The Space key (`agent.act` press with `Space`): on a button it is a click.
+    Space,
+    /// Another key that writes or erases (`agent.act` press with one character, `Backspace` or
+    /// `Delete`).
+    Key,
+    /// Ticking or clearing (`agent.act` check): a click on anything but a real checkbox.
+    Tick,
     /// Typing a value (`agent.act` fill, `agent.fillForm`).
     Type,
+    /// Choosing in a list (`agent.act` select): see `classify_pick`.
+    Pick,
+    /// Something that sends nothing (hover, scroll, focus, a key that only moves): never held. In a frame it is still checked against the frame's origin.
+    Look,
     /// Setting the files of a file input. No agent command does this yet (3e-i: N/A); the row is
     /// here so the first one that does is held.
     SetFiles,
@@ -248,6 +326,9 @@ pub enum SensitiveField {
 pub enum Consequence {
     /// (a) It submits a form: a click or Enter on a submit control, or Enter in a form's field.
     Submit,
+    /// (a) Enter in a text box where it submits no form by itself (a text area, a rich text editor,
+    /// a text field in no form): a chat box sends what it holds.
+    EnterText,
     /// (a) A click on an element whose name holds a submit-like word (`SUBMIT_WORDS`).
     Click { name: String },
     /// (b) Typing into a password, one-time code or payment field.
@@ -299,6 +380,9 @@ impl Consequence {
     pub fn action(&self) -> String {
         match self {
             Consequence::Submit => "submit a form".to_owned(),
+            Consequence::EnterText => {
+                "press Enter in a text box, which can send what it holds".to_owned()
+            }
             Consequence::Click { name } => format!("click \u{201c}{name}\u{201d}"),
             Consequence::Sensitive(SensitiveField::Password) => {
                 "type into a password field".to_owned()
@@ -395,6 +479,14 @@ impl ConfirmAsk {
     /// "“claude-code” wants to submit a form on https://shop.example": the bar's first line.
     pub fn title(&self, client: &str) -> String {
         format!("\u{201c}{client}\u{201d} wants to {}", self.summary())
+    }
+
+    /// The same ask, for this and `more` other elements the call does the same to.
+    pub fn and_more(mut self, more: usize) -> ConfirmAsk {
+        if more > 0 {
+            self.element.push_str(&format!(" and {more} more"));
+        }
+        self
     }
 
     /// The same ask, as strongly confirmed as `risk` says.
@@ -606,43 +698,85 @@ pub fn classify_navigation(
     }
 }
 
+/// What a click on the element `facts` does that a person must allow: an upload, a download, an
+/// address carrying data, a submit, a submit-like name, in this order.
+fn classify_click(
+    facts: &ElementFacts,
+    budget: &DataBudget,
+    granted: &BTreeSet<WebOrigin>,
+) -> Option<Consequence> {
+    if facts.is_file_input() {
+        return Some(Consequence::Upload);
+    }
+    if facts.is_link() {
+        if facts.download {
+            return Some(Consequence::Download);
+        }
+        let target = facts.href.as_deref().and_then(|h| SiteUrl::parse(h).ok());
+        if let Some(c) = target.and_then(|url| classify_navigation(&url, budget, granted)) {
+            return Some(c);
+        }
+    }
+    if facts.is_submit_control() {
+        return Some(Consequence::Submit);
+    }
+    submit_word(&facts.name).map(|_| Consequence::Click {
+        name: facts.name.clone(),
+    })
+}
+
+/// Choosing `option` by its text in the list `facts`: in one the page draws itself, that is a click
+/// on the option, held for its words as any click is. The bar shows the word of `SUBMIT_WORDS`,
+/// not what the agent sent. A real `select` presses nothing.
+pub fn classify_pick(facts: &ElementFacts, option: &str) -> Option<Consequence> {
+    if facts.tag == "select" {
+        return None;
+    }
+    let word = submit_word(option)?;
+    Some(Consequence::Click {
+        name: word.to_owned(),
+    })
+}
+
 /// Is `gesture` on the element `facts` consequential for a session with `budget` and the origins
-/// `granted` (`DataBudget::judge`)? The first rule that applies, in this order: an upload, a
-/// sensitive field, a download, exfiltration, a submit, a submit-like name. `None`: the call runs
-/// at once.
+/// `granted` (`DataBudget::judge`)? `None`: the call runs at once.
+///
+/// What counts is what the gesture does to that element, not its name: Enter and Space on a
+/// button, and `check` or `fillForm` on one, are a click on it (`classify_click`); Enter in a field
+/// of a form submits it, and in any other text box may send it; a key typed into a secret field is
+/// typing into it.
 pub fn classify_element(
     gesture: Gesture,
     facts: &ElementFacts,
     budget: &DataBudget,
     granted: &BTreeSet<WebOrigin>,
 ) -> Option<Consequence> {
+    let click = || classify_click(facts, budget, granted);
     match gesture {
         Gesture::SetFiles => Some(Consequence::Upload),
+        Gesture::Click => click(),
+        Gesture::Tick if facts.is_tick_box() => None,
+        Gesture::Tick => click(),
+        Gesture::Enter if facts.is_submit_control() || facts.enter_submits() => {
+            Some(Consequence::Submit)
+        }
+        Gesture::Enter if facts.takes_text() => Some(Consequence::EnterText),
+        Gesture::Enter => click(),
+        Gesture::Space | Gesture::Key if facts.takes_text() => {
+            facts.sensitive().map(Consequence::Sensitive)
+        }
+        Gesture::Space if facts.is_tick_box() || facts.tag == "select" => None,
+        Gesture::Space => click(),
+        Gesture::Key | Gesture::Pick | Gesture::Look => None,
         Gesture::Type if facts.is_file_input() => Some(Consequence::Upload),
+        Gesture::Type
+            if facts.ticked_by_a_click()
+                || facts.is_submit_control()
+                || matches!(facts.tag.as_str(), "button" | "a" | "area") =>
+        {
+            click()
+        }
         Gesture::Type => facts.sensitive().map(Consequence::Sensitive),
-        Gesture::Enter => {
-            (facts.is_submit_control() || facts.enter_submits()).then_some(Consequence::Submit)
-        }
-        Gesture::Click => {
-            if facts.is_file_input() {
-                return Some(Consequence::Upload);
-            }
-            if facts.is_link() {
-                if facts.download {
-                    return Some(Consequence::Download);
-                }
-                let target = facts.href.as_deref().and_then(|h| SiteUrl::parse(h).ok());
-                if let Some(c) = target.and_then(|url| classify_navigation(&url, budget, granted)) {
-                    return Some(c);
-                }
-            }
-            if facts.is_submit_control() {
-                return Some(Consequence::Submit);
-            }
-            submit_word(&facts.name).map(|_| Consequence::Click {
-                name: facts.name.clone(),
-            })
-        }
     }
 }
 
@@ -757,8 +891,25 @@ mod tests {
             (in_form(el("input", "password")), Gesture::Enter, true),
             (el("input", "text"), Gesture::Enter, false),
             (in_form(el("textarea", "")), Gesture::Enter, false),
-            (in_form(el("input", "checkbox")), Gesture::Enter, false),
-            (in_form(el("button", "submit")), Gesture::Type, false),
+            // Chromium submits the form for Enter on these too.
+            (in_form(el("input", "checkbox")), Gesture::Enter, true),
+            (in_form(el("input", "radio")), Gesture::Enter, true),
+            (in_form(el("select", "")), Gesture::Enter, true),
+            (el("input", "checkbox"), Gesture::Enter, false),
+            (in_form(el("input", "file")), Gesture::Enter, false),
+            // `fillForm` clicks a button that says it is a checkbox; `check` clicks any button.
+            (in_form(el("button", "submit")), Gesture::Type, true),
+            (in_form(el("button", "button")), Gesture::Type, false),
+            (in_form(el("button", "")), Gesture::Tick, true),
+            (in_form(el("button", "")), Gesture::Space, true),
+            (in_form(el("input", "submit")), Gesture::Space, true),
+            (in_form(el("input", "text")), Gesture::Space, false),
+            (in_form(el("input", "checkbox")), Gesture::Tick, false),
+            (in_form(el("button", "")), Gesture::Key, false),
+            // A web component that is a submit button.
+            (el("x-button", "submit"), Gesture::Click, true),
+            (el("x-button", "submit"), Gesture::Enter, true),
+            (in_form(el("x-button", "button")), Gesture::Click, false),
         ] {
             let got = classify(gesture, &facts, &r);
             assert_eq!(
@@ -783,11 +934,110 @@ mod tests {
             classify(Gesture::Click, &order, &r),
             Some(Consequence::Submit)
         );
-        // Hovering and the like are never asked of the classifier; a typed value into a button
-        // named "Pay" is not a click.
+    }
+
+    /// Whatever clicks an element is judged as a click on it: Enter, Space and `check` on a
+    /// `type=button` "Delete" or a link, `fillForm` on a button that says it is a checkbox.
+    #[test]
+    fn a_click_by_another_name_is_a_click() {
+        let r = none();
+        let mut report = named(link("https://a.example/report.csv"), "Report");
+        report.download = true;
+        let data = link(&format!("https://evil.example/?{}", "q".repeat(300)));
+        for facts in [
+            named(in_form(el("button", "button")), "Delete"),
+            named(el("div", ""), "Send"),
+            report,
+            data,
+            el("input", "file"),
+        ] {
+            let click = classify(Gesture::Click, &facts, &r);
+            assert!(click.is_some(), "{facts:?}");
+            for gesture in [Gesture::Enter, Gesture::Space, Gesture::Tick] {
+                assert_eq!(
+                    classify(gesture, &facts, &r),
+                    click,
+                    "{facts:?} {gesture:?}"
+                );
+            }
+            if matches!(facts.tag.as_str(), "button" | "a") {
+                assert_eq!(classify(Gesture::Type, &facts, &r), click, "{facts:?}");
+            }
+        }
+        // `fillForm` clicks what says it is a switch; it types into, or chooses in, the rest.
+        let mut publish = named(el("div", ""), "Publish now");
+        assert_eq!(classify(Gesture::Type, &publish, &r), None);
+        publish.role = "switch".to_owned();
+        assert!(classify(Gesture::Type, &publish, &r).is_some());
+        // A choice button and a real checkbox are the person's form being filled: not held, even
+        // when the checkbox says "I confirm".
+        for gesture in [
+            Gesture::Click,
+            Gesture::Enter,
+            Gesture::Space,
+            Gesture::Tick,
+        ] {
+            let choice = named(in_form(el("button", "button")), "Medium");
+            assert_eq!(classify(gesture, &choice, &r), None, "{gesture:?}");
+        }
+        let agree = named(in_form(el("input", "checkbox")), "I confirm I read this");
+        for gesture in [Gesture::Tick, Gesture::Space, Gesture::Type] {
+            assert_eq!(classify(gesture, &agree, &r), None, "{gesture:?}");
+        }
+        let list = named(in_form(el("select", "")), "Order by");
+        assert_eq!(classify(Gesture::Space, &list, &r), None);
+    }
+
+    /// An option of a list the page draws is clicked: held for its words, and the bar never shows
+    /// what the agent sent.
+    #[test]
+    fn choosing_an_option_is_held_for_its_words() {
+        let mut list = el("div", "");
+        list.role = "combobox".to_owned();
+        let held = Some(Consequence::Click {
+            name: "delete".to_owned(),
+        });
+        assert_eq!(classify_pick(&list, "Delete account 7"), held);
+        assert_eq!(classify_pick(&list, "Medium"), None);
+        assert_eq!(classify_pick(&el("select", ""), "Delete"), None);
+        assert_eq!(classify(Gesture::Pick, &list, &none()), None);
+    }
+
+    /// Enter in a text box of no form can send it (a chat box): held. Its other keys are typing.
+    #[test]
+    fn enter_in_a_text_box_is_held_and_typing_is_not() {
+        let r = none();
+        let mut editor = named(el("div", ""), "Message");
+        editor.editable = true;
+        for facts in [
+            editor.clone(),
+            el("textarea", ""),
+            in_form(el("textarea", "")),
+            el("input", "text"),
+            el("input", ""),
+        ] {
+            assert_eq!(
+                classify(Gesture::Enter, &facts, &r),
+                Some(Consequence::EnterText),
+                "{facts:?}"
+            );
+            for typing in [Gesture::Key, Gesture::Space, Gesture::Type] {
+                assert_eq!(classify(typing, &facts, &r), None, "{facts:?} {typing:?}");
+            }
+        }
+        assert_eq!(editor.words(), "text box \u{201c}Message\u{201d}");
+        // A button inside an editor is a button.
+        let mut send = named(el("button", "button"), "Send");
+        send.editable = true;
         assert_eq!(
-            classify(Gesture::Type, &named(el("button", ""), "Pay"), &r),
-            None
+            classify(Gesture::Enter, &send, &r),
+            Some(Consequence::Click {
+                name: "Send".to_owned()
+            })
+        );
+        assert_eq!(
+            Consequence::EnterText.action(),
+            "press Enter in a text box, which can send what it holds"
         );
     }
 
@@ -820,6 +1070,14 @@ mod tests {
                 classify(Gesture::Type, &facts, &r),
                 want.map(Consequence::Sensitive),
                 "{facts:?}"
+            );
+        }
+        // Key by key is typing too.
+        for key in [Gesture::Key, Gesture::Space] {
+            assert_eq!(
+                classify(key, &el("input", "password"), &r),
+                Some(Consequence::Sensitive(SensitiveField::Password)),
+                "{key:?}"
             );
         }
         // Clicking a password field is not typing into it.

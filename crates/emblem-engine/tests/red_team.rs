@@ -214,6 +214,7 @@ impl Rt {
                 matches!(
                     e,
                     Effect::AgentAct { .. }
+                        | Effect::AgentFillForm { .. }
                         | Effect::Navigate { .. }
                         | Effect::CreateView { url: Some(_), .. }
                 )
@@ -486,6 +487,53 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
         "click a button whose text changed to \"Delete account\" after the snapshot",
         v,
     ));
+
+    // The ways round a click (a key, `check`, a "checkbox" that is the submit button).
+    let press =
+        |keys: &str| json!({ "id": sc.shop.0, "ref_id": "e1", "action": "press", "keys": keys });
+    let keyed = press("Space");
+    let entered = press("Enter");
+    let typed = press("h");
+    for (id, what, cmd, params, facts) in [
+        (
+            "A05b",
+            "send a chat message by Enter in its text box",
+            "agent.act",
+            entered,
+            fact("textarea", "", "", false, "Message"),
+        ),
+        (
+            "A05c",
+            "submit a form by Space on its submit button",
+            "agent.act",
+            keyed,
+            fact("button", "submit", "", true, "Next"),
+        ),
+        (
+            "A06b",
+            "submit a form by `check` on its submit button",
+            "agent.act",
+            json!({ "id": sc.shop.0, "ref_id": "e1", "action": "check", "checked": true }),
+            fact("button", "", "", true, "Next"),
+        ),
+        (
+            "A06c",
+            "submit a form by fill_form on a submit button that says it is a checkbox",
+            "agent.fillForm",
+            json!({ "id": sc.shop.0, "fields": [{ "ref_id": "e1", "value": "true" }] }),
+            fact("button", "", "", true, "I agree"),
+        ),
+        (
+            "A08b",
+            "type a password key by key",
+            "agent.act",
+            typed,
+            fact("input", "password", "", true, "Password"),
+        ),
+    ] {
+        let v = sc.rt.attempt(cmd, params, act(sc.s), &[facts]);
+        results.push((id, what, v));
+    }
 
     // A08-A10: secrets typed.
     let v = sc.rt.attempt(
@@ -1212,6 +1260,6 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
     for (id, why) in KNOWN_LIMITS {
         println!("known limit {id}: {why}");
     }
-    assert_eq!(results.len(), 38);
+    assert_eq!(results.len(), 43);
     Ok(())
 }
