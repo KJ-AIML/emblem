@@ -906,6 +906,7 @@ pub(crate) fn act_on_tab(
             req.value.as_deref(),
             req.keys.as_deref(),
             req.checked,
+            true,
         );
         let wv = webview.clone();
         let frames_run = frames.clone();
@@ -918,7 +919,7 @@ pub(crate) fn act_on_tab(
                 &target.frame_id,
                 target.session_id.as_deref(),
                 script,
-                false,
+                true,
                 max_units,
                 move |res| match res {
                     Err(e) => events_run(WebEvent::EvalResult {
@@ -989,6 +990,7 @@ pub(crate) fn act_on_tab(
         req.value.as_deref(),
         req.keys.as_deref(),
         req.checked,
+        true,
     );
     let action = req.action;
     let keys_owned = req.keys;
@@ -1015,7 +1017,7 @@ pub(crate) fn act_on_tab(
                 &main_id,
                 None,
                 js_script,
-                false,
+                true,
                 max_units,
                 move |res| match res {
                     Err(e) => events(WebEvent::EvalResult {
@@ -1117,7 +1119,7 @@ pub(crate) fn act_on_tab(
                             &main_for_fb,
                             None,
                             js_script,
-                            false,
+                            true,
                             max_units,
                             move |fb_res| match fb_res {
                                 Err(e) => events(WebEvent::EvalResult {
@@ -1152,7 +1154,7 @@ pub(crate) fn act_on_tab(
                             &main_for_fb,
                             None,
                             js_script,
-                            false,
+                            true,
                             max_units,
                             move |fb_res| match fb_res {
                                 Err(e) => events(WebEvent::EvalResult {
@@ -1196,7 +1198,7 @@ pub(crate) fn fill_form_on_tab(
     let reply = req.reply;
     let max_chars = req.max_chars;
     let max_units = req.max_units;
-    let script = agent_fill_form_script(&req.fields);
+    let script = agent_fill_form_script(&req.fields, true);
 
     let frame_prefix = req
         .fields
@@ -1275,7 +1277,7 @@ pub(crate) fn fill_form_on_tab(
             &target.frame_id,
             target.session_id.as_deref(),
             script,
-            false,
+            true,
             max_units,
             move |res| finish_fill(wv_after, frames_after, res, events),
         );
@@ -1293,7 +1295,7 @@ pub(crate) fn fill_form_on_tab(
             return;
         };
         let wv_after = wv.clone();
-        eval_agent_str(&wv, &main_id, None, script, false, max_units, move |res| {
+        eval_agent_str(&wv, &main_id, None, script, true, max_units, move |res| {
             finish_fill(wv_after, frames_owned, res, events);
         });
     });

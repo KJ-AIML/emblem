@@ -1,0 +1,103 @@
+<!doctype html><meta charset=utf-8><title>editor</title>
+<!-- Fields that keep their own copy of the text, as the scripted ones of real sites do.
+     `kept(name)` is what the page would send. Enter in the editor sends, as in a chat box. -->
+<form id=f>
+<div role=textbox aria-label=Story contenteditable></div>
+<div role=textbox aria-label=Plain contenteditable><p>old words</p></div>
+<textarea aria-label=Area>old words</textarea>
+<input aria-label=City>
+<input aria-label=Stubborn value=mine>
+<input aria-label=Slow value=mine>
+<input aria-label=Short type=number>
+<div role=textbox aria-label=Nopaste contenteditable>old words</div>
+<div><input aria-label=Swapped></div>
+<div role=textbox aria-label=Jumpy contenteditable>old words</div>
+<input aria-label=Other>
+<input aria-label=Code autocomplete=one-time-code value=4455>
+<label><input type=checkbox id=agree>Agree</label>
+<label><input type=radio name=c id=red>Red</label>
+<div role=checkbox tabindex=0 aria-checked=false aria-label=Weekly>w</div>
+<div role=checkbox tabindex=0 aria-checked=false aria-label=Stuck>s</div>
+<input aria-label=Undone><input aria-label=Undoer>
+</form>
+<script>
+window.sent = [];
+const $ = (name) => document.querySelector(`[aria-label=${name}]`);
+f.onsubmit = (e) => { e.preventDefault(); sent.push("form"); };
+
+// A rich text editor: a list of lines is the text, and what is drawn is drawn from it.
+let lines = ["old words"], picked = null;
+const story = $("Story");
+const draw = () => {
+  story.replaceChildren(...lines.map((line) => {
+    const p = document.createElement("p");
+    p.append(line || document.createElement("br"));
+    return p;
+  }));
+};
+draw();
+// It hears of the selection late, and only while it has the focus.
+let focused = false;
+story.addEventListener("focusin", () => { focused = true; picked = null; });
+document.addEventListener("selectionchange", () => setTimeout(() => {
+  const s = getSelection();
+  if (focused && s.rangeCount && story.contains(s.anchorNode)) picked = s.toString().trim() !== "";
+}, 60));
+const put = (text) => {
+  const more = text.split("\n");
+  lines = picked ? more : [...lines.slice(0, -1), lines.at(-1) + more[0], ...more.slice(1)];
+  picked = false;
+  queueMicrotask(draw);
+};
+story.addEventListener("beforeinput", (e) => {
+  e.preventDefault();
+  if (e.inputType === "insertParagraph") sent.push("paragraph");
+  else if (e.data) put(e.data);
+});
+story.addEventListener("paste", (e) => { e.preventDefault(); put(e.clipboardData.getData("text/plain")); });
+document.addEventListener("keydown", (e) => { if (e.key === "Enter") sent.push("enter"); });
+// Whatever else changes it is undone.
+new MutationObserver(() => {
+  const drawn = [...story.children].map((p) => p.textContent);
+  if (drawn.length !== lines.length || drawn.some((t, i) => t !== lines[i])) draw();
+}).observe(story, { childList: true, subtree: true, characterData: true });
+
+// An input that keeps its text, and takes a new one only when it was not set by a plain `.value =`.
+const real = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+const hold = (el, start, take) => {
+  let text = start, seen = start;
+  Object.defineProperty(el, "value", {
+    get: () => real.get.call(el),
+    set: (v) => { seen = v; real.set.call(el, v); },
+  });
+  el.addEventListener("input", () => {
+    const now = real.get.call(el);
+    if (now !== seen) text = seen = take(now, text);
+    if (now !== text) real.set.call(el, text);
+  });
+  return () => text;
+};
+const city = hold($("City"), "", (now) => now);
+hold($("Stubborn"), "mine", (_, old) => old);
+$("Slow").oninput = (e) => setTimeout(() => { e.target.value = "mine"; }, 10);
+$("Nopaste").onpaste = (e) => e.preventDefault();
+$("Swapped").oninput = (e) => e.target.replaceWith(e.target.cloneNode());
+$("Jumpy").onfocus = () => $("Other").focus();
+$("Code").oninput = (e) => { e.target.value = "4455"; };
+$("Undoer").oninput = () => { $("Undone").value = ""; };
+
+// Choices kept by the page: it hears the click, as the common frameworks do.
+const ticks = { Agree: false, Red: false, Weekly: false };
+agree.onclick = () => { ticks.Agree = agree.checked; };
+red.onclick = () => { ticks.Red = red.checked; };
+$("Weekly").onclick = (e) => {
+  ticks.Weekly = !ticks.Weekly;
+  setTimeout(() => e.target.setAttribute("aria-checked", ticks.Weekly), 5);
+};
+window.kept = (name) => {
+  if (name === "Story") return lines.join("\n");
+  if (name === "City") return city();
+  if (name in ticks) return ticks[name];
+  return $(name).value ?? $(name).innerText;
+};
+</script>

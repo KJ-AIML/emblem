@@ -561,7 +561,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -584,7 +584,7 @@ fn all_definitions() -> Value {
         {
             "name": "fill_form",
             "description": format!(
-                "Fills up to {MAX_FILL_FORM_FIELDS} form controls by snapshot ref in one call (inputs, textareas, selects, checkboxes, radios, ARIA comboboxes) and returns per-field results plus a post-action diff inside a nonce-delimited untrusted block. Password, OTP, and payment (`cc-*`) values are masked as `•••`."
+                "Fills up to {MAX_FILL_FORM_FIELDS} form controls by snapshot ref in one call (inputs, textareas, rich text, selects, checkboxes, radios, ARIA comboboxes) and returns per-field results plus a post-action diff inside a nonce-delimited untrusted block. Each field is read back: `ok: false` with an error means the page does not hold the value, even if the call itself worked. Password, OTP, and payment (`cc-*`) values are masked as `•••`."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1219,6 +1219,10 @@ impl Tools {
             if code == &"web-engine" && message.starts_with("not focused: ") {
                 let text = "Emblem refused: the target cannot take the keyboard, and something else on the page has it, so no key was pressed. Take the ref of the field or button itself from a new snapshot, or click the target first. What has the keyboard is in the block below.\n";
                 return format!("{text}{}", self.block(message));
+            }
+            // Emblem read the field back (`agent_type.js`): what it holds instead is not in here.
+            if code == &"web-engine" && message.starts_with("not filled: ") {
+                return "Emblem tried, and read the target back: it does not hold what was asked. The page refused it, changed it or added to it, so do not treat it as done. Take a new snapshot to see what the target holds now, before trying again.".to_owned();
             }
             if code == &"web-engine" && message.starts_with("not visible: ") {
                 return "Emblem refused: the target has nothing in view to click, so nothing was clicked. Take a new snapshot; it may have to be opened or scrolled to first.".to_owned();

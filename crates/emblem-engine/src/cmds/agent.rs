@@ -129,6 +129,8 @@ pub const MIN_WAIT_FOR_TIMEOUT_MS: u64 = 50;
 pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 30_000;
 
 const AGENT_FILL_FORM_JS: &str = include_str!("agent_fill_form.js");
+/// Puts text into a field and reads it back, for the two scripts that fill (`typer`).
+const AGENT_TYPE_JS: &str = include_str!("agent_type.js");
 const AGENT_WAIT_FOR_JS: &str = include_str!("agent_wait_for.js");
 const AGENT_FIND_REFS_JS: &str = include_str!("agent_find_refs.js");
 const AGENT_SHIM_JS: &str = include_str!("agent_shim.js");
@@ -994,12 +996,17 @@ pub(crate) struct RawActResult {
 
 /// Builds the isolated-world JavaScript invocation for `agent.act`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
+///
+/// `settle`: the script answers a promise, and gives the page time to take the text and draw it
+/// before the field is read back. `false` for an engine that cannot await it (WebKit's
+/// `evaluateJavaScript`): it answers at once, and rich text is set the old way.
 pub fn agent_act_script(
     ref_id: &str,
     action: AgentAction,
     value: Option<&str>,
     keys: Option<&str>,
     checked: Option<bool>,
+    settle: bool,
 ) -> String {
     let opts = serde_json::json!({
         "refId": ref_id,
@@ -1008,7 +1015,7 @@ pub fn agent_act_script(
         "keys": keys,
         "checked": checked,
     });
-    format!("({AGENT_ACT_JS})({opts})")
+    format!("({AGENT_ACT_JS})({opts},({AGENT_TYPE_JS})({settle}))")
 }
 
 /// Builds the isolated-world JavaScript invocation that resolves a ref, scrolls it into view,
@@ -1263,13 +1270,13 @@ pub struct AgentFillFormOutput {
 
 /// Builds the isolated-world JavaScript invocation for `agent.fillForm`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
-pub fn agent_fill_form_script(fields: &[(String, String)]) -> String {
+pub fn agent_fill_form_script(fields: &[(String, String)], settle: bool) -> String {
     let list: Vec<serde_json::Value> = fields
         .iter()
         .map(|(ref_id, value)| serde_json::json!({ "ref_id": ref_id, "value": value }))
         .collect();
     let opts = serde_json::json!({ "fields": list });
-    format!("({AGENT_FILL_FORM_JS})({opts})")
+    format!("({AGENT_FILL_FORM_JS})({opts},({AGENT_TYPE_JS})({settle}))")
 }
 
 /// Parses the `{ fill, snapshot }` JSON envelope returned by `Effect::AgentFillForm`.
