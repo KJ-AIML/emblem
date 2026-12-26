@@ -63,7 +63,11 @@ pub fn rows(state: &BrowserState, about: SpaceId) -> Vec<Row<Action>> {
         .enumerate()
         .map(|(index, space)| {
             let row = Row::item(space.name.clone(), Action::Enter(space.id))
-                .lead(Lead::Emoji(space.icon.clone()))
+                .lead(if crate::agent_session::has_agent_mark(space) {
+                    Lead::Agent
+                } else {
+                    Lead::Emoji(space.icon.clone())
+                })
                 .checked(space.id == current);
             match key_hint(index) {
                 Some(hint) => row.hint(hint),

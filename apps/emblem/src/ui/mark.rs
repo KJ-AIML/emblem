@@ -14,8 +14,8 @@
 //! page's first screen animates it from uncut to settled once.
 
 use gpui::{
-    App, Background, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Window, canvas,
-    linear_color_stop, linear_gradient, point, prelude::*, px, rgba,
+    App, Background, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Window, canvas, fill,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
 };
 
 /// The design's box, in its own units.
@@ -306,9 +306,106 @@ pub fn mark_with(size: Pixels, colours: MarkColours) -> impl IntoElement {
     .size(size)
 }
 
+/// The square of the box the sticker fills (the box has room for a shadow around it): the agent's
+/// mark is drawn from this square, so it is as large as the icons beside it.
+const TIGHT_FROM: f32 = MIDDLE - RADIUS;
+const TIGHT: f32 = 2. * RADIUS + 2. * SHIFT;
+
+/// The two eyes of the agent's mark, in box units, upright (not turned): left, top, width, height.
+const EYES: [(f32, f32, f32, f32); 2] = [(359.2, 384.5, 63.4, 133.1), (498.6, 384.5, 63.4, 133.1)];
+
+/// The agent's mark: the sticker with two eyes looking out of it, for an agent at work in Emblem
+/// (`docs/emblem/design/agent-look/round-4-icons`, I12).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AgentColours {
+    pub sticker: MarkColours,
+    pub eyes: Hsla,
+}
+
+/// The agent mark's colours. The flap is lighter than the app's own mark's, so that it still reads
+/// as a peeled corner at 16 points.
+pub fn agent_colours(dark: bool) -> AgentColours {
+    if dark {
+        AgentColours {
+            sticker: MarkColours {
+                body: colours(true).body,
+                flap: Stops::new(hex(0xb4c8ff), hex(0x5b82ff)),
+            },
+            eyes: hex(0x2647d8),
+        }
+    } else {
+        AgentColours {
+            sticker: MarkColours {
+                body: colours(false).body,
+                flap: Stops::new(hex(0xc8d7ff), hex(0x7c9bff)),
+            },
+            eyes: hex(PAPER_HI),
+        }
+    }
+}
+
+/// The agent's mark, `side` points square, for a light or a dark surface.
+pub fn agent_mark(side: Pixels, dark: bool) -> impl IntoElement {
+    let colours = agent_colours(dark);
+    canvas(
+        |_, _: &mut Window, _: &mut App| {},
+        move |bounds, (), window, _| {
+            let unit = f32::from(bounds.size.width) / TIGHT;
+            let from = px(-TIGHT_FROM * unit);
+            let origin = point(bounds.origin.x + from, bounds.origin.y + from);
+            let whole = px(BOX * unit);
+            paint_mark(
+                window,
+                Bounds::new(origin, size(whole, whole)),
+                colours.sticker,
+                1.,
+            );
+            for (x, y, w, h) in EYES {
+                let eye = Bounds::new(
+                    point(origin.x + px(x * unit), origin.y + px(y * unit)),
+                    size(px(w * unit), px(h * unit)),
+                );
+                window.paint_quad(fill(eye, colours.eyes).corner_radii(px(w * unit / 2.)));
+            }
+        },
+    )
+    .flex_none()
+    .size(side)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The eyes are on the paper: inside the circle, and clear of the peeled corner.
+    #[test]
+    fn the_agents_eyes_are_on_the_sticker_and_clear_of_the_flap() {
+        let p = peel(CHORD, 1.);
+        for (x, y, w, h) in EYES {
+            for (cx, cy) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+                let (dx, dy) = (cx - MIDDLE - SHIFT, cy - MIDDLE - SHIFT);
+                assert!(dx.hypot(dy) < RADIUS - 20., "{cx}, {cy} is off the sticker");
+                // Turned back, the flap's edge at this height is a point of its curve.
+                let bx = MIDDLE + dx * TURN_COS + dy * TURN_SIN;
+                let by = MIDDLE - dx * TURN_SIN + dy * TURN_COS;
+                let t = (by - p.y1) / (p.y2 - p.y1);
+                let edge = p.chord - 2. * t * (1. - t) * (p.chord - p.control);
+                assert!(bx < edge, "{cx}, {cy} is under the flap");
+            }
+        }
+    }
+
+    #[test]
+    fn the_agents_eyes_and_sticker_can_be_seen_in_both_themes() {
+        use crate::ui::theme::measure::contrast;
+        for (dark, ground) in [(true, 0x232326), (false, 0xffffff)] {
+            let c = agent_colours(dark);
+            for body in [c.sticker.body.from, c.sticker.body.to] {
+                assert!(contrast(c.eyes, body) > 3., "eyes, dark {dark}");
+                assert!(contrast(body, hex(ground)) > 3., "sticker, dark {dark}");
+            }
+        }
+    }
 
     fn inside(x: f32, y: f32) -> bool {
         (0. ..=BOX).contains(&x) && (0. ..=BOX).contains(&y)

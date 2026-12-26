@@ -7,7 +7,7 @@
 //!   Three buttons: **Deny**, **Allow once**, **Allow for this session**. Esc is Deny. Further asks
 //!   wait ("2 more waiting"); the sheet closes when its ask times out.
 //!   Under the mode chips, **the "Spaces:" row** (ADR-010 decision 4, MCP 3d-ii): the Agent Space
-//!   as a fixed chip ("🤖 Agent (signed out)", always in the session's scope), then one toggle
+//!   as a fixed chip ("Agent (signed out)", always in the session's scope), then one toggle
 //!   chip per other space of the profile (icon and name), all off. Turning one on shows "The agent
 //!   can use your sign-ins in <name>." under it. The chips take the same `PersonsClick` and click
 //!   guard as the buttons: only the person widens a session's scope, and only before it begins.
@@ -50,20 +50,21 @@
 use std::time::Instant;
 
 use emblem_domain::Spaces;
-use emblem_domain::spaces::{AGENT_SPACE_ICON, AGENT_SPACE_NAME};
+use emblem_domain::spaces::AGENT_SPACE_NAME;
 use emblem_engine::agent_access::AgentMode;
 use emblem_primitives::{ReplyId, SpaceId, TabId};
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Subscription, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Subscription,
+    Window, div, prelude::*, px,
 };
 
 use crate::agent_session::{self, AgentBoard, Choice, Waiting};
 use crate::app::{Browser, with_browser};
 use crate::platform::sys::trampoline;
-use crate::ui::ask_bar::{self, Tone};
+use crate::ui::ask_bar;
 use crate::ui::dialog_banner::click_counts;
 use crate::ui::icons::{Icon, icon};
+use crate::ui::mark;
 use crate::ui::os_copy;
 use crate::ui::theme::Theme;
 
@@ -121,7 +122,7 @@ pub struct ConfirmLook {
     /// The element as Emblem read it: `button “Place order”`, `password field “Password” · value
     /// •••`, "412 bytes of data in the address". Empty when there is nothing to say.
     pub element: String,
-    /// "Tab: Shop · 🤖 Agent" (`agent_session::tab_line`); none for a tab not opened yet.
+    /// "Tab: Shop · Agent" (`agent_session::tab_line`); none for a tab not opened yet.
     pub tab: Option<String>,
     /// A high-risk site (MCP 3e-ii): "🔒 Banking or payments site: Touch ID or your password is
     /// needed" (`Risk::line`). **Allow once** then asks for it before the call goes on.
@@ -208,7 +209,7 @@ pub struct SpaceChip {
     /// The space a click turns on or off; `None` for the Agent Space's fixed chip, which takes no
     /// click (it is always in).
     pub space: Option<SpaceId>,
-    /// "🤖 Agent (signed out)", "💼 Work".
+    /// "Agent (signed out)", "💼 Work".
     pub label: String,
     /// In the session's scope: the Agent Space always, another space once the person turned it on.
     pub on: bool,
@@ -235,24 +236,22 @@ pub struct Look {
     /// "The agent can use your sign-ins in Work." for each space turned on.
     pub space_warnings: Vec<String>,
     /// While the `spaces` flag is off the window shows no spaces, but it shows the Agent Space's
-    /// tabs after the person's, under "🤖 Agent" (`sidebar::aside`): the sheet says where.
+    /// tabs after the person's, under "Agent" (`sidebar::aside`): the sheet says where.
     pub spaces_hint: Option<String>,
 }
 
 /// What the sheet says while the `spaces` flag is off, with the Agent Space's icon and name (or
-/// 🤖 Agent before Emblem made it): where its tabs show.
+/// Agent before Emblem made it): where its tabs show.
 pub fn spaces_off_hint(spaces: &Spaces) -> String {
-    let (icon, name) = agent_icon_and_name(spaces);
-    format!("The agent\u{2019}s tabs show after yours, under \u{201c}{icon} {name}\u{201d}.")
+    let words = agent_space_words(spaces);
+    format!("The agent\u{2019}s tabs show after yours, under \u{201c}{words}\u{201d}.")
 }
 
-/// The Agent Space's icon and name, or 🤖 Agent before Emblem made it.
-fn agent_icon_and_name(spaces: &Spaces) -> (&str, &str) {
+/// The Agent Space in words, or "Agent" before Emblem made it.
+fn agent_space_words(spaces: &Spaces) -> String {
     spaces
         .agent_space()
-        .map_or((AGENT_SPACE_ICON, AGENT_SPACE_NAME), |s| {
-            (s.icon.as_str(), s.name.as_str())
-        })
+        .map_or_else(|| AGENT_SPACE_NAME.to_owned(), agent_session::space_words)
 }
 
 /// The sheet's words for the board's shown ask, if any. `spaces` is the profile's list, and
@@ -297,12 +296,12 @@ pub fn look(board: &AgentBoard, spaces: &Spaces, spaces_on: bool) -> Option<Look
 }
 
 /// The "Spaces:" row for an ask whose person turned `on` on: the Agent Space's fixed chip (its
-/// icon and name, or 🤖 Agent before Emblem made it), then every other space of the profile.
+/// icon and name, or Agent before Emblem made it), then every other space of the profile.
 fn space_chips(on: &std::collections::BTreeSet<SpaceId>, spaces: &Spaces) -> Vec<SpaceChip> {
-    let (icon, name) = agent_icon_and_name(spaces);
+    let words = agent_space_words(spaces);
     std::iter::once(SpaceChip {
         space: None,
-        label: format!("{icon} {name} (signed out)"),
+        label: format!("{words} (signed out)"),
         on: true,
     })
     .chain(
@@ -312,7 +311,7 @@ fn space_chips(on: &std::collections::BTreeSet<SpaceId>, spaces: &Spaces) -> Vec
             .filter(|s| !s.agent)
             .map(|s| SpaceChip {
                 space: Some(s.id),
-                label: format!("{} {}", s.icon, s.name),
+                label: agent_session::space_words(s),
                 on: on.contains(&s.id),
             }),
     )
@@ -652,7 +651,7 @@ impl AgentSheet {
             buttons = buttons.child(self.button(n, label, Answer::Session(*choice), theme, cx));
         }
         ask_bar::layout(
-            ask_bar::badge(Icon::Agent, Tone::Agent, theme),
+            ask_bar::agent_badge(theme),
             words.into_any_element(),
             buttons,
             true,
@@ -707,7 +706,7 @@ impl AgentSheet {
             buttons = buttons.child(self.button(n, label, Answer::Origin(*allow), theme, cx));
         }
         ask_bar::layout(
-            ask_bar::badge(Icon::Agent, Tone::Agent, theme),
+            ask_bar::agent_badge(theme),
             words.into_any_element(),
             buttons,
             self.width < ask_bar::STACK_W,
@@ -736,7 +735,7 @@ impl AgentSheet {
             buttons = buttons.child(self.button(n, label, Answer::Confirm(*allow), theme, cx));
         }
         ask_bar::layout(
-            ask_bar::badge(Icon::Agent, Tone::Agent, theme),
+            ask_bar::agent_badge(theme),
             words.into_any_element(),
             buttons,
             self.width < ask_bar::STACK_W,
@@ -745,7 +744,7 @@ impl AgentSheet {
     }
 }
 
-/// "Act in 🤖 Agent (signed out), 💼 Work": the chosen mode and every space in scope.
+/// "Act in Agent (signed out), 💼 Work": the chosen mode and every space in scope.
 fn scope_words(look: &Look) -> String {
     let mode = look
         .modes
@@ -777,8 +776,9 @@ fn stop_button(
         .py(px(2.))
         .rounded(px(5.))
         .border_1()
-        .border_color(theme.warn)
-        .text_color(theme.warn)
+        .border_color(theme.rule)
+        .text_color(theme.ink)
+        .font_weight(FontWeight::MEDIUM)
         .hover(|s| s.bg(theme.tab_hover))
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
             trampoline::guard(|| {
@@ -809,14 +809,15 @@ pub fn banner(
             .px(px(10.))
             .bg(theme.bar)
             .border_b_1()
-            .border_color(theme.warn)
+            .border_color(theme.rule)
             .text_size(px(12.))
+            .child(mark::agent_mark(px(18.), theme.dark))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(theme.warn)
+                    .text_color(theme.ink)
                     .child(words),
             )
             .child(stop_button(
@@ -846,7 +847,8 @@ pub fn indicator(
         .gap(px(6.))
         .px(px(6.))
         .text_size(px(11.))
-        .text_color(theme.warn);
+        .text_color(theme.ink)
+        .child(mark::agent_mark(px(16.), theme.dark));
     for (session, words) in live {
         row = row.child(div().flex_none().child(words)).child(stop_button(
             ("agent-indicator-stop", session),
@@ -899,7 +901,7 @@ mod tests {
         );
         assert_eq!(l.allows, agent_session::mode_sentence(AgentMode::Act));
         assert_eq!(l.asked, None);
-        assert_eq!(scope_words(&l), "Act in \u{1F916} Agent (signed out)");
+        assert_eq!(scope_words(&l), "Act in Agent (signed out)");
         assert_eq!(l.waiting.as_deref(), Some("1 more waiting"));
         // Lowered: the picker and the sentence follow, and it says what was asked.
         board.lower(ReplyId(1), AgentMode::Observe);
@@ -916,7 +918,7 @@ mod tests {
         );
     }
 
-    /// MCP 3d-ii: the "Spaces:" row. The Agent Space is a fixed chip, always on (named 🤖 Agent
+    /// MCP 3d-ii: the "Spaces:" row. The Agent Space is a fixed chip, always on (named Agent
     /// before Emblem made it, then as the space is called); every other space of the profile is a
     /// chip, off until the person turns it on, and each one on says what it allows. While the
     /// `spaces` flag is off the sheet says the window can't show the Agent Space's tabs.
@@ -946,7 +948,7 @@ mod tests {
             [
                 SpaceChip {
                     space: None,
-                    label: "\u{1F916} Agent (signed out)".to_owned(),
+                    label: "Agent (signed out)".to_owned(),
                     on: true,
                 },
                 SpaceChip {
@@ -966,10 +968,7 @@ mod tests {
         board.toggle_space(ReplyId(1), SpaceId::from_raw(2));
         let l = look(&board, &no_agent, true).unwrap();
         assert!(l.spaces[2].on && !l.spaces[1].on);
-        assert_eq!(
-            scope_words(&l),
-            "Act in \u{1F916} Agent (signed out), \u{1F4BC} Work"
-        );
+        assert_eq!(scope_words(&l), "Act in Agent (signed out), \u{1F4BC} Work");
         assert_eq!(
             l.space_warnings,
             ["The agent can use your sign-ins in Work.".to_owned()]
@@ -984,17 +983,17 @@ mod tests {
         );
         let l = look(&board, &with_agent, false).unwrap();
         assert_eq!(l.spaces.len(), 2);
-        assert_eq!(l.spaces[0].label, "\u{1F916} Bots (signed out)");
+        assert_eq!(l.spaces[0].label, "Bots (signed out)");
         assert_eq!(l.spaces[0].space, None);
         assert_eq!(l.spaces[1].space, Some(SpaceId::FIRST));
         // With Spaces off the sheet says where the agent's tabs show, under the space's own name.
         assert_eq!(
             l.spaces_hint.as_deref(),
-            Some("The agent\u{2019}s tabs show after yours, under \u{201c}\u{1F916} Bots\u{201d}.")
+            Some("The agent\u{2019}s tabs show after yours, under \u{201c}Bots\u{201d}.")
         );
         assert_eq!(
             spaces_off_hint(&no_agent),
-            "The agent\u{2019}s tabs show after yours, under \u{201c}\u{1F916} Agent\u{201d}."
+            "The agent\u{2019}s tabs show after yours, under \u{201c}Agent\u{201d}."
         );
     }
 
