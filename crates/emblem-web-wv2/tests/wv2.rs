@@ -336,7 +336,7 @@ mod win {
                  <a href='/agent-slow' target=_top>Whole tab</a>"
                     .to_owned(),
             ),
-            // Draws itself: an address and a button of its own a moment after the click.
+            // Draws itself: an address and a button of its own once its server has answered.
             "/agent-moves" => (
                 "200 OK",
                 "",
@@ -346,9 +346,9 @@ mod win {
                      <div id=menu><button>Remove it</button></div>\
                      <button>Stay here</button>\
                      <iframe src='http://localhost:{port}/agent-leaves'></iframe>\
-                     <script>go.onclick=()=>setTimeout(()=>{{history.pushState(0,'','/agent-moves/edit');\
+                     <script>go.onclick=()=>fetch('/second').then(()=>{{history.pushState(0,'','/agent-moves/edit');\
                      const b=document.createElement('button');b.textContent='Publish draft';\
-                     document.body.append(b);go.remove()}},150)</script>"
+                     document.body.append(b);go.remove()}})</script>"
                 ),
             ),
             "/agent-cover" => (
@@ -4227,7 +4227,7 @@ mod win {
                 r.check(
                     stayed.contains("\"navigated\":false")
                         && stayed.contains("\"loading\":false")
-                        && (Duration::from_millis(350)..Duration::from_secs(2)).contains(&took),
+                        && (Duration::from_millis(200)..Duration::from_secs(2)).contains(&took),
                     &format!("a click that goes nowhere ({took:?}): {stayed:.200}"),
                 );
                 let within = find(&mut h, "within the frame");

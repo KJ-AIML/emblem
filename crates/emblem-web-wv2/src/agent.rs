@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
@@ -689,46 +690,39 @@ fn finish_act_with_snapshot(
     act_json: String,
     events: Events,
 ) {
-    let looks = if end.may_move {
-        LEAVE_LIMIT_MS / MOVE_LOOK_MS
-    } else {
-        0
-    };
-    wait_for_a_move(webview, frames, end, act_json, looks, events);
+    wait_for_a_move(webview, frames, end, act_json, Instant::now(), events);
 }
 
 fn tab_address(webview: &ICoreWebView2) -> Option<String> {
     view::read_source_url(webview).map(|url| url.as_str().to_owned())
 }
 
-/// Reads the page when the tab shows another address, when `MOVE_LIMIT_MS` went by and it is not
-/// on its way anywhere, or when `looks` runs out. A page that draws itself changes its address a
+/// Reads the page when the tab shows another address, when `MOVE_LIMIT` went by and it is not
+/// on its way anywhere, or after `LEAVE_LIMIT`. By the clock: Windows may bring the timers of a
+/// program that is not in front much later than asked. A page that draws itself changes its address a
 /// moment after the click; a link's page comes when its server answers.
 fn wait_for_a_move(
     webview: ICoreWebView2,
     frames: AgentFrames,
     end: ActEnd,
     act_json: String,
-    looks: u32,
+    since: Instant,
     events: Events,
 ) {
     let moved = tab_address(&webview) != end.before;
     let leaving = frames.is_leaving(end.starts);
-    let had_time = looks <= (LEAVE_LIMIT_MS - MOVE_LIMIT_MS) / MOVE_LOOK_MS;
-    if looks == 0 || moved || (had_time && !leaving) || frames.is_stopped(end.reply) {
+    let limit = match (end.may_move, leaving) {
+        (false, _) => Duration::ZERO,
+        (true, false) => MOVE_LIMIT,
+        (true, true) => LEAVE_LIMIT,
+    };
+    if moved || since.elapsed() >= limit || frames.is_stopped(end.reply) {
         let act = say_where_the_tab_went(act_json, &end, moved, leaving);
         read_after_act(webview, frames, end, act, true, events);
         return;
     }
     crate::later::run_in(MOVE_LOOK_MS, move || {
-        wait_for_a_move(
-            webview,
-            frames,
-            end,
-            act_json,
-            looks.saturating_sub(1),
-            events,
-        );
+        wait_for_a_move(webview, frames, end, act_json, since, events);
     });
 }
 
@@ -823,10 +817,10 @@ fn is_mouse_move(params: &Value) -> bool {
 type AfterDraw = Box<dyn FnOnce(bool)>;
 
 /// How long an action waits for the tab to show another address, and how often it looks.
-const MOVE_LIMIT_MS: u32 = 400;
+const MOVE_LIMIT: Duration = Duration::from_millis(250);
 const MOVE_LOOK_MS: u32 = 40;
 /// The same, for a tab that is on its way to another page.
-const LEAVE_LIMIT_MS: u32 = 4_000;
+const LEAVE_LIMIT: Duration = Duration::from_secs(4);
 
 /// How long an action waits for a page to be drawn.
 const DRAW_LIMIT_MS: u32 = 1_500;

@@ -1565,12 +1565,17 @@ fn register_event_handlers(
     // 2. SourceChanged -> WebEvent::Committed (+ cancels dialogs of the previous document)
     {
         let weak = Rc::downgrade(rc);
-        let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, args| {
             wv::guard(|| {
                 let Some(rc) = weak.upgrade() else { return };
                 let Some(wv) = sender else { return };
+                let mut new_document = BOOL(1);
+                if let Some(args) = args {
+                    // SAFETY: reads a flag of the live event args; it stays 1 if that fails.
+                    let _r = unsafe { args.IsNewDocument(&mut new_document) };
+                }
                 if let Some(url) = read_source_url(&wv) {
-                    let (changed, used_fallback, desk, surface) = {
+                    let (changed, used_fallback, loads, desk, surface) = {
                         let mut inner = rc.borrow_mut();
                         if inner.inactive() || inner.nav.is_crashed() {
                             return;
@@ -1595,7 +1600,14 @@ fn register_event_handlers(
                         } else {
                             false
                         };
-                        (changed, used_fallback, inner.desk.upgrade(), inner.surface)
+                        let loads = new_document.as_bool() || inner.nav.in_flight();
+                        (
+                            changed,
+                            used_fallback,
+                            loads,
+                            inner.desk.upgrade(),
+                            inner.surface,
+                        )
                     };
                     if changed {
                         find::end(&wv, used_fallback);
@@ -1609,6 +1621,12 @@ fn register_event_handlers(
                                 url,
                             },
                         );
+                        // `pushState`: a new address on the same page. Nothing loads, so no
+                        // `NavigationCompleted` ends the load that `Committed` begins.
+                        if !loads {
+                            let _sent =
+                                emit_or_hold(&rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+                        }
                     }
                 }
             });
