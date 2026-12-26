@@ -394,10 +394,10 @@ pub fn definitions_for(access: Access) -> Value {
 fn session_note(name: &str) -> Option<&'static str> {
     match name {
         "act" | "fill_form" => Some(
-            "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID or Windows Hello on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
+            "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm, in English or Thai; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID or Windows Hello on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
         ),
         "handle_dialog" => Some(
-            "This session must hold an act grant for the tab's site first: call request_origin. A dialog in a tab that is not on screen is cancelled by Emblem at once, so there may be none to answer.",
+            "This session must hold an act grant for the tab's site first: call request_origin. Answering OK (`accept: true`) to a `confirm` or a `prompt` is always held until the person allows it in Emblem's window (and Touch ID or Windows Hello on bank, email and health sites): wait for the answer, and if the person declines, do not try to reach the same result another way. An `alert` and a Cancel are not held. A dialog in a tab of a space that is not on screen is cancelled by Emblem at once, so there may be none to answer.",
         ),
         "open_tab" | "navigate" => Some(
             "New tabs open in the background, in the session's signed-out Agent Space. Emblem counts the data an address carries (a long path, the query, the fragment, long subdomains) per site, for the whole session: an address with more than 256 bytes of it, or one that would take its site past 1 KiB (or the session past 8 KiB across sites), is held until the person allows it. Only sites the person granted are exempt. While one ask of this session waits, another is refused; wait for the answer.",
@@ -1876,14 +1876,11 @@ impl Tools {
             }
             params.insert("text".to_owned(), json!(t));
         }
-        let end = Instant::now() + self.limits.quick;
+        // Emblem may hold an OK for the person.
+        let within = self.holdable(self.limits.quick);
+        let end = Instant::now() + within;
         Ok(
-            match self.rpc(
-                "agent.handleDialog",
-                Value::Object(params),
-                self.limits.quick,
-                end,
-            ) {
+            match self.rpc("agent.handleDialog", Value::Object(params), within, end) {
                 Ok(reply) => {
                     let body = clean_json_strings(&reply).to_string();
                     success(self.block(&body))

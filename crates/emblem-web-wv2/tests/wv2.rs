@@ -345,7 +345,8 @@ mod win {
                      <button onclick='this.textContent=`Like 4`;menu.hidden=true'>Like 3</button>\
                      <div id=menu><button>Remove it</button></div>\
                      <button>Stay here</button>\
-                     <iframe src='http://localhost:{port}/agent-leaves'></iframe>\
+                     <iframe src='/agent-leaves'></iframe>\
+                     <iframe src='http://localhost:{port}/agent-leaf-clear'></iframe>\
                      <script>go.onclick=()=>fetch('/second').then(()=>{{history.pushState(0,'','/agent-moves/edit');\
                      const b=document.createElement('button');b.textContent='Publish draft';\
                      document.body.append(b);go.remove()}})</script>"
@@ -4212,6 +4213,11 @@ mod win {
                 r.check(
                     ref_in(&framed).starts_with("f1:e"),
                     &format!("found in a frame, by the frame's name: {framed:.300}"),
+                );
+                let other_site = find(&mut h, "clear");
+                r.check(
+                    ref_in(&other_site).starts_with("f2:e"),
+                    &format!("found in another site's frame: {other_site:.300}"),
                 );
                 let like = find(&mut h, "like");
                 let (_, _) = click(&mut h, &ref_in(&like));
