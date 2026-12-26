@@ -238,6 +238,46 @@ fn gist(
     )
 }
 
+/// Stop while a call the person allowed is still working in the page: the page is told, the caller
+/// hears why, and the log says "stopped".
+#[test]
+fn a_call_stopped_at_its_work_is_recorded_as_stopped() -> Res<()> {
+    let mut w = World::new(false)?;
+    let shop = w.open(json!({ "url": "https://shop.example/checkout" }))?;
+    let s = w.approve(AgentMode::Act)?;
+    w.grant(shop, act(s), true)?;
+    let outer = click(&mut w, shop, act(s))?;
+    w.facts(place_order())?;
+    let bar = w.last_ask().ok_or("no ask")?;
+    w.event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    w.facts(place_order())?;
+    let sent = w.last_act().ok_or("no act")?;
+    w.take();
+    w.engine
+        .end_agent_session(s, SessionEnd::Stop, &mut w.web, &mut w.host);
+    assert!(w.web.applied.contains(&Effect::AgentCancel {
+        tab: shop,
+        reply: sent
+    }));
+    let said = w.answer(outer).ok_or("no answer")?;
+    assert_eq!(
+        said.err().ok_or("not stopped")?.message,
+        cmds::AGENT_STOPPED
+    );
+    let got: Vec<_> = w.take().iter().map(|r| (r.event, r.decision)).collect();
+    assert_eq!(
+        got,
+        [
+            (ActivityKind::Call, Some(Decision::Stopped)),
+            (ActivityKind::Ended, None),
+        ]
+    );
+    Ok(())
+}
+
 /// The heart of 3f, on the real profile and on a test world's approved session: the session's
 /// start, its origin answers, its calls (auto, refused, held then approved, declined), and its end
 /// each hand one record over, with the session, client and mode; the time is the engine's clock.

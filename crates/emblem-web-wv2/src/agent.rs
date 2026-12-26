@@ -15,17 +15,18 @@
 //!   / `crop_png_to_rect` (never mutating the DOM).
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AGENT_CANCEL_SCRIPT, AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim,
-    FrameAimStep, LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
-    agent_act_script, agent_facts_script, agent_fill_form_script, agent_find_refs_script,
-    agent_marks_script, agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
-    facts_frame, format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
-    render_marks_on_png,
+    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim, FrameAimStep,
+    LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
+    agent_act_script, agent_cancel_script, agent_facts_script, agent_fill_form_script,
+    agent_find_refs_script, agent_marks_script, agent_snapshot_script_for_frame,
+    agent_wait_for_body, crop_png_to_rect, facts_frame, format_agent_act_result,
+    parse_agent_act_locate, parse_agent_marks_payload, render_marks_on_png,
 };
 use emblem_primitives::ReplyId;
 use serde_json::{Value, json};
@@ -50,11 +51,22 @@ pub(crate) struct AgentFrames {
     entries: Rc<RefCell<Vec<(String, FrameTarget)>>>,
     /// The document (its CDP loader id) an off-screen action last drew ([`dispatch_off_screen`]).
     drawn: Rc<RefCell<Option<String>>>,
+    /// The calls whose session ended while they ran (`Effect::AgentCancel`).
+    stopped: Rc<RefCell<BTreeSet<ReplyId>>>,
 }
 
 impl AgentFrames {
     pub(crate) fn clear(&self) {
         self.entries.borrow_mut().clear();
+    }
+
+    fn stop(&self, reply: ReplyId) {
+        self.stopped.borrow_mut().insert(reply);
+    }
+
+    /// Asked right before input is sent: finding the target and drawing the page take time.
+    fn is_stopped(&self, reply: ReplyId) -> bool {
+        self.stopped.borrow().contains(&reply)
     }
 
     fn is_drawn(&self, document: &str) -> bool {
@@ -716,13 +728,18 @@ fn draw_page(webview: &ICoreWebView2, then: impl FnOnce(bool) + 'static) {
 fn dispatch_off_screen(
     webview: ICoreWebView2,
     frames: &AgentFrames,
+    reply: ReplyId,
     document: String,
     action: AgentAction,
     steps: Vec<(&'static str, Value)>,
     on_done: impl FnOnce() + 'static,
 ) {
     let wv_input = webview.clone();
+    let stops = frames.clone();
     let input = move || {
+        if stops.is_stopped(reply) {
+            return;
+        }
         if action != AgentAction::Hover {
             dispatch_cdp_sequence(wv_input, steps, on_done);
             return;
@@ -906,7 +923,7 @@ pub(crate) fn act_on_tab(
             req.value.as_deref(),
             req.keys.as_deref(),
             req.checked,
-            true,
+            Some(req.reply),
         );
         let wv = webview.clone();
         let frames_run = frames.clone();
@@ -990,7 +1007,7 @@ pub(crate) fn act_on_tab(
         req.value.as_deref(),
         req.keys.as_deref(),
         req.checked,
-        true,
+        Some(req.reply),
     );
     let action = req.action;
     let keys_owned = req.keys;
@@ -1080,6 +1097,9 @@ pub(crate) fn act_on_tab(
                                 .unwrap_or_default(),
                             _ => build_cdp_mouse_steps(action, x, y),
                         };
+                        if frames_owned.is_stopped(reply) {
+                            return;
+                        }
                         if !steps.is_empty() {
                             let wv_done = wv_loc.clone();
                             let frames_draw = frames_owned.clone();
@@ -1105,6 +1125,7 @@ pub(crate) fn act_on_tab(
                                 dispatch_off_screen(
                                     wv_loc,
                                     &frames_draw,
+                                    reply,
                                     document,
                                     action,
                                     steps,
@@ -1198,7 +1219,7 @@ pub(crate) fn fill_form_on_tab(
     let reply = req.reply;
     let max_chars = req.max_chars;
     let max_units = req.max_units;
-    let script = agent_fill_form_script(&req.fields, true);
+    let script = agent_fill_form_script(&req.fields, Some(req.reply));
 
     let frame_prefix = req
         .fields
@@ -1301,14 +1322,16 @@ pub(crate) fn fill_form_on_tab(
     });
 }
 
-/// Executes `Effect::AgentCancel`: every frame's fill that is still waiting does nothing more.
-pub(crate) fn cancel_on_tab(webview: &ICoreWebView2, frames: &AgentFrames) {
-    let stop = |webview: &ICoreWebView2, frame_id: &str, session_id: Option<&str>| {
+/// Executes `Effect::AgentCancel`: the call of `reply` sends no more input, and its script, in
+/// whichever frame, does nothing more.
+pub(crate) fn cancel_on_tab(webview: &ICoreWebView2, frames: &AgentFrames, reply: ReplyId) {
+    frames.stop(reply);
+    let stop = move |webview: &ICoreWebView2, frame_id: &str, session_id: Option<&str>| {
         eval_agent_str(
             webview,
             frame_id,
             session_id,
-            AGENT_CANCEL_SCRIPT.to_owned(),
+            agent_cancel_script(reply),
             false,
             16,
             |_| {},

@@ -487,7 +487,7 @@ fn act_native_with_fallback(
         req.value,
         req.keys,
         req.checked,
-        false,
+        None,
     );
     let action = req.action;
     let keys_owned = req.keys.map(str::to_owned);
@@ -586,7 +586,7 @@ fn act_js_path(
         req.value,
         req.keys,
         req.checked,
-        false,
+        None,
     );
     let ctx = ActContext {
         web: web.clone(),
@@ -737,7 +737,7 @@ pub(crate) fn fill_form_on_tab(
         None
     };
 
-    let script = agent_fill_form_script(req.fields, false);
+    let script = agent_fill_form_script(req.fields, None);
     let ctx = ActContext {
         web: web.clone(),
         delegate: delegate.clone(),

@@ -6,9 +6,9 @@
 ## What landed
 - `agent_type.js` (new, shared by `agent_act.js` and `agent_fill_form.js`): on Windows rich text goes in as a plain-text paste event after focus and select all. A field that does nothing with a paste gets `execCommand("insertText")`. No key is sent, so Enter cannot send a chat message.
 - Every filled field, box and `<select>` is read back, once more at the end of the call. One that does not hold the value is an error in fixed words; what it holds is never told.
-- A page may write a value its own way (a phone number with dashes, a card number with spaces, `- one` as a real list): that is "filled", and the answer says so.
+- A page may write a value its own way (a phone number with dashes, a card number with spaces, `- one` as a real list): that is "filled", and the answer says so. Only marks may differ: `1,5` held as `15`, or a password in small letters, is an error.
 - In `fillForm`, a field that became something else since Emblem judged it is left alone.
-- **Stop now stops a fill that is still working** (ADR-010 decision 3): `Effect::AgentCancel`, and the caller hears "session ended". Before, a running call was left to finish; fills were instant then.
+- **Stop now stops a fill that is still working** (ADR-010 decision 3): `Effect::AgentCancel`, and the caller hears "session ended". A click still waiting for its page to be drawn is not sent either, and the activity log says `stopped`. Before, a running call was left to finish.
 - `fillForm` clicks a checkbox or radio instead of setting it: pages listen for the click.
 
 ## How the way in was chosen

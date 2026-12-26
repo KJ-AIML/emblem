@@ -49,7 +49,7 @@
   }
 
   const results = [];
-  // `[place in results, why it is wrong now or null]` of every field that was filled.
+  // `[place in results, why it is wrong now or null, what to add when it is not]` of every field filled.
   const checks = [];
 
   /** Fills every field. It yields where it has to let the page work (`agent_type.js`). */
@@ -210,12 +210,12 @@
           });
         } else if (tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable) {
           const why = yield* typer.fill(el, value);
-          if (!why) checks.push([results.length, () => typer.wrong(el, value)]);
+          if (!why) checks.push([results.length, () => typer.wrong(el, value), () => typer.note(el, value)]);
           const shown = isSecretField(el) ? "•••" : value;
           results.push({
             ref_id: refId,
             ok: !why,
-            summary: why ? "" : "filled " + describeEl(refId, el) + ' with "' + shown + '"' + typer.note(el, value),
+            summary: why ? "" : "filled " + describeEl(refId, el) + ' with "' + shown + '"',
             error: why,
           });
         } else {
@@ -239,9 +239,10 @@
     // One field may have changed another since: what is said is what they hold at the end.
     yield typer.SETTLE;
     yield* typer.until(() => checks.every(([, now]) => now() === null), 300);
-    for (const [place, now] of checks) {
+    for (const [place, now, note] of checks) {
       const why = now();
       if (why) results[place] = { ref_id: results[place].ref_id, ok: false, summary: "", error: why };
+      else if (note) results[place].summary += note();
     }
     return JSON.stringify({ results: results });
   }

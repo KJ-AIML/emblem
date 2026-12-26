@@ -38,6 +38,10 @@ pub const SESSION_STOPPED: &str = "the person stopped this agent session";
 /// `emblem_engine::cmds::AGENT_CONFIRM_SESSION_ENDED`.
 pub const CONFIRM_SESSION_ENDED: &str =
     "session ended: the agent session ended before the person answered";
+/// What a call answers when its session ended while it was changing the page:
+/// `emblem_engine::cmds::AGENT_STOPPED`.
+pub const STOPPED_WORKING: &str =
+    "session ended: stopped while it was working in the page, so part of it may be done";
 /// `emblem_engine::cmds::AGENT_ORIGIN_SESSION_ENDED`.
 pub const ORIGIN_SESSION_ENDED: &str = "the agent session ended before the person answered";
 /// What the engine answers every wait when the profile changes.
@@ -113,6 +117,7 @@ pub fn ended_by(message: &str) -> Option<String> {
         "Settings › Agent access is off in Emblem"
     } else if message.starts_with(NEEDS_SESSION)
         || message.starts_with(CONFIRM_SESSION_ENDED)
+        || message.starts_with(STOPPED_WORKING)
         || message.starts_with(ORIGIN_SESSION_ENDED)
     {
         "Emblem no longer holds this session (Stop, 30 minutes without a call, the computer slept or was locked, or Allow once was spent)"
@@ -165,6 +170,7 @@ mod tests {
         assert_eq!(ACCESS_IS_OFF, cmds::AGENT_TEST_WORLD_ONLY);
         assert_eq!(ACCESS_TURNED_OFF, cmds::AGENT_ACCESS_OFF);
         assert_eq!(CONFIRM_SESSION_ENDED, cmds::AGENT_CONFIRM_SESSION_ENDED);
+        assert_eq!(STOPPED_WORKING, cmds::AGENT_STOPPED);
         assert_eq!(ORIGIN_SESSION_ENDED, cmds::AGENT_ORIGIN_SESSION_ENDED);
         assert_eq!(DECLINED, cmds::AGENT_CONFIRM_DECLINED);
         assert_eq!(PAGE_CHANGED, cmds::AGENT_CONFIRM_PAGE_CHANGED);
@@ -237,6 +243,7 @@ mod tests {
             (ACCESS_IS_OFF, true),
             (NEEDS_SESSION, true),
             (CONFIRM_SESSION_ENDED, true),
+            (STOPPED_WORKING, true),
             (ORIGIN_SESSION_ENDED, true),
             (PROFILE_CHANGED, true),
             (

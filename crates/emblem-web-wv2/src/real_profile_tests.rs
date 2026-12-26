@@ -346,7 +346,7 @@ fn stop_ends_a_fill_that_is_still_working() -> Res<()> {
         .applied
         .iter()
         .filter_map(|e| match e {
-            Effect::AgentCancel { tab } => Some(*tab),
+            Effect::AgentCancel { tab, .. } => Some(*tab),
             _ => None,
         })
         .collect();

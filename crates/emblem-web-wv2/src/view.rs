@@ -155,7 +155,7 @@ pub(crate) enum PendingOp {
     AgentAct(crate::agent::ActRequest),
     AgentFillForm(crate::agent::FillFormRequest),
     AgentFacts(crate::agent::FactsRequest),
-    AgentCancel,
+    AgentCancel(ReplyId),
     AgentWaitFor(crate::agent::WaitForRequest),
     AgentFindRefs(crate::agent::FindRefsRequest),
     AgentScreenshot(crate::agent::AgentScreenshotRequest),
@@ -2973,9 +2973,9 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
             let frames = rc.borrow().agent_frames.clone();
             crate::agent::facts_on_tab(&webview, &frames, req, events);
         }
-        PendingOp::AgentCancel => {
+        PendingOp::AgentCancel(reply) => {
             let frames = rc.borrow().agent_frames.clone();
-            crate::agent::cancel_on_tab(&webview, &frames);
+            crate::agent::cancel_on_tab(&webview, &frames, reply);
         }
         PendingOp::AgentWaitFor(req) => {
             let frames = rc.borrow().agent_frames.clone();

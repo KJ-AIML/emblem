@@ -591,11 +591,12 @@ pub enum Effect {
         reply: ReplyId,
         max_units: usize,
     },
-    /// The person pressed Stop (or the session ended another way) while `agent.act` or
-    /// `agent.fillForm` was still working in `tab`: do nothing more there. Nothing is answered; the
-    /// engine has already told the caller.
+    /// The person pressed Stop (or the session ended another way) while the `AgentAct` or
+    /// `AgentFillForm` of `reply` was still working in `tab`: do nothing more for it. Nothing is
+    /// answered; the engine tells the caller itself.
     AgentCancel {
         tab: TabId,
+        reply: ReplyId,
     },
     /// An agent session's call is consequential (ADR-010 decision 5, MCP 3e-i) and held: the app
     /// shows the confirmation bar in Emblem's own window ("“<client>” wants to submit a form on

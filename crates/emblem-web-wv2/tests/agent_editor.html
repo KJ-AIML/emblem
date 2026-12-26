@@ -21,6 +21,9 @@
 <input aria-label=Phone><input aria-label=Card autocomplete=cc-number>
 <input aria-label=When type=datetime-local><input aria-label=Tint type=color>
 <input aria-label=Locked readonly value=mine><input aria-label=Minus type=text>
+<input aria-label=Digits><input aria-label=Lower type=password><textarea aria-label=Oneline></textarea>
+<input aria-label=Dated><input aria-label=Grouped><input aria-label=Later>
+<div role=textbox aria-label=Chip contenteditable>hello <span contenteditable=false>@John</span></div>
 <div role=textbox aria-label=Listed contenteditable></div>
 <div role=textbox aria-label=Joined contenteditable></div>
 <div role=textbox aria-label=Turner contenteditable></div><input aria-label=Turned>
@@ -96,6 +99,17 @@ const cut = (text, sizes) => { let at = 0; return sizes.map((n) => text.slice(at
 $("Phone").oninput = (e) => { e.target.value = cut(e.target.value, [3, 3, 9]).join("-"); };
 $("Card").oninput = (e) => { e.target.value = cut(e.target.value, [4, 4, 4, 4]).join(" "); };
 $("Minus").oninput = (e) => { e.target.value = e.target.value.replace("-", ""); };
+$("Digits").oninput = (e) => { e.target.value = e.target.value.replace(/\D/g, ""); };
+$("Lower").oninput = (e) => { e.target.value = e.target.value.toLowerCase(); };
+$("Oneline").oninput = (e) => { e.target.value = e.target.value.replace(/\s+/g, " "); };
+$("Dated").oninput = (e) => {
+  e.target.value = cut(e.target.value.replace(/\D/g, ""), [2, 2, 4]).join("/");
+};
+$("Grouped").oninput = (e) => { e.target.value = Number(e.target.value).toLocaleString("en-US"); };
+$("Later").oninput = (e) => setTimeout(() => {
+  e.target.value = cut(e.target.value, [3, 3, 9]).join("-");
+}, 10);
+$("Chip").addEventListener("beforeinput", (e) => { e.preventDefault(); e.currentTarget.firstChild.data = ""; });
 $("Listed").onpaste = (e) => {
   e.preventDefault();
   const items = e.clipboardData.getData("text/plain").split("\n").map((t) => {

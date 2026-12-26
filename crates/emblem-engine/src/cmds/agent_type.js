@@ -6,8 +6,11 @@
  * waits them out and answers a promise. `run(steps, false)` never waits and answers at once: for an
  * engine that takes no promise from these scripts (WebKit's `evaluateJavaScript`).
  */
-(function (settle) {
+(function (call) {
   "use strict";
+
+  /** The call's number when the engine awaits this script, else null. */
+  const settle = call !== null;
 
   const CHANGED =
     "not filled: the field does not hold the text (the page refused it, changed it or added to it): take a new snapshot to see what it holds";
@@ -22,8 +25,8 @@
 
   /** The caller stops waiting after 10 seconds (`ACT_TIMEOUT_MS`), snapshot included. */
   const deadline = performance.now() + 4500;
-  /** The session ended while this script waited (`AGENT_CANCEL_SCRIPT`). */
-  const stops = globalThis.__emblemAgentStops;
+  /** The session ended, before this script ran or while it waited (`agent_cancel_script`). */
+  const stopped = () => Boolean(globalThis.__emblemAgentStopped && globalThis.__emblemAgentStopped.has(call));
   const STOPPED = JSON.stringify({ error: "stopped: the agent session ended" });
   /** An editor may take 100 ms to notice where the selection is (Slate does). */
   const NOTICE = 150;
@@ -57,10 +60,11 @@
       return step.value;
     }
     return (async () => {
+      if (stopped()) return STOPPED;
       let step = steps.next();
       while (!step.done) {
         await pause(step.value);
-        if (globalThis.__emblemAgentStops !== stops) return STOPPED;
+        if (stopped()) return STOPPED;
         step = steps.next();
       }
       return step.value;
@@ -92,15 +96,55 @@
       .replace(/[“”„]/g, '"')
       .replace(/[‘’]/g, "'")
       .toLowerCase();
-  /** A value without what a mask puts between: a card or phone number, a list of addresses. */
-  const bare = (text) => text.replace(/[\s,()/:_-]/g, "").toLowerCase();
+  const has = (el, token) => (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).includes(token);
+
+  /**
+   * Did the page only write the one-line value `want` its own way, as `now`? It may put marks
+   * between, or take them out of a phone or card number; nothing else may be missing or moved.
+   */
+  function ownWay(el, now, want) {
+    const type = el.type;
+    // Nobody can look at these to check.
+    if (type === "password" || has(el, "one-time-code")) return false;
+    if (type === "color") return now === want.toLowerCase();
+    if (type === "email") {
+      const tidy = (text) => text.replace(/\s*,\s*/g, ",").toLowerCase();
+      return tidy(now) === tidy(want);
+    }
+    if (type === "datetime-local" || type === "time") {
+      // `10:00:00` is held as `10:00`, and a space between day and time as `T`.
+      return now === want.replace(/(:\d\d):00(\.0+)?$/, "$1").replace(" ", "T");
+    }
+    if (now === want.toUpperCase()) return true;
+    const grouped = /^-?\d{1,3}(,\d{3})+(\.\d+)?$/;
+    if ((grouped.test(want) || grouped.test(now)) && now.replace(/,/g, "") === want.replace(/,/g, "")) {
+      return true;
+    }
+    const marks = /[\s()/:_-]+/g;
+    const bare = (text) => text.replace(marks, "");
+    if (bare(want) === want && bare(now) === want) return true;
+    if (type === "tel" || has(el, "tel") || has(el, "cc-number")) return bare(now) === bare(want);
+    // The same pieces, other marks: `2026-12-26` as `2026/12/26`.
+    const pieces = (text) => text.split(marks).filter(Boolean);
+    const [a, b] = [pieces(now), pieces(want)];
+    return b.length > 1 && a.length === b.length && a.every((piece, i) => piece === b[i]);
+  }
+
+  /** What a page draws in an editor that the text is not: it was there before the text was taken out. */
+  const drawn = new WeakMap();
+  const islands = (el) => new Set(el.querySelectorAll("[contenteditable=false]"));
 
   function heldText(el, value) {
     if (value !== "") return el.innerText;
-    // Of an empty editor, only the words that ask to be written over are left.
-    const copy = el.cloneNode(true);
-    for (const node of copy.querySelectorAll("[contenteditable=false]")) node.remove();
-    return copy.textContent;
+    // Of an emptied editor, only the words that ask to be written over may be left: new ones.
+    const before = drawn.get(el) || new Set();
+    const asks = [...islands(el)].filter((node) => !before.has(node));
+    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let text = "";
+    while (walk.nextNode()) {
+      if (!asks.some((node) => node.contains(walk.currentNode))) text += walk.currentNode.data;
+    }
+    return text;
   }
 
   /**
@@ -108,22 +152,19 @@
    * "" for not. The field's text never leaves here: it may be a secret.
    */
   function holds(el, value) {
-    if (!isField(el)) {
-      const now = lines(heldText(el, value));
-      const want = lines(value);
-      if (now.length !== want.length) return "";
-      if (now.every((line, i) => line === want[i])) return "same";
-      return now.every((line, i) => plain(line) === plain(want[i])) ? "own way" : "";
+    if (isField(el) && el.tagName !== "TEXTAREA") {
+      const now = unseen(el.value).trim();
+      const want = unseen(value).trim();
+      if (now === want) return "same";
+      return now && want && ownWay(el, now, want) ? "own way" : "";
     }
-    const now = unseen(el.value).trim();
-    const want = unseen(value).trim();
-    if (now === want) return "same";
-    // A number that lost its sign is another number.
-    if (bare(want) === "" || now.startsWith("-") !== want.startsWith("-")) return "";
-    // `10:00:00` is held as `10:00`, and a space between day and time as `T`.
-    const timed = /^(datetime-local|time)$/.test(el.type);
-    const given = timed ? want.replace(/(:\d\d):00(\.0+)?$/, "$1").replace(" ", "T") : want;
-    return bare(now) === bare(given) ? "own way" : "";
+    const area = isField(el);
+    if (area && unseen(el.value).trim() === unseen(value).trim()) return "same";
+    const now = lines(area ? el.value : heldText(el, value));
+    const want = lines(value);
+    if (now.length !== want.length) return "";
+    if (now.every((line, i) => line === want[i])) return area ? "own way" : "same";
+    return !area && now.every((line, i) => plain(line) === plain(want[i])) ? "own way" : "";
   }
 
   /** Why the field does not hold `value`, or null when it does. */
@@ -209,6 +250,7 @@
       if (!focused()) return MOVED;
       document.execCommand("insertText", false, value);
     } else {
+      drawn.set(el, islands(el));
       const event = { inputType: "deleteContentBackward", bubbles: true, cancelable: true, composed: true };
       if (!el.dispatchEvent(new InputEvent("beforeinput", event)) || !focused()) return null;
       document.execCommand("delete");

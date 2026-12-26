@@ -11,7 +11,7 @@
 
 use emblem_domain::dialogs::MAX_ANSWER;
 use emblem_domain::{BrowserState, DialogAnswer, DialogKind, Event};
-use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, ReplyId, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -998,11 +998,16 @@ pub(crate) struct RawActResult {
     pub navigated: bool,
 }
 
+fn call_token(settle: Option<ReplyId>) -> String {
+    settle.map_or_else(|| "null".to_owned(), |reply| reply.0.to_string())
+}
+
 /// Builds the isolated-world JavaScript invocation for `agent.act`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
 ///
-/// `settle`: the script answers a promise, and gives the page time to take the text and draw it
-/// before the field is read back. `false` for an engine that cannot await it (WebKit's
+/// `settle`: `Some(the call's reply)` when the engine awaits the promise the script then answers. It
+/// gives the page time to take the text and draw it before the field is read back, and
+/// `agent_cancel_script` stops it. `None` for an engine that cannot await it (WebKit's
 /// `evaluateJavaScript`): it answers at once, and rich text is set the old way.
 pub fn agent_act_script(
     ref_id: &str,
@@ -1010,7 +1015,7 @@ pub fn agent_act_script(
     value: Option<&str>,
     keys: Option<&str>,
     checked: Option<bool>,
-    settle: bool,
+    settle: Option<ReplyId>,
 ) -> String {
     let opts = serde_json::json!({
         "refId": ref_id,
@@ -1019,13 +1024,20 @@ pub fn agent_act_script(
         "keys": keys,
         "checked": checked,
     });
-    format!("({AGENT_ACT_JS})({opts},({AGENT_TYPE_JS})({settle}))")
+    format!(
+        "({AGENT_ACT_JS})({opts},({AGENT_TYPE_JS})({}))",
+        call_token(settle)
+    )
 }
 
-/// Tells the scripts of `agent_act_script` and `agent_fill_form_script` still waiting in this frame
-/// to do nothing more (`Effect::AgentCancel`).
-pub const AGENT_CANCEL_SCRIPT: &str =
-    "globalThis.__emblemAgentStops = (globalThis.__emblemAgentStops || 0) + 1; ''";
+/// Tells the script of the call `reply` (`agent_act_script`, `agent_fill_form_script`) in this
+/// frame to do nothing more, also when it has not started (`Effect::AgentCancel`).
+pub fn agent_cancel_script(reply: ReplyId) -> String {
+    format!(
+        "(globalThis.__emblemAgentStopped ??= new Set()).add({}); ''",
+        reply.0
+    )
+}
 
 /// Builds the isolated-world JavaScript invocation that resolves a ref, scrolls it into view,
 /// and returns its viewport CSS center coordinates + summary for native trusted input dispatch
@@ -1279,13 +1291,16 @@ pub struct AgentFillFormOutput {
 
 /// Builds the isolated-world JavaScript invocation for `agent.fillForm`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
-pub fn agent_fill_form_script(fields: &[(String, String)], settle: bool) -> String {
+pub fn agent_fill_form_script(fields: &[(String, String)], settle: Option<ReplyId>) -> String {
     let list: Vec<serde_json::Value> = fields
         .iter()
         .map(|(ref_id, value)| serde_json::json!({ "ref_id": ref_id, "value": value }))
         .collect();
     let opts = serde_json::json!({ "fields": list });
-    format!("({AGENT_FILL_FORM_JS})({opts},({AGENT_TYPE_JS})({settle}))")
+    format!(
+        "({AGENT_FILL_FORM_JS})({opts},({AGENT_TYPE_JS})({}))",
+        call_token(settle)
+    )
 }
 
 /// Parses the `{ fill, snapshot }` JSON envelope returned by `Effect::AgentFillForm`.

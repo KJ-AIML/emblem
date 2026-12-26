@@ -1033,7 +1033,7 @@ impl Router {
 
     /// Ends the agent session `session` quietly: no connection holds its grant any more, so the
     /// next request on it runs as a plain script call (refused on the real profile without a
-    /// session). Requests already running finish. Used when a new approval replaces a session and
+    /// session). The engine stops what it is still doing in a page. Used when a new approval replaces a session and
     /// when an **Allow once** session's call is done; the person's **Stop** is `stop`.
     pub fn revoke(&mut self, session: u64, why: SessionEnd) {
         let before = self.sessions.len();

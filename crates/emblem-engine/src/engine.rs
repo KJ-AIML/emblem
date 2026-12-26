@@ -763,7 +763,10 @@ impl Engine {
                 Some(Wait::AgentAct { tab, .. } | Wait::AgentFillForm { tab, .. }) => *tab,
                 _ => continue,
             };
-            self.run_effect_then(&Effect::AgentCancel { tab }, None, web, host);
+            self.run_effect_then(&Effect::AgentCancel { tab, reply }, None, web, host);
+            // ADR-010 decision 8: a call the person allowed answers its caller's own reply.
+            let outer = self.relay.get(&reply).copied().unwrap_or(reply);
+            self.audit_decision(outer, emblem_domain::agent_activity::Decision::Stopped);
             self.fail_wait(
                 reply,
                 EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_STOPPED),
@@ -1485,7 +1488,7 @@ impl Engine {
             | Effect::AgentPageShim { tab, .. }
             | Effect::AgentStorage { tab, .. }
             | Effect::AgentElementFacts { tab, .. }
-            | Effect::AgentCancel { tab }
+            | Effect::AgentCancel { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }

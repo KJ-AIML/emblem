@@ -4270,6 +4270,8 @@ mod win {
                             ("When", "2026-12-26 10:00:00"),
                             ("Tint", "#FF00AA"),
                             ("Listed", "- one\n- two"),
+                            ("Grouped", "1234567"),
+                            ("Later", "0812345678"),
                         ] {
                             let said = fill(&mut h, &[(name, value)]);
                             r.check(
@@ -4279,11 +4281,20 @@ mod win {
                                 &format!("{name} is filled in the page's way: {said:.300}"),
                             );
                         }
-                        for (name, value) in [("Minus", "-5"), ("Joined", "one\n\ntwo")] {
+                        for (name, value) in [
+                            ("Minus", "-5"),
+                            ("Joined", "one\n\ntwo"),
+                            ("Oneline", "one\n\ntwo"),
+                            ("Digits", "1,5"),
+                            ("Digits", "1/2"),
+                            ("Dated", "1/12/2026"),
+                            ("Lower", "My-Pass"),
+                            ("Chip", ""),
+                        ] {
                             let said = fill(&mut h, &[(name, value)]);
                             r.check(
                                 said.contains("not filled: "),
-                                &format!("{name} lost some of it: {said:.300}"),
+                                &format!("{name} lost some of {value}: {said:.300}"),
                             );
                         }
                         for name in ["Story", "Plain", "City"] {
@@ -4331,6 +4342,11 @@ mod win {
                         );
                     }
                     if form {
+                        let said = fill(&mut h, &[("Later", "0812345678")]);
+                        r.check(
+                            said.contains("in its own way"),
+                            &format!("what the page did a moment later is said: {said:.300}"),
+                        );
                         // Judged as a plain field, and a password by the time it is its turn.
                         let said = fill(&mut h, &[("Turner", "x"), ("Turned", "y")]);
                         r.check(
@@ -4362,7 +4378,10 @@ mod win {
                             max_units: MAX_EVAL,
                         });
                         h.pump_for(300);
-                        let _ = h.apply(&Effect::AgentCancel { tab });
+                        let _ = h.apply(&Effect::AgentCancel {
+                            tab,
+                            reply: ReplyId(999_999),
+                        });
                         h.pump_for(4_000);
                         let after = h.eval(tab, "$('City').value+'|'+kept('Plain')");
                         r.check(
@@ -4421,6 +4440,48 @@ mod win {
                         && !after.contains("old wordsframed"),
                     &format!("an editor in a frame is filled: {said:.300}"),
                 );
+                // Stop, while a page never drawn is being drawn for a click: no click.
+                for (tab, stop) in [(TabId(4), true), (TabId(5), false)] {
+                    let made = h.apply(&Effect::CreateView {
+                        tab,
+                        url: Some(url(port, "/agent-leaf-clear")),
+                        private: false,
+                        share_store_with: None,
+                        store: StoreKey::World,
+                    });
+                    let loaded = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab });
+                    r.check(made.is_ok() && loaded.is_some(), "the page loads");
+                    let _ = h.agent(|reply| Effect::AgentSnapshot {
+                        tab,
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    let reply = ReplyId(888_888);
+                    let _ = h.apply(&Effect::AgentAct {
+                        tab,
+                        ref_id: "e1".to_owned(),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    if stop {
+                        let _ = h.apply(&Effect::AgentCancel { tab, reply });
+                    }
+                    h.pump_for(2_500);
+                    let shown = h.eval(tab, "document.querySelector('button').textContent");
+                    r.check(
+                        shown.as_ref().is_ok_and(|t| t.contains("clicked") != stop),
+                        &format!("clicked unless stopped ({stop}): {shown:?}"),
+                    );
+                }
             }
 
             "agent_sees_only_the_frames_of_its_own_tab" => {
