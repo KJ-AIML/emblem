@@ -18,6 +18,7 @@ pub mod erase;
 pub mod find;
 pub mod gesture;
 mod later;
+mod live_work;
 pub mod nav;
 mod permissions;
 pub mod pip;
@@ -413,6 +414,9 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         agent_screenshot_marks: world.is_test(),
         agent_network_bodies: world.is_test(),
         agent_console_native: world.is_test(),
+        // #114: sound from WebView2 itself, a capture from its permission request, text and floating
+        // videos by asking the page (`live_work`).
+        live_work: true,
     }
 }
 
@@ -1308,7 +1312,19 @@ impl WebEngine for WvEngine {
                 {
                     view.mark_auth_retrying();
                 }
+                let captures = matches!(answer, emblem_domain::DialogAnswer::Accept)
+                    .then(|| self.desk.permission_surface(*id))
+                    .flatten();
                 self.desk.answer(*id, answer);
+                if let Some(surface) = captures {
+                    let views = self.views.borrow();
+                    let view = views.values().find(|v| v.surface() == surface);
+                    let inner = view.map(|v| Rc::clone(&v.inner));
+                    drop(views);
+                    if let Some(inner) = inner {
+                        view::may_capture(&inner);
+                    }
+                }
                 Ok(None)
             }
             Effect::GestureForTest { tab } => {
@@ -1692,6 +1708,10 @@ impl WebEngine for WvEngine {
                 Err(WebError::new("unsupported on Windows: CreateReaderView"))
             }
             Effect::StartPick { .. } => Err(WebError::new("unsupported on Windows: StartPick")),
+            Effect::AskLiveWork { tab, ask } => {
+                self.run_on_view(*tab, PendingOp::AskLiveWork { ask: *ask })?;
+                Ok(None)
+            }
             Effect::PictureInPicture {
                 tab,
                 only_start,

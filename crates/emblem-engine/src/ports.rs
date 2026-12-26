@@ -85,6 +85,10 @@ pub struct Capabilities {
     /// Native console message capture without a page-world shim (Phase 2: WebView2 CDP;
     /// unavailable via public WKWebView API on macOS).
     pub agent_console_native: bool,
+    /// The web engine says what a page is in the middle of (#114): it sends `WebEvent::Sound` and
+    /// `WebEvent::Capturing`, and answers `Effect::AskLiveWork`. Without it no page is asked and
+    /// the sleeper goes by time alone, as before.
+    pub live_work: bool,
 }
 
 /// Why a vault port refused (P4). Its `Debug` shows no user data: an `OSStatus` at most.
@@ -537,6 +541,21 @@ pub enum WebEvent {
     /// one-shot listener a successful request leaves in the page, and only then; a report for a
     /// tab with no view, or one that is gone, changes nothing.
     PipChanged { tab: TabId, active: bool },
+    /// `tab`'s page started or stopped being audible, as the web engine itself says (muted or not).
+    Sound { tab: TabId, playing: bool },
+    /// `tab`'s page uses the camera or the microphone (`on`), or stopped. A web engine that cannot
+    /// see a capture sends `on` when it lets the page use either one, and nothing after it: the
+    /// page's next document ends it.
+    Capturing { tab: TabId, on: bool },
+    /// The answer to the `Effect::AskLiveWork` that carried `ask`: has the page text typed and not
+    /// sent, does it float a video. Yes or no only; nothing of the text. `text` is also true when
+    /// the web engine could not find out.
+    LiveWork {
+        tab: TabId,
+        ask: ReplyId,
+        text: bool,
+        floats: bool,
+    },
     /// The answer to an `Effect::UpdateFetchFeed`: the feed (`appcast.json`) and its signature
     /// (`appcast.json.minisig`) exactly as they came, as text. The app has capped them (64 KiB and
     /// 1 KiB) and the engine checks the bounds again before anything is parsed.

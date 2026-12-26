@@ -34,9 +34,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM, COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
     COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
-    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_9, ICoreWebView2_10, ICoreWebView2_14,
-    ICoreWebView2_16, ICoreWebView2_18, ICoreWebView2_19, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2NavigationCompletedEventArgs2,
+    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_9, ICoreWebView2_10,
+    ICoreWebView2_14, ICoreWebView2_16, ICoreWebView2_18, ICoreWebView2_19,
+    ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2NavigationCompletedEventArgs2,
     ICoreWebView2PermissionRequestedEventArgs,
 };
 use webview2_com::{
@@ -45,11 +45,11 @@ use webview2_com::{
     ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     FocusChangedEventHandler, IsDefaultDownloadDialogOpenChangedEventHandler,
-    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
-    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    WindowCloseRequestedEventHandler, take_pwstr,
+    IsDocumentPlayingAudioChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
+    SourceChangedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -73,6 +73,7 @@ use crate::dialog::{self, Desk, Handler, Once, ScriptKind};
 use crate::download::{Downloads, Source as DownloadSource, TrustTracker};
 use crate::find::{self, FindRequest, FindState};
 use crate::gesture::{self, Ledger, WindowPlan};
+use crate::live_work;
 use crate::nav::{self, CrashAction, NavTracker, Scheme};
 use crate::popup::{PopupHandoff, Popups};
 use crate::scroll::{self, ScrollPos};
@@ -183,6 +184,10 @@ pub(crate) enum PendingOp {
         reply: ReplyId,
     },
     FindEnd,
+    /// Ask the page what it is in the middle of (`Effect::AskLiveWork`).
+    AskLiveWork {
+        ask: ReplyId,
+    },
     PictureInPicture {
         only_start: bool,
         reply: ReplyId,
@@ -235,6 +240,9 @@ pub(crate) struct ViewInner {
     pub(crate) last_visible: Option<bool>,
     pub(crate) contains_fullscreen: bool,
     pub(crate) pip_active: bool,
+    /// The page floats the video of `pip_active` itself, so no listener of ours tells when it goes
+    /// back: the page is asked when the sleeper would take the tab (`View::pip_active`).
+    pub(crate) page_floats: bool,
     /// The person asked for Edge's download panel (`View::ask_to_keep`); any other time it closes.
     pub(crate) panel_wanted: bool,
     pub(crate) env_restart_attempted: bool,
@@ -510,6 +518,16 @@ pub(crate) fn rebind_tab(event: WebEvent, tab: TabId) -> WebEvent {
             no_pause,
         },
         WebEvent::PipChanged { active, .. } => WebEvent::PipChanged { tab, active },
+        WebEvent::Sound { playing, .. } => WebEvent::Sound { tab, playing },
+        WebEvent::Capturing { on, .. } => WebEvent::Capturing { tab, on },
+        WebEvent::LiveWork {
+            ask, text, floats, ..
+        } => WebEvent::LiveWork {
+            tab,
+            ask,
+            text,
+            floats,
+        },
         other => other,
     }
 }
@@ -853,6 +871,7 @@ impl View {
             last_visible: None,
             contains_fullscreen: false,
             pip_active: false,
+            page_floats: false,
             panel_wanted: false,
             env_restart_attempted: false,
             nav,
@@ -932,8 +951,24 @@ impl View {
         self.inner.borrow_mut().nav.on_auth_retrying();
     }
 
+    /// Does the page float a video, as far as is known? Read just before the sleeper runs, for the
+    /// tabs it would take. For a video the page floated itself the page is asked again then, and the
+    /// next run of the sleeper has the answer.
     pub(crate) fn pip_active(&self) -> bool {
-        self.inner.borrow().pip_active
+        let (active, ask) = {
+            let inner = self.inner.borrow();
+            let ask = inner.webview.clone().filter(|_| inner.page_floats);
+            (inner.pip_active, ask)
+        };
+        if let Some(webview) = ask {
+            let weak = Rc::downgrade(&self.inner);
+            live_work::ask(&webview, move |answer| {
+                if let (Some(rc), Some(false)) = (weak.upgrade(), answer.map(|a| a.floats)) {
+                    page_video_is_back(&rc);
+                }
+            });
+        }
+        active
     }
 
     /// Asks the page to exit HTML5 DOM fullscreen (`document.exitFullscreen()`), used when the
@@ -984,6 +1019,7 @@ impl View {
             inner.last_visible = None;
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
+            inner.page_floats = false;
             inner.find_state.clear();
             inner.agent_frames.clear();
             inner.nav = NavTracker::default();
@@ -1061,6 +1097,7 @@ impl View {
             inner.last_visible = Some(false);
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
+            inner.page_floats = false;
             inner.find_state.clear();
             inner.agent_frames.clear();
             (
@@ -1136,6 +1173,7 @@ impl View {
             inner.scroll_nav_seq = inner.scroll_nav_seq.saturating_add(1);
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
+            inner.page_floats = false;
             inner.find_state.clear();
             inner.agent_frames.clear();
             (
@@ -1219,6 +1257,7 @@ impl View {
             inner.last_visible = None;
             let was_fs = std::mem::replace(&mut inner.contains_fullscreen, false);
             inner.pip_active = false;
+            inner.page_floats = false;
             inner.find_state.clear();
             inner.agent_frames.clear();
             (
@@ -1583,6 +1622,7 @@ fn register_event_handlers(
                         let used_fallback = if changed {
                             inner.last_url = Some(url.clone());
                             inner.pip_active = false;
+                            inner.page_floats = false;
                             inner.find_state.take_end()
                         } else {
                             false
@@ -2675,6 +2715,7 @@ fn register_event_handlers(
                     return;
                 }
                 inner.pip_active = false;
+                inner.page_floats = false;
                 true
             };
             if should_emit {
@@ -2687,6 +2728,29 @@ fn register_event_handlers(
                 );
             }
         });
+    }
+
+    // 15b. IsDocumentPlayingAudioChanged (ICoreWebView2_8) -> Sound (#114).
+    if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+        let weak = Rc::downgrade(rc);
+        let handler = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |wv, _| {
+            wv::guard(|| {
+                let (Some(rc), Some(webview)) = (weak.upgrade(), wv) else {
+                    return;
+                };
+                let _sent = emit_or_hold(
+                    &rc,
+                    WebEvent::Sound {
+                        tab: PENDING_TAB,
+                        playing: plays_sound(&webview),
+                    },
+                );
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers a guarded COM event handler on a live `ICoreWebView2_8`.
+        let _ok = unsafe { wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token) };
     }
 
     // 16. Phase 2b CDP console + network capture (test worlds only).
@@ -2713,6 +2777,46 @@ pub(crate) fn read_source_url(webview: &ICoreWebView2) -> Option<SiteUrl> {
 }
 
 /// Runs an operation against a live WebView2 controller/webview.
+/// The page was let use the camera or the microphone. WebView2 says neither whether it does nor when
+/// it stops, so it counts as capturing until it loads another document (#114).
+pub(crate) fn may_capture(rc: &Rc<RefCell<ViewInner>>) {
+    let _sent = emit_or_hold(
+        rc,
+        WebEvent::Capturing {
+            tab: PENDING_TAB,
+            on: true,
+        },
+    );
+}
+
+/// The video the page floated itself is back in it.
+fn page_video_is_back(rc: &Rc<RefCell<ViewInner>>) {
+    {
+        let mut inner = rc.borrow_mut();
+        if !inner.page_floats {
+            return;
+        }
+        inner.page_floats = false;
+        inner.pip_active = false;
+    }
+    let _sent = emit_or_hold(
+        rc,
+        WebEvent::PipChanged {
+            tab: PENDING_TAB,
+            active: false,
+        },
+    );
+}
+
+/// `IsDocumentPlayingAudio`: true while the page is audible, muted or not.
+fn plays_sound(webview: &ICoreWebView2) -> bool {
+    let mut playing = windows::core::BOOL(0);
+    webview.cast::<ICoreWebView2_8>().is_ok_and(|wv8| {
+        // SAFETY: reads a property of a live `ICoreWebView2_8` on the UI thread.
+        unsafe { wv8.IsDocumentPlayingAudio(&mut playing) }.is_ok()
+    }) && playing.as_bool()
+}
+
 /// A page's camera or microphone request (#80, step 10 of `register_event_handlers`): kept on a
 /// deferral in the `Desk` and sent to the engine as `DialogKind::Permission`, which answers it
 /// (`Effect::AnswerDialog`: refused at once while the flag is off or for a site with no host,
@@ -3074,12 +3178,37 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                             PipAnswer::Started => inner.pip_active = true,
                             PipAnswer::Stopped | PipAnswer::NoVideo | PipAnswer::Denied => {
                                 inner.pip_active = false;
+                                inner.page_floats = false;
                             }
                             PipAnswer::Error => {}
                         }
                     }
                 }
                 events(WebEvent::PipResult { reply, answer });
+            });
+        }
+        PendingOp::AskLiveWork { ask } => {
+            let weak = Rc::downgrade(rc);
+            live_work::ask(&webview, move |answer| {
+                let Some(rc) = weak.upgrade() else { return };
+                // Could not find out: treated as text that would be lost.
+                let (text, floats) = answer.map_or((true, false), |a| (a.text, a.floats));
+                {
+                    let mut inner = rc.borrow_mut();
+                    if floats && !inner.inactive() && !inner.pip_active {
+                        inner.pip_active = true;
+                        inner.page_floats = true;
+                    }
+                }
+                let _sent = emit_or_hold(
+                    &rc,
+                    WebEvent::LiveWork {
+                        tab: PENDING_TAB,
+                        ask,
+                        text,
+                        floats,
+                    },
+                );
             });
         }
         PendingOp::Print => {

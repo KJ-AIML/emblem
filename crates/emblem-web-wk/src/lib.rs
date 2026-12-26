@@ -214,6 +214,8 @@ impl WkEngine {
             // Public WKWebView API cannot inspect subresource bodies or native console.
             agent_network_bodies: false,
             agent_console_native: false,
+            // #114: the Mac's own signals come in a PR of their own; until then nothing is asked.
+            live_work: false,
         };
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
@@ -1319,6 +1321,7 @@ impl WebEngine for WkEngine {
                 Ok(None)
             }
             Effect::FocusField
+            | Effect::AskLiveWork { .. }
             | Effect::Timer { .. }
             | Effect::ResizeWindowForTest { .. }
             | Effect::FetchIcon { .. }

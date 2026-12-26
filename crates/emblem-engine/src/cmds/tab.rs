@@ -1264,6 +1264,8 @@ pub(crate) struct WebEventParams {
 ///   tab with a view can float: a late report for one without is ignored). The web engine sends
 ///   `active: false` when the video leaves picture in picture; that is how a tab stops being kept
 ///   awake by the sleeper.
+/// - `Sound`, `Capturing`, `LiveWork`: what the tab's page is in the middle of
+///   (`live_work::on_web_event`).
 /// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`, `Picked`, `PickEnded`,
 ///   `PipResult`, `UpdateFeed`, `UpdateStaged`, `UpdateFailed`: nothing (the engine has already
 ///   resolved the waits they answer; a pick's answer is `curtain.finish`, a picture-in-picture
@@ -1398,9 +1400,8 @@ impl Command for TabWebEvent {
                     // `#fragment` or `pushState` of the same page never gets here, and a navigation
                     // that was asked for and never commits leaves the old page, and its floating
                     // video, as they were.)
-                    if t.pip {
-                        ctx.emit(Event::PipChanged { tab, active: false });
-                    }
+                    // So is what it held.
+                    super::live_work::on_commit(ctx, t);
                     // A page that navigates itself (a link, a redirect) is loading, as for a
                     // navigation the person asked for.
                     if t.life.has_view() {
@@ -1503,7 +1504,10 @@ impl Command for TabWebEvent {
             | WebEvent::AgentOriginDecided { .. }
             | WebEvent::AgentConfirmDecided { .. }
             | WebEvent::AgentConfirmProved { .. } => {}
-            WebEvent::TimerFired { reply } => super::vault::on_timer(ctx, reply),
+            WebEvent::TimerFired { reply } => {
+                super::vault::on_timer(ctx, reply);
+                super::live_work::on_timer(ctx, reply);
+            }
             // Passwords (P4): the forms script's reports (`vault::on_web_event`).
             ev @ (WebEvent::SignInField { .. }
             | WebEvent::SignInFieldLeft { .. }
@@ -1511,9 +1515,12 @@ impl Command for TabWebEvent {
             | WebEvent::SignInName { .. }
             | WebEvent::SignInFormsGone { .. }
             | WebEvent::SignInChecked { .. }) => super::vault::on_web_event(ctx, &ev),
-            WebEvent::PipChanged { tab, active } => {
-                if find(tab).is_some() {
-                    ctx.emit(Event::PipChanged { tab, active });
+            ref ev @ (WebEvent::PipChanged { tab, .. }
+            | WebEvent::Sound { tab, .. }
+            | WebEvent::Capturing { tab, .. }
+            | WebEvent::LiveWork { tab, .. }) => {
+                if let Some(t) = find(tab) {
+                    super::live_work::on_web_event(ctx, t, ev);
                 }
             }
             WebEvent::ExternalScheme { tab, url, gesture } => {
@@ -1608,6 +1615,9 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::IconLinks { tab, .. }
         | WebEvent::ExternalScheme { tab, .. }
         | WebEvent::PipChanged { tab, .. }
+        | WebEvent::Sound { tab, .. }
+        | WebEvent::Capturing { tab, .. }
+        | WebEvent::LiveWork { tab, .. }
         | WebEvent::CloseRequested { tab }
         | WebEvent::SignInField { tab, .. }
         | WebEvent::SignInFieldLeft { tab }

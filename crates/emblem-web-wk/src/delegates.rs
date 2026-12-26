@@ -206,6 +206,8 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
         },
         WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
         WebEvent::PipChanged { active, .. } => WebEvent::PipChanged { tab, active },
+        WebEvent::Sound { playing, .. } => WebEvent::Sound { tab, playing },
+        WebEvent::Capturing { on, .. } => WebEvent::Capturing { tab, on },
         other => other,
     }
 }

@@ -1301,9 +1301,11 @@ dependencies = [
 name = "emblem-web-wv2"
 version = "0.1.5"
 dependencies = [
+ "emblem-blueprint",
  "emblem-domain",
  "emblem-engine",
  "emblem-primitives",
+ "emblem-testkit",
  "serde_json",
  "tempfile",
  "webview2-com",

@@ -22,6 +22,8 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
+    mod live_work;
+
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::io::{BufRead, BufReader, Write};
@@ -543,12 +545,15 @@ mod win {
                  </head><body><div id=\"box\">Tall Content</div></body></html>"
                     .to_owned(),
             ),
-            _ => (
-                "404 Not Found",
-                "",
-                "<!doctype html><html><head><title>Not Found</title></head><body>404</body></html>"
-                    .to_owned(),
-            ),
+            _ => match live_work::page(&path, port) {
+                Some(page) => ("200 OK", "", page),
+                None => (
+                    "404 Not Found",
+                    "",
+                    "<!doctype html><html><head><title>Not Found</title></head><body>404</body></html>"
+                        .to_owned(),
+                ),
+            },
         };
 
         let response = format!(
@@ -972,6 +977,9 @@ mod win {
     // ---- individual live tests ----------------------------------------------------------------
 
     fn run_test(name: &str, port: u16, r: &mut Report) {
+        if live_work::run(name, port, r) {
+            return;
+        }
         if name == "prewarm_warm_spare_adopts_and_shutdown_unlocks" {
             // 1. Pre-warmed controller for `StoreKey::World` is adopted cleanly by the first tab.
             let mut h1 = match Harness::new_with_prewarm(Some(&StoreKey::World)) {
@@ -3918,6 +3926,7 @@ mod win {
         let filter: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
         let chosen: Vec<&str> = TESTS
             .iter()
+            .chain(live_work::TESTS)
             .copied()
             .filter(|t| filter.is_empty() || filter.iter().any(|f| t.contains(f.as_str())))
             .collect();
