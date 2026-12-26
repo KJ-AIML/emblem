@@ -5,7 +5,7 @@
 //! - Isolated world `"Emblem"` via `Page.createIsolatedWorld` + `Runtime.evaluate` (never touches
 //!   the page's main JS world);
 //! - Multi-frame discovery (`Page.getFrameTree` + OOPIF `Target.getTargets`/`Target.attachToTarget`
-//!   with `flatten: true`, capped at 32 frames per tab);
+//!   with `flatten: true`, only this tab's own, capped at 32 frames per tab);
 //! - Native trusted input (`is_trusted: true`) via CDP `Input.dispatchMouseEvent` and
 //!   `Input.dispatchKeyEvent` for main-frame `click`/`dblclick`/`hover`/`press`, with isolated-world
 //!   JS fallback (`is_trusted: false`) for `fill`/`select`/`check`/`scroll`/`focus`, subframe refs,
@@ -146,28 +146,44 @@ pub(crate) struct AgentScreenshotRequest {
     pub(crate) reply: ReplyId,
 }
 
-/// Parses `Target.getTargets` JSON for OOPIF `iframe` target IDs not already in `seen_ids`.
-fn parse_oopif_targets(targets_json: &str, seen_ids: &[String], budget: usize) -> Vec<String> {
+/// The OOPIF `iframe` target ids of this tab in a `Target.getTargets` reply, at most `budget`.
+///
+/// **The reply lists the frames of every tab, private ones too.** Only a frame whose parent is one of
+/// `own` (the main frame and the frames of its process), or a frame found that way, is this tab's.
+/// One that names no parent, or one that is not known, is left out.
+fn parse_oopif_targets(targets_json: &str, own: &[String], budget: usize) -> Vec<String> {
     let Ok(val) = serde_json::from_str::<Value>(targets_json) else {
         return Vec::new();
     };
     let Some(infos) = val.get("targetInfos").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for info in infos {
-        if out.len() >= budget {
+    // Id, and what it is in: the target (`parentId`) and the very frame (`parentFrameId`).
+    let mut left: Vec<(&str, [Option<&str>; 2])> = infos
+        .iter()
+        .filter(|info| info.get("type").and_then(Value::as_str) == Some("iframe"))
+        .filter_map(|info| {
+            let text = |key: &str| info.get(key).and_then(Value::as_str);
+            Some((text("targetId")?, [text("parentId"), text("parentFrameId")]))
+        })
+        .filter(|(id, _)| !own.iter().any(|o| o == id))
+        .collect();
+    let mut found: Vec<&str> = Vec::new();
+    // Each round takes the frames one level further down; the list is in no order.
+    loop {
+        let (mine, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, parents)| {
+            parents
+                .iter()
+                .flatten()
+                .any(|p| found.contains(p) || own.iter().any(|o| o == p))
+        });
+        if mine.is_empty() {
             break;
         }
-        let is_iframe = info.get("type").and_then(Value::as_str) == Some("iframe");
-        let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
-            continue;
-        };
-        if is_iframe && !seen_ids.iter().any(|s| s == tid) {
-            out.push(tid.to_owned());
-        }
+        found.extend(mine.into_iter().map(|(id, _)| id));
+        left = others;
     }
-    out
+    found.into_iter().take(budget).map(str::to_owned).collect()
 }
 
 /// Discovers the main frame and child frames (same-process via `Page.getFrameTree` plus OOPIF
@@ -216,11 +232,12 @@ fn discover_frames(
         }
 
         let wv2 = wv1.clone();
-        let seen_ids = same_proc;
+        let mut own = same_proc;
+        own.push(main_id.clone());
         cdp::call(&wv1, "Target.getTargets", &json!({}), move |targets_json| {
             let oopifs = targets_json
                 .as_deref()
-                .map(|j| parse_oopif_targets(j, &seen_ids, remaining_budget))
+                .map(|j| parse_oopif_targets(j, &own, remaining_budget))
                 .unwrap_or_default();
 
             if oopifs.is_empty() {
@@ -1637,18 +1654,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_oopif_targets_filters_iframes_and_deduplicates() {
+    fn parse_oopif_targets_keeps_only_the_frames_of_this_tab() {
         let raw = json!({
             "targetInfos": [
-                { "targetId": "page-1", "type": "page" },
-                { "targetId": "same-1", "type": "iframe" },
-                { "targetId": "oopif-1", "type": "iframe" },
-                { "targetId": "oopif-2", "type": "iframe" }
+                { "targetId": "deep", "type": "iframe", "parentId": "b", "parentFrameId": "in-b" },
+                { "targetId": "page", "type": "page" },
+                { "targetId": "same", "type": "iframe", "parentFrameId": "page" },
+                { "targetId": "a", "type": "iframe", "parentFrameId": "same" },
+                { "targetId": "b", "type": "iframe", "parentId": "page", "parentFrameId": "page" },
+                { "targetId": "other-page", "type": "page" },
+                { "targetId": "x", "type": "iframe", "parentId": "other-page" },
+                { "targetId": "in-x", "type": "iframe", "parentId": "x" },
+                { "targetId": "nameless", "type": "iframe" },
+                { "targetId": "worker", "type": "worker", "parentId": "page" }
             ]
         })
         .to_string();
-        let found = parse_oopif_targets(&raw, &["same-1".to_owned()], 10);
-        assert_eq!(found, vec!["oopif-1", "oopif-2"]);
+        let own = ["same".to_owned(), "page".to_owned()];
+        assert_eq!(parse_oopif_targets(&raw, &own, 10), ["a", "b", "deep"]);
+        assert_eq!(parse_oopif_targets(&raw, &own, 2), ["a", "b"]);
+        assert!(parse_oopif_targets(&raw, &["blank".to_owned()], 10).is_empty());
+        assert!(parse_oopif_targets("{}", &own, 10).is_empty());
     }
 
     #[test]
