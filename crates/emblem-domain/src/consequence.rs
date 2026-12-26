@@ -105,6 +105,13 @@ pub struct ElementFacts {
     /// The page lets a person edit its text in place (`isContentEditable`): a rich text editor.
     #[serde(default)]
     pub editable: bool,
+    /// The `role` attribute, lower case; empty when it has none.
+    #[serde(default)]
+    pub role: String,
+    /// The origin of the document it is in (`null` for a sandboxed one), which in a frame need not
+    /// be the tab's. `None`: the page did not say.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 impl ElementFacts {
@@ -152,7 +159,8 @@ impl ElementFacts {
         match self.tag.as_str() {
             "button" => self.form.is_some() && !matches!(self.kind.as_str(), "button" | "reset"),
             "input" => matches!(self.kind.as_str(), "submit" | "image"),
-            _ => false,
+            // A web component's button, which submits the form around it.
+            tag => tag.contains('-') && self.kind == "submit",
         }
     }
 
@@ -190,6 +198,25 @@ impl ElementFacts {
         self.tag == "input" && matches!(self.kind.as_str(), "checkbox" | "radio")
     }
 
+    /// `fillForm` turns it on or off with a click: anything that says it is a checkbox, a radio
+    /// button or a switch, and is not a real one.
+    fn ticked_by_a_click(&self) -> bool {
+        self.tag != "input" && matches!(self.role.as_str(), "checkbox" | "radio" | "switch")
+    }
+
+    /// The web origin of the document it is in: `Err` when the page named one that is not a web
+    /// origin (a sandboxed frame's `null`), `Ok(None)` when it named none.
+    pub fn web_origin(&self) -> Result<Option<WebOrigin>, NoWebOrigin> {
+        match self.origin.as_deref() {
+            None => Ok(None),
+            Some(o) => SiteUrl::parse(o)
+                .ok()
+                .and_then(|u| u.web_origin())
+                .map(Some)
+                .ok_or(NoWebOrigin),
+        }
+    }
+
     /// Keys typed here are text: a text field, a text area or a rich text editor.
     fn takes_text(&self) -> bool {
         match self.tag.as_str() {
@@ -214,7 +241,7 @@ impl ElementFacts {
     }
 
     /// The names of the fields in which `self` and `other` differ (`tag`, `type`, `autocomplete`,
-    /// `form`, `name`, `href`, `download`, `editable`): what a log may say of a page that changed, never the
+    /// `form`, `name`, `href`, `download`, `editable`, `role`, `origin`): what a log may say of a page that changed, never the
     /// values.
     pub fn differs_in(&self, other: &ElementFacts) -> Vec<&'static str> {
         [
@@ -226,6 +253,8 @@ impl ElementFacts {
             ("href", self.href != other.href),
             ("download", self.download != other.download),
             ("editable", self.editable != other.editable),
+            ("role", self.role != other.role),
+            ("origin", self.origin != other.origin),
         ]
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
@@ -255,6 +284,10 @@ impl ElementFacts {
     }
 }
 
+/// A document that named an origin which is no web origin (`ElementFacts::web_origin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoWebOrigin;
+
 /// What a page-acting call does to its target element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
@@ -271,6 +304,10 @@ pub enum Gesture {
     Tick,
     /// Typing a value (`agent.act` fill, `agent.fillForm`).
     Type,
+    /// Choosing in a list (`agent.act` select): see `classify_pick`.
+    Pick,
+    /// Something that sends nothing (hover, scroll, focus, a key that only moves): never held. In a frame it is still checked against the frame's origin.
+    Look,
     /// Setting the files of a file input. No agent command does this yet (3e-i: N/A); the row is
     /// here so the first one that does is held.
     SetFiles,
@@ -442,6 +479,14 @@ impl ConfirmAsk {
     /// "“claude-code” wants to submit a form on https://shop.example": the bar's first line.
     pub fn title(&self, client: &str) -> String {
         format!("\u{201c}{client}\u{201d} wants to {}", self.summary())
+    }
+
+    /// The same ask, for this and `more` other elements the call does the same to.
+    pub fn and_more(mut self, more: usize) -> ConfirmAsk {
+        if more > 0 {
+            self.element.push_str(&format!(" and {more} more"));
+        }
+        self
     }
 
     /// The same ask, as strongly confirmed as `risk` says.
@@ -680,6 +725,19 @@ fn classify_click(
     })
 }
 
+/// Choosing `option` by its text in the list `facts`: in one the page draws itself, that is a click
+/// on the option, held for its words as any click is. The bar shows the word of `SUBMIT_WORDS`,
+/// not what the agent sent. A real `select` presses nothing.
+pub fn classify_pick(facts: &ElementFacts, option: &str) -> Option<Consequence> {
+    if facts.tag == "select" {
+        return None;
+    }
+    let word = submit_word(option)?;
+    Some(Consequence::Click {
+        name: word.to_owned(),
+    })
+}
+
 /// Is `gesture` on the element `facts` consequential for a session with `budget` and the origins
 /// `granted` (`DataBudget::judge`)? `None`: the call runs at once.
 ///
@@ -709,10 +767,15 @@ pub fn classify_element(
         }
         Gesture::Space if facts.is_tick_box() || facts.tag == "select" => None,
         Gesture::Space => click(),
-        Gesture::Key => None,
+        Gesture::Key | Gesture::Pick | Gesture::Look => None,
         Gesture::Type if facts.is_file_input() => Some(Consequence::Upload),
-        // `fillForm` clicks a button or a link that says it is a checkbox.
-        Gesture::Type if matches!(facts.tag.as_str(), "button" | "a" | "area") => click(),
+        Gesture::Type
+            if facts.ticked_by_a_click()
+                || facts.is_submit_control()
+                || matches!(facts.tag.as_str(), "button" | "a" | "area") =>
+        {
+            click()
+        }
         Gesture::Type => facts.sensitive().map(Consequence::Sensitive),
     }
 }
@@ -843,6 +906,10 @@ mod tests {
             (in_form(el("input", "text")), Gesture::Space, false),
             (in_form(el("input", "checkbox")), Gesture::Tick, false),
             (in_form(el("button", "")), Gesture::Key, false),
+            // A web component that is a submit button.
+            (el("x-button", "submit"), Gesture::Click, true),
+            (el("x-button", "submit"), Gesture::Enter, true),
+            (in_form(el("x-button", "button")), Gesture::Click, false),
         ] {
             let got = classify(gesture, &facts, &r);
             assert_eq!(
@@ -897,6 +964,11 @@ mod tests {
                 assert_eq!(classify(Gesture::Type, &facts, &r), click, "{facts:?}");
             }
         }
+        // `fillForm` clicks what says it is a switch; it types into, or chooses in, the rest.
+        let mut publish = named(el("div", ""), "Publish now");
+        assert_eq!(classify(Gesture::Type, &publish, &r), None);
+        publish.role = "switch".to_owned();
+        assert!(classify(Gesture::Type, &publish, &r).is_some());
         // A choice button and a real checkbox are the person's form being filled: not held, even
         // when the checkbox says "I confirm".
         for gesture in [
@@ -914,6 +986,21 @@ mod tests {
         }
         let list = named(in_form(el("select", "")), "Order by");
         assert_eq!(classify(Gesture::Space, &list, &r), None);
+    }
+
+    /// An option of a list the page draws is clicked: held for its words, and the bar never shows
+    /// what the agent sent.
+    #[test]
+    fn choosing_an_option_is_held_for_its_words() {
+        let mut list = el("div", "");
+        list.role = "combobox".to_owned();
+        let held = Some(Consequence::Click {
+            name: "delete".to_owned(),
+        });
+        assert_eq!(classify_pick(&list, "Delete account 7"), held);
+        assert_eq!(classify_pick(&list, "Medium"), None);
+        assert_eq!(classify_pick(&el("select", ""), "Delete"), None);
+        assert_eq!(classify(Gesture::Pick, &list, &none()), None);
     }
 
     /// Enter in a text box of no form can send it (a chat box): held. Its other keys are typing.

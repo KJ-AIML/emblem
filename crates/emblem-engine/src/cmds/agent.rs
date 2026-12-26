@@ -44,6 +44,21 @@ pub const AGENT_SESSION_DENIED: &str = "the person denied this agent session";
 /// and, in the app, every request of a live session (the script router).
 pub const AGENT_ACCESS_OFF: &str = emblem_domain::agent_activity::SessionEnd::AccessOff.words();
 
+/// Message returned when one call would do two different things that a person must allow.
+pub const AGENT_ONE_ASK_PER_CALL: &str = "these fields need the person's yes for different things, and one yes covers one: send each of them in a call of its own";
+
+/// Message returned to a call on a frame whose origin cannot be told, or that has none.
+pub const AGENT_FRAME_NO_ORIGIN: &str =
+    "this page or frame has no site of its own (it is sandboxed), so the person cannot allow it";
+
+/// Message returned to a call on a frame of `origin`, for which the session holds no act grant. The
+/// tab's grant is for the site in its address, not for every site it embeds (ADR-010 decision 4).
+pub fn frame_needs_grant(origin: &emblem_primitives::WebOrigin) -> String {
+    format!(
+        "this frame is a page of {origin}, which the person has not allowed: open that address in a tab of its own and call agent.requestOrigin there"
+    )
+}
+
 /// Message returned by `agent.act` and `agent.fillForm` where the web engine's flags are off: what
 /// does not work, and what still does (the tools' names are `emblem-mcp`'s).
 pub const AGENT_CANT_ACT_HERE: &str = "Emblem can't act in pages on this profile yet. Reading them works: read_page, and find without refs";

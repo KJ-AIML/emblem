@@ -181,6 +181,10 @@ impl Real {
 
     /// Answers the element-facts read of the last call with `facts`.
     fn page_says(&mut self, facts: &Value) -> Res<()> {
+        self.page_says_all(std::slice::from_ref(facts))
+    }
+
+    fn page_says_all(&mut self, facts: &[Value]) -> Res<()> {
         let reply = self
             .web
             .applied
@@ -193,7 +197,7 @@ impl Real {
             .ok_or("no facts asked")?;
         self.event(WebEvent::EvalResult {
             reply,
-            value: Ok(json!({ "facts": [facts] }).to_string()),
+            value: Ok(json!({ "facts": facts }).to_string()),
         })
     }
 
@@ -250,9 +254,98 @@ fn an_approved_session_can_fill_a_form_on_the_real_profile() -> Res<()> {
         }
     }
     assert!(real.bar().is_none(), "nothing here needed the person");
-    // A field in a frame of the page too.
-    let framed = json!({ "id": form.0, "ref_id": "f1:e1", "action": "focus" });
-    real.exec("agent.act", framed, call(act))?;
+    Ok(())
+}
+
+/// A grant is for the site in the tab's address. A frame on that page works when it is of the
+/// same site, and needs its own grant when it is another's, whatever the action.
+#[test]
+fn a_frame_of_another_site_needs_that_sites_grant() -> Res<()> {
+    let mut real = Real::new(true)?;
+    let form = real.open("https://form.example/", false)?;
+    let pay = real.open("https://www.paypal.com/", false)?;
+    let s = real.approve(AgentMode::Act, &[SpaceId::FIRST])?;
+    let act = grant(s, AgentMode::Act);
+    real.allow_site(s, form)?;
+    let framed = |action: &str| json!({ "id": form.0, "ref_id": "f1:e1", "action": action, "value": "x", "keys": "Tab" });
+    let fill = json!({ "id": form.0, "fields": [{ "ref_id": "f1:e1", "value": "x" }] });
+    let from = |origin: Value| {
+        let mut f = fact("input", "text", true, "Name");
+        f["origin"] = origin;
+        f
+    };
+    let calls: Vec<(&str, Value)> = ["click", "fill", "select", "hover", "focus", "press"]
+        .into_iter()
+        .map(|a| ("agent.act", framed(a)))
+        .chain([("agent.fillForm", fill)])
+        .collect();
+    let stranger = json!("https://www.paypal.com");
+    for (origin, why) in [
+        (json!("https://form.example"), None),
+        (stranger.clone(), Some("a page of https://www.paypal.com")),
+        (json!("null"), Some(cmds::AGENT_FRAME_NO_ORIGIN)),
+        (Value::Null, Some(cmds::AGENT_FRAME_NO_ORIGIN)),
+    ] {
+        for (cmd, params) in &calls {
+            let before = real.changed();
+            let Outcome::Pending(outer) = real.exec(cmd, params.clone(), call(act))? else {
+                return Err("ran at once".into());
+            };
+            real.page_says(&from(origin.clone()))?;
+            match why {
+                None => assert_eq!(real.changed(), before + 1, "{params}"),
+                Some(why) => {
+                    assert_eq!(real.changed(), before, "{origin} {params}");
+                    let said = real.answer(outer).ok_or("no answer")?;
+                    let said = said.expect_err("refused").message;
+                    assert!(said.contains(why), "{origin} {params}: {said}");
+                }
+            }
+        }
+    }
+    // Granted, the frame works, and what is held there is named and judged as that site's.
+    real.allow_site(s, pay)?;
+    real.exec("agent.act", framed("click"), call(act))?;
+    let mut send = fact("button", "submit", true, "Next");
+    send["origin"] = stranger;
+    real.page_says(&send)?;
+    let (_, ask) = real.bar().ok_or("not held")?;
+    assert_eq!(ask.summary(), "submit a form on https://www.paypal.com");
+    assert!(matches!(ask.risk, Risk::High(_)), "{ask:?}");
+    Ok(())
+}
+
+/// The bar names one thing, and **Allow once** is for that: a call that would also do another is
+/// refused, and one that does the same to several fields says how many.
+#[test]
+fn one_yes_covers_one_kind_of_thing() -> Res<()> {
+    let mut real = Real::new(true)?;
+    let form = real.open("https://form.example/", false)?;
+    let s = real.approve(AgentMode::Act, &[SpaceId::FIRST])?;
+    real.allow_site(s, form)?;
+    let fill = json!({ "id": form.0, "fields": [
+        { "ref_id": "e1", "value": "x" }, { "ref_id": "e2", "value": "true" },
+    ] });
+    let secret = fact("input", "password", true, "Password");
+    let mut again = secret.clone();
+    again["name"] = json!("Again");
+    let send = fact("button", "submit", true, "I agree");
+    let act = grant(s, AgentMode::Act);
+    let Outcome::Pending(outer) = real.exec("agent.fillForm", fill.clone(), call(act))? else {
+        return Err("ran at once".into());
+    };
+    real.page_says_all(&[secret.clone(), send])?;
+    assert!(real.bar().is_none(), "not asked as the first of the two");
+    let said = real.answer(outer).ok_or("no answer")?;
+    assert_eq!(
+        said.expect_err("refused").message,
+        cmds::AGENT_ONE_ASK_PER_CALL
+    );
+    assert_eq!(real.changed(), 0);
+    real.exec("agent.fillForm", fill, call(act))?;
+    real.page_says_all(&[secret, again])?;
+    let (_, ask) = real.bar().ok_or("not held")?;
+    assert!(ask.element.ends_with(" and 1 more"), "{}", ask.element);
     Ok(())
 }
 
@@ -386,6 +479,15 @@ fn the_person_still_decides_submits_passwords_and_banks() -> Res<()> {
             json!({ "id": form.0, "fields": [{ "ref_id": "e1", "value": "x" }] }),
             &fact("input", "password", true, "Password"),
             Consequence::Sensitive(SensitiveField::Password),
+        ),
+        (
+            form,
+            "agent.act",
+            json!({ "id": form.0, "ref_id": "e1", "action": "select", "value": "Delete all" }),
+            &fact("div", "", true, "Actions"),
+            Consequence::Click {
+                name: "delete".to_owned(),
+            },
         ),
         (
             bank,

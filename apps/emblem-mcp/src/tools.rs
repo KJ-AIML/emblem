@@ -1209,6 +1209,11 @@ impl Tools {
                 let text = "Emblem refused: something on the page covers the target, so nothing was clicked. Deal with what covers it first (close it, or answer it), then try again. What covers it is in the block below.\n";
                 return format!("{text}{}", self.block(message));
             }
+            // Emblem judged the element the agent named; what would be pressed is another one.
+            if code == &"web-engine" && message.starts_with("another control inside: ") {
+                let text = "Emblem refused: where the target would be clicked there is another button, link or field inside it, so nothing was clicked. Use that one's own ref from a snapshot (for an option of a list, click the option). What it is called is in the block below.\n";
+                return format!("{text}{}", self.block(message));
+            }
             // A key goes to what has the focus: Emblem will not press it there and say it pressed
             // it on the target.
             if code == &"web-engine" && message.starts_with("not focused: ") {

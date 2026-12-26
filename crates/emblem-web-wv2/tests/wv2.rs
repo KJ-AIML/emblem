@@ -349,7 +349,23 @@ mod win {
                  <div role=button aria-label=Plain>Plain</div>\
                  <div role=textbox aria-label=Message contenteditable>hi</div>\
                  <label>Notes <textarea></textarea></label>\
+                 <form id=g><x-send role=button aria-label=Wrapped></x-send>\
+                 <x-type role=textbox aria-label=Shell></x-type>\
+                 <x-slot role=button aria-label=Slotted>Go on</x-slot>\
+                 <x-word>Delete it</x-word><x-kind type=submit>Then</x-kind>\
+                 <div role=group><div role=gridcell tabindex=0 aria-label=Cell style='width:90px'>\
+                 <button style='width:100%'>Inner</button></div></div>\
+                 <div role=combobox tabindex=0 aria-label=Pick aria-controls=opts>pick</div>\
+                 <div id=opts role=listbox><button role=option>Go</button>\
+                 <div role=option onclick='log.push(`chose`)'>Plum</div></div></form>\
                  <script>window.log=[];\
+                 for(const n of ['x-send','x-type'])document.querySelector(n).attachShadow({mode:'open',delegatesFocus:true})\
+                 .innerHTML='<button aria-label=Core'+n.slice(2)+'>Core</button>';\
+                 for(const n of ['x-slot','x-word','x-kind']){const e=document.querySelector(n);\
+                 e.attachShadow({mode:'open'}).innerHTML='<button type=button><slot></slot></button>';\
+                 e.shadowRoot.firstChild.onclick=()=>log.push(n)};\
+                 document.querySelector('x-send').shadowRoot.firstChild.onclick=()=>g.requestSubmit();\
+                 g.onsubmit=e=>{e.preventDefault();log.push('sent')};\
                  f.onsubmit=e=>{e.preventDefault();log.push('sent')};</script>"
                     .to_owned(),
             ),
@@ -3955,9 +3971,21 @@ mod win {
                     })
                     .unwrap_or_default();
                 let ref_of = |name: &str| {
-                    tree.split_once(name)
-                        .and_then(|(_, after)| after.split_once("[ref="))
-                        .and_then(|(_, id)| id.split_once(']'))
+                    // A button whose words are in a slot has none in the snapshot: by its place.
+                    let nth = match name {
+                        "Delete it" => Some(2),
+                        "Then" => Some(3),
+                        _ => None,
+                    };
+                    let after = match nth {
+                        Some(n) => tree.split("button [ref=").nth(n),
+                        None => tree
+                            .split_once(name)
+                            .and_then(|(_, after)| after.split_once("[ref="))
+                            .map(|(_, id)| id),
+                    };
+                    after
+                        .and_then(|id| id.split_once(']'))
                         .map(|(id, _)| id.to_owned())
                         .unwrap_or_default()
                 };
@@ -4001,11 +4029,69 @@ mod win {
                     seen.as_deref() == Ok("sent,sent"),
                     &format!("Enter and Space on the button itself submit: {seen:?}"),
                 );
+                // What would be pressed is another control inside the one named: not pressed.
+                let mut act = |name: &str, action, keys: Option<&str>, value: Option<&str>| {
+                    let ref_id = ref_of(name);
+                    h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id,
+                        action,
+                        value: value.map(str::to_owned),
+                        keys: keys.map(str::to_owned),
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                for (name, action, value) in [
+                    ("Wrapped", AgentAction::Click, None),
+                    ("Slotted", AgentAction::Click, None),
+                    ("Cell", AgentAction::Click, None),
+                    ("Cell", AgentAction::Check, None),
+                    ("Pick", AgentAction::Select, Some("Go")),
+                ] {
+                    let said = act(name, action, None, value);
+                    r.check(
+                        said.contains("another control inside: "),
+                        &format!("{action:?} on {name} is refused: {said:.200}"),
+                    );
+                }
+                let plum = act("Pick", AgentAction::Select, None, Some("Plum"));
+                r.check(
+                    plum.contains("selected"),
+                    &format!("an option: {plum:.160}"),
+                );
+                let word = act("Delete it", AgentAction::Click, None, None);
+                r.check(
+                    word.contains(r#""is_trusted":true"#),
+                    &format!("a button is clicked through the words in its slot: {word:.200}"),
+                );
+                let _ = h.eval(
+                    T1,
+                    "document.querySelector('x-type').shadowRoot.firstChild.focus()",
+                );
+                let shell = press(&mut h, "Shell", "a");
+                r.check(
+                    shell.contains("not focused: "),
+                    &format!("a key on what hands its focus to a button in it: {shell:.160}"),
+                );
+                let seen = h.eval(T1, "log.join(',')");
+                r.check(
+                    seen.as_deref() == Ok("sent,sent,chose,x-word"),
+                    &format!("none of them sent the form: {seen:?}"),
+                );
                 // What the gate reads of a rich text editor, and of a text area in a label.
                 for (name, tag, editable) in [
                     ("Message", "div", true),
                     ("Notes", "textarea", false),
                     ("Next", "button", false),
+                    // The button in the web component submits the form around it.
+                    ("Coresend", "button", false),
+                    // Its words are the page's, in a slot; its host says that it submits.
+                    ("Delete it", "button", false),
+                    ("Then", "button", false),
                 ] {
                     let refs = vec![ref_of(name)];
                     let said = h
@@ -4018,8 +4104,19 @@ mod win {
                         .unwrap_or_else(|e| e);
                     r.check(
                         said.contains(&format!(r#""tag":"{tag}""#))
-                            && said.contains(&format!(r#""editable":{editable}"#)),
+                            && said.contains(&format!(r#""editable":{editable}"#))
+                            && said.contains(&format!(r#""origin":"http://127.0.0.1:{port}""#))
+                            && (tag != "button" || !said.contains(r#""form":null"#)),
                         &format!("the facts of {name}: {said:.300}"),
+                    );
+                    let more = match name {
+                        "Delete it" => r#""name":"Delete it""#,
+                        "Then" => r#""type":"submit""#,
+                        _ => "",
+                    };
+                    r.check(
+                        said.contains(more),
+                        &format!("{name} is judged by {more}: {said:.300}"),
                     );
                 }
             }
