@@ -561,7 +561,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. A page may still move later: if you expect that, use `wait_for`. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. `loading` with `navigated` false: the next page has not arrived yet. A page may also move later: if you expect that, use `wait_for` with a text of the next page. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1190,7 +1190,9 @@ impl Tools {
     /// What `fail` says of an error, before any word about the session's end.
     fn fail_words(&mut self, error: &CallError) -> String {
         if let CallError::Engine { code, message } = error {
-            if code != &"web-engine" && quotes_a_page(message) {
+            if code != &"web-engine"
+                && (quotes_a_page(message) || message.starts_with(session::STALE_REF))
+            {
                 // Emblem's exact words, but they carry a page's: inside an untrusted block.
                 let mut text = format!(
                     "Emblem refused: {code}. Its message names a page's address or words, so it is inside the block below."

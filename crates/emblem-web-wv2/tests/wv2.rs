@@ -255,6 +255,10 @@ mod win {
             }
             return;
         }
+        // A server that thinks before it answers.
+        if path == "/agent-slow" {
+            std::thread::sleep(Duration::from_millis(1_200));
+        }
         if path == "/dl/slow" {
             const TOTAL: usize = 131_072; // 128 KiB
             const CHUNK: usize = 8_192;
@@ -318,14 +322,30 @@ mod win {
                  height:40px'>Second</a>"
                     .to_owned(),
             ),
+            "/agent-slow" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>slow</title><body><button>First</button>\
+                 <button>Second</button><button>Arrived here</button>"
+                    .to_owned(),
+            ),
+            "/agent-leaves" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>frame</title><body><a href='#here'>Within the frame</a>\
+                 <a href='/agent-slow' target=_top>Whole tab</a>"
+                    .to_owned(),
+            ),
             // Draws itself: an address and a button of its own a moment after the click.
             "/agent-moves" => (
                 "200 OK",
                 "",
                 format!(
                     "<!doctype html><title>moves</title><body><button id=go>Open editor</button>\
-                     <button>Stay here</button><a href='/second'>Leave</a>\
-                     <iframe src='http://localhost:{port}/agent-leaf-clear'></iframe>\
+                     <button onclick='this.textContent=`Like 4`;menu.hidden=true'>Like 3</button>\
+                     <div id=menu><button>Remove it</button></div>\
+                     <button>Stay here</button>\
+                     <iframe src='http://localhost:{port}/agent-leaves'></iframe>\
                      <script>go.onclick=()=>setTimeout(()=>{{history.pushState(0,'','/agent-moves/edit');\
                      const b=document.createElement('button');b.textContent='Publish draft';\
                      document.body.append(b);go.remove()}},150)</script>"
@@ -4188,22 +4208,54 @@ mod win {
                     ref_in(&open).starts_with('e'),
                     &format!("found: {open:.300}"),
                 );
-                let framed = find(&mut h, "clear");
+                let framed = find(&mut h, "whole tab");
                 r.check(
                     ref_in(&framed).starts_with("f1:e"),
                     &format!("found in a frame, by the frame's name: {framed:.300}"),
                 );
-                let (stayed, took) = click(&mut h, &ref_in(&find(&mut h, "stay here")));
+                let like = find(&mut h, "like");
+                let (_, _) = click(&mut h, &ref_in(&like));
+                let (like, hidden) = (find(&mut h, "like"), find(&mut h, "remove it"));
                 r.check(
-                    stayed.contains("\"navigated\":false") && took < Duration::from_secs(2),
+                    like.contains("Like 4")
+                        && !like.contains("Like 3")
+                        && hidden.contains("\"count\":0"),
+                    &format!("only what the page shows now: {like:.300} {hidden:.100}"),
+                );
+                let stay = find(&mut h, "stay here");
+                let (stayed, took) = click(&mut h, &ref_in(&stay));
+                r.check(
+                    stayed.contains("\"navigated\":false")
+                        && stayed.contains("\"loading\":false")
+                        && (Duration::from_millis(350)..Duration::from_secs(2)).contains(&took),
                     &format!("a click that goes nowhere ({took:?}): {stayed:.200}"),
                 );
+                let within = find(&mut h, "within the frame");
+                let (within, _) = click(&mut h, &ref_in(&within));
+                r.check(
+                    within.contains("\"navigated\":false"),
+                    &format!("a frame moved, not the tab: {within:.200}"),
+                );
+                h.events.borrow_mut().clear();
                 let (moved, _) = click(&mut h, &ref_in(&open));
                 r.check(
-                    moved.contains("\"url_before\":")
+                    moved.contains("\"navigated\":true")
                         && moved.contains("/agent-moves/edit")
                         && moved.contains("Publish draft"),
                     &format!("the page is read after it moved: {moved:.600}"),
+                );
+                // The address changed without a new page: the tab must not stay "loading".
+                h.pump_for(500);
+                let events = h.events.borrow().clone();
+                let committed = events
+                    .iter()
+                    .rposition(|e| matches!(e, WebEvent::Committed { .. }));
+                let finished = events
+                    .iter()
+                    .rposition(|e| matches!(e, WebEvent::LoadFinished { .. }));
+                r.check(
+                    committed.is_some() && finished > committed,
+                    &format!("the load ends after `pushState`: {committed:?} {finished:?}"),
                 );
                 let publish = find(&mut h, "publish");
                 r.check(
@@ -4214,6 +4266,31 @@ mod win {
                 r.check(
                     gone.contains("stale-ref"),
                     &format!("a gone button: {gone:.200}"),
+                );
+                // Off the frame's link, the whole tab goes to a page whose server is slow.
+                let top = find(&mut h, "whole tab");
+                let (left, took) = click(&mut h, &ref_in(&top));
+                r.check(
+                    left.contains("\"navigated\":true") && left.contains("/agent-slow"),
+                    &format!("a slow page is waited for ({took:?}): {left:.300}"),
+                );
+                // The same page again, new: no snapshot names anything on it.
+                h.events.borrow_mut().clear();
+                let again = h.apply(&Effect::Navigate {
+                    tab: T1,
+                    url: url(port, "/agent-slow"),
+                });
+                let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(again.is_ok() && fin.is_some(), "the slow page loads again");
+                let there = find(&mut h, "arrived here");
+                r.check(
+                    ref_in(&there).starts_with('e') && ref_in(&there).len() == 5,
+                    &format!("a page only `find` has seen has numbers of its own: {there:.300}"),
+                );
+                let (old, _) = click(&mut h, "e2");
+                r.check(
+                    old.contains("stale-ref"),
+                    &format!("a ref of the page before names nothing here: {old:.200}"),
                 );
             }
             "agent_fills_what_the_page_keeps_and_says_when_it_does_not" => {

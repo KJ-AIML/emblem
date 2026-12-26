@@ -14,7 +14,7 @@
 //! - Host-drawn set-of-marks and element crops via `CapturePreview` + `emblem_engine::cmds::render_marks_on_png`
 //!   / `crop_png_to_rect` (never mutating the DOM).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -53,11 +53,32 @@ pub(crate) struct AgentFrames {
     drawn: Rc<RefCell<Option<String>>>,
     /// The calls whose session ended while they ran (`Effect::AgentCancel`).
     stopped: Rc<RefCell<BTreeSet<ReplyId>>>,
+    /// How many times the tab started to go to another page, and whether the last one is still on
+    /// its way (nothing of it has arrived).
+    leaving: Rc<Cell<(u32, bool)>>,
 }
 
 impl AgentFrames {
     pub(crate) fn clear(&self) {
         self.entries.borrow_mut().clear();
+        self.arrived();
+    }
+
+    /// The tab started to go to another page (`NavigationStarting`).
+    pub(crate) fn leaves(&self) {
+        self.leaving
+            .set((self.leaving.get().0.wrapping_add(1), true));
+    }
+
+    /// It shows that page now, or will not.
+    pub(crate) fn arrived(&self) {
+        self.leaving.set((self.leaving.get().0, false));
+    }
+
+    /// Is the tab on its way to a page it started for after `since` starts?
+    fn is_leaving(&self, since: u32) -> bool {
+        let (starts, on_its_way) = self.leaving.get();
+        on_its_way && starts != since
     }
 
     fn stop(&self, reply: ReplyId) {
@@ -634,55 +655,27 @@ fn parse_cdp_key_chord(spec: &str) -> Option<CdpKeyChord> {
     })
 }
 
-/// Can `action` (with these keys) follow a link or press a button?
+/// Can `action` (with these keys) follow a link, press a button or run what a page does on a choice?
 fn may_move_the_page(action: AgentAction, keys: Option<&str>) -> bool {
     match action {
-        AgentAction::Click | AgentAction::Dblclick => true,
+        AgentAction::Click | AgentAction::Dblclick | AgentAction::Select | AgentAction::Check => {
+            true
+        }
         AgentAction::Press => keys
-            .and_then(|k| k.split('+').rfind(|part| !part.is_empty()))
-            .is_some_and(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("space")),
+            .and_then(parse_cdp_key_chord)
+            .is_some_and(|chord| matches!(chord.key.as_str(), "Enter" | " ")),
         _ => false,
     }
 }
 
-/// Runs `then` when the tab's address is no longer the one of before the action in `act_json`, or
-/// after `MOVE_LIMIT_MS`: a page that draws itself changes it a moment after the click.
-fn after_the_page_moved(
-    webview: ICoreWebView2,
-    act_json: &str,
-    then: impl FnOnce(ICoreWebView2) + 'static,
-) {
-    let before = serde_json::from_str::<Value>(act_json)
-        .ok()
-        .and_then(|act| Some(act.get("url_before")?.as_str()?.to_owned()))
-        .filter(|before| !before.is_empty());
-    match before {
-        Some(before) => wait_for_a_move(webview, before, MOVE_LIMIT_MS / MOVE_LOOK_MS, then),
-        None => then(webview),
-    }
-}
-
-fn wait_for_a_move(
-    webview: ICoreWebView2,
-    before: String,
-    looks: u32,
-    then: impl FnOnce(ICoreWebView2) + 'static,
-) {
-    let moved = view::read_source_url(&webview).is_none_or(|now| now.as_str() != before);
-    if moved || looks == 0 {
-        then(webview);
-        return;
-    }
-    crate::later::run_in(MOVE_LOOK_MS, move || {
-        wait_for_a_move(webview, before, looks.saturating_sub(1), then);
-    });
-}
-
-/// How an action's answer is made.
-#[derive(Clone, Copy)]
+/// How an action's answer is made, from what was true before it.
 struct ActEnd {
-    /// Can it have changed the tab's address (`may_move_the_page`)?
+    /// Can it change the tab's address (`may_move_the_page`)?
     may_move: bool,
+    /// The tab's address.
+    before: Option<String>,
+    /// How often the tab had started for another page.
+    starts: u32,
     max_chars: usize,
     reply: ReplyId,
     max_units: usize,
@@ -696,38 +689,108 @@ fn finish_act_with_snapshot(
     act_json: String,
     events: Events,
 ) {
-    let act = act_json.clone();
-    let read = move |webview: ICoreWebView2| {
-        let outer = Rc::clone(&events);
-        let combined: Events = Rc::new(move |ev| {
-            if let WebEvent::EvalResult { value, .. } = ev {
-                let wrapped = value
-                    .map(|snap_json| format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#));
-                outer(WebEvent::EvalResult {
-                    reply: end.reply,
-                    value: wrapped,
-                });
-            }
-        });
-        snapshot_tab(
-            &webview,
-            &frames,
-            SnapshotRequest {
-                mode: SnapshotMode::Interactive,
-                ref_id: None,
-                frame: None,
-                max_chars: end.max_chars,
-                reply: end.reply,
-                max_units: end.max_units,
-            },
-            combined,
-        );
-    };
-    if end.may_move {
-        after_the_page_moved(webview, &act, read);
+    let looks = if end.may_move {
+        LEAVE_LIMIT_MS / MOVE_LOOK_MS
     } else {
-        read(webview);
+        0
+    };
+    wait_for_a_move(webview, frames, end, act_json, looks, events);
+}
+
+fn tab_address(webview: &ICoreWebView2) -> Option<String> {
+    view::read_source_url(webview).map(|url| url.as_str().to_owned())
+}
+
+/// Reads the page when the tab shows another address, when `MOVE_LIMIT_MS` went by and it is not
+/// on its way anywhere, or when `looks` runs out. A page that draws itself changes its address a
+/// moment after the click; a link's page comes when its server answers.
+fn wait_for_a_move(
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    end: ActEnd,
+    act_json: String,
+    looks: u32,
+    events: Events,
+) {
+    let moved = tab_address(&webview) != end.before;
+    let leaving = frames.is_leaving(end.starts);
+    let had_time = looks <= (LEAVE_LIMIT_MS - MOVE_LIMIT_MS) / MOVE_LOOK_MS;
+    if looks == 0 || moved || (had_time && !leaving) || frames.is_stopped(end.reply) {
+        let act = say_where_the_tab_went(act_json, &end, moved, leaving);
+        read_after_act(webview, frames, end, act, true, events);
+        return;
     }
+    crate::later::run_in(MOVE_LOOK_MS, move || {
+        wait_for_a_move(
+            webview,
+            frames,
+            end,
+            act_json,
+            looks.saturating_sub(1),
+            events,
+        );
+    });
+}
+
+/// `act_json` with the tab's own address of before the action (a frame knows only its own).
+fn say_where_the_tab_went(act_json: String, end: &ActEnd, moved: bool, leaving: bool) -> String {
+    let Ok(Value::Object(mut act)) = serde_json::from_str::<Value>(&act_json) else {
+        return act_json;
+    };
+    let said = act.get("navigated").and_then(Value::as_bool) == Some(true);
+    act.insert("navigated".to_owned(), json!(said || moved));
+    act.insert("url_before".to_owned(), json!(end.before));
+    act.insert("loading".to_owned(), json!(leaving));
+    Value::Object(act).to_string()
+}
+
+/// Reads the page and answers. The action is done, so a page that was replaced while it was read is
+/// read `again`, and an answer without the page says that the action was done.
+fn read_after_act(
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    end: ActEnd,
+    act_json: String,
+    again: bool,
+    events: Events,
+) {
+    let request = SnapshotRequest {
+        mode: SnapshotMode::Interactive,
+        ref_id: None,
+        frame: None,
+        max_chars: end.max_chars,
+        reply: end.reply,
+        max_units: end.max_units,
+    };
+    let wv = webview.clone();
+    let of_tab = frames.clone();
+    let rest = RefCell::new(Some((end, act_json)));
+    let read: Events = Rc::new(move |ev| {
+        let WebEvent::EvalResult { value, .. } = ev else {
+            return;
+        };
+        let Some((end, act_json)) = rest.borrow_mut().take() else {
+            return;
+        };
+        let value = match value {
+            Ok(snapshot) => Ok(format!(r#"{{"act":{act_json},"snapshot":{snapshot}}}"#)),
+            Err(_) if again => {
+                let (wv, frames, events) = (wv.clone(), of_tab.clone(), Rc::clone(&events));
+                crate::later::run_in(MOVE_LOOK_MS, move || {
+                    read_after_act(wv, frames, end, act_json, false, events);
+                });
+                return;
+            }
+            Err(e) => Err(format!(
+                "the action was done, but the page could not be read after it: take a new snapshot before anything else ({e})"
+            )),
+        };
+        events(WebEvent::EvalResult {
+            reply: end.reply,
+            value,
+        });
+    });
+    snapshot_tab(&webview, &frames, request, read);
 }
 
 fn dispatch_cdp_sequence(
@@ -759,11 +822,13 @@ fn is_mouse_move(params: &Value) -> bool {
 
 type AfterDraw = Box<dyn FnOnce(bool)>;
 
-/// How long an action waits for a page to be drawn.
 /// How long an action waits for the tab to show another address, and how often it looks.
 const MOVE_LIMIT_MS: u32 = 400;
 const MOVE_LOOK_MS: u32 = 40;
+/// The same, for a tab that is on its way to another page.
+const LEAVE_LIMIT_MS: u32 = 4_000;
 
+/// How long an action waits for a page to be drawn.
 const DRAW_LIMIT_MS: u32 = 1_500;
 
 /// Draws a page that is not on screen, by taking a picture nobody keeps, then runs `then(drawn)`.
@@ -972,6 +1037,8 @@ pub(crate) fn act_on_tab(
     let max_units = req.max_units;
     let end = ActEnd {
         may_move: may_move_the_page(req.action, req.keys.as_deref()),
+        before: tab_address(webview),
+        starts: frames.leaving.get().0,
         max_chars: req.max_chars,
         reply,
         max_units,
@@ -1158,12 +1225,8 @@ pub(crate) fn act_on_tab(
                             let wv_done = wv_loc.clone();
                             let frames_draw = frames_owned.clone();
                             let on_done = move || {
-                                let url_after = view::read_source_url(&wv_done)
-                                    .map(|u| u.as_str().to_owned())
-                                    .unwrap_or_default();
-                                let navigated = !url_after.is_empty() && url_after != url_before;
                                 let act_json =
-                                    format_agent_act_result(&summary, true, navigated, &url_before);
+                                    format_agent_act_result(&summary, true, false, &url_before);
                                 finish_act_with_snapshot(
                                     wv_done,
                                     frames_owned,
@@ -1518,11 +1581,11 @@ pub(crate) fn find_refs_on_tab(
         max_units,
     } = req;
     let script = agent_find_refs_script(&query, max_results, "");
-    let children = frames.list();
     let wv = webview.clone();
 
-    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
-        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+    // The frames of the page as it is now, not of the last snapshot.
+    discover_frames(webview, frames, move |found| {
+        let Some((main_id, children)) = found else {
             events(WebEvent::EvalResult {
                 reply,
                 value: Err("Page.getFrameTree failed".to_owned()),

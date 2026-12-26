@@ -992,7 +992,8 @@ pub struct AgentActOutput {
     /// The tab's address when the call answered.
     #[serde(default)]
     pub url: String,
-    /// The tab was loading a page when the call answered.
+    /// The tab was loading a page when the call answered; with `navigated` false, the next page had
+    /// not arrived yet.
     #[serde(default)]
     pub loading: bool,
     pub dialog_opened: bool,
@@ -1007,6 +1008,9 @@ pub(crate) struct RawActResult {
     /// The tab's address before the action; none from a frame, whose address is not the tab's.
     #[serde(default)]
     pub url_before: Option<String>,
+    /// The engine saw another page on its way that had not arrived yet.
+    #[serde(default)]
+    pub loading: bool,
 }
 
 fn call_token(settle: Option<ReplyId>) -> String {
@@ -1786,9 +1790,14 @@ pub fn agent_find_refs_script(query: &str, max_results: usize, ref_prefix: &str)
         "query": query,
         "maxResults": max_results,
     });
-    let map = agent_snapshot_script_for_frame(SnapshotMode::Interactive, None, 1, ref_prefix);
+    let map = serde_json::json!({
+        "mode": SnapshotMode::Interactive,
+        "maxChars": 1,
+        "refPrefix": ref_prefix,
+        "farRefs": true,
+    });
     // One expression: the engines take what it evaluates to.
-    format!("({map}, ({AGENT_FIND_REFS_JS})({opts}))")
+    format!("(({AGENT_SNAPSHOT_JS})({map}), ({AGENT_FIND_REFS_JS})({opts}))")
 }
 
 /// Parses the single-frame or multi-frame `{ main, frames }` JSON returned by `Effect::AgentFindRefs`.

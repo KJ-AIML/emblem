@@ -1665,8 +1665,8 @@ impl Engine {
         }
     }
 
-    /// `answer`, where a stale ref also says why: which page `tab` shows now, and whether the agent
-    /// has seen a snapshot of it (the snapshots go when the tab loads another page).
+    /// `answer`, where a stale ref also says why, with the page `tab` shows now: that page has no
+    /// element of that name, so either it changed or the ref is from another page.
     pub(super) fn with_stale_reason<T>(
         &self,
         tab: TabId,
@@ -1680,14 +1680,12 @@ impl Engine {
                     .and_then(|s| s.get(tab))
                     .and_then(|t| t.url.as_ref())
                     .map_or_else(String::new, |u| {
-                        format!(", {}", u.display_without_credentials())
+                        format!(" ({})", u.display_without_credentials())
                     });
-                let why = if self.agent_snapshots.latest(tab).is_some() {
-                    "The element is no longer on the page the tab shows"
-                } else {
-                    "There is no snapshot of the page the tab shows now"
-                };
-                e.message = format!("{}. {why}{page}", e.message);
+                e.message = format!(
+                    "{}. The page the tab shows now{page} does not have that element: the page changed, or the ref is from another page.",
+                    e.message
+                );
             }
             e
         })
@@ -1758,12 +1756,15 @@ impl Engine {
         };
 
         // The page may have moved after the click was looked at and before the page was read.
-        let moved = act
-            .url_before
-            .is_some_and(|before| !before.is_empty() && !snap.url.is_empty() && before != snap.url);
+        let moved = act.url_before.is_some_and(|before| {
+            !before.is_empty()
+                && !snap.url.is_empty()
+                && before != snap.url
+                && SiteUrl::parse(&before).ok() != SiteUrl::parse(&snap.url).ok()
+        });
         let now = self.state.strip_holding(tab).and_then(|s| s.get(tab));
         let dialog_opened = now.is_some_and(|t| !t.dialogs.is_empty());
-        let loading = now.is_some_and(|t| t.loading);
+        let loading = act.loading || now.is_some_and(|t| t.loading);
         let out = crate::cmds::AgentActOutput {
             summary: act.summary,
             is_trusted: act.is_trusted,

@@ -1547,6 +1547,12 @@ fn register_event_handlers(
                     .on_nav_starting(&uri, redirected.as_bool());
                 if has_id {
                     inner.nav.on_starting(nav_id, target_url);
+                    // Another program's link (`mailto:`) leaves the page where it is.
+                    if nav::classify_scheme(&nav::scheme_of(&uri).unwrap_or_default())
+                        == Scheme::Web
+                    {
+                        inner.agent_frames.leaves();
+                    }
                 }
             });
             Ok(())
@@ -1580,6 +1586,7 @@ fn register_event_handlers(
                         {
                             return;
                         }
+                        inner.agent_frames.arrived();
                         let changed = inner.last_url.as_ref() != Some(&url);
                         let used_fallback = if changed {
                             inner.last_url = Some(url.clone());
@@ -1690,6 +1697,9 @@ fn register_event_handlers(
                         http_status,
                         source_url.clone(),
                     );
+                    if completion.finished {
+                        inner.agent_frames.arrived();
+                    }
                     let succeeded = (ok || http_status >= 100) && completion.finished;
                     let committed = if succeeded {
                         inner.download_trust.on_page_committed();

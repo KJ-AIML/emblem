@@ -6438,7 +6438,7 @@ fn agent_snapshot_lifecycle_validation_and_truncation() -> Res<()> {
     assert_eq!(
         stale_err.message,
         format!(
-            "{}. The element is no longer on the page the tab shows, https://example.test/",
+            "{}. The page the tab shows now (https://example.test/) does not have that element: the page changed, or the ref is from another page.",
             cmds::STALE_REF_MESSAGE
         )
     );
@@ -6877,7 +6877,7 @@ fn agent_act_lifecycle_validation_and_diff() -> Res<()> {
         stale_err.message
     );
 
-    // 5. The tab went to another page: the snapshots are of a page that is gone, and it says so.
+    // 5. The tab went to another page: the message names that one.
     w.web_event(WebEvent::Committed {
         tab: TabId(tab_id),
         url: SiteUrl::parse("https://example.test/dashboard")?,
@@ -6897,7 +6897,7 @@ fn agent_act_lifecycle_validation_and_diff() -> Res<()> {
             .expect_err("stale")
             .message,
         format!(
-            "{}. There is no snapshot of the page the tab shows now, https://example.test/dashboard",
+            "{}. The page the tab shows now (https://example.test/dashboard) does not have that element: the page changed, or the ref is from another page.",
             cmds::STALE_REF_MESSAGE
         )
     );
@@ -6914,6 +6914,7 @@ fn an_act_says_where_the_tab_is_when_it_answers() -> Res<()> {
     let before = "https://shop.example/checkout";
     for (url_before, now, moved) in [
         (json!(before), before, false),
+        (json!("https://SHOP.example/checkout"), before, false),
         (json!(before), "https://shop.example/edit", true),
         (Value::Null, "https://shop.example/edit", false),
     ] {
