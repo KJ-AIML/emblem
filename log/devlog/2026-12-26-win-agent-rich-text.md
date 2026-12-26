@@ -24,7 +24,12 @@ DevTools `Input.insertText` also worked, but it types into whatever has the keyb
 Two waits matter: an editor notices a selection up to 100 ms late, and a hidden tab runs timers about once a second. So the script waits with a timer like the page's own.
 
 ## Numbers
-@@NUM@@
+- `scripts/ci-local.ps1`: ok, 3312 passed, 0 failed, 35 ignored. Red team's engine twin passes.
+- The whole live WebView2 suite: 32 of 32, 437 checks. The new test has 70 and takes about 55 s, most of it waiting in a hidden tab.
+- The page script on the seven real fields: 14 of 14 fills kept, 7 of 7 emptied. These ran before the last review fixes, which changed how a value is compared, not how it is typed.
+- A whole form with a rich text editor through the real `emblem-mcp --mode act` in a test world: filled, read back, submit declined by click and by Space (nothing reached the server), allowed once (it got the form once, with the editor's text).
+- 21 breakages on purpose: every one failed a test.
+- `crates/emblem-web-wk` was changed in five places and not compiled: there is no Mac here, and GitHub had no Mac runner today.
 
 ## `[decided-by-agent]`
 - The error does not say what the field holds, not even for ordinary fields: the snapshot shows it, inside the untrusted block.
