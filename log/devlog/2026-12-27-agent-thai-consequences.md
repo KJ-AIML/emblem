@@ -12,7 +12,11 @@
 - `emblem-mcp`: `handle_dialog` waits for the person as `act` does, and says so.
 
 ## Numbers
-- NUMBERS
+- `scripts/ci-local.ps1`: ok, 3,317 passed, 0 failed, 35 ignored. An earlier run failed on `load_history_of_30k_rows_does_not_scale_with_rows_times_cap`, a wall-clock test in `emblem-store` (9.5 s, on a busy PC), which this change does not touch.
+- Live WebView2 suite: 32 of 32, 437 checks. The run before it, same code, had two failures outside this change: the profile folder unlocked after 3.2 s, and a right-click menu that did not come.
+- Through the real `emblem-mcp` in a test world: "ส่งออก" ran unasked; "ส่งข้อความ" and OK to a `confirm` did nothing on Deny and ran once on Allow once; Cancel was not asked.
+- 13 breakages on purpose: every one failed a test, one of them only after the Thai table got two more names.
+- An independent review found seven points (Thai words too loose and too strict, what the bar says of a `prompt`); all are fixed. The fixes were not reviewed again.
 
 ## `[decided-by-agent]`
 - The word list. Beyond the Thai for the 16: withdraw, top up, file (an application, a tax return), and stop following.
