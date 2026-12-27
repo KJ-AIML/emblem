@@ -71,9 +71,14 @@ tabs open in the background, so expect it to fail there and use `snapshot`.
 | nothing in view to click | Open the menu or section the target is in, or `act` with `scroll`, then a new `snapshot`. |
 | needs a grant for the site | `request_origin`, then the same call once more. |
 | the person declined | Stop that step and tell the user. |
-| `unavailable`: no page loaded | The tab sleeps (`list_tabs` says so). `navigate` does not wake it, whatever it answers: `open_tab` its address again and go on in the new tab. |
+| `unavailable`: no page loaded | The tab sleeps, crashed or never loaded (`list_tabs` says which). `navigate` it to its address, then `wait_for`: it loads in the background. If it still answers this, Emblem is 0.1.7 or older: `open_tab` the address and go on in the new tab. |
 | `busy` | Another ask waits for the person, or there are too many calls or tabs. Wait for the answer; close tabs. |
-| it did not answer in time | It may still have run. Look with `list_tabs` or `snapshot` before you repeat it. |
+| `dialog_opened`, or "a question now waits on this tab" | The click was made, and the page asks something ("Are you sure?"). **Do not click again.** `handle_dialog {tab, accept: false}` cancels it and tells you what it asked. Use `accept: true` only if that is what the user asked for: in a session it waits for the person. Then take a new `snapshot`. |
+| the page asks a question and stands still | Nothing was done. Answer the question with `handle_dialog` first, then make the call again. |
+| some fields may not be filled | A field opened a question. Answer it with `handle_dialog`, then take a new `snapshot` and fill in what is missing. |
+| it did not answer in time (anything else) | It may still have run. Look with `list_tabs` or `snapshot` before you repeat it. |
+| another control inside | The target holds a button or link of its own. Use the ref of the inner one from a `snapshot`. |
+| the field does not hold the text | The page refused or changed it. Take a new `snapshot` and look at the field before you try again. |
 | the session ended | Stop. `request_session` only if the user still needs the browser. |
 | Emblem is not running, or its socket is not open | Ask the user to start Emblem, or to look at Agent access. |
 
