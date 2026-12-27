@@ -507,7 +507,7 @@ fn all_definitions() -> Value {
         {
             "name": "find",
             "description": format!(
-                "Counts the places a text appears on a page (plain text of at most {MAX_FIND_CHARS} characters; highlights are removed before answering). Or set `refs: true` to search interactive snapshot refs across frames by role, accessible name, or non-secret text/value (returning matches inside an untrusted block; never matches or echoes password/OTP/payment plaintext)."
+                "Counts the places a text appears on a page (plain text of at most {MAX_FIND_CHARS} characters; highlights are removed before answering). Or set `refs: true` to search the interactive elements the page has now, across frames, by role, accessible name, or non-secret text/value; no `snapshot` is needed first, and the refs it returns work in `act` and `fill_form` (returning matches inside an untrusted block; never matches or echoes password/OTP/payment plaintext)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -561,7 +561,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. After a move the old refs are gone: take a new `snapshot`. `loading`: this page, or the next one, had not finished. A page may also move later: if you expect that, use `wait_for` with a text of the next page. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1190,7 +1190,9 @@ impl Tools {
     /// What `fail` says of an error, before any word about the session's end.
     fn fail_words(&mut self, error: &CallError) -> String {
         if let CallError::Engine { code, message } = error {
-            if code != &"web-engine" && quotes_a_page(message) {
+            if code != &"web-engine"
+                && (quotes_a_page(message) || message.starts_with(session::STALE_REF))
+            {
                 // Emblem's exact words, but they carry a page's: inside an untrusted block.
                 let mut text = format!(
                     "Emblem refused: {code}. Its message names a page's address or words, so it is inside the block below."
@@ -1219,6 +1221,10 @@ impl Tools {
             if code == &"web-engine" && message.starts_with("not focused: ") {
                 let text = "Emblem refused: the target cannot take the keyboard, and something else on the page has it, so no key was pressed. Take the ref of the field or button itself from a new snapshot, or click the target first. What has the keyboard is in the block below.\n";
                 return format!("{text}{}", self.block(message));
+            }
+            // The action went through: said as a refusal, the agent would do it twice.
+            if code == &"web-engine" && message.starts_with(session::ACT_UNREAD) {
+                return "The action was done, but the page changed while Emblem read it, so there is no answer about the page. Do not do it again: take a new snapshot and see what happened.".to_owned();
             }
             // Emblem read the field back (`agent_type.js`): what it holds instead is not in here.
             if code == &"web-engine" && message.starts_with("not filled: ") {

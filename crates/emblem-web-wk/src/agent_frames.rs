@@ -541,7 +541,8 @@ fn act_native_with_fallback(
                                     .map(|s| s.to_string())
                                     .unwrap_or_default();
                                 let navigated = !url_after.is_empty() && url_after != url_before;
-                                let act_json = format_agent_act_result(&summary, true, navigated);
+                                let act_json =
+                                    format_agent_act_result(&summary, true, navigated, &url_before);
                                 finish_with_snapshot(ctx_settle, act_json);
                             },
                         );
@@ -946,7 +947,7 @@ pub(crate) fn find_refs_on_tab(
         reply,
         max_units,
     } = req;
-    let script = agent_find_refs_script(query, max_results);
+    let script = agent_find_refs_script(query, max_results, "");
     let children = delegate.agent_frames_list();
     if children.is_empty() {
         eval_in_frame(web, world, None, &script, max_units, move |value| {
@@ -1011,13 +1012,13 @@ pub(crate) fn find_refs_on_tab(
         }
     });
 
-    for (idx, (_fid, frame_info)) in children.into_iter().enumerate() {
+    for (idx, (fid, frame_info)) in children.into_iter().enumerate() {
         let c_child = Rc::clone(&collector);
         eval_in_frame(
             web,
             world,
             Some(&frame_info),
-            &script,
+            &agent_find_refs_script(query, max_results, &format!("{fid}:")),
             max_units,
             move |res| {
                 if let Ok(mut c) = c_child.try_borrow_mut() {

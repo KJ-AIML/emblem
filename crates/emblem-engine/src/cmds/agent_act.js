@@ -594,7 +594,9 @@
     return JSON.stringify({
       summary,
       is_trusted: false,
-      navigated: String(location.href || "") !== urlBefore,
+      // A frame's address is not the tab's.
+      navigated: !refId.includes(":") && String(location.href || "") !== urlBefore,
+      url_before: refId.includes(":") ? null : urlBefore,
     });
   }
 

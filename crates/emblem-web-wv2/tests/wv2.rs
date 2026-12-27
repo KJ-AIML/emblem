@@ -88,6 +88,7 @@ mod win {
         "agent_sees_only_the_frames_of_its_own_tab",
         "agent_keys_reach_only_the_element_they_name",
         "agent_fills_what_the_page_keeps_and_says_when_it_does_not",
+        "agent_finds_without_a_snapshot_and_hears_where_the_tab_went",
     ];
 
     const T1: TabId = TabId(1);
@@ -254,6 +255,10 @@ mod win {
             }
             return;
         }
+        // A server that thinks before it answers.
+        if path == "/agent-slow" {
+            std::thread::sleep(Duration::from_millis(1_200));
+        }
         if path == "/dl/slow" {
             const TOTAL: usize = 131_072; // 128 KiB
             const CHUNK: usize = 8_192;
@@ -316,6 +321,36 @@ mod win {
                  <a href='/second' style='position:fixed;left:20px;top:20px;width:200px;\
                  height:40px'>Second</a>"
                     .to_owned(),
+            ),
+            "/agent-slow" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>slow</title><body><a href='/agent-slow'>Send it</a>\
+                 <button>Second</button><button>Arrived here</button>"
+                    .to_owned(),
+            ),
+            "/agent-leaves" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>frame</title><body><a href='#here'>Within the frame</a>\
+                 <a href='/agent-slow' target=_top>Whole tab</a>"
+                    .to_owned(),
+            ),
+            // Draws itself: an address and a button of its own once its server has answered.
+            "/agent-moves" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><title>moves</title><body><button id=go>Open editor</button>\
+                     <button onclick='this.textContent=`Like 4`;menu.hidden=true'>Like 3</button>\
+                     <div id=menu><button>Remove it</button></div>\
+                     <button>Stay here</button>\
+                     <iframe src='/agent-leaves'></iframe>\
+                     <iframe src='http://localhost:{port}/agent-leaf-clear'></iframe>\
+                     <script>go.onclick=()=>fetch('/second').then(()=>{{history.pushState(0,'','/agent-moves/edit');\
+                     const b=document.createElement('button');b.textContent='Publish draft';\
+                     document.body.append(b);go.remove()}})</script>"
+                ),
             ),
             "/agent-cover" => (
                 "200 OK",
@@ -4131,6 +4166,168 @@ mod win {
                 }
             }
 
+            "agent_finds_without_a_snapshot_and_hears_where_the_tab_went" => {
+                let page = url(port, "/agent-moves");
+                let made = create_and_load(&mut h, T1, page, false, StoreKey::World, r);
+                r.check(made.is_some(), "the page loads");
+                h.pump_for(500);
+                let find = |h: &mut Harness, query: &str| {
+                    h.agent(|reply| Effect::AgentFindRefs {
+                        tab: T1,
+                        query: query.to_owned(),
+                        max_results: 20,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                let ref_in = |found: &str| {
+                    found
+                        .split_once("\"ref_id\":\"")
+                        .and_then(|(_, after)| after.split_once('"'))
+                        .map(|(id, _)| id.to_owned())
+                        .unwrap_or_default()
+                };
+                let click = |h: &mut Harness, ref_id: &str| {
+                    let started = Instant::now();
+                    let said = h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id: ref_id.to_owned(),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    (said.unwrap_or_else(|e| e), started.elapsed())
+                };
+                // No snapshot was ever taken.
+                let open = find(&mut h, "open editor");
+                r.check(
+                    ref_in(&open).starts_with('e'),
+                    &format!("found: {open:.300}"),
+                );
+                let framed = find(&mut h, "whole tab");
+                r.check(
+                    ref_in(&framed).starts_with("f1:e"),
+                    &format!("found in a frame, by the frame's name: {framed:.300}"),
+                );
+                let other_site = find(&mut h, "clear");
+                r.check(
+                    ref_in(&other_site).starts_with("f2:e"),
+                    &format!("found in another site's frame: {other_site:.300}"),
+                );
+                // Another frame is put before them: each keeps its name.
+                let put = h.eval(
+                    T1,
+                    "document.body.prepend(Object.assign(document.createElement('iframe'),\
+                     {src:'/menu'})),1",
+                );
+                h.pump_for(500);
+                let (still, new) = (find(&mut h, "whole tab"), find(&mut h, "second"));
+                r.check(
+                    put.is_ok()
+                        && ref_in(&still) == ref_in(&framed)
+                        && ref_in(&new).starts_with("f3:"),
+                    &format!("a frame keeps its name: {still:.200} {new:.300}"),
+                );
+                let like = find(&mut h, "like");
+                let (_, _) = click(&mut h, &ref_in(&like));
+                let (like, hidden) = (find(&mut h, "like"), find(&mut h, "remove it"));
+                r.check(
+                    like.contains("Like 4")
+                        && like.contains("\"count\":1")
+                        && ref_in(&hidden).is_empty(),
+                    &format!("only what the page shows now: {like:.300} {hidden:.100}"),
+                );
+                let stay = find(&mut h, "stay here");
+                let (stayed, took) = click(&mut h, &ref_in(&stay));
+                r.check(
+                    stayed.contains("\"navigated\":false")
+                        && stayed.contains("\"loading\":false")
+                        && (Duration::from_millis(200)..Duration::from_secs(2)).contains(&took),
+                    &format!("a click that goes nowhere ({took:?}): {stayed:.200}"),
+                );
+                let within = find(&mut h, "within the frame");
+                let (within, _) = click(&mut h, &ref_in(&within));
+                r.check(
+                    within.contains("\"navigated\":false"),
+                    &format!("a frame moved, not the tab: {within:.200}"),
+                );
+                h.events.borrow_mut().clear();
+                let (moved, _) = click(&mut h, &ref_in(&open));
+                r.check(
+                    moved.contains("\"navigated\":true")
+                        && moved.contains("/agent-moves/edit")
+                        && moved.contains("Publish draft"),
+                    &format!("the page is read after it moved: {moved:.600}"),
+                );
+                // The address changed without a new page: the tab must not stay "loading".
+                h.pump_for(500);
+                let events = h.events.borrow().clone();
+                let committed = events
+                    .iter()
+                    .rposition(|e| matches!(e, WebEvent::Committed { .. }));
+                let finished = events
+                    .iter()
+                    .rposition(|e| matches!(e, WebEvent::LoadFinished { .. }));
+                r.check(
+                    committed.is_some() && finished > committed,
+                    &format!("the load ends after `pushState`: {committed:?} {finished:?}"),
+                );
+                let publish = find(&mut h, "publish");
+                r.check(
+                    publish.contains("\"count\":1"),
+                    &format!("what the page added since is found: {publish:.300}"),
+                );
+                let (gone, _) = click(&mut h, &ref_in(&open));
+                r.check(
+                    gone.contains("stale-ref"),
+                    &format!("a gone button: {gone:.200}"),
+                );
+                // Off the frame's link, the whole tab goes to a page whose server is slow.
+                let top = find(&mut h, "whole tab");
+                let (left, took) = click(&mut h, &ref_in(&top));
+                r.check(
+                    left.contains("\"navigated\":true") && left.contains("/agent-slow"),
+                    &format!("a slow page is waited for ({took:?}): {left:.300}"),
+                );
+                // The same page again, new: no snapshot names anything on it.
+                h.events.borrow_mut().clear();
+                let again = h.apply(&Effect::Navigate {
+                    tab: T1,
+                    url: url(port, "/agent-slow"),
+                });
+                let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(again.is_ok() && fin.is_some(), "the slow page loads again");
+                let there = find(&mut h, "arrived here");
+                r.check(
+                    ref_in(&there)
+                        .strip_prefix('e')
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|n| n > 2_000),
+                    &format!("a page only `find` has seen has numbers of its own: {there:.300}"),
+                );
+                let (old, _) = click(&mut h, "e2");
+                r.check(
+                    old.contains("stale-ref"),
+                    &format!("a ref of the page before names nothing here: {old:.200}"),
+                );
+                // A link to the address the tab is on.
+                for _ in 0..2 {
+                    let send = find(&mut h, "send it");
+                    let (sent, took) = click(&mut h, &ref_in(&send));
+                    r.check(
+                        sent.contains("\"navigated\":true"),
+                        &format!(
+                            "a new page at the same address ({took:?}): {sent:.200} {send:.300}"
+                        ),
+                    );
+                    h.pump_for(300);
+                }
+            }
             "agent_fills_what_the_page_keeps_and_says_when_it_does_not" => {
                 // `agent_editor.html`: `kept` is what the page keeps, whatever the fields show.
                 let words = "ช่างภาพ \"บันทึก\" วันหยุดที่ริมทะเล และเล่าว่าเช้านั้นลมแรงกว่าปกติ ".repeat(6);

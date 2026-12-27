@@ -1665,6 +1665,32 @@ impl Engine {
         }
     }
 
+    /// `answer`, where a stale ref also says why, with the page `tab` shows now: that page has no
+    /// element of that name, so either it changed or the ref is from another page.
+    pub(super) fn with_stale_reason<T>(
+        &self,
+        tab: TabId,
+        answer: Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        answer.map_err(|mut e| {
+            if e.message == crate::cmds::STALE_REF_MESSAGE {
+                let page = self
+                    .state
+                    .strip_holding(tab)
+                    .and_then(|s| s.get(tab))
+                    .and_then(|t| t.url.as_ref())
+                    .map_or_else(String::new, |u| {
+                        format!(" ({})", u.display_without_credentials())
+                    });
+                e.message = format!(
+                    "{}. The page the tab shows now{page} does not have that element: the page changed, or the ref is from another page.",
+                    e.message
+                );
+            }
+            e
+        })
+    }
+
     /// Parses, caches, and optionally diffs (`since`) an `agent.snapshot` result (ADR-009 1b).
     fn finish_agent_snapshot(
         &mut self,
@@ -1729,18 +1755,25 @@ impl Engine {
             None => ("(no prior snapshot)".to_owned(), true),
         };
 
-        let dialog_opened = self
-            .state
-            .strip
-            .get(tab)
-            .is_some_and(|t| !t.dialogs.is_empty());
+        // The page may have moved after the click was looked at and before the page was read.
+        let moved = act.url_before.is_some_and(|before| {
+            !before.is_empty()
+                && !snap.url.is_empty()
+                && before != snap.url
+                && SiteUrl::parse(&before).ok() != SiteUrl::parse(&snap.url).ok()
+        });
+        let now = self.state.strip_holding(tab).and_then(|s| s.get(tab));
+        let dialog_opened = now.is_some_and(|t| !t.dialogs.is_empty());
+        let loading = act.loading || now.is_some_and(|t| t.loading);
         let out = crate::cmds::AgentActOutput {
             summary: act.summary,
             is_trusted: act.is_trusted,
             snapshot_id: snap_id,
             diff,
             changed,
-            navigated: act.navigated,
+            navigated: act.navigated || moved,
+            url: snap.url,
+            loading,
             dialog_opened,
         };
         serde_json::to_value(out)
@@ -2158,7 +2191,10 @@ impl Engine {
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentFillForm { .. }))
                 {
                     let answer = match value {
-                        Ok(text) => self.finish_agent_fill_form(tab, text, max_chars),
+                        Ok(text) => {
+                            let done = self.finish_agent_fill_form(tab, text, max_chars);
+                            self.with_stale_reason(tab, done)
+                        }
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -2294,7 +2330,10 @@ impl Engine {
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentAct { .. }))
                 {
                     let answer = match value {
-                        Ok(text) => self.finish_agent_act(tab, text, max_chars),
+                        Ok(text) => {
+                            let done = self.finish_agent_act(tab, text, max_chars);
+                            self.with_stale_reason(tab, done)
+                        }
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -2309,7 +2348,10 @@ impl Engine {
                 }) = self.take_wait(*reply, |w| matches!(w, Wait::AgentSnapshot { .. }))
                 {
                     let answer = match value {
-                        Ok(text) => self.finish_agent_snapshot(tab, text, max_chars, since),
+                        Ok(text) => {
+                            let done = self.finish_agent_snapshot(tab, text, max_chars, since);
+                            self.with_stale_reason(tab, done)
+                        }
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }

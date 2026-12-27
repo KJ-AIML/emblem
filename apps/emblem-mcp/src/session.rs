@@ -50,6 +50,11 @@ pub const PROFILE_CHANGED: &str = "the profile changed";
 pub const NEEDS_GRANT: &str = "call agent.requestOrigin";
 /// `emblem_engine::cmds::AGENT_CONFIRM_DECLINED`.
 pub const DECLINED: &str = "the person declined";
+/// How the message about a ref the page does not have begins (`STALE_REF_MESSAGE`).
+pub const STALE_REF: &str = "stale-ref";
+
+/// How the error begins when an action was done and the page could not be read (`ACT_UNREAD_PREFIX`).
+pub const ACT_UNREAD: &str = "done, not read: ";
 /// `emblem_engine::cmds::AGENT_CONFIRM_PAGE_CHANGED`.
 pub const PAGE_CHANGED: &str = "the page changed while the person was asked; ask again";
 /// `emblem_engine::cmds::AGENT_CONFIRM_CANT_PROVE`.
@@ -140,6 +145,8 @@ pub fn hint(message: &str) -> Option<&'static str> {
         Some(
             "The person did not allow this in Emblem. Do not try to reach the same result another way: tell the user what you wanted to do and why.",
         )
+    } else if message.starts_with(STALE_REF) {
+        Some("Take a new snapshot, or `find` with `refs: true`, and use a ref from its answer.")
     } else if message.starts_with(PAGE_CHANGED) {
         Some("Take a new snapshot before you try again.")
     } else if message.contains("needs an agent session in") {
@@ -166,6 +173,9 @@ mod tests {
     fn the_sentences_are_emblems_own() {
         use emblem_engine::cmds;
         assert_eq!(SESSION_DENIED, cmds::AGENT_SESSION_DENIED);
+        assert!(cmds::STALE_REF_MESSAGE.starts_with(STALE_REF));
+        assert_eq!(ACT_UNREAD, cmds::ACT_UNREAD_PREFIX);
+        assert!(hint(cmds::STALE_REF_MESSAGE).is_some_and(|h| h.contains("new snapshot")));
         assert_eq!(NEEDS_SESSION, cmds::AGENT_NEEDS_SESSION);
         assert_eq!(ACCESS_IS_OFF, cmds::AGENT_TEST_WORLD_ONLY);
         assert_eq!(ACCESS_TURNED_OFF, cmds::AGENT_ACCESS_OFF);

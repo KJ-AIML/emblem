@@ -9,6 +9,8 @@
 //! (vault is UI-only) and R4 (private tabs hidden from scripts outside test worlds) apply as on
 //! every other `Surfaces::SCRIPT` command.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use emblem_domain::dialogs::MAX_ANSWER;
 use emblem_domain::{BrowserState, DialogAnswer, DialogKind, Event};
 use emblem_primitives::{DisabledReason, ErrorCode, ReplyId, SpaceId, TabId};
@@ -75,6 +77,9 @@ pub const AGENT_CANT_MARK_HERE: &str = "Emblem can't mark refs in a screenshot, 
 
 /// How long `agent.requestSession` waits for the person on the real profile before it is denied.
 pub const AGENT_SESSION_ASK_MS: u64 = 120_000;
+
+/// How the error begins when an action was done and the page could not be read after it.
+pub const ACT_UNREAD_PREFIX: &str = "done, not read: ";
 
 /// Message returned when a ref is no longer valid in the current document (ADR-009 decision 2).
 pub const STALE_REF_MESSAGE: &str = "stale-ref: take a new snapshot";
@@ -986,7 +991,16 @@ pub struct AgentActOutput {
     pub snapshot_id: String,
     pub diff: String,
     pub changed: bool,
+    /// The tab already showed another address, or a new page, when the call answered. A page may
+    /// still move
+    /// later: `url` and `loading` say where it was then.
     pub navigated: bool,
+    /// The tab's address when the call answered.
+    #[serde(default)]
+    pub url: String,
+    /// The tab was loading when the call answered: the page it shows, or the next one.
+    #[serde(default)]
+    pub loading: bool,
     pub dialog_opened: bool,
 }
 
@@ -996,6 +1010,12 @@ pub(crate) struct RawActResult {
     pub summary: String,
     pub is_trusted: bool,
     pub navigated: bool,
+    /// The tab's address before the action; none from a frame, whose address is not the tab's.
+    #[serde(default)]
+    pub url_before: Option<String>,
+    /// The engine saw another page on its way that had not arrived yet.
+    #[serde(default)]
+    pub loading: bool,
 }
 
 fn call_token(settle: Option<ReplyId>) -> String {
@@ -1101,11 +1121,17 @@ pub fn parse_agent_act_locate(raw: &str) -> LocateOutcome {
 }
 
 /// Serializes the `act` object of the `{ act, snapshot }` envelope returned by `Effect::AgentAct`.
-pub fn format_agent_act_result(summary: &str, is_trusted: bool, navigated: bool) -> String {
+pub fn format_agent_act_result(
+    summary: &str,
+    is_trusted: bool,
+    navigated: bool,
+    url_before: &str,
+) -> String {
     serde_json::json!({
         "summary": summary,
         "is_trusted": is_trusted,
         "navigated": navigated,
+        "url_before": url_before,
     })
     .to_string()
 }
@@ -1760,14 +1786,28 @@ pub struct AgentFindRefsOutput {
     pub truncated: bool,
 }
 
-/// Builds the isolated-world JavaScript invocation for `agent.findRefs`.
-/// Arguments are serialized as JSON data, never hand-spliced into code.
-pub fn agent_find_refs_script(query: &str, max_results: usize) -> String {
+/// How many searches were made: each starts a page nobody has named at numbers of its own.
+static FINDS: AtomicU32 = AtomicU32::new(0);
+
+/// Builds the isolated-world JavaScript invocation for `agent.findRefs`: it maps the page as it is
+/// now (`agent_snapshot.js`, with the frame's `ref_prefix`), then searches that map, so it finds
+/// what no snapshot has named yet. Arguments are serialized as JSON data, never hand-spliced into
+/// code.
+pub fn agent_find_refs_script(query: &str, max_results: usize, ref_prefix: &str) -> String {
     let opts = serde_json::json!({
         "query": query,
         "maxResults": max_results,
     });
-    format!("({AGENT_FIND_REFS_JS})({opts})")
+    let turn = FINDS.fetch_add(1, Ordering::Relaxed) % 500;
+    let first = turn.saturating_add(1).saturating_mul(2_000);
+    let map = serde_json::json!({
+        "mode": SnapshotMode::Interactive,
+        "maxChars": 1,
+        "refPrefix": ref_prefix,
+        "firstRef": first,
+    });
+    // One expression: the engines take what it evaluates to.
+    format!("(({AGENT_SNAPSHOT_JS})({map}), ({AGENT_FIND_REFS_JS})({opts}))")
 }
 
 /// Parses the single-frame or multi-frame `{ main, frames }` JSON returned by `Effect::AgentFindRefs`.

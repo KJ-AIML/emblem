@@ -31,6 +31,11 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Open (2026-12-27, Windows agent, `fix/agent-tells-the-truth`):** what `find` and `act` answer.
+- `agent_find_refs_script(query, max, ref_prefix)` maps the page before it searches, so `find` needs no snapshot first. `emblem-web-wk/src/agent_frames.rs` passes `""` for the main frame and `f<N>:` for the others.
+- `agent.act` answers `url` and `loading` too; `format_agent_act_result` takes the address of before the action. The Mac does not wait for a page to move after a click (G-14), and for a ref in a frame `navigated` is always `false` there.
+- **Please check on the Mac** (that file was changed without a compiler): `cargo test -p emblem-web-wk --test wk -- --ignored agent`; then `find` with `refs: true` on a page with a frame, before any snapshot, and `act` on a ref it returned.
+
 **Open (2026-12-27, Windows agent, `fix/agent-thai-consequences`, #176):** which of an agent's actions wait for the person. Shared code only, no OS branch, so the Mac does the same.
 - `consequence.rs`: a button's name is matched against Thai words too. `engine/confirm.rs`: OK to a page's `confirm` or `prompt` is held.
 - **Please check on the Mac:** in a test world, an approved session answers a page's `confirm()`: Deny leaves it waiting, Allow once answers it.
