@@ -9672,12 +9672,13 @@ fn hidden_before_first_paint(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     );
 
     // What the control's controller holds with nothing hidden: find's colours (one user style sheet)
-    // and the gesture ledger and this test's probe (two user scripts).
+    // and the gesture ledger, a test world's frame tracker (`agent_frames`) and this test's probe
+    // (three user scripts).
     let (base_sheets, base_scripts) = (sheet_count(&h, T1), user_script_count(&h, T1));
     r.check(
         "control: no Curtain sheet and no Curtain script on a tab whose host has no rules",
         base_sheets == Some(1)
-            && base_scripts == Some(2)
+            && base_scripts == Some(3)
             && h.engine.curtain_state(T1) == Some((Some("127.0.0.1".to_owned()), false)),
         format!(
             "sheets {base_sheets:?}, scripts {base_scripts:?}, {:?}",

@@ -33,6 +33,7 @@ The real app, test worlds, sleep delay 1 minute, looked at after 2 minutes, one 
 | Pinned, plays sound, its Space is left | stopped, loaded again on return | played on |
 
 - 9 live tests with real pages (`tests/wk/live_work.rs`), the Windows cases and two of the Mac's own. A page of up to three frames answers in about 40 ms.
+- Every live WebKit test: 161 of 162 at first. `hidden_before_first_paint` failed the same without this change: it counted the user scripts of a page before a test world's views got the agent's frame tracker. Its number is corrected.
 - Each of seven parts was broken on purpose, and a live test failed each time.
 
 ## `[decided-by-agent]`
