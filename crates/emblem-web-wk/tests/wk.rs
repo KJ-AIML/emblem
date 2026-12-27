@@ -6558,7 +6558,9 @@ fn agent_never_clicks_through_what_covers_a_frame(
 /// #153: an agent's click reaches only what a person could click. A button under a banner, one with
 /// no size and one outside the view are refused and never clicked, in the page and in a frame, in
 /// a tab on screen and in one never shown (an agent's own tab: no window, no size). What can be
-/// clicked still is: a clear button, a checkbox drawn by its label, a custom element.
+/// clicked still is: a clear button, a checkbox drawn by its label. A custom element that is all
+/// button inside is refused by its own ref (#177: the click would press another control than the
+/// one named), and clicked by the button's.
 fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, r: &mut Report) {
     use emblem_engine::cmds::AgentAction;
 
@@ -6586,6 +6588,7 @@ fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, 
             ("Ghost", "not visible"),
             ("Parked", "not visible"),
             ("Pay in frame", "obscured:"),
+            ("Custom", "another control inside: button \"Inner\""),
         ] {
             for action in [
                 AgentAction::Click,
@@ -6613,7 +6616,7 @@ fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, 
             ("Subscribe", true),
             ("OK to all of the terms and more", true),
             ("Boxless", true),
-            ("Custom", true),
+            ("Inner", true),
             ("Go in frame", false),
         ] {
             let ref_id = ref_of(name);
@@ -6626,6 +6629,7 @@ fn agent_never_clicks_what_a_person_could_not(mtm: MainThreadMarker, port: u16, 
         }
         let clicked = log(&mut h);
         // WebKit may or may not call the click a label passes on trusted: only the order counts.
+        // The host hears the click on the button inside it.
         r.check(
             &format!("{place}: each got one click"),
             clicked.replace("-true", "").replace("-false", "") == "go,sub,terms,boxless,host|go",
