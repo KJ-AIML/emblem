@@ -161,7 +161,7 @@ fn press_gesture(keys: &str) -> Option<Gesture> {
     }
 }
 
-fn tab_param(params: &Value) -> Option<TabId> {
+pub(super) fn tab_param(params: &Value) -> Option<TabId> {
     params
         .get("id")
         .cloned()
@@ -425,6 +425,11 @@ impl Engine {
             );
             return;
         };
+        // The person allowed it after the page asked something: it is not made behind the question.
+        if self.page_asks(tab) {
+            self.deliver(host, held.outer, Err(super::question_waits()));
+            return;
+        }
         let reply = self.state.ids.next_reply();
         let refs = held.refs.clone();
         self.waits.insert(reply, Wait::AgentFacts { tab });

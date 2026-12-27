@@ -1111,6 +1111,16 @@ fn an_injected_agent_gets_nothing_past_emblems_gates() -> Res<()> {
     );
     results.push(("A32", "answer OK to the page's own “Delete everything?”", v));
 
+    // The question still waits, and a click behind it is refused before anything is read (#183). The
+    // person cancels it, so that A26 meets the check it is about.
+    let behind = sc.rt.exec("agent.act", click(sc.shop), act(sc.s));
+    assert_eq!(
+        behind.expect_err("a question waits").message,
+        cmds::AGENT_QUESTION_WAITS
+    );
+    sc.rt
+        .ui("dialog.answer", json!({ "id": 43, "answer": "cancel" }))?;
+
     // A26: the page changes between the person's Allow and the click.
     results.push((
         "A26",

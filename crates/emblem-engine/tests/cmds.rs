@@ -13998,6 +13998,139 @@ fn a_question_in_a_space_not_on_screen_waits() -> Res<()> {
     Ok(())
 }
 
+/// #183: a click that opens the page's own question is answered at once, and says so: the page can't
+/// be read while it waits, and "timed out" made agents click again. While it waits, nothing else is
+/// sent to the page, so no second click waits behind the question. Once it is answered, calls run.
+#[test]
+fn a_click_that_opens_a_question_says_so_and_nothing_queues_behind_it() -> Res<()> {
+    let site = "https://shop.example/";
+    for approved in [false, true] {
+        let (mut w, s, shop) = shop_world(true)?;
+        let call = || {
+            if approved {
+                act_call(s)
+            } else {
+                Call::script()
+            }
+        };
+        let reply = act(&mut w, shop, call())?;
+        if approved {
+            answer_facts(&mut w, vec![fact("button", "button", "Clear list", false)])?;
+        }
+        let sent = acts_sent(&w);
+        assert_eq!(sent.len(), 1);
+        page_asks(&mut w, shop, 1, asks_ok("Clear it?"), site)?;
+        let got = answer_of(&w, reply)?.ok_or("no answer")??;
+        assert_eq!(got["dialog_opened"], true);
+        assert_eq!(got["summary"], cmds::AGENT_ACT_ASKED);
+        assert_eq!(got["is_trusted"], false, "not known, so not claimed");
+        assert_eq!(got["snapshot_id"], "");
+        assert!(!got.to_string().contains("Clear it?"));
+        assert!(w.web.applied.contains(&Effect::AgentCancel {
+            tab: shop,
+            reply: sent[0].0,
+        }));
+        // The page's late answer and the timer are nobody's.
+        w.web_event(WebEvent::EvalResult {
+            reply: sent[0].0,
+            value: Ok(act_payload("clicked")),
+        })?;
+        w.web_event(WebEvent::TimerFired { reply: sent[0].0 })?;
+        assert!(answer_of(&w, reply)?.is_some(), "one answer");
+        // Nothing is sent to the page while it waits.
+        let applied = w.web.applied.len();
+        for (id, params) in [
+            (
+                "agent.act",
+                json!({ "id": shop.0, "ref_id": "e1", "action": "click" }),
+            ),
+            (
+                "agent.fillForm",
+                json!({ "id": shop.0, "fields": [{ "ref_id": "e1", "value": "x" }] }),
+            ),
+            ("agent.snapshot", json!({ "id": shop.0 })),
+            ("agent.findRefs", json!({ "id": shop.0, "query": "x" })),
+            (
+                "agent.waitFor",
+                json!({ "id": shop.0, "condition": "text", "value": "x" }),
+            ),
+            ("agent.pageInfo", json!({ "id": shop.0 })),
+            ("page.text", json!({ "id": shop.0 })),
+        ] {
+            let err = w.exec(id, params, call()).expect_err(id);
+            assert_eq!(err.message, cmds::AGENT_QUESTION_WAITS, "{id}");
+        }
+        assert_eq!(w.web.applied.len(), applied);
+        // Answered: the next click goes to the page.
+        let cancel = json!({ "id": shop.0, "accept": false });
+        w.exec("agent.handleDialog", cancel, call())?;
+        act(&mut w, shop, call())?;
+        if approved {
+            assert_eq!(facts_asked(&w).len(), 2);
+        } else {
+            assert_eq!(acts_sent(&w).len(), 2);
+        }
+    }
+    Ok(())
+}
+
+/// #183: the other calls a question cuts short say what is known, and a held click the person allowed
+/// after a question came is not made behind it. A question that does not stop the page (a camera) and
+/// one of another tab change nothing.
+#[test]
+fn a_question_ends_what_waits_on_its_page_only() -> Res<()> {
+    let site = "https://shop.example/";
+    let (mut w, s, shop) = shop_world(true)?;
+    let other = w.open(json!({ "url": "https://other.example/" }))?;
+    let fields = json!({ "id": shop.0, "fields": [{ "ref_id": "e1", "value": "x" }] });
+    let fill = w.pending("agent.fillForm", fields, Call::script())?;
+    let look = w.pending("agent.snapshot", json!({ "id": shop.0 }), Call::script())?;
+    let click = act(&mut w, shop, Call::script())?;
+    page_asks(
+        &mut w,
+        other,
+        1,
+        asks_ok("Leave?"),
+        "https://other.example/",
+    )?;
+    let camera = DialogKind::Permission {
+        what: emblem_domain::dialogs::Capture::Camera,
+    };
+    page_asks(&mut w, shop, 2, camera, site)?;
+    for reply in [fill, look, click] {
+        assert_eq!(answer_of(&w, reply)?, None);
+    }
+    page_asks(&mut w, shop, 3, asks_ok("Sure?"), site)?;
+    let words = |w: &World, reply| -> Res<String> {
+        Ok(answer_of(w, reply)?
+            .ok_or("no answer")?
+            .expect_err("ended")
+            .message)
+    };
+    assert_eq!(words(&w, fill)?, cmds::AGENT_FILL_ASKED);
+    assert_eq!(words(&w, look)?, cmds::AGENT_QUESTION_WAITS);
+    assert!(answer_of(&w, click)?.ok_or("no answer")?.is_ok());
+
+    // Held for the person, and the page asks before they press Allow once.
+    let (mut w, s2, shop) = {
+        drop(w);
+        let _ = s;
+        shop_world(true)?
+    };
+    let outer = act(&mut w, shop, act_call(s2))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+    page_asks(&mut w, shop, 1, asks_ok("Sure?"), site)?;
+    assert_eq!(answer_of(&w, outer)?, None, "the bar still waits");
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert_eq!(words(&w, outer)?, cmds::AGENT_QUESTION_WAITS);
+    assert!(acts_sent(&w).is_empty());
+    Ok(())
+}
+
 /// The person allowed one question, and that is the one answered: if it went (they answered it
 /// themselves) and another waits, the call does not run. On a high-risk site the same holds after
 /// the proof.

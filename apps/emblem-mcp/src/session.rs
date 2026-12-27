@@ -55,6 +55,11 @@ pub const STALE_REF: &str = "stale-ref";
 
 /// How the error begins when an action was done and the page could not be read (`ACT_UNREAD_PREFIX`).
 pub const ACT_UNREAD: &str = "done, not read: ";
+/// `emblem_engine::cmds::AGENT_QUESTION_WAITS`.
+pub const QUESTION_WAITS: &str =
+    "the page asks a question and stands still until it is answered: call agent.handleDialog first";
+/// `emblem_engine::cmds::AGENT_FILL_ASKED`.
+pub const FILL_ASKED: &str = "the page asked a question while the form was being filled, so some fields may not be filled: call agent.handleDialog, then look at the page";
 /// `emblem_engine::cmds::AGENT_CONFIRM_PAGE_CHANGED`.
 pub const PAGE_CHANGED: &str = "the page changed while the person was asked; ask again";
 /// `emblem_engine::cmds::AGENT_CONFIRM_CANT_PROVE`.
@@ -147,6 +152,14 @@ pub fn hint(message: &str) -> Option<&'static str> {
         )
     } else if message.starts_with(STALE_REF) {
         Some("Take a new snapshot, or `find` with `refs: true`, and use a ref from its answer.")
+    } else if message.starts_with(QUESTION_WAITS) {
+        Some(
+            "Nothing was done. Answer the question with handle_dialog (`accept: false` cancels it, and the answer says what it asked), then try again.",
+        )
+    } else if message.starts_with(FILL_ASKED) {
+        Some(
+            "Answer the question with handle_dialog (`accept: false` cancels it, and the answer says what it asked), then take a new snapshot to see what the fields hold.",
+        )
     } else if message.starts_with(PAGE_CHANGED) {
         Some("Take a new snapshot before you try again.")
     } else if message.contains("needs an agent session in") {
@@ -184,6 +197,11 @@ mod tests {
         assert_eq!(ORIGIN_SESSION_ENDED, cmds::AGENT_ORIGIN_SESSION_ENDED);
         assert_eq!(DECLINED, cmds::AGENT_CONFIRM_DECLINED);
         assert_eq!(PAGE_CHANGED, cmds::AGENT_CONFIRM_PAGE_CHANGED);
+        assert_eq!(QUESTION_WAITS, cmds::AGENT_QUESTION_WAITS);
+        assert_eq!(FILL_ASKED, cmds::AGENT_FILL_ASKED);
+        for asked in [QUESTION_WAITS, FILL_ASKED] {
+            assert!(hint(asked).is_some_and(|h| h.contains("handle_dialog")));
+        }
         assert_eq!(CANT_PROVE, cmds::AGENT_CONFIRM_CANT_PROVE);
         assert_eq!(ORIGIN_DENIED, cmds::AGENT_ORIGIN_DENIED);
         let origin = emblem_primitives::SiteUrl::parse("https://a.example/")
