@@ -71,14 +71,21 @@
 //!   the inspector's page has loaded (measured,
 //!   `inspector_opens_for_one_view_and_never_for_a_private_one`). Closing the inspected view closes
 //!   its inspector window.
+//! - **What keeps a tab awake** (#114, `live_work`): `-[WKWebView _isPlayingAudio]` (observed: it changes
+//!   as the page's sound starts and stops, the view hidden or not), `_displayCaptureState` (observed;
+//!   the camera's and the microphone's are public) and `-[WKWebView _frames:]`, the tree of the page's
+//!   frames, those of other sites too (`_WKFrameTreeNode`: `info`, `childFrames`). All three measured on
+//!   macOS 27.2. `Capabilities::live_work` is `WKWebView` answering the three.
 //!
 #![allow(unsafe_code)]
 
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, Sel};
 use objc2::{ClassType, msg_send, sel};
-use objc2_foundation::{NSArray, NSString};
-use objc2_web_kit::{WKContentWorld, WKPreferences, WKUserContentController, WKWebView};
+use objc2_foundation::{NSArray, NSInteger, NSString};
+use objc2_web_kit::{
+    WKContentWorld, WKFrameInfo, WKPreferences, WKUserContentController, WKWebView,
+};
 
 /// The content-process pid SPI's selector name.
 pub const CONTENT_PID: &str = "_webProcessIdentifier";
@@ -153,6 +160,75 @@ pub(crate) fn picture_in_picture_allowed(prefs: &WKPreferences) -> Option<bool> 
     // returns a `BOOL`, on the main thread.
     let allowed: Bool = unsafe { msg_send![prefs, _allowsPictureInPictureMediaPlayback] };
     Some(allowed.as_bool())
+}
+
+/// The property that says a page shares the screen.
+pub(crate) const DISPLAY_CAPTURE: &str = "_displayCaptureState";
+
+/// Does this WebKit say what a page is in the middle of (`live_work`)?
+pub(crate) fn has_live_work() -> bool {
+    let class = WKWebView::class();
+    class.responds_to(sel!(_isPlayingAudio))
+        && class.responds_to(sel!(_displayCaptureState))
+        && class.responds_to(sel!(_frames:))
+}
+
+/// Is `web`'s page audible now?
+pub(crate) fn plays_sound(web: &WKWebView) -> bool {
+    web.respondsToSelector(sel!(_isPlayingAudio)) && {
+        // SAFETY: the object answers the selector (checked just above); it takes no argument and
+        // returns a `BOOL`, on the main thread like every WKWebView call.
+        let on: Bool = unsafe { msg_send![web, _isPlayingAudio] };
+        on.as_bool()
+    }
+}
+
+/// Does `web`'s page share the screen or a window now?
+pub(crate) fn captures_display(web: &WKWebView) -> bool {
+    web.respondsToSelector(sel!(_displayCaptureState)) && {
+        // SAFETY: as above, for `_displayCaptureState` (no argument, an `NSInteger` enum whose 0 is
+        // "none").
+        let state: NSInteger = unsafe { msg_send![web, _displayCaptureState] };
+        state != 0
+    }
+}
+
+/// Tells `done` every frame of `web`'s page, the main one first. `None` when WebKit cannot say.
+pub(crate) fn frames(web: &WKWebView, done: impl Fn(Option<Vec<Retained<WKFrameInfo>>>) + 'static) {
+    if !web.respondsToSelector(sel!(_frames:)) {
+        return done(None);
+    }
+    let block = block2::RcBlock::new(move |tree: *mut AnyObject| {
+        crate::wk::guard(|| {
+            let mut all = Vec::new();
+            // SAFETY: WebKit passes an `_WKFrameTreeNode` or nil, alive for the call.
+            let whole = unsafe { tree.as_ref() }.is_some_and(|main| add_frames(main, &mut all));
+            done(whole.then_some(all));
+        });
+    });
+    // SAFETY: the object answers the selector (checked above); its one argument is a block that takes
+    // one object and returns nothing, which WebKit copies.
+    unsafe { msg_send![web, _frames: &*block] }
+}
+
+/// Adds the frame of `node` and those in it. False when a node is not what it should be.
+fn add_frames(node: &AnyObject, all: &mut Vec<Retained<WKFrameInfo>>) -> bool {
+    let class = node.class();
+    if !class.responds_to(sel!(info)) || !class.responds_to(sel!(childFrames)) {
+        return false;
+    }
+    // SAFETY: the object answers both selectors (checked just above); neither takes an argument, and
+    // each returns an object or nil.
+    let (info, children): (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) =
+        unsafe { (msg_send![node, info], msg_send![node, childFrames]) };
+    let Some(Ok(info)) = info.map(Retained::downcast::<WKFrameInfo>) else {
+        return false;
+    };
+    all.push(info);
+    let Some(Ok(children)) = children.map(Retained::downcast::<NSArray>) else {
+        return false;
+    };
+    children.iter().all(|child| add_frames(&child, all))
 }
 
 /// Does `web`'s page float a video now? The native view's own state, read without a script.

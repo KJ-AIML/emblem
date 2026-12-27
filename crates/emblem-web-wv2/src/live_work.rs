@@ -17,6 +17,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 
+use emblem_engine::cmds::{LIVE_WORK_SCRIPT, LIVE_WORK_WORD_UNITS, LiveWorkAnswer as Answer};
+
 use crate::cdp::{self, EvalInFrameRequest, MAX_FRAMES_PER_TAB};
 use crate::later;
 
@@ -28,62 +30,9 @@ const WORLD_NAME: &str = "emblem-live-work";
 const TRIES: u32 = 3;
 const TRY_AGAIN_MS: u32 = 400;
 
-/// The question. Its answer is `none`, `text`, `floats` or `both`.
-///
-/// Text counts when a text field's value is not the one the page came with, when the person changed
-/// the field (`:user-valid`, `:user-invalid`: a page may write the typed value back as the field's
-/// default, as React does), or when the field has the caret and is not empty (what was typed last is
-/// not "changed" until the caret leaves). A rich editor with anything in it counts, since nothing
-/// says who wrote it. Fields inside a closed shadow root cannot be seen.
-const SCRIPT: &str = r#"(() => {
-  const NOT_TEXT = ['hidden', 'button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'range',
-    'color', 'file'];
-  const changed = (el) => {
-    try { return el.matches(':user-valid, :user-invalid'); } catch (e) { return false; }
-  };
-  const field = (el, root) => el.value !== '' &&
-    (el.value !== el.defaultValue || changed(el) || root.activeElement === el);
-  const text = (root) => {
-    for (const el of root.querySelectorAll('input, textarea')) {
-      if ((el.localName === 'textarea' || !NOT_TEXT.includes(el.type)) && field(el, root)) {
-        return true;
-      }
-    }
-    for (const el of root.querySelectorAll('[contenteditable]')) {
-      if (el.isContentEditable && el.textContent.trim() !== '') { return true; }
-    }
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot && text(el.shadowRoot)) { return true; }
-    }
-    return false;
-  };
-  const typed = text(document) ||
-    (document.designMode === 'on' && !!document.body && document.body.textContent.trim() !== '');
-  const own = globalThis.documentPictureInPicture;
-  const floats = !!document.pictureInPictureElement || !!(own && own.window);
-  return typed ? (floats ? 'both' : 'text') : (floats ? 'floats' : 'none');
-})()"#;
-
-/// The longest word a frame may answer with.
-const MAX_WORD_UNITS: usize = 8;
-
-/// What a page said, all its frames together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct Answer {
-    pub(crate) text: bool,
-    pub(crate) floats: bool,
-}
-
 /// One frame's word. `None` for anything that is not one.
 fn parse_word(raw: &str) -> Option<Answer> {
-    let (text, floats) = match cdp::extract_string_result(raw, MAX_WORD_UNITS)?.as_str() {
-        "none" => (false, false),
-        "text" => (true, false),
-        "floats" => (false, true),
-        "both" => (true, true),
-        _ => return None,
-    };
-    Some(Answer { text, floats })
+    Answer::from_word(&cdp::extract_string_result(raw, LIVE_WORK_WORD_UNITS)?)
 }
 
 /// A frame with a process of its own, and the frame it is in.
@@ -212,18 +161,14 @@ impl Round {
                 frame_id: frame,
                 session_id: session,
                 world_name: WORLD_NAME,
-                expression: SCRIPT.to_owned(),
+                expression: LIVE_WORK_SCRIPT.to_owned(),
                 user_gesture: false,
                 await_promise: false,
             },
             move |reply| {
                 match reply.as_deref().and_then(parse_word) {
                     Some(said) => {
-                        let so_far = round.answer.get();
-                        round.answer.set(Answer {
-                            text: so_far.text || said.text,
-                            floats: so_far.floats || said.floats,
-                        });
+                        round.answer.set(round.answer.get().and(said));
                     }
                     None => round.unsure.set(true),
                 }
@@ -348,17 +293,5 @@ mod tests {
             Some(vec![apart("a", Some("page")), apart("b", None)])
         );
         assert_eq!(frames_apart("{}"), None);
-    }
-
-    /// Nothing a page holds may come back in the answer: every way out of the script is one of the
-    /// four words.
-    #[test]
-    fn the_script_returns_only_the_words() {
-        assert_eq!(SCRIPT.matches("return typed ?").count(), 1);
-        let last = SCRIPT.lines().rev().nth(1).unwrap_or_default();
-        assert_eq!(
-            last.trim(),
-            "return typed ? (floats ? 'both' : 'text') : (floats ? 'floats' : 'none');"
-        );
     }
 }

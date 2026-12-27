@@ -132,6 +132,7 @@ use crate::context_menu;
 use crate::curtain::{self, Answer, Curtain, Slot};
 use crate::dialog::{Desk, Handler, Once};
 use crate::gesture::{Ledger, MenuChoice, WindowPlan, window_plan};
+use crate::live_work;
 use crate::popup::Popups;
 use crate::reader_view::Gate;
 use crate::{collect, dialog, eval, wk};
@@ -814,6 +815,12 @@ define_class!(
                         tab: self.tab_or_held(),
                         url,
                     });
+                    // The engine takes the last page's capture as over. WebKit is slow to say that
+                    // one ended (up to 3 s), and says nothing when this page starts its own before
+                    // that: so it is told what WebKit says now, and the end when it comes.
+                    if live_work::captures(web) {
+                        self.captures(true);
+                    }
                 }
                 self.title_of(web);
             });
@@ -1138,9 +1145,19 @@ define_class!(
             _context: *mut c_void,
         ) {
             wk::guard(|| {
-                let is_title = key_path.is_some_and(|k| k.to_string() == TITLE);
-                if let (true, Some(web)) = (is_title, object.and_then(|o| o.downcast_ref::<WKWebView>())) {
+                let Some(web) = object.and_then(|o| o.downcast_ref::<WKWebView>()) else {
+                    return;
+                };
+                let key = key_path.map(NSString::to_string).unwrap_or_default();
+                if key == TITLE {
                     self.title_of(web);
+                } else if key == live_work::SOUND {
+                    self.send(WebEvent::Sound {
+                        tab: self.tab_or_held(),
+                        playing: crate::spi::plays_sound(web),
+                    });
+                } else if live_work::is_capture(&key) {
+                    self.captures(live_work::captures(web));
                 }
             });
         }
@@ -1216,7 +1233,28 @@ impl Delegate {
                 NSKeyValueObservingOptions::New,
                 std::ptr::null_mut(),
             );
+            for key in self.watched() {
+                web.addObserver_forKeyPath_options_context(
+                    self,
+                    &NSString::from_str(key),
+                    NSKeyValueObservingOptions::empty(),
+                    std::ptr::null_mut(),
+                );
+            }
         }
+    }
+
+    /// The properties observed for `live_work`: none on a reading view, whose page has no scripts.
+    fn watched(&self) -> impl Iterator<Item = &'static str> {
+        let page = !self.ivars().reader;
+        live_work::watched().filter(move |_| page)
+    }
+
+    fn captures(&self, on: bool) {
+        self.send(WebEvent::Capturing {
+            tab: self.tab_or_held(),
+            on,
+        });
     }
 
     /// Undoes `attach`: no more callbacks from `web`, and every dialog its page waits on is
@@ -1228,9 +1266,12 @@ impl Delegate {
         if let Ok(mut slot) = self.ivars().slot.try_borrow_mut() {
             slot.clear(web);
         }
-        // SAFETY: `attach` added exactly this observer for this key path, once; the setters take
-        // nil.
+        // SAFETY: `attach` added exactly this observer for these key paths, once each; the setters
+        // take nil.
         unsafe {
+            for key in self.watched() {
+                web.removeObserver_forKeyPath(self, &NSString::from_str(key));
+            }
             web.removeObserver_forKeyPath(self, &NSString::from_str(TITLE));
             web.setNavigationDelegate(None);
             web.setUIDelegate(None);

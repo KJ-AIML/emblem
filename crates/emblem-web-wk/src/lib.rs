@@ -32,6 +32,7 @@
 //! | `StartPick`, `EndPick` | the element picker is run in, or taken out of, the isolated world of the tab's page (`curtain`); its answer is `WebEvent::Picked` or `PickEnded` through a script message handler of that world |
 //! | `SetPageZoom`          | `WKWebView.pageZoom` of the tab's view, in thousandths (page zoom; a tab with no view does nothing): the whole page scales and its layout width follows |
 //! | `PictureInPicture`     | the request script of `pip` run once in the isolated world (`callAsyncJavaScript`, `onlyStart` as an argument): float the largest playing video of the main frame, or put the floating one back; the answer is one of five words, `WebEvent::PipResult`; a one-shot listener reports the video leaving picture in picture as `WebEvent::PipChanged`. Every normal view's preferences allow picture in picture (SPI `_setAllowsPictureInPictureMediaPlayback:` on `WKPreferences`, `spi`) |
+//! | `AskLiveWork`          | every frame of the page is asked, once, in the isolated world, whether it has text typed and not sent (`live_work`); `WebEvent::LiveWork`, with the view's own word on a floating video |
 //! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
 //! | `EraseStore`            | the engine's store of the key is emptied at once (`removeDataOfTypes:`) and 2 s later; the key is written to `pending-erase.txt`, and WebKit is asked to remove the store itself (`removeDataStoreForIdentifier:`) at 0, 3 and 15 s (it refuses while a view uses it, and for the rest of the run once one has); the outcome is a log line; what is still listed at the next launch is tried once more, before any view (`erase`). `Err` for `StoreKey::World`, never erased this way |
@@ -80,6 +81,7 @@ pub mod eval;
 pub mod find;
 pub mod forms;
 pub mod gesture;
+mod live_work;
 mod page_tools;
 pub mod pip;
 pub mod popup;
@@ -202,8 +204,8 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         // Public WKWebView API cannot inspect subresource bodies or native console.
         agent_network_bodies: false,
         agent_console_native: false,
-        // #114: the Mac's own signals come in a PR of their own; until then nothing is asked.
-        live_work: false,
+        // #114: sound, capture and floating videos from WebKit itself, text by asking the page.
+        live_work: spi::has_live_work(),
     }
 }
 
@@ -1334,6 +1336,20 @@ impl WebEngine for WkEngine {
                 );
                 Ok(None)
             }
+            Effect::AskLiveWork { tab, ask } => {
+                let view = self.view(*tab)?;
+                if view.reader {
+                    return Err(WebError::new("a reading view has nothing to lose"));
+                }
+                live_work::ask(
+                    &view.web,
+                    &self.content_world,
+                    *tab,
+                    *ask,
+                    Rc::clone(&self.events),
+                );
+                Ok(None)
+            }
             Effect::SetPageZoom { tab, permille } => {
                 // A tab with no view has nothing to zoom: its next commit gives the level again.
                 if let Some(view) = self.views.get(tab) {
@@ -1349,7 +1365,6 @@ impl WebEngine for WkEngine {
                 Ok(None)
             }
             Effect::FocusField
-            | Effect::AskLiveWork { .. }
             | Effect::Timer { .. }
             | Effect::ResizeWindowForTest { .. }
             | Effect::FetchIcon { .. }

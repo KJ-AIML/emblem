@@ -44,6 +44,9 @@ use objc2_web_kit::{
     WKWebsiteDataStore,
 };
 
+#[path = "wk/live_work.rs"]
+mod live_work;
+
 const TESTS: &[&str] = &[
     "ua_contains_safari_token",
     "isolated_eval_not_visible_to_page",
@@ -554,6 +557,9 @@ fn answer(mut stream: TcpStream) {
     }
     if path.starts_with("/slow") {
         std::thread::sleep(Duration::from_millis(2500));
+    }
+    if let Some(page) = live_work::page(&path, stream.local_addr().map_or(0, |a| a.port())) {
+        return reply(&mut stream, &page);
     }
     if path.starts_with("/popup") {
         return reply(&mut stream, POPUP_HTML);
@@ -5410,6 +5416,7 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "agent_element_facts_read_twice_agree" => {
             agent_element_facts_read_twice_agree(mtm, port, r)
         }
+        _ if live_work::run(name, mtm, port, r) => {}
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -14251,6 +14258,7 @@ fn main() {
     let filter: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let chosen: Vec<&str> = TESTS
         .iter()
+        .chain(live_work::TESTS)
         .copied()
         .filter(|t| filter.is_empty() || filter.iter().any(|f| t.contains(f.as_str())))
         .collect();
