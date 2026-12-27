@@ -145,8 +145,8 @@ impl World {
             .filter(|t| t.surface.is_some_and(|s| self.web.pending.contains(&s)))
             .map(|t| t.id)
             .collect();
-        // Every page dialog the web engine holds waits on its tab's queue (or the page waits for
-        // ever), and none was answered twice.
+        // Every page dialog the web engine holds waits on its tab's queue, in whichever space (or
+        // the page waits for ever), and none was answered twice.
         let stranded: Vec<(DialogId, TabId)> = self
             .web
             .dialogs_open
@@ -154,8 +154,8 @@ impl World {
             .filter(|(id, tab)| {
                 !self
                     .state()
-                    .strip
-                    .get(**tab)
+                    .strip_holding(**tab)
+                    .and_then(|strip| strip.get(**tab))
                     .is_some_and(|t| t.dialogs.iter().any(|d| d.id == **id))
             })
             .map(|(id, tab)| (*id, *tab))
@@ -13923,6 +13923,75 @@ fn ok_to_a_pages_question_is_held_for_the_person() -> Res<()> {
             [
                 (DialogId(3), DialogAnswer::Cancel),
                 (DialogId(4), DialogAnswer::Accept)
+            ]
+        );
+    }
+    Ok(())
+}
+
+/// An agent works in a Space that is not on screen, and so do pages the person left in another one.
+/// Their questions wait there: not answered unseen, not over the page on screen, and the tab stays
+/// awake. The agent's OK is held for the person, and entering the Space shows what still waits.
+#[test]
+fn a_question_in_a_space_not_on_screen_waits() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    let site = "https://q.example/";
+    for test_world in [false, true] {
+        let mut w = if test_world {
+            origin_test_world()?
+        } else {
+            origin_world()?
+        };
+        w.open(json!({ "url": "https://p.example/" }))?;
+        let s = session_of(&approve_with(&mut w, AgentMode::Act, &[])?)?;
+        let agent = agent_space_of(&w).ok_or("no Agent Space")?.id;
+        let opened = w.exec("tab.new", json!({ "url": site }), act_call(s))?;
+        let q: TabId = serde_json::from_value(opened["id"].clone())?;
+        ask_origin(&mut w, q, "act", act_call(s), true)?;
+        assert_eq!(w.state().spaces.current(), SpaceId::FIRST, "not on screen");
+
+        page_asks(&mut w, q, 1, asks_ok("Delete everything?"), site)?;
+        assert_eq!(dialog_answers(&w), [], "{test_world}: held, not answered");
+        assert_eq!(w.state().find_tab(q).ok_or("no tab")?.dialogs.len(), 1);
+        assert!(w.state().shown_dialog().is_none(), "never over another tab");
+        w.clock.set(SLEEP_AFTER * 2);
+        w.internal("tabs.tick", json!({}))?;
+        assert_eq!(dialog_answers(&w), [], "{test_world}: kept awake");
+
+        let ok = json!({ "id": q.0, "accept": true });
+        for allowed in [false, true] {
+            let outer = w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+            let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed,
+            })?;
+            assert_eq!(answer_of(&w, outer)?.ok_or("no answer")?.is_ok(), allowed);
+            let waiting = w.state().find_tab(q).ok_or("no tab")?.dialogs.len();
+            assert_eq!(waiting, usize::from(!allowed), "{test_world} {allowed}");
+        }
+        assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Accept)]);
+
+        // The next one: the person goes there, sees it and answers it.
+        page_asks(&mut w, q, 2, asks_ok("Leave?"), site)?;
+        w.ui(
+            "settings.set",
+            json!({ "key": "flags.spaces", "value": true }),
+        )?;
+        w.ui("space.enter", json!({ "space": agent.get() }))?;
+        w.ui("tab.select", json!({ "id": q.0 }))?;
+        assert_eq!(w.state().shown_dialog().map(|d| d.id), Some(DialogId(2)));
+        w.ui("dialog.answer", json!({ "id": 2, "answer": "cancel" }))?;
+        // And one whose tab closes there is answered with a cancel.
+        page_asks(&mut w, q, 3, asks_ok("Stay?"), site)?;
+        w.ui("space.enter", json!({ "space": SpaceId::FIRST.get() }))?;
+        assert_eq!(dialog_answers(&w).len(), 2, "leaving answers nothing");
+        w.exec("tab.close", json!({ "id": q.0 }), act_call(s))?;
+        assert_eq!(
+            dialog_answers(&w).split_off(1),
+            [
+                (DialogId(2), DialogAnswer::Cancel),
+                (DialogId(3), DialogAnswer::Cancel)
             ]
         );
     }
