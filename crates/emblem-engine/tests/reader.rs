@@ -893,6 +893,34 @@ fn a_background_reader_sleeps_and_wakes_from_its_kept_page() -> Res<()> {
     Ok(())
 }
 
+/// #168: a script's `tab.navigate` on a reader tab off screen, asleep, loads the web page now, in a
+/// view of its own, as for any other tab.
+#[test]
+fn a_scripts_navigate_wakes_a_sleeping_reader_as_a_web_page() -> Res<()> {
+    let mut w = W::new()?;
+    let source = w.open(PAGE_URL, false)?;
+    let reader = opened_id(&w.toggle_with(source, &page(PAGE_URL, &article_html("Lighthouse")))?)?;
+    w.ui("tab.select", json!({ "id": source.0 }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.tab(reader)?.life, Life::Sleeping);
+    let readers = w.reader_views().len();
+    w.ready(
+        "tab.navigate",
+        json!({ "id": reader.0, "url": "https://c.example/" }),
+        Call::script(),
+    )?;
+    assert_eq!(w.tab(reader)?.life, Life::Background);
+    assert!(!w.tab(reader)?.is_reader());
+    assert_eq!(w.state().strip.selected, Some(source));
+    assert_eq!(w.reader_views().len(), readers, "no reading view");
+    assert!(matches!(
+        w.web.applied.last(),
+        Some(Effect::CreateView { tab, url: Some(_), .. }) if *tab == reader
+    ));
+    Ok(())
+}
+
 #[test]
 fn critical_memory_pressure_sleeps_a_reader_too() -> Res<()> {
     let mut w = W::new()?;

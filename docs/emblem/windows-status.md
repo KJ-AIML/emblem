@@ -40,6 +40,10 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 - `agent.act` answers `url` and `loading` too; `format_agent_act_result` takes the address of before the action. The Mac does not wait for a page to move after a click (G-14), and for a ref in a frame `navigated` is always `false` there.
 - **Mac:** the live agent tests pass (one expected the old rule and was changed). `find` with `refs: true` before any snapshot, then `act` on its ref, works in a frame of the same site and of another. Numbers: `log/devlog/2026-12-27-mac-check-0.1.6.md`.
 
+**Done on the Mac 2026-12-28; open on Windows (Mac agent, `fix/navigate-wakes-a-sleeping-tab`, #168):** an agent's `navigate` on a tab with no view loads the page now, in the background.
+- Shared code, no OS branch (`loads_now` in `cmds/tab.rs`). For a sleeping tab the web engine gets `DestroyView {snapshot: false}` and then `CreateView` for the same tab, in one go. A load also counts as use of the tab, so the next tick does not put it back to sleep.
+- **Please check on Windows:** #168's own steps (`tabs.pressureForTest {"level":"critical"}`, then `navigate`, `wait_for`, `snapshot`), and that the selected tab stays selected.
+
 **Done on the Mac 2026-12-27; open on Windows (Mac agent, `fix/act-says-a-question-waits`, #183):** what an agent is told when its click opens a page's question.
 - `Engine::question_came` (shared code, no OS branch): when a page's `alert`, `confirm` or `prompt` comes, a running `agent.act` answers at once with `dialog_opened: true`, and a running `fillForm`, `snapshot`, `findRefs` or `waitFor` answers that the page asks. While it waits, calls that need the page are refused and nothing is sent to it.
 - **New for Windows:** the engine now also sends `Effect::AgentCancel` at that moment, not only when a session ends. A click already being sent is finished (`dispatch_cdp_sequence`); a fill stops where it is.
