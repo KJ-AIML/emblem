@@ -21,6 +21,12 @@
 //!   to the checks asked before the settle check (at the commit, where the forms script is not
 //!   there yet and answers "a box is there", review M1) are counted (`early`) and never decide a
 //!   refusal: the page answers checks in the order they were asked.
+//! - **A page that says no without loading another (#15).** A site that checks the password by
+//!   script and refuses it leaves its password box where it was, and no navigation of its own ever
+//!   decides. So the page the sign-in was sent from does: the person moving on from it with the box
+//!   still there (`on_refused`, said by the forms script) drops the hold at once; and when they
+//!   leave by the browser (an address, back, forward: `on_leaving`), that page is asked before it
+//!   goes, and its answer is the settle check's.
 //! - **Second step.** A first-step name (`on_first_step`) is kept per tab for `FIRST_STEP_MS`, and
 //!   is the username of a password-only send on the same registrable domain (the same site when
 //!   there is none).
@@ -71,13 +77,20 @@ struct Sent {
     /// (`on_load_finished`), since at the commit its forms script is not there yet.
     #[serde(default)]
     committed: bool,
-    /// The settle check (at the load of the first committed page) has been asked: its "a box" is
-    /// a refusal, and a later commit drops the sign-in.
+    /// The settle check (at the load of the first committed page, or of the page being left:
+    /// `on_leaving`) has been asked: its "a box" is a refusal, and a later commit drops the sign-in.
     #[serde(default)]
     settling: bool,
     /// Checks asked before the settle check and not yet answered: their answers come first.
     #[serde(default)]
     early: u32,
+}
+
+impl Sent {
+    /// Nothing has said yet whether it worked: no new document since, and no answer waited for.
+    fn undecided(&self) -> bool {
+        self.comparing.is_none() && !self.committed && !self.settling
+    }
 }
 
 /// A first step's name, for the password-only step after it.
@@ -258,6 +271,42 @@ impl Tracker {
             }
         }
         vec![]
+    }
+
+    /// The person moved on from the sign-in `tab`'s page sent, its password box still there: refused,
+    /// and dropped. Once a new document has committed, that document decides instead. A first-step
+    /// name stays: the person may try again.
+    pub fn on_refused(&mut self, tab: TabId) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.sent.retain(|s| {
+            if s.tab != tab || !s.undecided() {
+                return true;
+            }
+            steps.push(Step::Drop { hold: s.hold });
+            false
+        });
+        steps
+    }
+
+    /// The person takes `tab` to another page, and the page that sent the sign-in is still there:
+    /// it is asked now, and its answer settles the sign-in (`on_checked`). The page they go to says
+    /// nothing about it. Nothing to do once a new document has committed.
+    pub fn on_leaving(&mut self, tab: TabId, now: Millis) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.sent.retain_mut(|s| {
+            if s.tab != tab || !s.undecided() {
+                return true;
+            }
+            if since(now, s.at) >= SENT_WINDOW_MS {
+                steps.push(Step::Drop { hold: s.hold });
+                return false;
+            }
+            s.settle_due = None;
+            s.settling = true;
+            steps.push(Step::Check { tab, hold: s.hold });
+            true
+        });
+        steps
     }
 
     /// The page of `tab` answered a check of `hold`: is a password box still on it? `never` is
@@ -759,6 +808,67 @@ mod tests {
 
     /// Defect 1 keeps the first-step name: a refused password drops its hold, not the name, and
     /// the retry on the same sign-in still takes it.
+    /// #15, a page that refuses without loading another: the person moves on, box still there.
+    #[test]
+    fn a_sign_in_the_person_moved_on_from_is_dropped() {
+        let page = "https://example.com";
+        let mut t = Tracker::default();
+        sent(&mut t, page, "a", 0);
+        assert!(t.on_refused(TabId(2)).is_empty(), "another tab's");
+        assert_eq!(t.on_refused(T), [Step::Drop { hold: H }]);
+        assert!(t.on_refused(T).is_empty());
+        assert!(t.on_committed(T, Millis(100)).is_empty());
+        assert_eq!(t.next_due(), None);
+
+        // A new document has committed: it decides, not a late word from the page before.
+        sent(&mut t, page, "a", 0);
+        t.on_committed(T, Millis(100));
+        assert!(t.on_refused(T).is_empty());
+        let steps = t.on_checked(T, H, false, Millis(200), &none(), &[]);
+        assert!(prompt_of(&steps).is_some());
+    }
+
+    /// #15, the person leaves by an address, back or forward: the page they leave decides.
+    #[test]
+    fn the_page_being_left_settles_its_sign_in() {
+        let page = "https://example.com";
+        let mut t = Tracker::default();
+        sent(&mut t, page, "a", 0);
+        assert!(t.on_leaving(TabId(2), Millis(50)).is_empty());
+        assert_eq!(
+            t.on_leaving(T, Millis(50)),
+            [Step::Check { tab: T, hold: H }]
+        );
+        assert!(t.on_leaving(T, Millis(60)).is_empty(), "asked once");
+        let refused = t.on_checked(T, H, true, Millis(70), &none(), &[]);
+        assert_eq!(refused, [Step::Drop { hold: H }]);
+
+        // Its box had gone: it worked, wherever the person goes next.
+        sent(&mut t, page, "a", 0);
+        t.on_forms_gone(T, Millis(10));
+        t.on_leaving(T, Millis(50));
+        let steps = t.on_checked(T, H, false, Millis(70), &none(), &[]);
+        assert!(prompt_of(&steps).is_some());
+
+        // No answer before the next page is there: nothing is saved on doubt.
+        sent(&mut t, page, "a", 0);
+        t.on_leaving(T, Millis(50));
+        assert_eq!(t.on_committed(T, Millis(70)), [Step::Drop { hold: H }]);
+
+        // The sign-in's own new page is there already: that one decides, as before.
+        sent(&mut t, page, "a", 0);
+        t.on_committed(T, Millis(40));
+        assert!(t.on_leaving(T, Millis(50)).is_empty());
+        assert_eq!(t.holds(), [H]);
+
+        let mut t = Tracker::default();
+        sent(&mut t, page, "a", 0);
+        assert_eq!(
+            t.on_leaving(T, Millis(SENT_WINDOW_MS)),
+            [Step::Drop { hold: H }]
+        );
+    }
+
     #[test]
     fn a_refused_second_step_keeps_the_first_step_name() {
         let mut t = Tracker::default();

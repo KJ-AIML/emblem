@@ -912,6 +912,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
     }
     // What the page waits on is answered now: the new load may never commit.
     dialog::drop_dialogs(ctx, tab);
+    super::vault::on_leaving(ctx, tab);
     // On screen: the selected tab, or its partner in split view (#28), loads at once.
     let selected = ctx.state().on_screen(tab.id);
     ctx.emit(Event::TabNavigated {
@@ -1167,6 +1168,7 @@ impl Command for TabBack {
         // A reader tab has no history to move in.
         if !tab.is_reader() {
             dialog::drop_dialogs(ctx, tab);
+            super::vault::on_leaving(ctx, tab);
             ctx.effect(Effect::Back { tab: tab.id });
         }
         Ok(Outcome::Ready(()))
@@ -1196,6 +1198,7 @@ impl Command for TabForward {
         let tab = with_view(ctx, p.id)?;
         if !tab.is_reader() {
             dialog::drop_dialogs(ctx, tab);
+            super::vault::on_leaving(ctx, tab);
             ctx.effect(Effect::Forward { tab: tab.id });
         }
         Ok(Outcome::Ready(()))
@@ -1510,6 +1513,7 @@ impl Command for TabWebEvent {
             | WebEvent::SignInSent { .. }
             | WebEvent::SignInName { .. }
             | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInRefused { .. }
             | WebEvent::SignInChecked { .. }) => super::vault::on_web_event(ctx, &ev),
             WebEvent::PipChanged { tab, active } => {
                 if find(tab).is_some() {
@@ -1614,6 +1618,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::SignInSent { tab, .. }
         | WebEvent::SignInName { tab, .. }
         | WebEvent::SignInFormsGone { tab }
+        | WebEvent::SignInRefused { tab }
         | WebEvent::SignInChecked { tab, .. } => Some(*tab),
         // Handled before the internal-tab check: a pending view and a page's dialog must be
         // answered whatever the tab is now.
