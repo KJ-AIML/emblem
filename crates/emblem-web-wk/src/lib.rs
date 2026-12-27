@@ -202,6 +202,8 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         // Public WKWebView API cannot inspect subresource bodies or native console.
         agent_network_bodies: false,
         agent_console_native: false,
+        // #114: the Mac's own signals come in a PR of their own; until then nothing is asked.
+        live_work: false,
     }
 }
 
@@ -1347,6 +1349,7 @@ impl WebEngine for WkEngine {
                 Ok(None)
             }
             Effect::FocusField
+            | Effect::AskLiveWork { .. }
             | Effect::Timer { .. }
             | Effect::ResizeWindowForTest { .. }
             | Effect::FetchIcon { .. }

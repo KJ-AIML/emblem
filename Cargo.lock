@@ -1301,6 +1301,7 @@ dependencies = [
 name = "emblem-web-wv2"
 version = "0.1.7"
 dependencies = [
+ "emblem-blueprint",
  "emblem-domain",
  "emblem-engine",
  "emblem-primitives",

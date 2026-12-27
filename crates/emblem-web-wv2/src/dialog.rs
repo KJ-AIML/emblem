@@ -330,6 +330,17 @@ impl Desk {
             .then_some(entry.surface)
     }
 
+    /// The view whose page waits on `id` for the camera or the microphone.
+    pub(crate) fn permission_surface(&self, id: DialogId) -> Option<SurfaceId> {
+        let held = self.held.try_borrow().ok()?;
+        let entry = held.get(&id)?;
+        entry
+            .handlers
+            .iter()
+            .any(|o| matches!(o.0, Some(Handler::Permission { .. })))
+            .then_some(entry.surface)
+    }
+
     /// Answers dialog `id` (`Effect::AnswerDialog`). Unknown/already-answered ids are no-ops.
     pub(crate) fn answer(&self, id: DialogId, answer: &DialogAnswer) {
         let entry = self

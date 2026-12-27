@@ -501,6 +501,7 @@ impl WebEngine for FakeWeb {
             | Effect::StartPick { .. }
             | Effect::EndPick { .. }
             | Effect::PictureInPicture { .. }
+            | Effect::AskLiveWork { .. }
             | Effect::UpdateFetchFeed { .. }
             | Effect::UpdateStage { .. }
             | Effect::FetchIcon { .. } => None,

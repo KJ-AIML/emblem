@@ -210,6 +210,12 @@ impl<'a> Ctx<'a> {
         id
     }
 
+    /// The number of a question to a page that nobody waits on (`Effect::AskLiveWork`): from the same
+    /// counter as the replies, so no two questions share one.
+    pub(crate) fn next_ask(&mut self) -> ReplyId {
+        self.ids.next_reply()
+    }
+
     /// Has the command emitted an event or an effect? (`Kind::Query` may not.)
     pub(crate) fn has_emitted(&self) -> bool {
         !self.events.is_empty() || !self.effects.is_empty()

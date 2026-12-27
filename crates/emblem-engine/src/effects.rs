@@ -505,6 +505,14 @@ pub enum Effect {
         only_start: bool,
         reply: ReplyId,
     },
+    /// Ask `tab`'s page, every frame of it, whether it has text typed and not sent and whether it
+    /// floats a video, now that it left the screen (#114). One script in a world the page cannot
+    /// see, run once; answered with `WebEvent::LiveWork` carrying `ask`. A page that does not answer
+    /// stays held. Only sent to a web engine with `Capabilities::live_work`.
+    AskLiveWork {
+        tab: TabId,
+        ask: ReplyId,
+    },
     /// Fetch the update feed `url` and its signature `sig_url` (R2: the app does it through
     /// `emblem-net` under `Purpose::Update`, which allows only `https` on the feed host the
     /// blueprint names, and nothing else), off the main thread, and answer
