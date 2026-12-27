@@ -75,14 +75,14 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **The Agent Space**: the agent's tabs open there, in the background, signed out of everything (its
   own cookies and storage). Your own spaces are invisible to it unless you turn them on in the bar;
   private tabs and Emblem's own pages (`emblem://`) never are. With Spaces off in Settings, its tabs
-  show after yours in the sidebar, under "🤖 Agent".
+  show after yours in the sidebar, under "Agent" with the agent mark.
 - **Site prompts**: before the agent may click, type or answer dialogs on a site, it must ask for that
   site (scheme, host and port), and Emblem asks you: "… wants to act on https://example.com". A grant
   lasts until the session ends.
 - **Confirmations**: Emblem itself, not the agent, decides from the page when an action is
   consequential, and holds it until you choose **Allow once** or **Deny**: a form submit or a
-  submit-like button (Pay, Send, Delete, Confirm, …), typing into a password, payment or one-time-code
-  field, a download, and a link or address that carries data out (ADR-011): Emblem counts the data
+  submit-like button (Pay, Send, Delete, Confirm, …, and the same words in Thai), OK to a question the
+  page itself asks (`confirm`, `prompt`), typing into a password, payment or one-time-code field, a download, and a link or address that carries data out (ADR-011): Emblem counts the data
   bytes of every address the session opens (the path beyond 64 bytes, the query, the fragment, and
   subdomains beyond 24 bytes) per site for the whole session. One address with more than 256 bytes, the
   address that would take a site past 1 KiB, and, after 8 KiB across all sites, every address that
@@ -125,8 +125,9 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **No screenshots of tabs off screen.** Emblem can picture only the page on screen, and it never
   switches your view for an agent, so a screenshot of an Agent Space tab fails while you look
   elsewhere. `snapshot` and `read_page` work anywhere.
-- **Dialogs in a hidden space are cancelled.** A page's `alert`, `confirm` or permission prompt in a
-  space that is not on screen is cancelled at once, so the agent may find nothing to answer.
+- **A page stands still while it asks.** Until its `alert`, `confirm` or `prompt` is answered (by the
+  agent with `handle_dialog`, or by you in the tab), the page can't be read or changed: the other tools
+  refuse at once and send it nothing, so no second click waits behind the question.
 - **Downloads started by a script** (not by a click), file uploads and permission prompts are not
   things the agent can do through these tools; Emblem's own download and permission dialogs still ask
   you.
@@ -182,18 +183,18 @@ developer tool; `act` adds those and `request_origin`; `dev` adds `console_messa
 | tool | arguments | what it does | commands |
 |---|---|---|---|
 | `open_tab` | `url`, `private?` | Opens a page in a new background tab; returns `{"tab": id}`. `private: true` is refused. At most 64 such tabs can be open at once; the 65th is a tool error (`busy`, "close one first") until one is closed. | `tab.new` |
-| `navigate` | `tab`, `url` | Loads another page in a tab. | `tab.navigate` |
+| `navigate` | `tab`, `url` | Loads another page in a tab. A tab that sleeps, crashed or never loaded wakes for it, in the background. | `tab.navigate` |
 | `read_page` | `tab`, `max_chars?` | The page's text, in an untrusted block (below). | `page.text` |
 | `wait_for` | `tab`, `condition?`, `value?`, `timeout_ms?` | Without `condition`: waits until the tab finishes loading (`tab.wait`). With `condition` (`load`, `text`, `ref_visible`, `ref_gone`, `network_idle`): waits for that page condition (`agent.waitFor`, 50..=30,000 ms). | `tab.wait` or `agent.waitFor` |
 | `screenshot` | `tab?`, `marks?`, `ref_id?` | A PNG of the page (at most 5 MiB), after an untrusted-content text block. Optional `marks: true` draws host-side set-of-marks boxes & ref labels onto the PNG bytes in Rust (never in the DOM); optional `ref_id` crops to main-frame ref `e<N>`. | `window.probe` (no `tab`), `tab.select`, `page.screenshot` |
 | `list_tabs` | none | Id, title, address, life and `selected` of each tab, in an untrusted block. | `window.probe` |
-| `find` | `tab`, `text`, `refs?`, `max_results?` | Default: counts text matches on the page and removes highlights before answering (`page.find` + `page.findEnd`). With `refs: true`: searches interactive snapshot refs across frames (`agent.findRefs`, returned in an untrusted block; never matches or echoes secret/payment plaintext). | `page.find` + `page.findEnd`, or `agent.findRefs` |
+| `find` | `tab`, `text`, `refs?`, `max_results?` | Default: counts text matches on the page and removes highlights before answering (`page.find` + `page.findEnd`). With `refs: true`: searches the interactive elements the page has now, across frames, with no snapshot needed first (`agent.findRefs`, returned in an untrusted block; never matches or echoes secret/payment plaintext). | `page.find` + `page.findEnd`, or `agent.findRefs` |
 | `close_tab` | `tab` | Closes a tab. | `tab.close` |
 | `capabilities` | none | Reports the active web engine, OS, mode (`test`), and per-capability flags supported by this Emblem instance. | `agent.capabilities` |
-| `snapshot` | `tab`, `mode?`, `ref_id?`, `frame?`, `since?`, `max_chars?` | Captures a compact ARIA-like page tree with stable isolated-world refs (`e1`, `f1:e1`, …) or a compact `since` diff, masking password/OTP/`cc-*` values as `•••`. Returned in an untrusted block. Requires an awake tab with a web view (sleeping tabs return `unavailable`). | `agent.snapshot` |
-| `act` | `tab`, `ref_id`, `action`, `value?`, `keys?`, `checked?`, `max_chars?` | Runs `click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, or `focus` on a snapshot ref and returns a one-line summary, `is_trusted`, and post-action diff inside an untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. | `agent.act` |
+| `snapshot` | `tab`, `mode?`, `ref_id?`, `frame?`, `since?`, `max_chars?` | Captures a compact ARIA-like page tree with stable isolated-world refs (`e1`, `f1:e1`, …) or a compact `since` diff, masking password/OTP/`cc-*` values as `•••`. Returned in an untrusted block. Requires an awake tab with a web view (sleeping tabs return `unavailable`; `navigate` wakes them). | `agent.snapshot` |
+| `act` | `tab`, `ref_id`, `action`, `value?`, `keys?`, `checked?`, `max_chars?` | Runs `click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, or `focus` on a snapshot ref and returns a one-line summary, `is_trusted`, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside an untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. When the action opens a page's own question it answers at once, with `dialog_opened`: do not repeat it, use `handle_dialog`. | `agent.act` |
 | `fill_form` | `tab`, `fields`, `max_chars?` | Fills up to 100 `{ref_id, value}` form controls in one call (masking secret/payment values as `•••`) and returns per-field results + diff inside an untrusted block. | `agent.fillForm` |
-| `handle_dialog` | `tab`, `accept`, `text?` | Answers a waiting JavaScript `alert`, `confirm`, or `prompt` dialog (security/permission dialogs are refused). Returns the dialog kind and message inside an untrusted block. | `agent.handleDialog` |
+| `handle_dialog` | `tab`, `accept`, `text?` | Answers a waiting JavaScript `alert`, `confirm`, or `prompt` dialog (security/permission dialogs are refused). In a session, OK to a `confirm` or a `prompt` waits for the person. Returns the dialog kind and message inside an untrusted block. | `agent.handleDialog` |
 | `console_messages` | `tab`, `level?`, `since?`, `limit?` | Recent console messages (exact `level` filter; `limit` 1..=200, default 50), tokens and credentials redacted. macOS needs `page_hooks` on for this tab (public WebKit API has no console). Untrusted block. | `agent.consoleMessages` |
 | `network_requests` | `tab`, `url_contains?`, `status?`, `type?`, `failed_only?`, `method?`, `since?`, `limit?` | Recent requests with redacted URLs and headers, status, type, size, timing and failure/CORS reason. macOS: URLs and timings only (Resource Timing) unless `page_hooks` is on. Untrusted block. | `agent.networkRequests` |
 | `network_request` | `tab`, `request_id`, `body?`, `max_bytes?` | One request in detail; with `body` (`request`, `response`, `both`) its bodies, test worlds only, at most 256 KiB each (default 64 KiB), token-looking strings redacted. Untrusted block. | `agent.networkRequest` |

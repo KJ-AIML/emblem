@@ -38,6 +38,10 @@ pub const SESSION_STOPPED: &str = "the person stopped this agent session";
 /// `emblem_engine::cmds::AGENT_CONFIRM_SESSION_ENDED`.
 pub const CONFIRM_SESSION_ENDED: &str =
     "session ended: the agent session ended before the person answered";
+/// What a call answers when its session ended while it was changing the page:
+/// `emblem_engine::cmds::AGENT_STOPPED`.
+pub const STOPPED_WORKING: &str =
+    "session ended: stopped while it was working in the page, so part of it may be done";
 /// `emblem_engine::cmds::AGENT_ORIGIN_SESSION_ENDED`.
 pub const ORIGIN_SESSION_ENDED: &str = "the agent session ended before the person answered";
 /// What the engine answers every wait when the profile changes.
@@ -46,6 +50,16 @@ pub const PROFILE_CHANGED: &str = "the profile changed";
 pub const NEEDS_GRANT: &str = "call agent.requestOrigin";
 /// `emblem_engine::cmds::AGENT_CONFIRM_DECLINED`.
 pub const DECLINED: &str = "the person declined";
+/// How the message about a ref the page does not have begins (`STALE_REF_MESSAGE`).
+pub const STALE_REF: &str = "stale-ref";
+
+/// How the error begins when an action was done and the page could not be read (`ACT_UNREAD_PREFIX`).
+pub const ACT_UNREAD: &str = "done, not read: ";
+/// `emblem_engine::cmds::AGENT_QUESTION_WAITS`.
+pub const QUESTION_WAITS: &str =
+    "the page asks a question and stands still until it is answered: call agent.handleDialog first";
+/// `emblem_engine::cmds::AGENT_FILL_ASKED`.
+pub const FILL_ASKED: &str = "the page asked a question while the form was being filled, so some fields may not be filled: call agent.handleDialog, then look at the page";
 /// `emblem_engine::cmds::AGENT_CONFIRM_PAGE_CHANGED`.
 pub const PAGE_CHANGED: &str = "the page changed while the person was asked; ask again";
 /// `emblem_engine::cmds::AGENT_CONFIRM_CANT_PROVE`.
@@ -113,6 +127,7 @@ pub fn ended_by(message: &str) -> Option<String> {
         "Settings › Agent access is off in Emblem"
     } else if message.starts_with(NEEDS_SESSION)
         || message.starts_with(CONFIRM_SESSION_ENDED)
+        || message.starts_with(STOPPED_WORKING)
         || message.starts_with(ORIGIN_SESSION_ENDED)
     {
         "Emblem no longer holds this session (Stop, 30 minutes without a call, the computer slept or was locked, or Allow once was spent)"
@@ -134,6 +149,16 @@ pub fn hint(message: &str) -> Option<&'static str> {
     } else if message.starts_with(DECLINED) || message.starts_with(CANT_PROVE) {
         Some(
             "The person did not allow this in Emblem. Do not try to reach the same result another way: tell the user what you wanted to do and why.",
+        )
+    } else if message.starts_with(STALE_REF) {
+        Some("Take a new snapshot, or `find` with `refs: true`, and use a ref from its answer.")
+    } else if message.starts_with(QUESTION_WAITS) {
+        Some(
+            "Nothing was done. Answer the question with handle_dialog (`accept: false` cancels it, and the answer says what it asked), then try again.",
+        )
+    } else if message.starts_with(FILL_ASKED) {
+        Some(
+            "Answer the question with handle_dialog (`accept: false` cancels it, and the answer says what it asked), then take a new snapshot to see what the fields hold.",
         )
     } else if message.starts_with(PAGE_CHANGED) {
         Some("Take a new snapshot before you try again.")
@@ -161,13 +186,22 @@ mod tests {
     fn the_sentences_are_emblems_own() {
         use emblem_engine::cmds;
         assert_eq!(SESSION_DENIED, cmds::AGENT_SESSION_DENIED);
+        assert!(cmds::STALE_REF_MESSAGE.starts_with(STALE_REF));
+        assert_eq!(ACT_UNREAD, cmds::ACT_UNREAD_PREFIX);
+        assert!(hint(cmds::STALE_REF_MESSAGE).is_some_and(|h| h.contains("new snapshot")));
         assert_eq!(NEEDS_SESSION, cmds::AGENT_NEEDS_SESSION);
         assert_eq!(ACCESS_IS_OFF, cmds::AGENT_TEST_WORLD_ONLY);
         assert_eq!(ACCESS_TURNED_OFF, cmds::AGENT_ACCESS_OFF);
         assert_eq!(CONFIRM_SESSION_ENDED, cmds::AGENT_CONFIRM_SESSION_ENDED);
+        assert_eq!(STOPPED_WORKING, cmds::AGENT_STOPPED);
         assert_eq!(ORIGIN_SESSION_ENDED, cmds::AGENT_ORIGIN_SESSION_ENDED);
         assert_eq!(DECLINED, cmds::AGENT_CONFIRM_DECLINED);
         assert_eq!(PAGE_CHANGED, cmds::AGENT_CONFIRM_PAGE_CHANGED);
+        assert_eq!(QUESTION_WAITS, cmds::AGENT_QUESTION_WAITS);
+        assert_eq!(FILL_ASKED, cmds::AGENT_FILL_ASKED);
+        for asked in [QUESTION_WAITS, FILL_ASKED] {
+            assert!(hint(asked).is_some_and(|h| h.contains("handle_dialog")));
+        }
         assert_eq!(CANT_PROVE, cmds::AGENT_CONFIRM_CANT_PROVE);
         assert_eq!(ORIGIN_DENIED, cmds::AGENT_ORIGIN_DENIED);
         let origin = emblem_primitives::SiteUrl::parse("https://a.example/")
@@ -237,6 +271,7 @@ mod tests {
             (ACCESS_IS_OFF, true),
             (NEEDS_SESSION, true),
             (CONFIRM_SESSION_ENDED, true),
+            (STOPPED_WORKING, true),
             (ORIGIN_SESSION_ENDED, true),
             (PROFILE_CHANGED, true),
             (

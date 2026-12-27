@@ -9,9 +9,11 @@
 //! (vault is UI-only) and R4 (private tabs hidden from scripts outside test worlds) apply as on
 //! every other `Surfaces::SCRIPT` command.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use emblem_domain::dialogs::MAX_ANSWER;
 use emblem_domain::{BrowserState, DialogAnswer, DialogKind, Event};
-use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, TabId};
+use emblem_primitives::{DisabledReason, ErrorCode, ReplyId, SpaceId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -44,8 +46,63 @@ pub const AGENT_SESSION_DENIED: &str = "the person denied this agent session";
 /// and, in the app, every request of a live session (the script router).
 pub const AGENT_ACCESS_OFF: &str = emblem_domain::agent_activity::SessionEnd::AccessOff.words();
 
+/// Message returned when one call would do two different things that a person must allow.
+pub const AGENT_ONE_ASK_PER_CALL: &str = "these fields need the person's yes for different things, and one yes covers one: send each of them in a call of its own";
+
+/// Message returned to a call on a frame whose origin cannot be told, or that has none.
+pub const AGENT_FRAME_NO_ORIGIN: &str =
+    "this page or frame has no site of its own (it is sandboxed), so the person cannot allow it";
+
+/// Message returned to a call on a frame of `origin`, for which the session holds no act grant. The
+/// tab's grant is for the site in its address, not for every site it embeds (ADR-010 decision 4).
+pub fn frame_needs_grant(origin: &emblem_primitives::WebOrigin) -> String {
+    format!(
+        "this frame is a page of {origin}, which the person has not allowed: open that address in a tab of its own and call agent.requestOrigin there"
+    )
+}
+
+/// Message returned by `agent.act` and `agent.fillForm` where the web engine's flags are off: what
+/// does not work, and what still does (the tools' names are `emblem-mcp`'s).
+pub const AGENT_CANT_ACT_HERE: &str = "Emblem can't act in pages on this profile yet. Reading them works: read_page, and find without refs";
+
+/// The same for `agent.snapshot`, `agent.findRefs` and `agent.waitFor`.
+pub const AGENT_CANT_MAP_HERE: &str = "Emblem can't give snapshots or refs, or wait for a page's parts, on this profile yet. Reading pages works: read_page, and find without refs";
+
+/// The same for a ref or a snapshot of a frame inside a page.
+pub const AGENT_CANT_FRAMES_HERE: &str =
+    "Emblem can't work in the frames of a page on this profile yet. The page around them works";
+
+/// The same for a `page.screenshot` with marks, or of one element.
+pub const AGENT_CANT_MARK_HERE: &str = "Emblem can't mark refs in a screenshot, or picture one element, on this profile yet. A plain screenshot works";
+
 /// How long `agent.requestSession` waits for the person on the real profile before it is denied.
 pub const AGENT_SESSION_ASK_MS: u64 = 120_000;
+
+/// How the error begins when an action was done and the page could not be read after it.
+pub const ACT_UNREAD_PREFIX: &str = "done, not read: ";
+
+/// What a call that needs the page answers while the page's own question (`alert`, `confirm`,
+/// `prompt`) waits (#183): nothing is sent to the page, so nothing happens when it is answered.
+pub const AGENT_QUESTION_WAITS: &str =
+    "the page asks a question and stands still until it is answered: call agent.handleDialog first";
+
+/// The `summary` of an `agent.act` during which the page asked a question (#183).
+pub const AGENT_ACT_ASKED: &str = "the action was sent, and the page now asks a question: do not send it again, answer with agent.handleDialog and then look at the page";
+
+/// What an `agent.fillForm` answers when the page asked a question before it was done (#183).
+pub const AGENT_FILL_ASKED: &str = "the page asked a question while the form was being filled, so some fields may not be filled: call agent.handleDialog, then look at the page";
+
+/// The commands that need the page's script to run, and so can't while its question waits.
+pub(crate) const NEEDS_A_RUNNING_PAGE: [&str; 8] = [
+    "agent.act",
+    "agent.fillForm",
+    "agent.snapshot",
+    "agent.findRefs",
+    "agent.waitFor",
+    "agent.pageInfo",
+    "agent.storage",
+    "page.text",
+];
 
 /// Message returned when a ref is no longer valid in the current document (ADR-009 decision 2).
 pub const STALE_REF_MESSAGE: &str = "stale-ref: take a new snapshot";
@@ -100,6 +157,8 @@ pub const MIN_WAIT_FOR_TIMEOUT_MS: u64 = 50;
 pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 30_000;
 
 const AGENT_FILL_FORM_JS: &str = include_str!("agent_fill_form.js");
+/// Puts text into a field and reads it back, for the two scripts that fill (`typer`).
+const AGENT_TYPE_JS: &str = include_str!("agent_type.js");
 const AGENT_WAIT_FOR_JS: &str = include_str!("agent_wait_for.js");
 const AGENT_FIND_REFS_JS: &str = include_str!("agent_find_refs.js");
 const AGENT_SHIM_JS: &str = include_str!("agent_shim.js");
@@ -362,6 +421,10 @@ pub const AGENT_ADDRESS_USERINFO: &str = "addresses with a user name are not ope
 /// profile switch, Agent access off).
 pub const AGENT_CONFIRM_SESSION_ENDED: &str =
     "session ended: the agent session ended before the person answered";
+
+/// What a call answers when its session ended while it was changing the page.
+pub const AGENT_STOPPED: &str =
+    "session ended: stopped while it was working in the page, so part of it may be done";
 
 /// What a session's ask answers while another ask of the same session waits for the person (an
 /// origin prompt or a confirmation bar, ADR-011 decision 2): refused at once, never queued. The
@@ -845,10 +908,7 @@ impl Command for AgentSnapshot {
         p: AgentSnapshotParams,
     ) -> Result<Outcome<AgentSnapshotOutput>, CmdError> {
         if !ctx.caps().agent_snapshot {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.snapshot is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_MAP_HERE));
         }
         if let Some(ref frame) = p.frame {
             if !is_valid_frame_id(frame) {
@@ -859,7 +919,7 @@ impl Command for AgentSnapshot {
             if frame != "main" && !ctx.caps().agent_frames {
                 return Err(CmdError::new(
                     ErrorCode::Unavailable,
-                    "agent.snapshot frames are not supported by this engine",
+                    AGENT_CANT_FRAMES_HERE,
                 ));
             }
         }
@@ -950,11 +1010,22 @@ struct AgentActParams {
 #[serde(deny_unknown_fields)]
 pub struct AgentActOutput {
     pub summary: String,
+    /// False also when it is not known: the page asked a question before it answered.
     pub is_trusted: bool,
+    /// Empty when the page asked a question before it could be read.
     pub snapshot_id: String,
     pub diff: String,
     pub changed: bool,
+    /// The tab already showed another address, or a new page, when the call answered. A page may
+    /// still move
+    /// later: `url` and `loading` say where it was then.
     pub navigated: bool,
+    /// The tab's address when the call answered.
+    #[serde(default)]
+    pub url: String,
+    /// The tab was loading when the call answered: the page it shows, or the next one.
+    #[serde(default)]
+    pub loading: bool,
     pub dialog_opened: bool,
 }
 
@@ -964,16 +1035,32 @@ pub(crate) struct RawActResult {
     pub summary: String,
     pub is_trusted: bool,
     pub navigated: bool,
+    /// The tab's address before the action; none from a frame, whose address is not the tab's.
+    #[serde(default)]
+    pub url_before: Option<String>,
+    /// The engine saw another page on its way that had not arrived yet.
+    #[serde(default)]
+    pub loading: bool,
+}
+
+fn call_token(settle: Option<ReplyId>) -> String {
+    settle.map_or_else(|| "null".to_owned(), |reply| reply.0.to_string())
 }
 
 /// Builds the isolated-world JavaScript invocation for `agent.act`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
+///
+/// `settle`: `Some(the call's reply)` when the engine awaits the promise the script then answers. It
+/// gives the page time to take the text and draw it before the field is read back, and
+/// `agent_cancel_script` stops it. `None` for an engine that cannot await it (WebKit's
+/// `evaluateJavaScript`): it answers at once, and rich text is set the old way.
 pub fn agent_act_script(
     ref_id: &str,
     action: AgentAction,
     value: Option<&str>,
     keys: Option<&str>,
     checked: Option<bool>,
+    settle: Option<ReplyId>,
 ) -> String {
     let opts = serde_json::json!({
         "refId": ref_id,
@@ -982,7 +1069,19 @@ pub fn agent_act_script(
         "keys": keys,
         "checked": checked,
     });
-    format!("({AGENT_ACT_JS})({opts})")
+    format!(
+        "({AGENT_ACT_JS})({opts},({AGENT_TYPE_JS})({}))",
+        call_token(settle)
+    )
+}
+
+/// Tells the script of the call `reply` (`agent_act_script`, `agent_fill_form_script`) in this
+/// frame to do nothing more, also when it has not started (`Effect::AgentCancel`).
+pub fn agent_cancel_script(reply: ReplyId) -> String {
+    format!(
+        "(globalThis.__emblemAgentStopped ??= new Set()).add({}); ''",
+        reply.0
+    )
 }
 
 /// Builds the isolated-world JavaScript invocation that resolves a ref, scrolls it into view,
@@ -1047,11 +1146,17 @@ pub fn parse_agent_act_locate(raw: &str) -> LocateOutcome {
 }
 
 /// Serializes the `act` object of the `{ act, snapshot }` envelope returned by `Effect::AgentAct`.
-pub fn format_agent_act_result(summary: &str, is_trusted: bool, navigated: bool) -> String {
+pub fn format_agent_act_result(
+    summary: &str,
+    is_trusted: bool,
+    navigated: bool,
+    url_before: &str,
+) -> String {
     serde_json::json!({
         "summary": summary,
         "is_trusted": is_trusted,
         "navigated": navigated,
+        "url_before": url_before,
     })
     .to_string()
 }
@@ -1127,10 +1232,7 @@ impl Command for AgentAct {
     fn run(ctx: &mut Ctx<'_>, p: AgentActParams) -> Result<Outcome<AgentActOutput>, CmdError> {
         let caps = ctx.caps();
         if !caps.agent_js_input && !caps.agent_trusted_input {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.act is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_ACT_HERE));
         }
         if !is_valid_ref(&p.ref_id) {
             return Err(CmdError::bad_params(
@@ -1140,7 +1242,7 @@ impl Command for AgentAct {
         if p.ref_id.contains(':') && !caps.agent_frames {
             return Err(CmdError::new(
                 ErrorCode::Unavailable,
-                "cross-frame agent.act is not supported by this engine",
+                AGENT_CANT_FRAMES_HERE,
             ));
         }
         if let Some(val) = p.value.as_deref()
@@ -1240,13 +1342,16 @@ pub struct AgentFillFormOutput {
 
 /// Builds the isolated-world JavaScript invocation for `agent.fillForm`.
 /// Arguments are serialized as JSON data, never hand-spliced into code.
-pub fn agent_fill_form_script(fields: &[(String, String)]) -> String {
+pub fn agent_fill_form_script(fields: &[(String, String)], settle: Option<ReplyId>) -> String {
     let list: Vec<serde_json::Value> = fields
         .iter()
         .map(|(ref_id, value)| serde_json::json!({ "ref_id": ref_id, "value": value }))
         .collect();
     let opts = serde_json::json!({ "fields": list });
-    format!("({AGENT_FILL_FORM_JS})({opts})")
+    format!(
+        "({AGENT_FILL_FORM_JS})({opts},({AGENT_TYPE_JS})({}))",
+        call_token(settle)
+    )
 }
 
 /// Parses the `{ fill, snapshot }` JSON envelope returned by `Effect::AgentFillForm`.
@@ -1323,10 +1428,7 @@ impl Command for AgentFillForm {
     ) -> Result<Outcome<AgentFillFormOutput>, CmdError> {
         let caps = ctx.caps();
         if !caps.agent_js_input && !caps.agent_trusted_input {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.fillForm is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_ACT_HERE));
         }
         if p.fields.is_empty() || p.fields.len() > MAX_FILL_FORM_FIELDS {
             return Err(CmdError::bad_params(format!(
@@ -1343,7 +1445,7 @@ impl Command for AgentFillForm {
             if f.ref_id.contains(':') && !caps.agent_frames {
                 return Err(CmdError::new(
                     ErrorCode::Unavailable,
-                    "cross-frame agent.fillForm is not supported by this engine",
+                    AGENT_CANT_FRAMES_HERE,
                 ));
             }
             if f.value.len() > MAX_ACT_VALUE_BYTES {
@@ -1492,10 +1594,7 @@ impl Command for AgentWaitFor {
     ) -> Result<Outcome<AgentWaitForOutput>, CmdError> {
         let caps = ctx.caps();
         if !caps.agent_snapshot {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.waitFor is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_MAP_HERE));
         }
         match p.condition {
             AgentWaitCondition::Text => {
@@ -1522,7 +1621,7 @@ impl Command for AgentWaitFor {
                 if rid.contains(':') && !caps.agent_frames {
                     return Err(CmdError::new(
                         ErrorCode::Unavailable,
-                        "cross-frame agent.waitFor is not supported by this engine",
+                        AGENT_CANT_FRAMES_HERE,
                     ));
                 }
             }
@@ -1712,14 +1811,28 @@ pub struct AgentFindRefsOutput {
     pub truncated: bool,
 }
 
-/// Builds the isolated-world JavaScript invocation for `agent.findRefs`.
-/// Arguments are serialized as JSON data, never hand-spliced into code.
-pub fn agent_find_refs_script(query: &str, max_results: usize) -> String {
+/// How many searches were made: each starts a page nobody has named at numbers of its own.
+static FINDS: AtomicU32 = AtomicU32::new(0);
+
+/// Builds the isolated-world JavaScript invocation for `agent.findRefs`: it maps the page as it is
+/// now (`agent_snapshot.js`, with the frame's `ref_prefix`), then searches that map, so it finds
+/// what no snapshot has named yet. Arguments are serialized as JSON data, never hand-spliced into
+/// code.
+pub fn agent_find_refs_script(query: &str, max_results: usize, ref_prefix: &str) -> String {
     let opts = serde_json::json!({
         "query": query,
         "maxResults": max_results,
     });
-    format!("({AGENT_FIND_REFS_JS})({opts})")
+    let turn = FINDS.fetch_add(1, Ordering::Relaxed) % 500;
+    let first = turn.saturating_add(1).saturating_mul(2_000);
+    let map = serde_json::json!({
+        "mode": SnapshotMode::Interactive,
+        "maxChars": 1,
+        "refPrefix": ref_prefix,
+        "firstRef": first,
+    });
+    // One expression: the engines take what it evaluates to.
+    format!("(({AGENT_SNAPSHOT_JS})({map}), ({AGENT_FIND_REFS_JS})({opts}))")
 }
 
 /// Parses the single-frame or multi-frame `{ main, frames }` JSON returned by `Effect::AgentFindRefs`.
@@ -1794,10 +1907,7 @@ impl Command for AgentFindRefs {
         p: AgentFindRefsParams,
     ) -> Result<Outcome<AgentFindRefsOutput>, CmdError> {
         if !ctx.caps().agent_snapshot {
-            return Err(CmdError::new(
-                ErrorCode::Unavailable,
-                "agent.findRefs is not supported by this engine",
-            ));
+            return Err(CmdError::new(ErrorCode::Unavailable, AGENT_CANT_MAP_HERE));
         }
         let trimmed = p.query.trim();
         if trimmed.is_empty() || trimmed.chars().count() > MAX_FIND_REFS_QUERY_CHARS {

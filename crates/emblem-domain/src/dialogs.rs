@@ -136,6 +136,15 @@ impl DialogKind {
         !matches!(self, DialogKind::External { .. })
     }
 
+    /// Does the page's own script stand still until it is answered (`alert`, `confirm`, `prompt`)?
+    /// Nothing can be read or done in the page meanwhile.
+    pub fn stops_the_page(&self) -> bool {
+        matches!(
+            self,
+            DialogKind::Alert { .. } | DialogKind::Confirm { .. } | DialogKind::Prompt { .. }
+        )
+    }
+
     /// The same, with every text cut to `MAX_TEXT` characters (`clip`).
     pub fn clipped(self) -> DialogKind {
         match self {

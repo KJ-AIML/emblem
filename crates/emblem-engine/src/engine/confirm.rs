@@ -5,9 +5,14 @@
 //! agent, decides whether it is consequential, from facts it reads in the page itself:
 //!
 //! 1. **Plan** (`plan`): what the call would do. `agent.act` click and double click are a click,
-//!    press with Enter is Enter, fill is typing; `agent.fillForm` types into every field it names;
-//!    `tab.navigate` and `tab.new` with an address open that address. Anything else (hover,
-//!    scroll, focus, select, check, a dialog answer, every read) is never held.
+//!    check is a tick (a click on anything but a real checkbox), press is Enter, Space or a key that
+//!    writes, fill is typing, select is a choice; `agent.fillForm` types into every field it names; `tab.navigate` and
+//!    `tab.new` with an address open that address; `agent.handleDialog` with `accept` answers OK to
+//!    the page's own question, a `confirm` or a `prompt`, and is always held (#176): that is what a
+//!    page asks before it deletes or sends. An `alert` and a Cancel are not. Anything else (hover,
+//!    scroll, focus, a key that only moves, every read) is never held. What it does in a frame of
+//!    the page still reads the facts, for the frame's origin (step 2); a question a frame asks
+//!    names its origin itself.
 //!
 //!    An address (a navigation, a new tab, a link clicked) is judged by ADR-011's exfiltration
 //!    budget (`emblem_domain::consequence::DataBudget`, kept in the session's `SessionOrigins`):
@@ -21,7 +26,9 @@
 //!    this session is already waiting", never queued.
 //! 2. **Facts** (`Wait::AgentFacts`): for an element, `Effect::AgentElementFacts` reads what the
 //!    target elements are in the page's isolated world, and the call answers `Pending` with an
-//!    outer reply of its own. Nothing of the call has run yet.
+//!    outer reply of its own. Nothing of the call has run yet. They say the origin of the document
+//!    the elements are in: a frame of another site needs that site's own grant, and is judged for
+//!    risk as that site (the tab's address was all `check_origin` could see).
 //! 3. **Classify** (`emblem_domain::consequence`): not consequential, the call runs now, and its
 //!    answer is the outer reply's. Consequential, it is held: `Effect::AskAgentConfirm` for the
 //!    app's confirmation bar and an `AGENT_CONFIRM_ASK_MS` timer (`Wait::AgentConfirm`). A
@@ -29,7 +36,7 @@
 //! 4. **The person** (`WebEvent::AgentConfirmDecided`, sent only by the bar's click): **Deny**, Esc
 //!    and the timer answer "the person declined: …". **Allow once** reads the facts again
 //!    (`Rechecking`): if they are not what the person was shown, "the page changed; ask again";
-//!    if they are, the call runs, once. Nothing is remembered: the next call is asked again.
+//!    if they are, the call runs, once. A page's question must still be the one waiting. Nothing is remembered: the next call is asked again.
 //! 5. **A high-risk site** (MCP 3e-ii, `emblem_domain::high_risk::risk_of`, with the settings at
 //!    the time of the ask): the ask carries `Risk::High` and the bar says Touch ID is needed.
 //!    **Allow once** then asks the app's authenticator (`Effect::ProveAgentConfirm`, a stage of
@@ -49,10 +56,12 @@ use std::collections::BTreeSet;
 
 use emblem_domain::agent_activity::{ConfirmOutcome, Decision};
 use emblem_domain::consequence::{
-    ConfirmAsk, Consequence, DataBudget, ElementFacts, Gesture, Navigation, Risk, classify_element,
+    AnswerWith, ConfirmAsk, Consequence, DataBudget, ElementFacts, Gesture, Navigation, Risk,
+    classify_element, classify_pick,
 };
+use emblem_domain::dialogs::{DialogKind, MAX_ANSWER};
 use emblem_domain::high_risk::risk_of;
-use emblem_primitives::{ErrorCode, ReplyId, SiteUrl, TabId, WebOrigin};
+use emblem_primitives::{DialogId, ErrorCode, ReplyId, SiteUrl, TabId, WebOrigin};
 use serde_json::Value;
 
 use super::Engine;
@@ -70,9 +79,11 @@ pub(super) struct Held {
     grant: AgentGrant,
     /// The tab it acts on (none for a `tab.new`).
     tab: Option<TabId>,
-    /// What it does to its elements; `None` for a navigation.
+    /// What it does to its elements; `None` for a navigation and a page's question.
     gesture: Option<Gesture>,
     refs: Vec<String>,
+    /// The page's question it answers, and the origin that asks it.
+    question: Option<(DialogId, WebOrigin)>,
     stage: Stage,
 }
 
@@ -127,20 +138,46 @@ enum Plan {
         tab: Option<TabId>,
         url: SiteUrl,
     },
+    /// OK to whatever the page asks on `tab`.
+    Accept {
+        tab: TabId,
+    },
 }
 
-/// Is the chord `keys` (`agent.act` press: `"Enter"`, `"Shift+Enter"`) the Enter key?
-fn is_enter(keys: &str) -> bool {
-    keys.rsplit('+')
-        .next()
-        .is_some_and(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return"))
+/// What the chord `keys` of an `agent.act` press (`"Enter"`, `"Shift+Enter"`, `"a"`) does to the
+/// element it is pressed on; `None` for a key that only moves or closes (Tab, Escape, an arrow).
+fn press_gesture(keys: &str) -> Option<Gesture> {
+    // The last part names the key, as the page's script and the engines read it.
+    let key = keys.split('+').rfind(|k| !k.is_empty()).unwrap_or(keys);
+    let is = |name: &str| key.eq_ignore_ascii_case(name);
+    if is("enter") || is("return") || is("numpadenter") {
+        Some(Gesture::Enter)
+    } else if is("space") || is("spacebar") || key == " " {
+        Some(Gesture::Space)
+    } else if key.chars().count() == 1 || is("backspace") || is("delete") {
+        Some(Gesture::Key)
+    } else {
+        None
+    }
 }
 
-fn tab_param(params: &Value) -> Option<TabId> {
+pub(super) fn tab_param(params: &Value) -> Option<TabId> {
     params
         .get("id")
         .cloned()
         .and_then(|v| serde_json::from_value::<TabId>(v).ok())
+}
+
+/// The value the call `params` gives its element `i`: an act's own, or a form field's. Only judged,
+/// never shown.
+fn value_of(params: &Value, i: usize) -> &str {
+    params
+        .get("fields")
+        .and_then(|fields| fields.get(i))
+        .unwrap_or(params)
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 /// What the call `id` with `params` would do (see the module docs).
@@ -148,14 +185,18 @@ fn plan(id: &str, params: &Value) -> Plan {
     let text = |key: &str| params.get(key).and_then(Value::as_str);
     match id {
         "agent.act" => {
+            let framed = text("ref_id").is_some_and(|r| r.contains(':'));
             let gesture = match (text("action"), text("keys")) {
-                (Some("click" | "dblclick"), _) => Gesture::Click,
-                (Some("press"), Some(keys)) if is_enter(keys) => Gesture::Enter,
-                (Some("fill"), _) => Gesture::Type,
-                _ => return Plan::Nothing,
-            };
-            match (tab_param(params), text("ref_id")) {
-                (Some(tab), Some(r)) => Plan::Elements {
+                (Some("click" | "dblclick"), _) => Some(Gesture::Click),
+                (Some("check"), _) => Some(Gesture::Tick),
+                (Some("press"), Some(keys)) => press_gesture(keys),
+                (Some("fill"), _) => Some(Gesture::Type),
+                (Some("select"), _) => Some(Gesture::Pick),
+                _ => None,
+            }
+            .or(framed.then_some(Gesture::Look));
+            match (tab_param(params), text("ref_id"), gesture) {
+                (Some(tab), Some(r), Some(gesture)) => Plan::Elements {
                     tab,
                     refs: vec![r.to_owned()],
                     gesture,
@@ -191,6 +232,15 @@ fn plan(id: &str, params: &Value) -> Plan {
                 tab: (id == "tab.navigate").then(|| tab_param(params)).flatten(),
                 url,
             },
+            _ => Plan::Nothing,
+        },
+        // An answer the command refuses for its length is never held.
+        "agent.handleDialog" => match (tab_param(params), params.get("accept")) {
+            (Some(tab), Some(Value::Bool(true)))
+                if text("text").is_none_or(|t| t.len() <= MAX_ANSWER) =>
+            {
+                Plan::Accept { tab }
+            }
             _ => Plan::Nothing,
         },
         _ => Plan::Nothing,
@@ -268,6 +318,7 @@ impl Engine {
                     tab: Some(tab),
                     gesture: Some(gesture),
                     refs,
+                    question: None,
                     stage: Stage::Resolving,
                 };
                 self.read_facts(held, web, host);
@@ -305,6 +356,54 @@ impl Engine {
                     tab,
                     gesture: None,
                     refs: Vec::new(),
+                    question: None,
+                    stage: Stage::Resolving,
+                };
+                self.ask(held, consequence, None, Vec::new(), web, host);
+                Some(Ok(Outcome::Pending(outer)))
+            }
+            Plan::Accept { tab } => {
+                let dialog = self.session_tab(&grant, tab)?.dialogs.first()?;
+                let consequence = match &dialog.kind {
+                    DialogKind::Confirm { message } => Consequence::Answer {
+                        message: message.clone(),
+                        with: AnswerWith::Nothing,
+                    },
+                    DialogKind::Prompt { message, default } => Consequence::Answer {
+                        message: message.clone(),
+                        with: match params.get("text") {
+                            None | Some(Value::Null) => AnswerWith::PagesText(default.clone()),
+                            Some(_) => AnswerWith::AgentsText,
+                        },
+                    },
+                    _ => return None,
+                };
+                let id_shown = dialog.id;
+                let Some(origin) = dialog.origin.web_origin() else {
+                    return Some(Err(EngineError::new(
+                        ErrorCode::Unavailable,
+                        crate::cmds::AGENT_FRAME_NO_ORIGIN,
+                    )));
+                };
+                if !self.may_act_on(&grant, &origin) {
+                    return Some(Err(EngineError::new(
+                        ErrorCode::Unavailable,
+                        crate::cmds::frame_needs_grant(&origin),
+                    )));
+                }
+                if self.ask_waiting(grant.session()) {
+                    return Some(Err(ask_waiting_error()));
+                }
+                let outer = self.state.ids.next_reply();
+                let held = Held {
+                    outer,
+                    id: id.to_owned(),
+                    params: params.clone(),
+                    grant,
+                    tab: Some(tab),
+                    gesture: None,
+                    refs: Vec::new(),
+                    question: Some((id_shown, origin)),
                     stage: Stage::Resolving,
                 };
                 self.ask(held, consequence, None, Vec::new(), web, host);
@@ -326,6 +425,11 @@ impl Engine {
             );
             return;
         };
+        // The person allowed it after the page asked something: it is not made behind the question.
+        if self.page_asks(tab) {
+            self.deliver(host, held.outer, Err(super::question_waits()));
+            return;
+        }
         let reply = self.state.ids.next_reply();
         let refs = held.refs.clone();
         self.waits.insert(reply, Wait::AgentFacts { tab });
@@ -356,7 +460,7 @@ impl Engine {
         &mut self,
         mut held: Held,
         consequence: Consequence,
-        about: Option<ElementFacts>,
+        about: Option<(ElementFacts, usize)>,
         facts: Vec<ElementFacts>,
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
@@ -364,19 +468,31 @@ impl Engine {
         let tab = held
             .tab
             .and_then(|t| self.state.strip_holding(t).and_then(|s| s.get(t)));
-        let origin = tab
+        let of_tab = tab
             .and_then(|t| t.url.as_ref())
             .and_then(SiteUrl::web_origin);
+        // In a frame of another site, that site is where it happens.
+        let origin = about
+            .as_ref()
+            .and_then(|(f, _)| f.web_origin().ok().flatten())
+            .or_else(|| held.question.as_ref().map(|(_, asks)| asks.clone()))
+            .or_else(|| of_tab.clone());
         let title = tab.map(|t| t.label().to_owned()).unwrap_or_default();
         // The page's site, and for data carried out, where it goes: either one high-risk is.
         let settings = &self.state.settings;
         let mut risk = origin
             .as_ref()
             .map_or(Risk::Normal, |o| risk_of(o, settings));
+        // A frame does not make the page around it any less of a bank's.
+        if let Some(o) = &of_tab {
+            risk = risk.or(risk_of(o, settings));
+        }
         if let Consequence::Exfiltration { to, .. } = &consequence {
             risk = risk.or(risk_of(to, settings));
         }
-        let ask = ConfirmAsk::new(consequence, origin, about.as_ref()).with_risk(risk);
+        let ask = ConfirmAsk::new(consequence, origin, about.as_ref().map(|(f, _)| f))
+            .and_more(about.as_ref().map_or(0, |(_, more)| *more))
+            .with_risk(risk);
         let reply = self.state.ids.next_reply();
         let session = held.session();
         held.stage = Stage::Asking {
@@ -408,6 +524,43 @@ impl Engine {
         );
     }
 
+    /// Did the person let the session `grant` act on `origin`?
+    fn may_act_on(&self, grant: &AgentGrant, origin: &WebOrigin) -> bool {
+        self.agent_origins
+            .get(&grant.session())
+            .cloned()
+            .unwrap_or_default()
+            .allows(grant.mode(), origin, crate::agent_access::OriginLevel::Act)
+    }
+
+    /// Is the page's question `held` answers still the one that waits on its tab?
+    fn still_asked(&self, held: &Held) -> bool {
+        held.question.as_ref().is_none_or(|(shown, _)| {
+            held.tab
+                .and_then(|t| self.session_tab(&held.grant, t))
+                .and_then(|t| t.dialogs.first())
+                .is_some_and(|d| d.id == *shown)
+        })
+    }
+
+    /// May `held` act in the documents its elements are in? The tab's own origin was checked by
+    /// `check_origin`; a frame's is known only from the facts. One the session holds no grant for is
+    /// refused, and so is a frame that will not say, or has none (a sandboxed one).
+    fn frame_allowed(&self, held: &Held, facts: &[ElementFacts]) -> Result<(), EngineError> {
+        let refuse = |why: String| Err(EngineError::new(ErrorCode::Unavailable, why));
+        for (r, f) in held.refs.iter().zip(facts) {
+            let origin = match f.web_origin() {
+                Ok(Some(origin)) => origin,
+                Ok(None) if !r.contains(':') => continue,
+                Ok(None) | Err(_) => return refuse(crate::cmds::AGENT_FRAME_NO_ORIGIN.to_owned()),
+            };
+            if !self.may_act_on(&held.grant, &origin) {
+                return refuse(crate::cmds::frame_needs_grant(&origin));
+            }
+        }
+        Ok(())
+    }
+
     /// The page answered a facts stage `reply` with `value` (see the module docs).
     pub(super) fn facts_arrived(
         &mut self,
@@ -427,13 +580,25 @@ impl Engine {
             Stage::Resolving => {
                 let facts = match read {
                     Ok(facts) => facts,
-                    Err(e) => return self.deliver(host, held.outer, Err(e)),
+                    Err(e) => {
+                        let e = match held.tab {
+                            Some(tab) => self.with_stale_reason(tab, Err(e)),
+                            None => Err(e),
+                        };
+                        return self.deliver(host, held.outer, e);
+                    }
                 };
                 let Some(gesture) = held.gesture else {
                     return self.run_held(held, web, host);
                 };
+                if let Err(refused) = self.frame_allowed(&held, &facts) {
+                    self.audit_decision(held.outer, Decision::Refused);
+                    return self.deliver(host, held.outer, Err(refused));
+                }
                 // ADR-012: a link to an address with a user name is never followed for an agent.
-                if gesture == Gesture::Click
+                // Any gesture on a link may follow it: Enter and Space as much as a click.
+                let follows = gesture != Gesture::Look;
+                if follows
                     && facts
                         .iter()
                         .filter_map(ElementFacts::link_target)
@@ -443,13 +608,44 @@ impl Engine {
                     return self.deliver(host, held.outer, Err(userinfo_error()));
                 }
                 let (budget, granted) = self.budget_of(&held.grant);
-                let found = facts.iter().find_map(|f| {
-                    classify_element(gesture, f, &budget, &granted).map(|c| (c, f.clone()))
-                });
-                match found {
+                let mut found: Vec<(Consequence, ElementFacts)> = facts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| {
+                        classify_element(gesture, f, &budget, &granted)
+                            .or_else(|| {
+                                // `fillForm` chooses in a combobox and types in the rest.
+                                let picks = gesture == Gesture::Pick
+                                    || (held.id == "agent.fillForm" && f.role == "combobox");
+                                picks
+                                    .then(|| classify_pick(f, value_of(&held.params, i)))
+                                    .flatten()
+                            })
+                            .map(|c| (c, f.clone()))
+                    })
+                    .collect();
+                // One **Allow** is for the one thing the bar names: a call that would do two
+                // different things (a password, and a submit) is not asked as the first of them.
+                if found
+                    .first()
+                    .is_some_and(|(first, _)| found.iter().any(|(c, _)| c != first))
+                {
+                    self.audit_decision(held.outer, Decision::Refused);
+                    return self.deliver(
+                        host,
+                        held.outer,
+                        Err(EngineError::new(
+                            ErrorCode::Unavailable,
+                            crate::cmds::AGENT_ONE_ASK_PER_CALL,
+                        )),
+                    );
+                }
+                let more = found.len().saturating_sub(1);
+                found.truncate(1);
+                match found.pop() {
                     None => {
-                        // A link it clicks unasked is an address sent (ADR-011).
-                        if gesture == Gesture::Click {
+                        // A link it follows unasked is an address sent (ADR-011).
+                        if follows {
                             for url in facts.iter().filter_map(ElementFacts::link_target) {
                                 self.charge(&held.grant, &url);
                             }
@@ -462,7 +658,7 @@ impl Engine {
                         self.deliver(host, held.outer, Err(ask_waiting_error()));
                     }
                     Some((consequence, about)) => {
-                        self.ask(held, consequence, Some(about), facts, web, host);
+                        self.ask(held, consequence, Some((about, more)), facts, web, host);
                     }
                 }
             }
@@ -474,17 +670,7 @@ impl Engine {
                         self.allowed_out(&held, &ask);
                         self.run_held(held, web, host);
                     }
-                    _ => {
-                        self.audit_confirm(held.step(&ask), ConfirmOutcome::PageChanged, host);
-                        self.deliver(
-                            host,
-                            held.outer,
-                            Err(EngineError::new(
-                                ErrorCode::Unavailable,
-                                crate::cmds::AGENT_CONFIRM_PAGE_CHANGED,
-                            )),
-                        );
-                    }
+                    _ => self.page_changed(&held, &ask, host),
                 }
             }
             Stage::Asking { .. } | Stage::Proving { .. } => self.deliver(
@@ -496,6 +682,19 @@ impl Engine {
                 )),
             ),
         }
+    }
+
+    /// What `held` acts on is not what the person was shown any more: it does not run.
+    fn page_changed(&mut self, held: &Held, ask: &ConfirmAsk, host: &mut dyn Host) {
+        self.audit_confirm(held.step(ask), ConfirmOutcome::PageChanged, host);
+        self.deliver(
+            host,
+            held.outer,
+            Err(EngineError::new(
+                ErrorCode::Unavailable,
+                crate::cmds::AGENT_CONFIRM_PAGE_CHANGED,
+            )),
+        );
     }
 
     /// The person answered the held call of the bar's ask `reply` (only the bar's click sends
@@ -532,7 +731,8 @@ impl Engine {
         self.go_on(held, facts, ask, web, host);
     }
 
-    /// Allowed (and proved, on a high-risk site): a navigation runs; an element is read again
+    /// Allowed (and proved, on a high-risk site): a navigation runs; so does the answer to a
+    /// question that still waits; an element is read again
     /// first, and runs only if it is what the person was shown.
     fn go_on(
         &mut self,
@@ -542,6 +742,9 @@ impl Engine {
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) {
+        if !self.still_asked(&held) {
+            return self.page_changed(&held, &ask, host);
+        }
         if held.gesture.is_none() {
             self.allowed_out(&held, &ask);
             return self.run_held(held, web, host);
@@ -667,7 +870,7 @@ impl Engine {
     }
 
     /// The session `session` ended: each call of it still held (its facts being read, or the bar
-    /// showing) is answered "session ended". A call already running is left to finish.
+    /// showing) is answered "session ended". One already running is stopped by `stop_running_of`.
     pub(super) fn end_held_of(&mut self, session: u64, host: &mut dyn Host) {
         let doomed: Vec<ReplyId> = self
             .held
@@ -866,8 +1069,21 @@ mod tests {
         assert_eq!(act("fill", None), Some(Gesture::Type));
         assert_eq!(act("press", Some("Enter")), Some(Gesture::Enter));
         assert_eq!(act("press", Some("Shift+enter")), Some(Gesture::Enter));
-        assert_eq!(act("press", Some("Tab")), None);
-        for never in ["hover", "scroll", "focus", "select", "check"] {
+        for enter in ["return", "Ctrl+Enter", "NumpadEnter"] {
+            assert_eq!(act("press", Some(enter)), Some(Gesture::Enter), "{enter}");
+        }
+        for space in ["Space", " ", "Shift+space"] {
+            assert_eq!(act("press", Some(space)), Some(Gesture::Space), "{space:?}");
+        }
+        for key in ["a", "7", "Shift+A", "Backspace", "Delete", "\u{0e01}", "+"] {
+            assert_eq!(act("press", Some(key)), Some(Gesture::Key), "{key}");
+        }
+        assert_eq!(act("check", None), Some(Gesture::Tick));
+        for moves in ["Tab", "Escape", "ArrowDown", "PageUp", "Home"] {
+            assert_eq!(act("press", Some(moves)), None, "{moves}");
+        }
+        assert_eq!(act("select", None), Some(Gesture::Pick));
+        for never in ["hover", "scroll", "focus"] {
             assert_eq!(act(never, None), None, "{never}");
         }
         assert_eq!(
@@ -896,12 +1112,24 @@ mod tests {
             plan("tab.navigate", &json!({ "url": "javascript:alert(1)" })),
             Plan::Nothing
         ));
-        for never in [
-            "agent.handleDialog",
-            "agent.snapshot",
-            "tab.close",
-            "tab.reload",
+        // OK to a page's question is looked at; a Cancel, and what the command refuses, are not.
+        let long = "x".repeat(MAX_ANSWER + 1);
+        for (params, looked_at) in [
+            (json!({ "id": 3, "accept": true }), true),
+            (json!({ "id": 3, "accept": true, "text": "yes" }), true),
+            (json!({ "id": 3, "accept": true, "text": long }), false),
+            (json!({ "id": 3, "accept": false }), false),
+            (json!({ "id": 3 }), false),
         ] {
+            assert_eq!(
+                matches!(
+                    plan("agent.handleDialog", &params),
+                    Plan::Accept { tab: TabId(3) }
+                ),
+                looked_at
+            );
+        }
+        for never in ["agent.snapshot", "tab.close", "tab.reload"] {
             assert!(
                 matches!(plan(never, &json!({ "id": 1 })), Plan::Nothing),
                 "{never}"

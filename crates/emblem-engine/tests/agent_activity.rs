@@ -6,11 +6,11 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use emblem_domain::BrowserState;
 use emblem_domain::agent_activity::{ActivityKind, ActivityRecord, Decision, SessionEnd};
+use emblem_domain::{BrowserState, DialogKind};
 use emblem_engine::agent_access::{AgentGrant, AgentMode};
 use emblem_engine::{Call, Effect, Engine, EngineError, Outcome, Proof, Registry, WebEvent, cmds};
-use emblem_primitives::{ErrorCode, ReplyId, SpaceId, TabId};
+use emblem_primitives::{DialogId, ErrorCode, ReplyId, SiteUrl, SpaceId, TabId};
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
 use serde_json::{Value, json};
 
@@ -238,6 +238,46 @@ fn gist(
     )
 }
 
+/// Stop while a call the person allowed is still working in the page: the page is told, the caller
+/// hears why, and the log says "stopped".
+#[test]
+fn a_call_stopped_at_its_work_is_recorded_as_stopped() -> Res<()> {
+    let mut w = World::new(false)?;
+    let shop = w.open(json!({ "url": "https://shop.example/checkout" }))?;
+    let s = w.approve(AgentMode::Act)?;
+    w.grant(shop, act(s), true)?;
+    let outer = click(&mut w, shop, act(s))?;
+    w.facts(place_order())?;
+    let bar = w.last_ask().ok_or("no ask")?;
+    w.event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    w.facts(place_order())?;
+    let sent = w.last_act().ok_or("no act")?;
+    w.take();
+    w.engine
+        .end_agent_session(s, SessionEnd::Stop, &mut w.web, &mut w.host);
+    assert!(w.web.applied.contains(&Effect::AgentCancel {
+        tab: shop,
+        reply: sent
+    }));
+    let said = w.answer(outer).ok_or("no answer")?;
+    assert_eq!(
+        said.err().ok_or("not stopped")?.message,
+        cmds::AGENT_STOPPED
+    );
+    let got: Vec<_> = w.take().iter().map(|r| (r.event, r.decision)).collect();
+    assert_eq!(
+        got,
+        [
+            (ActivityKind::Call, Some(Decision::Stopped)),
+            (ActivityKind::Ended, None),
+        ]
+    );
+    Ok(())
+}
+
 /// The heart of 3f, on the real profile and on a test world's approved session: the session's
 /// start, its origin answers, its calls (auto, refused, held then approved, declined), and its end
 /// each hand one record over, with the session, client and mode; the time is the engine's clock.
@@ -446,7 +486,8 @@ fn an_approved_sessions_calls_and_events_are_recorded() -> Res<()> {
         // The session ends while a call is held: the call is stopped, then the session's end.
         click(&mut w, shop, act(s))?;
         w.facts(place_order())?;
-        w.engine.end_agent_session(s, SessionEnd::Stop, &mut w.host);
+        w.engine
+            .end_agent_session(s, SessionEnd::Stop, &mut w.web, &mut w.host);
         let got = w.take();
         assert_eq!(
             got.iter().map(gist).collect::<Vec<_>>(),
@@ -463,7 +504,7 @@ fn an_approved_sessions_calls_and_events_are_recorded() -> Res<()> {
         );
         // Ended once: another end of it, and a later call of it, write nothing.
         w.engine
-            .end_agent_session(s, SessionEnd::Closed, &mut w.host);
+            .end_agent_session(s, SessionEnd::Closed, &mut w.web, &mut w.host);
         let _ = w.run("window.probe", json!({}), act(s));
         assert!(w.take().is_empty());
         // Every record carries the session, the client and the mode.
@@ -658,6 +699,57 @@ fn the_page_changed_after_allow_is_recorded() -> Res<()> {
     Ok(())
 }
 
+/// OK to a page's question is recorded as asked and allowed, without the page's words (#176).
+#[test]
+fn ok_to_a_pages_question_is_recorded_without_its_words() -> Res<()> {
+    let mut w = World::new(false)?;
+    let shop = w.open(json!({ "url": "https://shop.example/checkout" }))?;
+    let s = w.approve(AgentMode::Act)?;
+    w.grant(shop, act(s), true)?;
+    w.take();
+    w.event(WebEvent::Dialog {
+        tab: shop,
+        id: DialogId(1),
+        kind: DialogKind::Prompt {
+            message: "Delete Somsri?".to_owned(),
+            default: String::new(),
+        },
+        origin: SiteUrl::parse("https://shop.example/")?,
+    })?;
+    w.pending(
+        "agent.handleDialog",
+        json!({ "id": shop.0, "accept": true, "text": "s3cret" }),
+        act(s),
+    )?;
+    let bar = w.last_ask().ok_or("no ask")?;
+    w.event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    let got = w.take();
+    assert_eq!(
+        got.iter()
+            .map(|r| (r.event, r.decision))
+            .collect::<Vec<_>>(),
+        [
+            (ActivityKind::Confirm, Some(Decision::Approved)),
+            (ActivityKind::Call, Some(Decision::Approved)),
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(&got[0].args)?,
+        json!({ "action": "answer-question" })
+    );
+    let kept = serde_json::to_string(&got)?;
+    assert!(
+        !kept.contains("Somsri") && !kept.contains("s3cret"),
+        "{kept}"
+    );
+    let line = emblem_domain::agent_activity::describe(&got[0]);
+    assert!(line.contains("answer OK to a page's question"), "{line}");
+    Ok(())
+}
+
 /// Secrets fed everywhere an agent can put them (a password fill, a card number in a form, an
 /// `Authorization` header in the params, a JWT in an address, a token in the query) never reach a
 /// line; a private tab is never named, nor its site.
@@ -802,7 +894,7 @@ fn agent_access_off_ends_each_session_once_and_answers_the_sheets_ask() -> Res<(
     // The app's Stop path for both sessions, as `Browser::agent_news` hands it over.
     for s in [a, b] {
         w.engine
-            .end_agent_session(s, SessionEnd::AccessOff, &mut w.host);
+            .end_agent_session(s, SessionEnd::AccessOff, &mut w.web, &mut w.host);
     }
     let ended: Vec<(u64, Option<String>)> = w
         .take()
@@ -853,7 +945,7 @@ fn in_a_test_world_the_apps_access_off_path_writes_the_one_ended_record() -> Res
     assert!(w.answer(waiting).is_none());
     w.engine.deny_agent_session_asks(&mut w.host);
     w.engine
-        .end_agent_session(s, SessionEnd::AccessOff, &mut w.host);
+        .end_agent_session(s, SessionEnd::AccessOff, &mut w.web, &mut w.host);
     let err = w
         .answer(waiting)
         .ok_or("not answered")?

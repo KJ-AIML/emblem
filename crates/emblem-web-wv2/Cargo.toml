@@ -47,6 +47,8 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+# The engine on fakes: this crate's real-profile flags (`src/real_profile_tests.rs`), and the live
+# tests of what keeps a tab awake.
 emblem-blueprint.workspace = true
 emblem-testkit.workspace = true
 tempfile.workspace = true

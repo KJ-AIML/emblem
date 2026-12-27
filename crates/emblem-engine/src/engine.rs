@@ -242,6 +242,9 @@ pub struct Engine {
     /// Each live agent session's call rate (ADR-011 decision 2), by session id: memory only,
     /// dropped with the session's origins.
     agent_rates: BTreeMap<u64, crate::agent_access::CallRate>,
+    /// The calls of agent sessions that may still be changing a page, and whose they are: a fill
+    /// takes seconds. The session's end stops them (ADR-010 decision 3).
+    agent_running: BTreeMap<ReplyId, u64>,
     /// What each waiting `agent.requestOrigin` asked (`Wait::AgentOrigin`): the session, the
     /// origin and the level the person is shown. Read from the command's `Effect::AskAgentOrigin`
     /// when it commits, and gone with its wait.
@@ -285,6 +288,7 @@ impl Engine {
             agent_origins: BTreeMap::new(),
             agent_scopes: BTreeMap::new(),
             agent_rates: BTreeMap::new(),
+            agent_running: BTreeMap::new(),
             origin_asks: BTreeMap::new(),
             held: BTreeMap::new(),
             relay: BTreeMap::new(),
@@ -401,6 +405,19 @@ impl Engine {
             Err(payload) => return Err(panicked(stage.get(), payload.as_ref())),
         }
 
+        // #183: the page stands still while its own question waits. A click sent now would be made
+        // when the question is answered, long after its caller was told "timed out".
+        if call.surface() == Surface::Script
+            && crate::cmds::NEEDS_A_RUNNING_PAGE.contains(&id)
+            && confirm::tab_param(&params).is_some_and(|tab| match call.agent() {
+                Some(grant) => self.session_tab(grant, tab).is_some_and(asks_a_question),
+                None => self.page_asks(tab),
+            })
+        {
+            self.audit.refused = true;
+            return Err(question_waits());
+        }
+
         // ADR-010 decision 5, after the mode and the origin grant: an approved session's
         // consequential call is held for the person (`confirm`), decided from what Emblem reads in
         // the page. On the real profile and for a test world's approved session alike; a plain
@@ -511,9 +528,19 @@ impl Engine {
         if let (Some(grant), Some(params)) = (call.agent(), agent_params.as_ref()) {
             self.saw_origin(grant, id, params, &outcome);
         }
+        if let (Some(grant), Outcome::Pending(reply)) = (call.agent(), &outcome) {
+            let waits = &self.waits;
+            self.agent_running.retain(|r, _| waits.contains_key(r));
+            if matches!(
+                waits.get(reply),
+                Some(Wait::AgentAct { .. } | Wait::AgentFillForm { .. })
+            ) {
+                self.agent_running.insert(*reply, grant.session());
+            }
+        }
         // Agent access turned off on the real profile ends what every session held.
         if !self.state.world_is_test && !self.state.settings.agent_access {
-            self.drop_agent_origins(host);
+            self.drop_agent_origins(web, host);
         }
         Ok(outcome)
     }
@@ -712,6 +739,7 @@ impl Engine {
         &mut self,
         session: u64,
         why: emblem_domain::agent_activity::SessionEnd,
+        web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) {
         self.agent_origins.remove(&session);
@@ -719,6 +747,7 @@ impl Engine {
         self.agent_rates.remove(&session);
         // ADR-010 decision 5: a call of it still held is answered "session ended".
         self.end_held_of(session, host);
+        self.stop_running_of(session, web, host);
         let doomed: Vec<ReplyId> = self
             .waits
             .iter()
@@ -740,9 +769,36 @@ impl Engine {
         self.audit_ended(session, why, host);
     }
 
+    /// ADR-010 decision 3: the session's end cancels what it is still doing in a page. The page is
+    /// told first, then the caller.
+    fn stop_running_of(&mut self, session: u64, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let running: Vec<ReplyId> = self
+            .agent_running
+            .iter()
+            .filter(|(_, s)| **s == session)
+            .map(|(reply, _)| *reply)
+            .collect();
+        for reply in running {
+            self.agent_running.remove(&reply);
+            let tab = match self.waits.get(&reply) {
+                Some(Wait::AgentAct { tab, .. } | Wait::AgentFillForm { tab, .. }) => *tab,
+                _ => continue,
+            };
+            self.run_effect_then(&Effect::AgentCancel { tab, reply }, None, web, host);
+            // ADR-010 decision 8: a call the person allowed answers its caller's own reply.
+            let outer = self.relay.get(&reply).copied().unwrap_or(reply);
+            self.audit_decision(outer, emblem_domain::agent_activity::Decision::Stopped);
+            self.fail_wait(
+                reply,
+                EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_STOPPED),
+                host,
+            );
+        }
+    }
+
     /// Every session's origins go, and every origin ask still waiting is answered as for a session
     /// that ended (Agent access off on the real profile).
-    fn drop_agent_origins(&mut self, host: &mut dyn Host) {
+    fn drop_agent_origins(&mut self, web: &mut dyn WebEngine, host: &mut dyn Host) {
         let sessions: Vec<u64> = self
             .agent_origins
             .keys()
@@ -751,11 +807,13 @@ impl Engine {
             .copied()
             .chain(self.origin_asks.values().map(|a| a.session))
             .chain(self.held.values().map(confirm::Held::session))
+            .chain(self.agent_running.values().copied())
             .collect();
         for session in sessions {
             self.end_agent_session(
                 session,
                 emblem_domain::agent_activity::SessionEnd::AccessOff,
+                web,
                 host,
             );
         }
@@ -1080,8 +1138,83 @@ impl Engine {
             EngineError::new(ErrorCode::Internal, format!("web event is not JSON: {err}"))
         })?;
         let params = serde_json::json!({ "event": event });
-        self.run_command(WEB_EVENT_COMMAND, params, Call::internal(), web, host)
-            .map(drop)
+        self.run_command(WEB_EVENT_COMMAND, params, Call::internal(), web, host)?;
+        if let WebEvent::Dialog { tab, kind, .. } = &e
+            && kind.stops_the_page()
+        {
+            self.question_came(*tab, web, host);
+        }
+        Ok(())
+    }
+
+    /// Does the page of `tab` stand still on its own question?
+    fn page_asks(&self, tab: TabId) -> bool {
+        self.state
+            .strip_holding(tab)
+            .and_then(|strip| strip.get(tab))
+            .is_some_and(asks_a_question)
+    }
+
+    /// #183: the page of `tab` asked a question, and can't be read until it is answered. What waits
+    /// on that page is answered now, with what is known: the timer would say "timed out" of a click
+    /// that was made. What is left of an action is not done (`Effect::AgentCancel`), as at a
+    /// session's end: after this answer nobody could stop it.
+    fn question_came(&mut self, tab: TabId, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        if !self.page_asks(tab) {
+            return; // answered at once, never shown
+        }
+        let cut_short: Vec<(ReplyId, Wait)> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Wait::AgentAct { tab: t, .. }
+                        | Wait::AgentFillForm { tab: t, .. }
+                        | Wait::AgentSnapshot { tab: t, .. }
+                        | Wait::AgentFindRefs { tab: t, .. }
+                        | Wait::AgentWaitFor { tab: t, .. }
+                        | Wait::AgentFacts { tab: t }
+                        if *t == tab
+                )
+            })
+            .map(|(reply, w)| (*reply, *w))
+            .collect();
+        for (reply, wait) in cut_short {
+            let answer = match wait {
+                Wait::AgentAct { .. } => self.act_asked(tab),
+                Wait::AgentFillForm { .. } => Err(EngineError::new(
+                    ErrorCode::Unavailable,
+                    crate::cmds::AGENT_FILL_ASKED,
+                )),
+                _ => Err(question_waits()),
+            };
+            if matches!(wait, Wait::AgentAct { .. } | Wait::AgentFillForm { .. }) {
+                self.agent_running.remove(&reply);
+                self.run_effect(&Effect::AgentCancel { tab, reply }, web, host);
+            }
+            self.waits.remove(&reply);
+            self.deliver(host, reply, answer);
+        }
+    }
+
+    /// The answer of an `agent.act` the page's question cut short: the page was not read.
+    fn act_asked(&self, tab: TabId) -> Result<Value, EngineError> {
+        let now = self.state.strip_holding(tab).and_then(|s| s.get(tab));
+        serde_json::to_value(crate::cmds::AgentActOutput {
+            summary: crate::cmds::AGENT_ACT_ASKED.to_owned(),
+            is_trusted: false,
+            snapshot_id: String::new(),
+            diff: "(the page can't be read while its question waits)".to_owned(),
+            changed: true,
+            navigated: false,
+            url: now
+                .and_then(|t| t.url.as_ref())
+                .map_or_else(String::new, |u| u.display_without_credentials()),
+            loading: now.is_some_and(|t| t.loading),
+            dialog_opened: true,
+        })
+        .map_err(|e| EngineError::new(ErrorCode::Internal, format!("act answer: {e}")))
     }
 
     /// The state as it is now. Read-only: only `execute` changes it.
@@ -1166,6 +1299,7 @@ impl Engine {
         self.agent_origins.clear();
         self.agent_scopes.clear();
         self.agent_rates.clear();
+        self.agent_running.clear();
         self.origin_asks.clear();
         // Every held call's stage was failed above (and answered its caller); nothing is left.
         self.held.clear();
@@ -1490,6 +1624,7 @@ impl Engine {
             | Effect::AgentPageShim { tab, .. }
             | Effect::AgentStorage { tab, .. }
             | Effect::AgentElementFacts { tab, .. }
+            | Effect::AgentCancel { tab, .. }
             | Effect::Screenshot { tab, .. }
             | Effect::Find { tab, .. }
             | Effect::FindEnd { tab }
@@ -1667,6 +1802,32 @@ impl Engine {
         }
     }
 
+    /// `answer`, where a stale ref also says why, with the page `tab` shows now: that page has no
+    /// element of that name, so either it changed or the ref is from another page.
+    pub(super) fn with_stale_reason<T>(
+        &self,
+        tab: TabId,
+        answer: Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        answer.map_err(|mut e| {
+            if e.message == crate::cmds::STALE_REF_MESSAGE {
+                let page = self
+                    .state
+                    .strip_holding(tab)
+                    .and_then(|s| s.get(tab))
+                    .and_then(|t| t.url.as_ref())
+                    .map_or_else(String::new, |u| {
+                        format!(" ({})", u.display_without_credentials())
+                    });
+                e.message = format!(
+                    "{}. The page the tab shows now{page} does not have that element: the page changed, or the ref is from another page.",
+                    e.message
+                );
+            }
+            e
+        })
+    }
+
     /// Parses, caches, and optionally diffs (`since`) an `agent.snapshot` result (ADR-009 1b).
     fn finish_agent_snapshot(
         &mut self,
@@ -1731,18 +1892,25 @@ impl Engine {
             None => ("(no prior snapshot)".to_owned(), true),
         };
 
-        let dialog_opened = self
-            .state
-            .strip
-            .get(tab)
-            .is_some_and(|t| !t.dialogs.is_empty());
+        // The page may have moved after the click was looked at and before the page was read.
+        let moved = act.url_before.is_some_and(|before| {
+            !before.is_empty()
+                && !snap.url.is_empty()
+                && before != snap.url
+                && SiteUrl::parse(&before).ok() != SiteUrl::parse(&snap.url).ok()
+        });
+        let now = self.state.strip_holding(tab).and_then(|s| s.get(tab));
+        let dialog_opened = now.is_some_and(|t| !t.dialogs.is_empty());
+        let loading = act.loading || now.is_some_and(|t| t.loading);
         let out = crate::cmds::AgentActOutput {
             summary: act.summary,
             is_trusted: act.is_trusted,
             snapshot_id: snap_id,
             diff,
             changed,
-            navigated: act.navigated,
+            navigated: act.navigated || moved,
+            url: snap.url,
+            loading,
             dialog_opened,
         };
         serde_json::to_value(out)
@@ -2160,7 +2328,10 @@ impl Engine {
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentFillForm { .. }))
                 {
                     let answer = match value {
-                        Ok(text) => self.finish_agent_fill_form(tab, text, max_chars),
+                        Ok(text) => {
+                            let done = self.finish_agent_fill_form(tab, text, max_chars);
+                            self.with_stale_reason(tab, done)
+                        }
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -2296,7 +2467,10 @@ impl Engine {
                     self.take_wait(*reply, |w| matches!(w, Wait::AgentAct { .. }))
                 {
                     let answer = match value {
-                        Ok(text) => self.finish_agent_act(tab, text, max_chars),
+                        Ok(text) => {
+                            let done = self.finish_agent_act(tab, text, max_chars);
+                            self.with_stale_reason(tab, done)
+                        }
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -2311,7 +2485,10 @@ impl Engine {
                 }) = self.take_wait(*reply, |w| matches!(w, Wait::AgentSnapshot { .. }))
                 {
                     let answer = match value {
-                        Ok(text) => self.finish_agent_snapshot(tab, text, max_chars, since),
+                        Ok(text) => {
+                            let done = self.finish_agent_snapshot(tab, text, max_chars, since);
+                            self.with_stale_reason(tab, done)
+                        }
                         Err(page_error) => {
                             Err(EngineError::new(ErrorCode::WebEngine, page_error.clone()))
                         }
@@ -2713,6 +2890,7 @@ impl Engine {
             | WebEvent::SignInSent { .. }
             | WebEvent::SignInName { .. }
             | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInRefused { .. }
             | WebEvent::SignInChecked { .. } => {}
         }
         None
@@ -2915,6 +3093,15 @@ fn agent_load_answer(met: bool, elapsed_ms: u64) -> Result<Value, EngineError> {
     };
     serde_json::to_value(out)
         .map_err(|e| EngineError::new(ErrorCode::Internal, format!("waitFor answer: {e}")))
+}
+
+/// Does the page of `tab` stand still until its own question is answered?
+fn asks_a_question(tab: &emblem_domain::Tab) -> bool {
+    tab.dialogs.iter().any(|d| d.kind.stops_the_page())
+}
+
+fn question_waits() -> EngineError {
+    EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_QUESTION_WAITS)
 }
 
 fn agent_session_denied() -> EngineError {

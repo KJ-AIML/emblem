@@ -87,6 +87,12 @@
   const signInPath = /log-?in|log-?on|sign-?in|sign_in|signon|auth(?!or)|account|identif|connexion|connect|session|sso|saml|idp/;
   const signInHost = /^(login|signin|auth|accounts?|sso|id|idp|identity|connexion|connect|secure|compte)\./;
   const signInButton = /^(next|continue|continuer|suivant|sign ?in|log ?in|login|log on|se connecter|connexion|me connecter|s.identifier|weiter|anmelden|einloggen|siguiente|continuar|iniciar sesi[oó]n|entrar|acceder|avanti|accedi|volgende|inloggen|doorgaan|dalej|zaloguj)(\s|$)/;
+  const pressable = 'button, input[type="submit"], [role="button"]';
+  // What a button or a link says, less its signs (the marks stay: Thai writes vowels with them).
+  function caption(b) {
+    const text = ((b.tagName || '').toLowerCase() === 'input' ? b.value : b.textContent) || b.getAttribute('aria-label') || '';
+    return text.replace(/[^\p{L}\p{M}\s']/gu, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
   function looksLikeSignIn(el, scope) {
     if (signInHost.test(location.hostname) || signInPath.test(location.pathname.toLowerCase())) return true;
     const action = scope && scope.getAttribute ? scope.getAttribute('action') : '';
@@ -95,12 +101,10 @@
     }
     let near = el;
     for (let up = 0; near && up < 5; up++, near = near.parentElement) {
-      const buttons = near.querySelectorAll('button, input[type="submit"], [role="button"]');
+      const buttons = near.querySelectorAll(pressable);
       for (let i = 0; i < buttons.length && i < 20; i++) {
-        const b = buttons[i];
-        let said = ((b.tagName || '').toLowerCase() === 'input' ? b.value : b.textContent) || b.getAttribute('aria-label') || '';
-        said = said.replace(/[^\p{L}\s']/gu, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-        if (said.length <= 40 && signInButton.test(said)) return true;
+        const words = caption(buttons[i]);
+        if (words.length <= 40 && signInButton.test(words)) return true;
       }
       if (near === scope) break;
     }
@@ -188,6 +192,30 @@
     verdict(el) { return judge(el || document.activeElement); }
   });
 
+  // Buttons that give the sign-in up never send it. Not "Reset password": it sends a new one.
+  const lost = /forg[eo]t|trouble (sign|log)|can(no|'| )?t (sign|log|access)|lost (your |my )?password|oubli|vergessen|olvid|esquec|dimenticat|vergeten|zapomnia|забыл|ลืม|忘|잊/;
+  const otherWay = /((^| )(with|via|using|avec|mit|con|com|met) |ด้วย ?|ผ่าน ?)(an? |your )?(google|apple|facebook|microsoft|github|linkedin|okta|line|sso|saml|passkeys?|qr)( |$)/;
+  const closes = /^(cancel|close|dismiss|back|go back|annuler|fermer|retour|abbrechen|schließen|zurück|cancelar|cerrar|volver|fechar|voltar|annulla|chiudi|indietro|annuleren|sluiten|terug|anuluj|zamknij|ยกเลิก|ปิด|กลับ|ย้อนกลับ)( |$)/;
+  function givesUp(b) {
+    const words = caption(b);
+    if (!words || words === 'x') return /^[x×✕✖✗]$/i.test((b.textContent || '').trim());
+    return words.length <= 60 && (lost.test(words) || otherWay.test(words) || closes.test(words));
+  }
+  function goesAway(link) {
+    try {
+      const to = new URL(link.href);
+      return /^https?:$/.test(to.protocol) && to.href.split('#')[0] !== location.href.split('#')[0];
+    } catch (_) { return false; }
+  }
+  // The box whose password was sent last. The person (not a script) moving on, box still there:
+  // the page refused it in place (#15).
+  let sentFrom = null;
+  function movesOn(e) {
+    if (!sentFrom || !e.isTrusted || !pair()) return;
+    sentFrom = null;
+    post({ kind: 'refused' });
+  }
+
   // What is in the boxes when they are sent: a submit, Enter in the pair, a click on a button.
   function offer() {
     const both = pair();
@@ -198,11 +226,14 @@
       return;
     }
     if (!both.pass.value) return;
+    sentFrom = both.pass;
     post({ kind: 'sent', user: both.user ? both.user.value : '', password: both.pass.value });
   }
-  document.addEventListener('submit', offer, true);
+  document.addEventListener('submit', (e) => { if (!e.submitter || !givesUp(e.submitter)) offer(); }, true);
+  document.addEventListener('input', (e) => { if (sentFrom && e.target === sentFrom) movesOn(e); }, true);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      movesOn(e);
       if (judged.verdict) { said = 'left'; post({ kind: 'left' }); }
       return;
     }
@@ -213,7 +244,11 @@
   }, true);
   document.addEventListener('click', (e) => {
     const el = e.target;
-    if (el && el.closest && el.closest('button, input[type="submit"], [role="button"]')) setTimeout(offer, 0);
+    if (!el || !el.closest) return;
+    const button = el.closest(pressable), link = el.closest('a[href]'), hit = button || link;
+    if (!hit) return;
+    if (givesUp(hit) || (link && goesAway(link) && !(button && signInButton.test(caption(hit))))) movesOn(e);
+    else if (button) setTimeout(offer, 0);
   }, true);
 
   // The boxes going away without a new page (a sign-in done in place). Looked at 250 ms after the

@@ -31,16 +31,47 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
-**Open (2026-12-23, Windows agent, `win/136-script-pipe`, #136 step 1):** the script socket's server and both clients now go through one trait. The Mac's code moved and was not run: this PC cannot build it.
+**Checked on the Mac 2026-12-27, for 0.1.6 (Windows agent, `fix/agent-tells-the-truth`):** what `find` and `act` answer.
+- `agent_find_refs_script(query, max, ref_prefix)` maps the page before it searches, so `find` needs no snapshot first. `emblem-web-wk/src/agent_frames.rs` passes `""` for the main frame and `f<N>:` for the others.
+- `agent.act` answers `url` and `loading` too; `format_agent_act_result` takes the address of before the action. The Mac does not wait for a page to move after a click (G-14), and for a ref in a frame `navigated` is always `false` there.
+- **Mac:** the live agent tests pass (one expected the old rule and was changed). `find` with `refs: true` before any snapshot, then `act` on its ref, works in a frame of the same site and of another. Numbers: `log/devlog/2026-12-27-mac-check-0.1.6.md`.
+
+**Done on the Mac 2026-12-28; open on Windows (Mac agent, `fix/navigate-wakes-a-sleeping-tab`, #168):** an agent's `navigate` on a tab with no view loads the page now, in the background.
+- Shared code, no OS branch (`loads_now` in `cmds/tab.rs`). For a sleeping tab the web engine gets `DestroyView {snapshot: false}` and then `CreateView` for the same tab, in one go. A load also counts as use of the tab, so the next tick does not put it back to sleep.
+- **Please check on Windows:** #168's own steps (`tabs.pressureForTest {"level":"critical"}`, then `navigate`, `wait_for`, `snapshot`), and that the selected tab stays selected.
+
+**Done on the Mac 2026-12-27; open on Windows (Mac agent, `fix/act-says-a-question-waits`, #183):** what an agent is told when its click opens a page's question.
+- `Engine::question_came` (shared code, no OS branch): when a page's `alert`, `confirm` or `prompt` comes, a running `agent.act` answers at once with `dialog_opened: true`, and a running `fillForm`, `snapshot`, `findRefs` or `waitFor` answers that the page asks. While it waits, calls that need the page are refused and nothing is sent to it.
+- **New for Windows:** the engine now also sends `Effect::AgentCancel` at that moment, not only when a session ends. A click already being sent is finished (`dispatch_cdp_sequence`); a fill stops where it is.
+- **Please check on Windows,** with a real page: a button that opens `confirm`; a second click while it waits (it must be refused, and must not be made afterwards); a form whose field opens a question while it is typed; the next click after the answer.
+
+**Checked on the Mac 2026-12-27, with a fix; open on Windows (Windows agent, `fix/agent-thai-consequences`, #176):** which of an agent's actions wait for the person. Shared code only, no OS branch, so the Mac does the same.
+- `consequence.rs`: a button's name is matched against Thai words too. `engine/confirm.rs`: OK to a page's `confirm` or `prompt` is held.
+- **Mac:** it failed first. A question in a Space that is not on screen got Cancel at once, and the Agent Space usually is not (`dialog::on_dialog`, shared code). Fixed; now Deny leaves it waiting and Allow once answers it (`log/devlog/2026-12-27-question-in-another-space.md`).
+- **Please check on Windows,** with Personal on screen and the agent's tab in the Agent Space: the same.
+
+**Checked on the Mac 2026-12-27, but for one point (2026-12-26, Windows agent, `win/agent-rich-text`):** how a field is filled and read back.
+- `agent_type.js` (new), `agent_act.js`, `agent_fill_form.js`: every fill is read back; `fillForm` clicks boxes; read-only inputs are refused. `agent_act_script` and `agent_fill_form_script` take `settle`: `false` in `emblem-web-wk`, so rich text is set there as before.
+- `Effect::AgentCancel` and `Engine::end_agent_session(.., web, host)`: Stop ends a running fill. `emblem-web-wk` answers `Ok(None)`.
+- **Mac:** `act` and `fill_form` both fill a phone field that adds dashes, and both answer an error for a field that refuses the text (`log/devlog/2026-12-27-mac-check-0.1.6.md`).
+- **Still to do on the Mac:** try `callAsyncJavaScript` with `settle: true` against `crates/emblem-web-wv2/tests/agent_editor.html`.
+
+**Checked on the Mac 2026-12-27 in a test world; #175 is built, and not run on the real profile (`log/devlog/2026-12-27-mac-agent-real-profile.md`) (2026-12-26, Windows agent, `win/agent-real-profile`):** shared page scripts and the held-call rules. No Mac flag changed.
+- `agent_act.js`: a native key is refused when something else has the focus; a click is refused when it would press another control inside the target; an option that is a button or a link is not chosen by `select`. `agent_fill_form.js`: the same for options.
+- `agent_facts.js`: three more facts (`editable`, `role`, `origin`) and the form around a web component's button.
+- `consequence.rs`, `engine/confirm.rs`: `check`, Space, Enter and `fillForm` on a button are judged as a click; Enter in a text box asks; a frame of another site needs that site's grant.
+- **Mac:** Enter, Space and a letter reach a field and a button, and nothing else. On something that takes no focus they are refused, and no key reaches the page (`log/devlog/2026-12-27-mac-check-0.1.6.md`).
+
+**Checked on the Mac 2026-12-27 (2026-12-23, Windows agent, `win/136-script-pipe`, #136 step 1):** the script socket's server and both clients now go through one trait.
 - `apps/emblem/src/script_transport.rs` (new): `unix::Unix` holds what was `socket_path`, `bind`, `peer_uid`, `our_uid` and `close` in `script.rs`, unchanged but for their names.
 - `apps/emblem/src/script.rs`: no OS branch outside the tests; the tests only a socket file has are in `socket_tests::unix_only`.
 - `apps/emblem-mcp`, `apps/emblem-bench`: `sock.rs` (new) holds `getpeereid`, `HOME` and `TMPDIR`.
-- **Please check on the Mac:** clippy, `cargo test -p emblem -p emblem-mcp -p emblem-bench`, and one `emblem-bench --world NAME probe`.
+- **Mac:** clippy and the tests pass (in `scripts/ci-local.sh`), and `emblem-bench --world NAME probe` answers.
 
-**Open (2026-12-23, Windows agent, `win/76-keys-by-position`, #76):** shared lines in `apps/emblem/src/{app.rs,platform.rs,win_accel.rs}`.
+**Checked on the Mac (2026-12-23, Windows agent, `win/76-keys-by-position`, #76):** shared lines in `apps/emblem/src/{app.rs,platform.rs,win_accel.rs}`.
 - `KeyTable for App::bind` passes each accelerator through `platform::keys::bound`, which on the Mac returns it unchanged.
 - `install_keys_and_menus` has one new `cx.intercept_keystrokes`, which compares `platform::keys::layout()` (always 0 on the Mac) and does nothing else there.
-- **Please check on the Mac:** shortcuts as before; and, as #76 asks, whether ⌘1–9 and ⌘, work with the Thai layout.
+- **Mac:** shortcuts as before, and all of them work with the Thai layout (#149, PR #164).
 
 **Open (2026-12-09, Windows agent, `fix/sidebar-swipe-occluder`):** one shared line in `apps/emblem/src/ui/sidebar.rs` `changing()`. The cover over the other Space's layer while the sidebar changes Space is now `.block_mouse_except_scroll()` instead of `.occlude()`.
 - **What was wrong:** `.occlude()` ended GPUI's hit test at the cover, so the sidebar's swipe (`.on_scroll`) heard nothing while that layer was under the pointer.

@@ -166,7 +166,8 @@ pub struct Tab {
     pub life: Life,
     /// The web view's surface; `Some` only while `life.has_view()`.
     pub surface: Option<SurfaceId>,
-    /// When the tab was last on screen (see `Strip::touch`); the sleep timer counts from here.
+    /// When the tab was last on screen (see `Strip::touch`), or the engine last started a load in it
+    /// (`Event::TabLoadBegan`); the sleep timer counts from here.
     pub last_used: Millis,
     pub hold: Hold,
     /// R5: the one automatic reload after a crash on screen has been spent on this view. Set by

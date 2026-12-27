@@ -333,7 +333,7 @@ fn close_offer_of(ctx: &mut Ctx<'_>, tab: TabId, flight: &mut Flight) {
 
 // ---- the engine's hooks ------------------------------------------------------------------------
 
-/// The six `SignIn*` web events, from `tab.webEvent` (`cmds/tab.rs`), after its internal-tab check.
+/// The seven `SignIn*` web events, from `tab.webEvent` (`cmds/tab.rs`), after its internal-tab check.
 /// With the flag off, or from a tab that is private or not there, nothing at all (R4).
 pub(super) fn on_web_event(ctx: &mut Ctx<'_>, ev: &WebEvent) {
     let st = ctx.state();
@@ -343,6 +343,7 @@ pub(super) fn on_web_event(ctx: &mut Ctx<'_>, ev: &WebEvent) {
         | WebEvent::SignInSent { tab, .. }
         | WebEvent::SignInName { tab, .. }
         | WebEvent::SignInFormsGone { tab }
+        | WebEvent::SignInRefused { tab }
         | WebEvent::SignInChecked { tab, .. } => *tab,
         _ => return,
     };
@@ -402,6 +403,10 @@ pub(super) fn on_web_event(ctx: &mut Ctx<'_>, ev: &WebEvent) {
             let steps = flight.tracker.on_forms_gone(id, now);
             flight.steps(ctx, steps);
         }
+        WebEvent::SignInRefused { .. } => {
+            let steps = flight.tracker.on_refused(id);
+            flight.steps(ctx, steps);
+        }
         WebEvent::SignInChecked {
             hold, password_box, ..
         } => {
@@ -441,6 +446,20 @@ pub(super) fn on_load_finished(ctx: &mut Ctx<'_>, id: TabId) {
     }
     let mut flight = Flight::of(st);
     let steps = flight.tracker.on_load_finished(id, ctx.now());
+    flight.steps(ctx, steps);
+    flight.finish(ctx);
+}
+
+/// The person takes `tab` to another page (an address, back, forward), said before the web engine
+/// is told to go: the page being left is asked whether its password box is still there, and that
+/// answer decides a sign-in it sent (#15).
+pub(super) fn on_leaving(ctx: &mut Ctx<'_>, tab: &Tab) {
+    let st = ctx.state();
+    if !tab.life.has_view() || counts(st, tab.id).is_none() {
+        return;
+    }
+    let mut flight = Flight::of(st);
+    let steps = flight.tracker.on_leaving(tab.id, ctx.now());
     flight.steps(ctx, steps);
     flight.finish(ctx);
 }

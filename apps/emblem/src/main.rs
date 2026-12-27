@@ -441,6 +441,8 @@ fn start(
     // view gets it); a change later comes as `Effect::SetFormsEnabled`.
     let mut wk = wk;
     wk.set_forms_enabled(engine.snapshot().settings.flags.passwords);
+    // The agent's frame script too, for the whole run: the socket opens only at launch.
+    wk.set_agent_access(engine.snapshot().settings.agent_access);
     #[cfg(windows)]
     let (win_flags, mut win_accel_rx) = {
         let flags = std::rc::Rc::new(std::cell::RefCell::new(

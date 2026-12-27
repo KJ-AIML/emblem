@@ -490,6 +490,7 @@ impl WebEngine for FakeWeb {
             | Effect::AgentPageShim { .. }
             | Effect::AgentStorage { .. }
             | Effect::AgentElementFacts { .. }
+            | Effect::AgentCancel { .. }
             | Effect::Screenshot { .. }
             | Effect::Find { .. }
             | Effect::FindEnd { .. }
@@ -621,6 +622,11 @@ pub fn sign_in_name(tab: TabId, page: SiteUrl, user: Username) -> WebEvent {
 /// `WebEvent::SignInFormsGone`.
 pub fn sign_in_forms_gone(tab: TabId) -> WebEvent {
     WebEvent::SignInFormsGone { tab }
+}
+
+/// `WebEvent::SignInRefused`.
+pub fn sign_in_refused(tab: TabId) -> WebEvent {
+    WebEvent::SignInRefused { tab }
 }
 
 /// `WebEvent::SignInChecked`: the page's answer to `Effect::VaultCheckSignIn`.
