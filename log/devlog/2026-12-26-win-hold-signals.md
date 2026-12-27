@@ -42,6 +42,11 @@ A page's answer took 140 to 185 ms in the live tests, page load of the next tab 
 - `Target.getTargets` lists the frames of every tab, not only this page's. Only those inside a frame of the page are asked. Found by a live test.
 - `emblem-testkit` is a dev-dependency of `emblem-web-wv2`: the live tests drive the real engine over the real pages.
 
+## Brought up to date on 2026-12-28 (Mac agent)
+- `main` with 0.1.7 and #168 merged in; four conflicts, all of them two additions side by side.
+- #168 lets an agent wake a sleeping tab where it is. A pin woken like that in a Space not shown held nothing, so it went back to sleep as soon as its page committed. Now such a pin sleeps only when a hold of it just ended (`change`), with a test that failed before.
+- Not run again after the merge: the live WebView2 tests and `signals.py` (no Windows PC until January). The Windows code compiles and is clean in clippy.
+
 ## Known limits
 - A call with no sound and no capture; screen sharing.
 - A granted camera or microphone holds the tab until the next page, also after the page let it go.
