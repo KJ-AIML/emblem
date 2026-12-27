@@ -274,15 +274,17 @@ impl Browser {
         let said = Rc::new(RefCell::new(None));
         let to = Rc::clone(&said);
         let done = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
-            // SAFETY: WebKit passes valid objects or nil, alive for the call.
-            let (value, error) = unsafe { (value.as_ref(), error.as_ref()) };
-            to.replace(Some(match (value, error) {
-                (_, Some(e)) => Err(e.localizedDescription().to_string()),
-                (Some(v), None) => Ok(v
-                    .downcast_ref::<NSString>()
-                    .map_or_else(String::new, NSString::to_string)),
-                (None, None) => Ok(String::new()),
-            }));
+            wk::guard(|| {
+                // SAFETY: WebKit passes valid objects or nil, alive for the call.
+                let (value, error) = unsafe { (value.as_ref(), error.as_ref()) };
+                to.replace(Some(match (value, error) {
+                    (_, Some(e)) => Err(e.localizedDescription().to_string()),
+                    (Some(v), None) => Ok(v
+                        .downcast_ref::<NSString>()
+                        .map_or_else(String::new, NSString::to_string)),
+                    (None, None) => Ok(String::new()),
+                }));
+            });
         });
         // SAFETY: a live view, the page's world and a block, on the main thread.
         unsafe {
