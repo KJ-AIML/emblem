@@ -1661,7 +1661,7 @@ impl Delegate {
         self.ivars().ledger.mark(Instant::now());
     }
 
-    /// Registers a child `WKFrameInfo` for `agent.snapshot` (test worlds only, ADR-009 1b).
+    /// Registers a child `WKFrameInfo` for `agent.snapshot` (ADR-009 1b).
     pub(crate) fn register_agent_frame(&self, frame: Retained<WKFrameInfo>) {
         if let Ok(mut frames) = self.ivars().agent_frames.try_borrow_mut() {
             frames.register(frame);

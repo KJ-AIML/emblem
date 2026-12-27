@@ -47,7 +47,7 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 - **Mac:** `act` and `fill_form` both fill a phone field that adds dashes, and both answer an error for a field that refuses the text (`log/devlog/2026-12-27-mac-check-0.1.6.md`).
 - **Still to do on the Mac:** try `callAsyncJavaScript` with `settle: true` against `crates/emblem-web-wv2/tests/agent_editor.html`.
 
-**Checked on the Mac 2026-12-27 in a test world; #175 itself is open (2026-12-26, Windows agent, `win/agent-real-profile`):** shared page scripts and the held-call rules. No Mac flag changed.
+**Checked on the Mac 2026-12-27 in a test world; #175 is built, and not run on the real profile (`log/devlog/2026-12-27-mac-agent-real-profile.md`) (2026-12-26, Windows agent, `win/agent-real-profile`):** shared page scripts and the held-call rules. No Mac flag changed.
 - `agent_act.js`: a native key is refused when something else has the focus; a click is refused when it would press another control inside the target; an option that is a button or a link is not chosen by `select`. `agent_fill_form.js`: the same for options.
 - `agent_facts.js`: three more facts (`editable`, `role`, `origin`) and the form around a web component's button.
 - `consequence.rs`, `engine/confirm.rs`: `check`, Space, Enter and `fillForm` on a button are judged as a click; Enter in a text box asks; a frame of another site needs that site's grant.

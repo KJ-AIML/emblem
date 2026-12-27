@@ -4,6 +4,7 @@
 //! see that every gate was open and the flags behind them were off.
 //!
 //! The web engine is `FakeWeb` with this crate's real flags: no window, no page, no profile.
+//! `emblem-web-wk` includes this file too, so both systems pass the same tests with their own flags.
 
 use std::error::Error;
 use std::sync::Arc;
