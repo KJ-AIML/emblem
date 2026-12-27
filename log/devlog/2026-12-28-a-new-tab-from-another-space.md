@@ -18,6 +18,7 @@ The second point of #183.
 - A `mailto:` or `tel:` link from a page off screen still does nothing: a page nobody looks at should not start another app.
 
 ## Numbers
+- Every test on the Mac, with #190 merged in: 3,544 passed, 0 failed, 165 ignored.
 - In the real app on the Mac, test worlds, the same script on both: 0.1.7 lost the link's tab and the script's window. The new build opened both, beside their page, with their content.
 - The script first passed the link on 0.1.7 by mistake: it clicked the link itself, before the Space was left. Corrected, and both builds run again.
 - Each of the six parts of the fix was broken on purpose, and a test failed each time.
