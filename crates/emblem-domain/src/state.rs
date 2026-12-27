@@ -591,8 +591,21 @@ impl BrowserState {
         let split_on = self.settings.flags.split_view;
         match e {
             Event::TabOpened(tab) => {
-                // After the pair on screen, never between its pages (plan decision 3).
-                self.strip.insert_after_on_screen(tab.clone(), split_on);
+                // A page of a space that is not on screen opened it (#183): it goes beside that page,
+                // and the person's space does not change.
+                let beside = tab
+                    .opener
+                    .filter(|opener| self.strip.get(*opener).is_none())
+                    .and_then(|opener| Some((opener, self.strip_holding_mut(opener)?)));
+                match beside {
+                    Some((opener, strip)) => {
+                        strip.insert_after(tab.clone(), opener);
+                    }
+                    // After the pair on screen, never between its pages (plan decision 3).
+                    None => {
+                        self.strip.insert_after_on_screen(tab.clone(), split_on);
+                    }
+                }
             }
             Event::TabClosed(id) => {
                 // In whichever space the tab is: a parked tab closes into its own strip's list.

@@ -2747,9 +2747,11 @@ mod tests {
         impl Client {
             fn connect(path: &Path) -> Client {
                 let stream = connect(path).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
+                if let Err(e) = stream.set_read_timeout(Some(Duration::from_secs(10))) {
+                    // macOS refuses it on a connection the server closed already (another user's
+                    // is, at once). Reading from one ends without a wait.
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+                }
                 let reader = BufReader::new(stream.try_clone().unwrap());
                 Client { stream, reader }
             }

@@ -15,7 +15,9 @@
 //!     past the web engine's cap), a new one on the opener's store (`CreateView
 //!     {share_store_with}`). A tab made that way has no `window.opener` link back to the page that
 //!     opened it: accepted, the price of never making a view for a pop-up the person did not
-//!     ask for.
+//!     ask for. A page of a space that is not on screen (one the person left, or an agent
+//!     session's) opens its tab the same way (#183): beside the page, in that space and on its
+//!     store, in the background. The person's space and selection stay as they are.
 //!   - Anything else is blocked: the pop-up is listed on the opener (`Event::PopupBlocked`, with
 //!     a fresh `PopupId`, runtime only, at most `BLOCKED_CAP`). The web engine makes no view for
 //!     a pop-up without a gesture; should one come anyway, it is destroyed (`RejectView`).
@@ -66,7 +68,12 @@ pub(super) fn on_opened(ctx: &mut Ctx<'_>, r: Request) {
             ctx.effect(Effect::RejectView { surface });
         }
     };
-    let Some(opener) = ctx.state().strip.get(r.opener) else {
+    // In whichever space it is.
+    let state = ctx.state();
+    let Some(opener) = state
+        .strip_holding(r.opener)
+        .and_then(|strip| strip.get(r.opener))
+    else {
         return reject(ctx);
     };
     // An internal page has no web page that could open anything (a late report), and a web
@@ -105,7 +112,8 @@ fn open_from(
     select: bool,
 ) -> TabId {
     let strip = &ctx.state().strip;
-    // Where `TabOpened` puts it (after the selected tab), and where it belongs.
+    // Where `TabOpened` puts it (after the selected tab), and where it belongs. An opener of a space
+    // that is not on screen has no place here: `TabOpened` puts the tab right after it there.
     let lands = strip
         .selected
         .and_then(|s| strip.position(s))
@@ -142,6 +150,7 @@ fn open_from(
 
 /// `WebEvent::ExternalScheme` of `tab` (see the module docs).
 pub(super) fn on_external(ctx: &mut Ctx<'_>, tab: TabId, url: ExternalUrl, gesture: bool) {
+    // Only in the space on screen, on purpose: a page nobody looks at starts no other app.
     let Some(tab) = ctx.state().strip.get(tab) else {
         return;
     };
