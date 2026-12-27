@@ -241,8 +241,10 @@ fn an_approved_session_can_fill_a_form_on_the_real_profile() -> Res<()> {
     let s = real.approve(AgentMode::Act, &[SpaceId::FIRST])?;
     real.allow_site(s, form)?;
     let act = grant(s, AgentMode::Act);
-    real.dialog(form, 1)?;
     for (id, params) in commands(form) {
+        if id == "agent.handleDialog" {
+            real.dialog(form, 1)?;
+        }
         let before = real.changed();
         real.exec(id, params, call(act))
             .map_err(|e| format!("{id}: {}", e.message))?;
@@ -418,7 +420,13 @@ fn nothing_acts_without_access_a_session_its_mode_and_the_site() -> Res<()> {
     real.all_refused(form, grant(77, AgentMode::Act), "no tab")?;
     // Observe mode reads and never changes a page.
     let watcher = real.approve(AgentMode::Observe, &[SpaceId::FIRST])?;
+    // It can read once the page's question is out of the way: a page stands still while it asks.
+    real.ui("dialog.answer", json!({ "id": 1, "answer": "cancel" }))?;
+    let persons = real.changed();
     for (id, params) in commands(form) {
+        if id == "agent.handleDialog" {
+            real.dialog(form, 2)?;
+        }
         let got = real.exec(id, params, call(grant(watcher, AgentMode::Observe)));
         if CHANGE_A_PAGE.contains(&id) {
             let e = got.expect_err(id);
@@ -441,7 +449,7 @@ fn nothing_acts_without_access_a_session_its_mode_and_the_site() -> Res<()> {
             assert!(e.message.contains("https://form.example"), "{}", e.message);
         }
     }
-    assert_eq!(real.changed(), 0);
+    assert_eq!(real.changed(), persons, "only the person's own Cancel");
     // After Stop, and after Agent access goes off.
     real.allow_site(s, form)?;
     real.engine

@@ -81,6 +81,29 @@ pub const AGENT_SESSION_ASK_MS: u64 = 120_000;
 /// How the error begins when an action was done and the page could not be read after it.
 pub const ACT_UNREAD_PREFIX: &str = "done, not read: ";
 
+/// What a call that needs the page answers while the page's own question (`alert`, `confirm`,
+/// `prompt`) waits (#183): nothing is sent to the page, so nothing happens when it is answered.
+pub const AGENT_QUESTION_WAITS: &str =
+    "the page asks a question and stands still until it is answered: call agent.handleDialog first";
+
+/// The `summary` of an `agent.act` during which the page asked a question (#183).
+pub const AGENT_ACT_ASKED: &str = "the action was sent, and the page now asks a question: do not send it again, answer with agent.handleDialog and then look at the page";
+
+/// What an `agent.fillForm` answers when the page asked a question before it was done (#183).
+pub const AGENT_FILL_ASKED: &str = "the page asked a question while the form was being filled, so some fields may not be filled: call agent.handleDialog, then look at the page";
+
+/// The commands that need the page's script to run, and so can't while its question waits.
+pub(crate) const NEEDS_A_RUNNING_PAGE: [&str; 8] = [
+    "agent.act",
+    "agent.fillForm",
+    "agent.snapshot",
+    "agent.findRefs",
+    "agent.waitFor",
+    "agent.pageInfo",
+    "agent.storage",
+    "page.text",
+];
+
 /// Message returned when a ref is no longer valid in the current document (ADR-009 decision 2).
 pub const STALE_REF_MESSAGE: &str = "stale-ref: take a new snapshot";
 
@@ -987,7 +1010,9 @@ struct AgentActParams {
 #[serde(deny_unknown_fields)]
 pub struct AgentActOutput {
     pub summary: String,
+    /// False also when it is not known: the page asked a question before it answered.
     pub is_trusted: bool,
+    /// Empty when the page asked a question before it could be read.
     pub snapshot_id: String,
     pub diff: String,
     pub changed: bool,

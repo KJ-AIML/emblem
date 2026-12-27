@@ -2445,6 +2445,37 @@ mod tests {
         assert_eq!(asks, 1);
     }
 
+    /// #183: a click that opened the page's question is a success that says, outside the page's
+    /// block, what to do; a call behind a question says that nothing was done.
+    #[test]
+    fn a_question_of_the_page_is_said_in_our_own_words() {
+        let mut rig = rig(|r, _| match r["cmd"].as_str() {
+            Some("agent.act") => ok(
+                r,
+                json!({ "summary": emblem_engine::cmds::AGENT_ACT_ASKED, "dialog_opened": true }),
+            ),
+            Some("agent.fillForm") => err(r, "unavailable", emblem_engine::cmds::AGENT_FILL_ASKED),
+            _ => err(r, "unavailable", emblem_engine::cmds::AGENT_QUESTION_WAITS),
+        });
+        let click = json!({ "tab": 1, "ref_id": "e1", "action": "click" });
+        let a = one(&mut rig.tools, call(1, "act", click));
+        assert!(!is_error(&a), "{a}");
+        let (ours, block) = first_text(&a).split_once('\n').unwrap();
+        assert!(ours.contains("Do not do the action again"), "{ours}");
+        assert!(ours.contains("handle_dialog"), "{ours}");
+        assert!(block.contains("dialog_opened"), "{block}");
+
+        let fields = json!({ "tab": 1, "fields": [{ "ref_id": "e1", "value": "x" }] });
+        let a = one(&mut rig.tools, call(2, "fill_form", fields));
+        assert!(is_error(&a));
+        assert!(first_text(&a).contains("what the fields hold"), "{a}");
+
+        let a = one(&mut rig.tools, call(3, "snapshot", json!({ "tab": 1 })));
+        assert!(is_error(&a));
+        assert!(first_text(&a).contains("Nothing was done"), "{a}");
+        assert!(first_text(&a).contains("handle_dialog"), "{a}");
+    }
+
     /// In a session, `screenshot` of a tab never selects it (that would move the person's view);
     /// a tab that is not on screen fails with a sentence that says why.
     #[test]

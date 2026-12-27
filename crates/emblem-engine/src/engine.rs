@@ -399,6 +399,19 @@ impl Engine {
             Err(payload) => return Err(panicked(stage.get(), payload.as_ref())),
         }
 
+        // #183: the page stands still while its own question waits. A click sent now would be made
+        // when the question is answered, long after its caller was told "timed out".
+        if call.surface() == Surface::Script
+            && crate::cmds::NEEDS_A_RUNNING_PAGE.contains(&id)
+            && confirm::tab_param(&params).is_some_and(|tab| match call.agent() {
+                Some(grant) => self.session_tab(grant, tab).is_some_and(asks_a_question),
+                None => self.page_asks(tab),
+            })
+        {
+            self.audit.refused = true;
+            return Err(question_waits());
+        }
+
         // ADR-010 decision 5, after the mode and the origin grant: an approved session's
         // consequential call is held for the person (`confirm`), decided from what Emblem reads in
         // the page. On the real profile and for a test world's approved session alike; a plain
@@ -1077,8 +1090,83 @@ impl Engine {
             EngineError::new(ErrorCode::Internal, format!("web event is not JSON: {err}"))
         })?;
         let params = serde_json::json!({ "event": event });
-        self.run_command(WEB_EVENT_COMMAND, params, Call::internal(), web, host)
-            .map(drop)
+        self.run_command(WEB_EVENT_COMMAND, params, Call::internal(), web, host)?;
+        if let WebEvent::Dialog { tab, kind, .. } = &e
+            && kind.stops_the_page()
+        {
+            self.question_came(*tab, web, host);
+        }
+        Ok(())
+    }
+
+    /// Does the page of `tab` stand still on its own question?
+    fn page_asks(&self, tab: TabId) -> bool {
+        self.state
+            .strip_holding(tab)
+            .and_then(|strip| strip.get(tab))
+            .is_some_and(asks_a_question)
+    }
+
+    /// #183: the page of `tab` asked a question, and can't be read until it is answered. What waits
+    /// on that page is answered now, with what is known: the timer would say "timed out" of a click
+    /// that was made. What is left of an action is not done (`Effect::AgentCancel`), as at a
+    /// session's end: after this answer nobody could stop it.
+    fn question_came(&mut self, tab: TabId, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        if !self.page_asks(tab) {
+            return; // answered at once, never shown
+        }
+        let cut_short: Vec<(ReplyId, Wait)> = self
+            .waits
+            .iter()
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Wait::AgentAct { tab: t, .. }
+                        | Wait::AgentFillForm { tab: t, .. }
+                        | Wait::AgentSnapshot { tab: t, .. }
+                        | Wait::AgentFindRefs { tab: t, .. }
+                        | Wait::AgentWaitFor { tab: t, .. }
+                        | Wait::AgentFacts { tab: t }
+                        if *t == tab
+                )
+            })
+            .map(|(reply, w)| (*reply, *w))
+            .collect();
+        for (reply, wait) in cut_short {
+            let answer = match wait {
+                Wait::AgentAct { .. } => self.act_asked(tab),
+                Wait::AgentFillForm { .. } => Err(EngineError::new(
+                    ErrorCode::Unavailable,
+                    crate::cmds::AGENT_FILL_ASKED,
+                )),
+                _ => Err(question_waits()),
+            };
+            if matches!(wait, Wait::AgentAct { .. } | Wait::AgentFillForm { .. }) {
+                self.agent_running.remove(&reply);
+                self.run_effect(&Effect::AgentCancel { tab, reply }, web, host);
+            }
+            self.waits.remove(&reply);
+            self.deliver(host, reply, answer);
+        }
+    }
+
+    /// The answer of an `agent.act` the page's question cut short: the page was not read.
+    fn act_asked(&self, tab: TabId) -> Result<Value, EngineError> {
+        let now = self.state.strip_holding(tab).and_then(|s| s.get(tab));
+        serde_json::to_value(crate::cmds::AgentActOutput {
+            summary: crate::cmds::AGENT_ACT_ASKED.to_owned(),
+            is_trusted: false,
+            snapshot_id: String::new(),
+            diff: "(the page can't be read while its question waits)".to_owned(),
+            changed: true,
+            navigated: false,
+            url: now
+                .and_then(|t| t.url.as_ref())
+                .map_or_else(String::new, |u| u.display_without_credentials()),
+            loading: now.is_some_and(|t| t.loading),
+            dialog_opened: true,
+        })
+        .map_err(|e| EngineError::new(ErrorCode::Internal, format!("act answer: {e}")))
     }
 
     /// The state as it is now. Read-only: only `execute` changes it.
@@ -2952,6 +3040,15 @@ fn agent_load_answer(met: bool, elapsed_ms: u64) -> Result<Value, EngineError> {
     };
     serde_json::to_value(out)
         .map_err(|e| EngineError::new(ErrorCode::Internal, format!("waitFor answer: {e}")))
+}
+
+/// Does the page of `tab` stand still until its own question is answered?
+fn asks_a_question(tab: &emblem_domain::Tab) -> bool {
+    tab.dialogs.iter().any(|d| d.kind.stops_the_page())
+}
+
+fn question_waits() -> EngineError {
+    EngineError::new(ErrorCode::Unavailable, crate::cmds::AGENT_QUESTION_WAITS)
 }
 
 fn agent_session_denied() -> EngineError {

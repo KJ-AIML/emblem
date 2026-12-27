@@ -125,8 +125,9 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **No screenshots of tabs off screen.** Emblem can picture only the page on screen, and it never
   switches your view for an agent, so a screenshot of an Agent Space tab fails while you look
   elsewhere. `snapshot` and `read_page` work anywhere.
-- **Dialogs in a hidden space are cancelled.** A page's `alert`, `confirm` or permission prompt in a
-  space that is not on screen is cancelled at once, so the agent may find nothing to answer.
+- **A page stands still while it asks.** Until its `alert`, `confirm` or `prompt` is answered (by the
+  agent with `handle_dialog`, or by you in the tab), the page can't be read or changed: the other tools
+  refuse at once and send it nothing, so no second click waits behind the question.
 - **Downloads started by a script** (not by a click), file uploads and permission prompts are not
   things the agent can do through these tools; Emblem's own download and permission dialogs still ask
   you.
@@ -191,7 +192,7 @@ developer tool; `act` adds those and `request_origin`; `dev` adds `console_messa
 | `close_tab` | `tab` | Closes a tab. | `tab.close` |
 | `capabilities` | none | Reports the active web engine, OS, mode (`test`), and per-capability flags supported by this Emblem instance. | `agent.capabilities` |
 | `snapshot` | `tab`, `mode?`, `ref_id?`, `frame?`, `since?`, `max_chars?` | Captures a compact ARIA-like page tree with stable isolated-world refs (`e1`, `f1:e1`, …) or a compact `since` diff, masking password/OTP/`cc-*` values as `•••`. Returned in an untrusted block. Requires an awake tab with a web view (sleeping tabs return `unavailable`). | `agent.snapshot` |
-| `act` | `tab`, `ref_id`, `action`, `value?`, `keys?`, `checked?`, `max_chars?` | Runs `click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, or `focus` on a snapshot ref and returns a one-line summary, `is_trusted`, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside an untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. | `agent.act` |
+| `act` | `tab`, `ref_id`, `action`, `value?`, `keys?`, `checked?`, `max_chars?` | Runs `click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, or `focus` on a snapshot ref and returns a one-line summary, `is_trusted`, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside an untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. When the action opens a page's own question it answers at once, with `dialog_opened`: do not repeat it, use `handle_dialog`. | `agent.act` |
 | `fill_form` | `tab`, `fields`, `max_chars?` | Fills up to 100 `{ref_id, value}` form controls in one call (masking secret/payment values as `•••`) and returns per-field results + diff inside an untrusted block. | `agent.fillForm` |
 | `handle_dialog` | `tab`, `accept`, `text?` | Answers a waiting JavaScript `alert`, `confirm`, or `prompt` dialog (security/permission dialogs are refused). In a session, OK to a `confirm` or a `prompt` waits for the person. Returns the dialog kind and message inside an untrusted block. | `agent.handleDialog` |
 | `console_messages` | `tab`, `level?`, `since?`, `limit?` | Recent console messages (exact `level` filter; `limit` 1..=200, default 50), tokens and credentials redacted. macOS needs `page_hooks` on for this tab (public WebKit API has no console). Untrusted block. | `agent.consoleMessages` |

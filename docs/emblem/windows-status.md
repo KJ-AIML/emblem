@@ -36,6 +36,11 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 - `agent.act` answers `url` and `loading` too; `format_agent_act_result` takes the address of before the action. The Mac does not wait for a page to move after a click (G-14), and for a ref in a frame `navigated` is always `false` there.
 - **Mac:** the live agent tests pass (one expected the old rule and was changed). `find` with `refs: true` before any snapshot, then `act` on its ref, works in a frame of the same site and of another. Numbers: `log/devlog/2026-12-27-mac-check-0.1.6.md`.
 
+**Done on the Mac 2026-12-27; open on Windows (Mac agent, `fix/act-says-a-question-waits`, #183):** what an agent is told when its click opens a page's question.
+- `Engine::question_came` (shared code, no OS branch): when a page's `alert`, `confirm` or `prompt` comes, a running `agent.act` answers at once with `dialog_opened: true`, and a running `fillForm`, `snapshot`, `findRefs` or `waitFor` answers that the page asks. While it waits, calls that need the page are refused and nothing is sent to it.
+- **New for Windows:** the engine now also sends `Effect::AgentCancel` at that moment, not only when a session ends. A click already being sent is finished (`dispatch_cdp_sequence`); a fill stops where it is.
+- **Please check on Windows,** with a real page: a button that opens `confirm`; a second click while it waits (it must be refused, and must not be made afterwards); a form whose field opens a question while it is typed; the next click after the answer.
+
 **Checked on the Mac 2026-12-27, with a fix; open on Windows (Windows agent, `fix/agent-thai-consequences`, #176):** which of an agent's actions wait for the person. Shared code only, no OS branch, so the Mac does the same.
 - `consequence.rs`: a button's name is matched against Thai words too. `engine/confirm.rs`: OK to a page's `confirm` or `prompt` is held.
 - **Mac:** it failed first. A question in a Space that is not on screen got Cancel at once, and the Agent Space usually is not (`dialog::on_dialog`, shared code). Fixed; now Deny leaves it waiting and Allow once answers it (`log/devlog/2026-12-27-question-in-another-space.md`).

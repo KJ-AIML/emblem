@@ -78,6 +78,9 @@ pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_LISTED_URL_CHARS: usize = 500;
 /// The largest screenshot returned, in bytes.
 pub const MAX_PNG_BYTES: u64 = 5 << 20;
+/// What `act` says before its answer when a question waits on the tab (`dialog_opened`, #183).
+const ACT_ASKED: &str = "The action was sent, and a question now waits on this tab. Do not do the action again. If the page asks it, answer with handle_dialog (`accept: false` cancels it, and the answer says what it asked), then take a new snapshot. A sign-in, certificate, download or camera question is the person's to answer: tell the user.";
+
 /// Maximum byte length for `act` `value`, `fill_form` field `value`, and `handle_dialog` `text`.
 pub const MAX_ACT_VALUE_BYTES: usize = 16 * 1024;
 /// Maximum character length for `act` `keys`.
@@ -397,7 +400,7 @@ fn session_note(name: &str) -> Option<&'static str> {
             "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm, in English or Thai; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID or Windows Hello on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
         ),
         "handle_dialog" => Some(
-            "This session must hold an act grant for the tab's site first: call request_origin. Answering OK (`accept: true`) to a `confirm` or a `prompt` is always held until the person allows it in Emblem's window (and Touch ID or Windows Hello on bank, email and health sites): wait for the answer, and if the person declines, do not try to reach the same result another way. An `alert` and a Cancel are not held. A dialog in a tab of a space that is not on screen is cancelled by Emblem at once, so there may be none to answer.",
+            "This session must hold an act grant for the tab's site first: call request_origin. Answering OK (`accept: true`) to a `confirm` or a `prompt` is always held until the person allows it in Emblem's window (and Touch ID or Windows Hello on bank, email and health sites): wait for the answer, and if the person declines, do not try to reach the same result another way. An `alert` and a Cancel are not held.",
         ),
         "open_tab" | "navigate" => Some(
             "New tabs open in the background, in the session's signed-out Agent Space. Emblem counts the data an address carries (a long path, the query, the fragment, long subdomains) per site, for the whole session: an address with more than 256 bytes of it, or one that would take its site past 1 KiB (or the session past 8 KiB across sites), is held until the person allows it. Only sites the person granted are exempt. While one ask of this session waits, another is refused; wait for the answer.",
@@ -561,7 +564,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. After a move the old refs are gone: take a new `snapshot`. `loading`: this page, or the next one, had not finished. A page may also move later: if you expect that, use `wait_for` with a text of the next page. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. After a move the old refs are gone: take a new `snapshot`. `loading`: this page, or the next one, had not finished. A page may also move later: if you expect that, use `wait_for` with a text of the next page. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. `dialog_opened`: a question now waits on the tab, so the action was sent and must not be sent again; use `handle_dialog`. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1812,8 +1815,15 @@ impl Tools {
                 Ok(reply) => {
                     // `summary` and `diff` carry page-derived names: wrap the entire response
                     // inside a nonce-delimited UNTRUSTED PAGE CONTENT block.
+                    let asks = reply.get("dialog_opened") == Some(&Value::Bool(true));
                     let body = clean_json_strings(&reply).to_string();
-                    success(self.block(&body))
+                    let block = self.block(&body);
+                    // An agent follows nothing written inside the block, so this is said before it.
+                    success(if asks {
+                        format!("{ACT_ASKED}\n{block}")
+                    } else {
+                        block
+                    })
                 }
                 Err(e) => self.fail(&e),
             },
