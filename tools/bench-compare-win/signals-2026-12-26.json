@@ -1,0 +1,334 @@
+{
+ "runs": [
+  {
+   "main": {
+    "plain": {
+     "before": "ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 112,
+     "last": "ok",
+     "loads": 1,
+     "note": null
+    },
+    "sound": {
+     "before": "ok running 23",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 88,
+     "last": "ok running 86",
+     "loads": 1,
+     "note": null
+    },
+    "media": {
+     "before": "ok playing 1",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 87,
+     "last": "ok playing 1",
+     "loads": 1,
+     "note": null
+    },
+    "camera": {
+     "before": "ok audio live,video live",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 87,
+     "last": "ok audio live,video live",
+     "loads": 1,
+     "note": null
+    },
+    "call": {
+     "before": "ok connected",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 87,
+     "last": "ok connected",
+     "loads": 1,
+     "note": null
+    },
+    "screen": {
+     "before": "ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 101,
+     "last": "ok",
+     "loads": 1,
+     "note": null
+    },
+    "download": {
+     "before": "ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 52,
+     "last": "ok",
+     "loads": 1,
+     "note": null,
+     "list_before": [
+      "running"
+     ],
+     "bytes_sent": 13107200,
+     "list_after": [
+      "running"
+     ],
+     "still_sending": true
+    },
+    "form": {
+     "before": "ok typed 12",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 95,
+     "last": "ok typed 12",
+     "loads": 1,
+     "note": null
+    },
+    "dialog": {
+     "before": "ok",
+     "life": "background",
+     "pip": false,
+     "silent_for_s": 154,
+     "last": "ok",
+     "loads": 1,
+     "note": null,
+     "dialogs": [
+      "confirm"
+     ]
+    },
+    "kept_site": {
+     "before": "ok",
+     "life": "background",
+     "pip": false,
+     "silent_for_s": 52,
+     "last": "ok",
+     "loads": 1,
+     "note": null
+    }
+   },
+   "floated": {
+    "plain": {
+     "before": "ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 91,
+     "last": "ok",
+     "loads": 1,
+     "note": null
+    },
+    "floated": {
+     "before": "ok floats",
+     "life": "background",
+     "pip": true,
+     "silent_for_s": 1,
+     "last": "ok floats",
+     "loads": 1,
+     "note": "{'outcome': 'started'}"
+    }
+   },
+   "floated_by_page": {
+    "plain": {
+     "before": "ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 91,
+     "last": "ok",
+     "loads": 1,
+     "note": null
+    },
+    "floated_by_page": {
+     "before": "ok floats",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 67,
+     "last": "ok floats",
+     "loads": 1,
+     "note": null
+    }
+   },
+   "left": {
+    "plain": {
+     "before": "ok",
+     "life": "background",
+     "pip": false,
+     "silent_for_s": 0,
+     "last": "ok",
+     "loads": 1,
+     "note": null
+    },
+    "pinned_sound": {
+     "before": "ok running",
+     "life": "active",
+     "pip": false,
+     "silent_for_s": 6,
+     "last": "ok running",
+     "loads": 1,
+     "note": null
+    }
+   }
+  },
+  {
+   "main": {
+    "plain": {
+     "before": "load ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 117,
+     "last": "load ok",
+     "loads": 1,
+     "note": null
+    },
+    "sound": {
+     "before": "click ok running 26",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 92,
+     "last": "click ok running 84",
+     "loads": 1,
+     "note": null
+    },
+    "media": {
+     "before": "click ok playing 1",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 92,
+     "last": "click ok playing 1",
+     "loads": 1,
+     "note": null
+    },
+    "camera": {
+     "before": "click ok audio live,video live",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 93,
+     "last": "click ok audio live,video live",
+     "loads": 1,
+     "note": null
+    },
+    "call": {
+     "before": "click ok connected",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 93,
+     "last": "click ok connected",
+     "loads": 1,
+     "note": null
+    },
+    "screen": {
+     "before": "click started",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 102,
+     "last": "click started",
+     "loads": 1,
+     "note": null
+    },
+    "download": {
+     "before": "click ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 12,
+     "last": "click ok",
+     "loads": 1,
+     "note": null,
+     "list_before": [
+      "running"
+     ],
+     "bytes_sent": 13123584,
+     "list_after": [
+      "running"
+     ],
+     "still_sending": true
+    },
+    "form": {
+     "before": "load ok typed 12",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 97,
+     "last": "load ok typed 12",
+     "loads": 1,
+     "note": null
+    },
+    "dialog": {
+     "before": "load ok",
+     "life": "background",
+     "pip": false,
+     "silent_for_s": 155,
+     "last": "load ok",
+     "loads": 1,
+     "note": null,
+     "dialogs": [
+      "confirm"
+     ]
+    },
+    "kept_site": {
+     "before": "load ok",
+     "life": "background",
+     "pip": false,
+     "silent_for_s": 12,
+     "last": "load ok",
+     "loads": 1,
+     "note": null
+    }
+   },
+   "floated": {
+    "plain": {
+     "before": "load ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 93,
+     "last": "load ok",
+     "loads": 1,
+     "note": null
+    },
+    "floated": {
+     "before": "load ok floats",
+     "life": "background",
+     "pip": true,
+     "silent_for_s": 1,
+     "last": "load ok floats",
+     "loads": 1,
+     "note": "{'outcome': 'started'}"
+    }
+   },
+   "floated_by_page": {
+    "plain": {
+     "before": "load ok",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 93,
+     "last": "load ok",
+     "loads": 1,
+     "note": null
+    },
+    "floated_by_page": {
+     "before": "click ok floats",
+     "life": "sleeping",
+     "pip": false,
+     "silent_for_s": 69,
+     "last": "click ok floats",
+     "loads": 1,
+     "note": null
+    }
+   },
+   "left": {
+    "plain": {
+     "before": "load ok",
+     "life": "background",
+     "pip": false,
+     "silent_for_s": 1,
+     "last": "load ok",
+     "loads": 1,
+     "note": null
+    },
+    "pinned_sound": {
+     "before": "click ok running",
+     "life": "active",
+     "pip": false,
+     "silent_for_s": 16,
+     "last": "load ok",
+     "loads": 2,
+     "note": null
+    }
+   }
+  }
+ ]
+}

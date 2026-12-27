@@ -78,6 +78,9 @@ pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_LISTED_URL_CHARS: usize = 500;
 /// The largest screenshot returned, in bytes.
 pub const MAX_PNG_BYTES: u64 = 5 << 20;
+/// What `act` says before its answer when a question waits on the tab (`dialog_opened`, #183).
+const ACT_ASKED: &str = "The action was sent, and a question now waits on this tab. Do not do the action again. If the page asks it, answer with handle_dialog (`accept: false` cancels it, and the answer says what it asked), then take a new snapshot. A sign-in, certificate, download or camera question is the person's to answer: tell the user.";
+
 /// Maximum byte length for `act` `value`, `fill_form` field `value`, and `handle_dialog` `text`.
 pub const MAX_ACT_VALUE_BYTES: usize = 16 * 1024;
 /// Maximum character length for `act` `keys`.
@@ -394,10 +397,10 @@ pub fn definitions_for(access: Access) -> Value {
 fn session_note(name: &str) -> Option<&'static str> {
     match name {
         "act" | "fill_form" => Some(
-            "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID or Windows Hello on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
+            "This session must hold an act grant for the tab's site first: call request_origin. Emblem decides, from the page itself, whether this is consequential (a form submit or a submit-like button such as Pay, Send, Delete or Confirm, in English or Thai; typing into a password, payment or one-time-code field; a download; a link that carries data to another site) and then holds the call until the person allows it in its window (and Touch ID or Windows Hello on bank, email and health sites). Wait for the answer; if the person declines, do not try to reach the same result another way.",
         ),
         "handle_dialog" => Some(
-            "This session must hold an act grant for the tab's site first: call request_origin. A dialog in a tab that is not on screen is cancelled by Emblem at once, so there may be none to answer.",
+            "This session must hold an act grant for the tab's site first: call request_origin. Answering OK (`accept: true`) to a `confirm` or a `prompt` is always held until the person allows it in Emblem's window (and Touch ID or Windows Hello on bank, email and health sites): wait for the answer, and if the person declines, do not try to reach the same result another way. An `alert` and a Cancel are not held.",
         ),
         "open_tab" | "navigate" => Some(
             "New tabs open in the background, in the session's signed-out Agent Space. Emblem counts the data an address carries (a long path, the query, the fragment, long subdomains) per site, for the whole session: an address with more than 256 bytes of it, or one that would take its site past 1 KiB (or the session past 8 KiB across sites), is held until the person allows it. Only sites the person granted are exempt. While one ask of this session waits, another is refused; wait for the answer.",
@@ -433,7 +436,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "navigate",
-            "description": "Loads another page in an existing tab. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted.",
+            "description": "Loads another page in an existing tab; one that sleeps, crashed or never loaded wakes for it, in the background. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "tab": tab, "url": url },
@@ -507,7 +510,7 @@ fn all_definitions() -> Value {
         {
             "name": "find",
             "description": format!(
-                "Counts the places a text appears on a page (plain text of at most {MAX_FIND_CHARS} characters; highlights are removed before answering). Or set `refs: true` to search interactive snapshot refs across frames by role, accessible name, or non-secret text/value (returning matches inside an untrusted block; never matches or echoes password/OTP/payment plaintext)."
+                "Counts the places a text appears on a page (plain text of at most {MAX_FIND_CHARS} characters; highlights are removed before answering). Or set `refs: true` to search the interactive elements the page has now, across frames, by role, accessible name, or non-secret text/value; no `snapshot` is needed first, and the refs it returns work in `act` and `fill_form` (returning matches inside an untrusted block; never matches or echoes password/OTP/payment plaintext)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -533,7 +536,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "capabilities",
-            "description": "Reports the browser engine, operating system, mode (test) and per-capability flags supported by this Emblem instance.",
+            "description": "Call this first. Says in `pages` whether you can act in pages here or only read them, and gives the browser engine, operating system, mode (test or real) and each capability flag.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -543,7 +546,7 @@ fn all_definitions() -> Value {
         {
             "name": "snapshot",
             "description": format!(
-                "Captures a compact ARIA-like page tree with stable element refs (`e1`, `e2`, ..., and `f1:e1` in child frames) computed in an isolated world that the page cannot see or forge. Password, one-time-code, and payment (`cc-*`) values are masked as `•••`. Pass `since` (a prior `snapshot_id`) for a compact line diff. Note: requires an awake tab with a web view; a sleeping tab returns an `unavailable` error (wake/select the tab first). All page-derived output is returned inside a nonce-delimited untrusted block. Default `max_chars` {DEFAULT_READ_CHARS}, max {MAX_READ_CHARS}."
+                "Captures a compact ARIA-like page tree with stable element refs (`e1`, `e2`, ..., and `f1:e1` in child frames) computed in an isolated world that the page cannot see or forge. Password, one-time-code, and payment (`cc-*`) values are masked as `•••`. Pass `since` (a prior `snapshot_id`) for a compact line diff. Note: requires an awake tab with a web view; a sleeping tab returns an `unavailable` error (`navigate` it to its address to wake it). All page-derived output is returned inside a nonce-delimited untrusted block. Default `max_chars` {DEFAULT_READ_CHARS}, max {MAX_READ_CHARS}."
             ),
             "inputSchema": {
                 "type": "object",
@@ -561,7 +564,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, and post-action diff inside a nonce-delimited untrusted block. Refuses to click a target that something covers, or that has nothing in view to click, and says which. Never echoes password/OTP/payment values.",
+            "description": "Performs an action on a ref from `snapshot` (`click`, `dblclick`, `hover`, `fill`, `select`, `check`, `press`, `scroll`, `focus`) and returns a one-line summary, `is_trusted` flag, post-action diff, and where the tab is now (`url`, `navigated`, `loading`) inside a nonce-delimited untrusted block. After a move the old refs are gone: take a new `snapshot`. `loading`: this page, or the next one, had not finished. A page may also move later: if you expect that, use `wait_for` with a text of the next page. Refuses to click a target that something covers, or that has nothing in view to click, and says which. `fill` replaces the whole text, rich text too, and reads it back: an error means the target does not hold it. `dialog_opened`: a question now waits on the tab, so the action was sent and must not be sent again; use `handle_dialog`. Never echoes password/OTP/payment values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -584,7 +587,7 @@ fn all_definitions() -> Value {
         {
             "name": "fill_form",
             "description": format!(
-                "Fills up to {MAX_FILL_FORM_FIELDS} form controls by snapshot ref in one call (inputs, textareas, selects, checkboxes, radios, ARIA comboboxes) and returns per-field results plus a post-action diff inside a nonce-delimited untrusted block. Password, OTP, and payment (`cc-*`) values are masked as `•••`."
+                "Fills up to {MAX_FILL_FORM_FIELDS} form controls by snapshot ref in one call (inputs, textareas, rich text, selects, checkboxes, radios, ARIA comboboxes) and returns per-field results plus a post-action diff inside a nonce-delimited untrusted block. Each field but an ARIA combobox is read back: `ok: false` with an error means the page does not hold the value, even if the call itself worked. A page may write a value its own way (a phone number with dashes): the summary says so. Password, OTP, and payment (`cc-*`) values are masked as `•••`."
             ),
             "inputSchema": {
                 "type": "object",
@@ -820,6 +823,26 @@ pub fn session_tools(mode: Mode) -> &'static [&'static str] {
         Mode::Observe => &OBSERVE,
         Mode::Act => &ACT,
         Mode::Dev => &DEV,
+    }
+}
+
+/// What works on pages here, in plain words, from Emblem's flags: said at the start, before a
+/// tool is refused half way through a form.
+fn pages_words(caps: &Map<String, Value>) -> &'static str {
+    let on = |flag: &str| caps.get(flag).and_then(Value::as_bool).unwrap_or(false);
+    match (
+        on("agent_snapshot"),
+        on("agent_js_input") || on("agent_trusted_input"),
+    ) {
+        (true, true) => {
+            "Reading and acting both work: snapshot, find with refs, act, fill_form, wait_for, handle_dialog. In an approved session, changing a page also needs act mode and the person's grant for the site (request_origin)."
+        }
+        (true, false) => {
+            "Reading works (read_page, snapshot, find with refs, wait_for). Acting does not work here yet: act and fill_form will be refused."
+        }
+        (false, _) => {
+            "Reading works (read_page, and find without refs). Acting does not work here yet: snapshot, refs, act, fill_form and wait_for will be refused."
+        }
     }
 }
 
@@ -1170,7 +1193,9 @@ impl Tools {
     /// What `fail` says of an error, before any word about the session's end.
     fn fail_words(&mut self, error: &CallError) -> String {
         if let CallError::Engine { code, message } = error {
-            if code != &"web-engine" && quotes_a_page(message) {
+            if code != &"web-engine"
+                && (quotes_a_page(message) || message.starts_with(session::STALE_REF))
+            {
                 // Emblem's exact words, but they carry a page's: inside an untrusted block.
                 let mut text = format!(
                     "Emblem refused: {code}. Its message names a page's address or words, so it is inside the block below."
@@ -1188,6 +1213,25 @@ impl Tools {
             if code == &"web-engine" && message.starts_with("obscured: ") {
                 let text = "Emblem refused: something on the page covers the target, so nothing was clicked. Deal with what covers it first (close it, or answer it), then try again. What covers it is in the block below.\n";
                 return format!("{text}{}", self.block(message));
+            }
+            // Emblem judged the element the agent named; what would be pressed is another one.
+            if code == &"web-engine" && message.starts_with("another control inside: ") {
+                let text = "Emblem refused: where the target would be clicked there is another button, link or field inside it, so nothing was clicked. Use that one's own ref from a snapshot (for an option of a list, click the option). What it is called is in the block below.\n";
+                return format!("{text}{}", self.block(message));
+            }
+            // A key goes to what has the focus: Emblem will not press it there and say it pressed
+            // it on the target.
+            if code == &"web-engine" && message.starts_with("not focused: ") {
+                let text = "Emblem refused: the target cannot take the keyboard, and something else on the page has it, so no key was pressed. Take the ref of the field or button itself from a new snapshot, or click the target first. What has the keyboard is in the block below.\n";
+                return format!("{text}{}", self.block(message));
+            }
+            // The action went through: said as a refusal, the agent would do it twice.
+            if code == &"web-engine" && message.starts_with(session::ACT_UNREAD) {
+                return "The action was done, but the page changed while Emblem read it, so there is no answer about the page. Do not do it again: take a new snapshot and see what happened.".to_owned();
+            }
+            // Emblem read the field back (`agent_type.js`): what it holds instead is not in here.
+            if code == &"web-engine" && message.starts_with("not filled: ") {
+                return "Emblem tried, and read the target back: it does not hold what was asked. The page refused it, changed it or added to it, so do not treat it as done. Take a new snapshot to see what the target holds now, before trying again.".to_owned();
             }
             if code == &"web-engine" && message.starts_with("not visible: ") {
                 return "Emblem refused: the target has nothing in view to click, so nothing was clicked. Take a new snapshot; it may have to be opened or scrolled to first.".to_owned();
@@ -1609,6 +1653,7 @@ impl Tools {
             "os": os,
             "mode": mode,
             "capabilities": caps,
+            "pages": pages_words(caps),
         });
         if let Some(asked) = self.asked_mode() {
             body["session"] = match &self.state {
@@ -1770,8 +1815,15 @@ impl Tools {
                 Ok(reply) => {
                     // `summary` and `diff` carry page-derived names: wrap the entire response
                     // inside a nonce-delimited UNTRUSTED PAGE CONTENT block.
+                    let asks = reply.get("dialog_opened") == Some(&Value::Bool(true));
                     let body = clean_json_strings(&reply).to_string();
-                    success(self.block(&body))
+                    let block = self.block(&body);
+                    // An agent follows nothing written inside the block, so this is said before it.
+                    success(if asks {
+                        format!("{ACT_ASKED}\n{block}")
+                    } else {
+                        block
+                    })
                 }
                 Err(e) => self.fail(&e),
             },
@@ -1838,14 +1890,11 @@ impl Tools {
             }
             params.insert("text".to_owned(), json!(t));
         }
-        let end = Instant::now() + self.limits.quick;
+        // Emblem may hold an OK for the person.
+        let within = self.holdable(self.limits.quick);
+        let end = Instant::now() + within;
         Ok(
-            match self.rpc(
-                "agent.handleDialog",
-                Value::Object(params),
-                self.limits.quick,
-                end,
-            ) {
+            match self.rpc("agent.handleDialog", Value::Object(params), within, end) {
                 Ok(reply) => {
                     let body = clean_json_strings(&reply).to_string();
                     success(self.block(&body))

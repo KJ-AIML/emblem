@@ -72,8 +72,8 @@
 //! partner: `BrowserState::on_screen`) and `Background` tabs. A command that
 //! selects a tab asks `lifecycle::on_select` and carries out its `Wake` (`wake_effect`); a tab
 //! opened in the background with an address gets its view at once and `last_used = now` (its
-//! `TabOpened`), so it does not sleep at the next tick; nothing else wakes a tab that is off
-//! screen. **A blank tab (no address: ⌘T, `tab.new {}`, the one a last close or an empty space
+//! `TabOpened`), so it does not sleep at the next tick; a script's `tab.navigate` wakes the tab it
+//! names, off screen too (#168); nothing else wakes a tab that is off screen. **A blank tab (no address: ⌘T, `tab.new {}`, the one a last close or an empty space
 //! leaves) holds no view**: it is a `Record` with no address (`Tab::is_blank`), the window draws its
 //! new-tab page, and its first navigation (`navigate_tab`) makes the view (P6, `tests/blank_tab.rs`).
 //! A pop-up has the view its page made, with or without an address. An internal
@@ -113,34 +113,37 @@ mod window;
 mod zoom;
 
 pub use agent::{
-    ACT_TIMEOUT_MS, AGENT_ACCESS_OFF, AGENT_ADDRESS_USERINFO, AGENT_APPROVAL_TEST_ONLY,
-    AGENT_ASK_WAITING, AGENT_CONFIRM_ASK_MS, AGENT_CONFIRM_CANT_PROVE, AGENT_CONFIRM_DECLINED,
-    AGENT_CONFIRM_PAGE_CHANGED, AGENT_CONFIRM_SESSION_ENDED, AGENT_INTERNAL_PAGE,
-    AGENT_NEEDS_SESSION, AGENT_NO_SPACE, AGENT_NO_WEB_ORIGIN, AGENT_ORIGIN_ASK_MS,
-    AGENT_ORIGIN_DENIED, AGENT_ORIGIN_SESSION_ENDED, AGENT_SESSION_ASK_MS, AGENT_SESSION_DENIED,
-    AGENT_SPACE_NO_ROOM, AGENT_TEST_WORLD_ONLY, AGENT_TOO_MANY_CALLS, AgentActOutput, AgentAction,
-    AgentCapabilitiesAnswer, AgentCapabilityFlags, AgentConsoleMessagesOutput,
-    AgentEnableShimOutput, AgentFillFormOutput, AgentFindRefsOutput, AgentFormField,
-    AgentHandleDialogOutput, AgentNetworkBodyKind, AgentNetworkRequestOutput,
-    AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput, AgentRefMatch,
-    AgentRequestOriginParams, AgentSessionAnswer, AgentSessionSpace, AgentSnapshotOutput,
-    AgentStorageKind, AgentStorageOutput, AgentWaitCondition, AgentWaitForOutput,
-    DEFAULT_DIAG_LIMIT, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS, DEFAULT_WAIT_FOR_TIMEOUT_MS,
-    DetectedFramework, FRAME_NOT_FOUND_MESSAGE, FillFieldResult, FrameSummary, LocateOutcome,
-    MAX_ACT_KEYS_CHARS, MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT, MAX_FILL_FORM_FIELDS,
-    MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS, MAX_SNAPSHOT_EVAL_UNITS,
-    MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET, PageFrameInfo, PageScriptInfo,
-    PageSourceMapsInfo, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE, STALE_SNAPSHOT_MESSAGE,
-    SnapshotMode, StorageEntry, WebVitalsInfo, agent_act_locate_script, agent_act_script,
-    agent_facts_script, agent_fill_form_script, agent_find_refs_script, agent_snapshot_script,
-    agent_snapshot_script_for_frame, agent_wait_for_body, build_agent_shim_script,
-    build_agent_storage_script, facts_frame, format_agent_act_result, is_valid_frame_id,
-    is_valid_ref, parse_agent_act_locate, parse_snapshot_id, redact_page_info_output,
-    redact_storage_output,
+    ACT_TIMEOUT_MS, ACT_UNREAD_PREFIX, AGENT_ACCESS_OFF, AGENT_ACT_ASKED, AGENT_ADDRESS_USERINFO,
+    AGENT_APPROVAL_TEST_ONLY, AGENT_ASK_WAITING, AGENT_CANT_ACT_HERE, AGENT_CANT_FRAMES_HERE,
+    AGENT_CANT_MAP_HERE, AGENT_CANT_MARK_HERE, AGENT_CONFIRM_ASK_MS, AGENT_CONFIRM_CANT_PROVE,
+    AGENT_CONFIRM_DECLINED, AGENT_CONFIRM_PAGE_CHANGED, AGENT_CONFIRM_SESSION_ENDED,
+    AGENT_FILL_ASKED, AGENT_FRAME_NO_ORIGIN, AGENT_INTERNAL_PAGE, AGENT_NEEDS_SESSION,
+    AGENT_NO_SPACE, AGENT_NO_WEB_ORIGIN, AGENT_ONE_ASK_PER_CALL, AGENT_ORIGIN_ASK_MS,
+    AGENT_ORIGIN_DENIED, AGENT_ORIGIN_SESSION_ENDED, AGENT_QUESTION_WAITS, AGENT_SESSION_ASK_MS,
+    AGENT_SESSION_DENIED, AGENT_SPACE_NO_ROOM, AGENT_STOPPED, AGENT_TEST_WORLD_ONLY,
+    AGENT_TOO_MANY_CALLS, AgentActOutput, AgentAction, AgentCapabilitiesAnswer,
+    AgentCapabilityFlags, AgentConsoleMessagesOutput, AgentEnableShimOutput, AgentFillFormOutput,
+    AgentFindRefsOutput, AgentFormField, AgentHandleDialogOutput, AgentNetworkBodyKind,
+    AgentNetworkRequestOutput, AgentNetworkRequestsOutput, AgentOriginAnswer, AgentPageInfoOutput,
+    AgentRefMatch, AgentRequestOriginParams, AgentSessionAnswer, AgentSessionSpace,
+    AgentSnapshotOutput, AgentStorageKind, AgentStorageOutput, AgentWaitCondition,
+    AgentWaitForOutput, DEFAULT_DIAG_LIMIT, DEFAULT_FIND_REFS_MAX, DEFAULT_SNAPSHOT_CHARS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS, DetectedFramework, FRAME_NOT_FOUND_MESSAGE, FillFieldResult,
+    FrameSummary, LocateOutcome, MAX_ACT_KEYS_CHARS, MAX_ACT_VALUE_BYTES, MAX_DIAG_LIMIT,
+    MAX_FILL_FORM_FIELDS, MAX_FIND_REFS_QUERY_CHARS, MAX_FIND_REFS_RESULTS, MAX_SNAPSHOT_CHARS,
+    MAX_SNAPSHOT_EVAL_UNITS, MAX_WAIT_FOR_TIMEOUT_MS, MIN_WAIT_FOR_TIMEOUT_MS, NOT_BUILT_YET,
+    PageFrameInfo, PageScriptInfo, PageSourceMapsInfo, SNAPSHOT_TIMEOUT_MS, STALE_REF_MESSAGE,
+    STALE_SNAPSHOT_MESSAGE, SnapshotMode, StorageEntry, WebVitalsInfo, agent_act_locate_script,
+    agent_act_script, agent_cancel_script, agent_facts_script, agent_fill_form_script,
+    agent_find_refs_script, agent_snapshot_script, agent_snapshot_script_for_frame,
+    agent_wait_for_body, build_agent_shim_script, build_agent_storage_script, facts_frame,
+    format_agent_act_result, frame_needs_grant, is_valid_frame_id, is_valid_ref,
+    parse_agent_act_locate, parse_snapshot_id, redact_page_info_output, redact_storage_output,
 };
 pub(crate) use agent::{
-    parse_agent_act_payload, parse_agent_facts_payload, parse_agent_fill_form_payload,
-    parse_agent_find_refs_payload, parse_agent_snapshot_payload, parse_agent_wait_for_payload,
+    NEEDS_A_RUNNING_PAGE, parse_agent_act_payload, parse_agent_facts_payload,
+    parse_agent_fill_form_payload, parse_agent_find_refs_payload, parse_agent_snapshot_payload,
+    parse_agent_wait_for_payload,
 };
 pub use agent_diag::{
     AgentDiagCache, ConsoleEntry, DEFAULT_BODY_MAX_BYTES, HARD_BODY_MAX_BYTES,

@@ -264,8 +264,8 @@ pub const OBSCURED_FIXTURE: &str = r#"<!doctype html>
 /// Clicks an agent must not make, and ones it must (#153): a button under a cookie banner, one with
 /// no size, one parked outside the view; a clear button, a checkbox with no size of its own that is
 /// drawn by its label, one whose label is mostly a link, a button with no box of its own, and a
-/// custom element whose button is in its shadow tree. `window.log` lists
-/// what was clicked. The same covered button is in a frame ([`COVERED_FRAME_FIXTURE`]).
+/// custom element whose button is in its shadow tree (clicked by the button's ref, not by the
+/// element's: #177). `window.log` lists what was clicked. The same covered button is in a frame ([`COVERED_FRAME_FIXTURE`]).
 pub const COVERED_FIXTURE: &str = r#"<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Covered</title></head>

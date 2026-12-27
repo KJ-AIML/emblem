@@ -230,7 +230,7 @@ pub enum Event {
     /// The engine started a load in the tab `id` (a navigation, reload, history move or restore
     /// that the web engine accepted) at `at`: the tab remembers it (`Tab::load_began`) until the
     /// page commits or the load ends, so a clear of the history that comes in between wins over
-    /// the visit that load makes. Runtime only, so never written.
+    /// the visit that load makes, and the tab was in use then (`Tab::last_used`). Runtime only, so never written.
     TabLoadBegan {
         id: TabId,
         at: Millis,

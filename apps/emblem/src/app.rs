@@ -1460,7 +1460,8 @@ impl Browser {
                     // ADR-010 decision 4: its origin grants die with it, and its origin asks still
                     // waiting are answered. Every end reaches here: Stop, idle, Allow once spent,
                     // sleep or lock, a profile switch, quit, its connection closed.
-                    self.engine.end_agent_session(session, why, &mut self.host);
+                    self.engine
+                        .end_agent_session(session, why, &mut self.web, &mut self.host);
                 }
                 script::AgentNews::AskGone { reply } => {
                     self.agents.forget_ask(reply);

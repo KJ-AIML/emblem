@@ -21,7 +21,7 @@ use emblem_primitives::{
 use emblem_store::Record;
 use emblem_testkit::{
     FakeClock, FakeHost, FakeWeb, sign_in_checked, sign_in_field, sign_in_field_left,
-    sign_in_forms_gone, sign_in_name, sign_in_sent,
+    sign_in_forms_gone, sign_in_name, sign_in_refused, sign_in_sent,
 };
 use serde_json::{Value, json};
 
@@ -1332,6 +1332,80 @@ fn a_navigation_after_the_settle_check_drops_the_sign_in() -> Res<()> {
     w.ev(WebEvent::LoadFinished { tab })?;
     w.ev(sign_in_checked(tab, HoldId(7), false))?;
     assert!(prompts(&w).is_none());
+    Ok(())
+}
+
+/// #15, a page that checks the password by script and leaves its box there: the person moving on
+/// from it drops the wrong password, and the page they go to prompts nothing.
+#[test]
+fn moving_on_from_a_page_that_refused_in_place_drops_the_sign_in() -> Res<()> {
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, false)?;
+    w.index(json!([]))?;
+    send(&mut w, tab, PAGE, "t4-user", 7)?;
+    let from = w.mark();
+    w.ev(sign_in_refused(tab))?;
+    assert_eq!(drops(w.since(from)), [HoldId(7)]);
+    assert!(w.vault().signin.holds().is_empty());
+    let from = w.mark();
+    commit(&mut w, tab, "https://example.com/reset")?;
+    w.ev(WebEvent::LoadFinished { tab })?;
+    w.ev(sign_in_checked(tab, HoldId(7), false))?;
+    assert_eq!(checks(w.since(from)), 0);
+    assert!(prompts(&w).is_none());
+    Ok(())
+}
+
+/// #15: an address, back and forward ask the page being left, before the web engine is told to go,
+/// and "a box" there is a refusal. A reload asks nothing: the page it loads decides.
+#[test]
+fn leaving_by_the_browser_asks_the_page_that_sent_the_sign_in() -> Res<()> {
+    let there = json!({ "url": "https://example.org/" });
+    for (id, params) in [
+        ("tab.navigate", there),
+        ("tab.back", json!({})),
+        ("tab.forward", json!({})),
+    ] {
+        let mut w = W::on(false)?;
+        let tab = w.open(PAGE, false)?;
+        w.index(json!([]))?;
+        send(&mut w, tab, PAGE, "t4-user", 7)?;
+        let from = w.mark();
+        w.ui(id, params.clone())?;
+        let asked = w
+            .since(from)
+            .iter()
+            .position(|e| matches!(e, Effect::VaultCheckSignIn { .. }));
+        let went = w.since(from).iter().position(|e| {
+            matches!(
+                e,
+                Effect::Navigate { .. } | Effect::Back { .. } | Effect::Forward { .. }
+            )
+        });
+        assert!(asked.is_some() && asked < went, "{id}: {asked:?} {went:?}");
+        let from = w.mark();
+        w.ev(sign_in_checked(tab, HoldId(7), true))?;
+        assert_eq!(drops(w.since(from)), [HoldId(7)], "{id}");
+        commit(&mut w, tab, "https://example.org/")?;
+        w.ev(WebEvent::LoadFinished { tab })?;
+        assert!(prompts(&w).is_none(), "{id}");
+
+        // The box had gone: it worked, and it is asked for the site it was sent to.
+        let mut w = W::on(false)?;
+        let tab = w.open(PAGE, false)?;
+        w.index(json!([]))?;
+        send(&mut w, tab, PAGE, "t4-user", 7)?;
+        w.ui(id, params)?;
+        w.ev(sign_in_checked(tab, HoldId(7), false))?;
+        assert_eq!(prompts(&w).map(|p| p.site.clone()), Some(site(SITE)?));
+    }
+    let mut w = W::on(false)?;
+    let tab = w.open(PAGE, false)?;
+    send(&mut w, tab, PAGE, "t4-user", 7)?;
+    let from = w.mark();
+    w.ui("tab.reload", json!({}))?;
+    assert_eq!(checks(w.since(from)), 0, "a reload");
+    assert!(w.vault().signin.holds_hold(HoldId(7)));
     Ok(())
 }
 

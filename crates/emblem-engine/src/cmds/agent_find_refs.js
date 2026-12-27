@@ -1,7 +1,7 @@
 /**
  * Isolated-world ref search for `agent.findRefs` (ADR-009 Slice 1e).
  *
- * Searches the active snapshot's isolated-world ref map (`globalThis.__emblemAgent`)
+ * Searches the refs of the map just made of the page (`agent_snapshot.js`, `state.current`)
  * by case-insensitive substring over role, accessible name, or non-secret text/value.
  * Never matches against or echoes secret field plaintext (password, one-time-code,
  * cc-number, cc-csc, cc-exp*).
@@ -16,7 +16,7 @@
       : 20;
 
   const state = globalThis.__emblemAgent;
-  if (!state || state.doc !== document || !state.refToEl) {
+  if (!state || state.doc !== document || !state.refToEl || !state.current) {
     return JSON.stringify({ matches: [], count: 0, truncated: false });
   }
 
@@ -43,7 +43,8 @@
   const matches = [];
   let count = 0;
 
-  for (const [refId, el] of state.refToEl.entries()) {
+  for (const refId of state.current) {
+    const el = state.refToEl.get(refId);
     if (!el || !el.isConnected) continue;
     const cached = state.elToRef && state.elToRef.get(el);
     const role = cached ? String(cached.role || "") : String(el.tagName || "").toLowerCase();

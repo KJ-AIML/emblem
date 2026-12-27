@@ -1,6 +1,7 @@
 //! `WKFrameInfo` tracking and multi-frame `Effect::AgentSnapshot` evaluation (ADR-009 Slice 1b).
 //!
-//! Only installed in test worlds (`world.is_test()`). Uses public WebKit API exclusively:
+//! Installed in test worlds, and on the real profile when Agent access was on at launch, never in a
+//! private tab there (`crate::tracks_agent_frames`). Uses public WebKit API exclusively:
 //! - a `WKUserScript` (`forMainFrameOnly: false`) in `WKContentWorld` `"Emblem"` posts a tiny
 //!   `"ready"` message from every child iframe (`window !== window.top`);
 //! - `AgentFrameHandler` (`WKScriptMessageHandler` in the `"Emblem"` world) captures each child
@@ -46,7 +47,7 @@ const HANDLER_NAME: &str = "emblemAgentFrame";
 /// Maximum tracked child frames per tab (bounds memory and parallel eval fan-out).
 const MAX_FRAMES_PER_TAB: usize = 32;
 
-/// Isolated-world script injected into every frame (`forMainFrameOnly: false`) in test worlds.
+/// Isolated-world script injected into every frame (`forMainFrameOnly: false`).
 const FRAME_REGISTER_SCRIPT: &str = "\
 (function(){try{if(window!==window.top&&window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.emblemAgentFrame){window.webkit.messageHandlers.emblemAgentFrame.postMessage('ready');}}catch(_){}})();";
 
@@ -147,7 +148,7 @@ impl AgentFrameHandler {
 }
 
 /// Installs the isolated-world frame-registration user script and handler on `controller`.
-/// Called only in test worlds (`world.is_test()`), once per fresh `WKUserContentController`.
+/// Called where `crate::tracks_agent_frames` says so, once per fresh `WKUserContentController`.
 pub(crate) fn install(
     mtm: MainThreadMarker,
     controller: &WKUserContentController,
@@ -481,8 +482,14 @@ fn act_native_with_fallback(
     events: crate::Events,
 ) {
     let locate_script = agent_act_locate_script(req.ref_id, req.action, req.keys);
-    let fallback_script =
-        agent_act_script(req.ref_id, req.action, req.value, req.keys, req.checked);
+    let fallback_script = agent_act_script(
+        req.ref_id,
+        req.action,
+        req.value,
+        req.keys,
+        req.checked,
+        None,
+    );
     let action = req.action;
     let keys_owned = req.keys.map(str::to_owned);
     let ctx = ActContext {
@@ -535,7 +542,8 @@ fn act_native_with_fallback(
                                     .map(|s| s.to_string())
                                     .unwrap_or_default();
                                 let navigated = !url_after.is_empty() && url_after != url_before;
-                                let act_json = format_agent_act_result(&summary, true, navigated);
+                                let act_json =
+                                    format_agent_act_result(&summary, true, navigated, &url_before);
                                 finish_with_snapshot(ctx_settle, act_json);
                             },
                         );
@@ -574,7 +582,14 @@ fn act_js_path(
         None
     };
 
-    let act_script = agent_act_script(req.ref_id, req.action, req.value, req.keys, req.checked);
+    let act_script = agent_act_script(
+        req.ref_id,
+        req.action,
+        req.value,
+        req.keys,
+        req.checked,
+        None,
+    );
     let ctx = ActContext {
         web: web.clone(),
         delegate: delegate.clone(),
@@ -724,7 +739,7 @@ pub(crate) fn fill_form_on_tab(
         None
     };
 
-    let script = agent_fill_form_script(req.fields);
+    let script = agent_fill_form_script(req.fields, None);
     let ctx = ActContext {
         web: web.clone(),
         delegate: delegate.clone(),
@@ -933,7 +948,7 @@ pub(crate) fn find_refs_on_tab(
         reply,
         max_units,
     } = req;
-    let script = agent_find_refs_script(query, max_results);
+    let script = agent_find_refs_script(query, max_results, "");
     let children = delegate.agent_frames_list();
     if children.is_empty() {
         eval_in_frame(web, world, None, &script, max_units, move |value| {
@@ -998,13 +1013,13 @@ pub(crate) fn find_refs_on_tab(
         }
     });
 
-    for (idx, (_fid, frame_info)) in children.into_iter().enumerate() {
+    for (idx, (fid, frame_info)) in children.into_iter().enumerate() {
         let c_child = Rc::clone(&collector);
         eval_in_frame(
             web,
             world,
             Some(&frame_info),
-            &script,
+            &agent_find_refs_script(query, max_results, &format!("{fid}:")),
             max_units,
             move |res| {
                 if let Ok(mut c) = c_child.try_borrow_mut() {

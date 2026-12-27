@@ -833,9 +833,8 @@ pub(crate) struct NavigateParams {
 }
 
 /// `tab.navigate {id?, url}`: the URL loses its click IDs first (`clean_link`), then the tab takes
-/// it as `navigate_tab` says: a tab with a view loads it, the selected tab without one is woken
-/// at once, and any other tab without a view loads it when it is woken (a sleeping one forgets
-/// the page it kept).
+/// it as `navigate_tab` says: a tab with a view loads it; a tab without one loads it now when it is
+/// on screen or a script asked, else when it is woken (a sleeping one forgets the page it kept).
 pub(crate) struct TabNavigate;
 
 impl Command for TabNavigate {
@@ -888,15 +887,18 @@ impl Command for TabNavigate {
 ///   (`RestoreView`: its back list) and then loads the URL; a record or a crashed one gets a new
 ///   view at the URL;
 /// - a blank tab (`Tab::is_blank`: no address, no view since it was opened), selected or not: its
-///   view is made now, at the URL (its first navigation; a script's tab is never selected, so it
-///   could not wait to be woken);
-/// - any other tab without a view only takes the URL, which it loads when it is woken. For a
-///   `Sleeping` one that needs more: its kept state is of the old page, and `RestoreView` would
-///   bring the old page back. So the state is forgotten (`DestroyView {snapshot: false}`) and the
-///   tab becomes a `Record` at the new URL, which the next wake loads with a `CreateView`;
+///   view is made now, at the URL (its first navigation);
+/// - any other tab without a view, from a script (`loads_now`, #168): the same. A script never
+///   selects a tab, so nothing would wake it, and it asked for the page. The tab becomes
+///   `Background` and sleeps again by the normal rule;
+/// - any other tab without a view, from the window, only takes the URL, which it loads when it is
+///   woken;
+/// - a `Sleeping` tab that is off screen has a kept state of the old page, which `RestoreView`
+///   would bring back. So the state is forgotten first (`DestroyView {snapshot: false}`) and the
+///   tab becomes a `Record` at the new URL, loaded now or by the next wake with a `CreateView`;
 /// - an `Internal` tab (an internal page) becomes a `Record` at the URL, with a blank title (the
-///   page's own comes when it loads); the selected one gets its view at once, any other when it
-///   is woken.
+///   page's own comes when it loads); it gets its view at once when it is on screen or a script
+///   asked, else when it is woken.
 ///
 /// An internal page's URL is `show_page_in`: the tab shows the page and gives up whatever it had
 /// in the web engine, or the page's own tab is selected if another tab has it. An `emblem:` URL
@@ -912,8 +914,9 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
     }
     // What the page waits on is answered now: the new load may never commit.
     dialog::drop_dialogs(ctx, tab);
-    // On screen: the selected tab, or its partner in split view (#28), loads at once.
-    let selected = ctx.state().on_screen(tab.id);
+    super::vault::on_leaving(ctx, tab);
+    let on_screen = ctx.state().on_screen(tab.id);
+    let now = loads_now(ctx, tab);
     ctx.emit(Event::TabNavigated {
         id: tab.id,
         url: url.clone(),
@@ -929,7 +932,7 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
             id: tab.id,
             title: String::new(),
         });
-        if selected {
+        if now {
             ctx.effect(Effect::CreateView {
                 tab: tab.id,
                 url: Some(url),
@@ -940,40 +943,49 @@ pub(super) fn navigate_tab(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> Result
         }
     } else if tab.life.has_view() {
         ctx.effect(Effect::Navigate { tab: tab.id, url });
-    } else if selected && tab.life == Life::Sleeping {
+    } else if on_screen && tab.life == Life::Sleeping {
         // Its kept state first (the back list), then the new page.
         ctx.effect(Effect::RestoreView { tab: tab.id });
         ctx.effect(Effect::Navigate { tab: tab.id, url });
-    } else if selected || tab.is_blank() {
-        // A blank tab is given its view by its first address, selected or not (a script's tab is
-        // never selected and has no other way to get one; a blank tab opened behind is the same).
-        ctx.effect(Effect::CreateView {
-            tab: tab.id,
-            url: Some(url),
-            private: tab.private,
-            share_store_with: None,
-            store: store_key_for(ctx.state(), tab),
-        });
-    } else if tab.life == Life::Sleeping {
-        ctx.emit(Event::TabLife {
-            id: tab.id,
-            life: Life::Record,
-            surface: None,
-        });
-        ctx.effect(Effect::DestroyView {
-            tab: tab.id,
-            snapshot: false,
-        });
+    } else {
+        if tab.life == Life::Sleeping {
+            ctx.emit(Event::TabLife {
+                id: tab.id,
+                life: Life::Record,
+                surface: None,
+            });
+            ctx.effect(Effect::DestroyView {
+                tab: tab.id,
+                snapshot: false,
+            });
+        }
+        // A blank tab is given its view by its first address, on screen or not.
+        if now || tab.is_blank() {
+            ctx.effect(Effect::CreateView {
+                tab: tab.id,
+                url: Some(url),
+                private: tab.private,
+                share_store_with: None,
+                store: store_key_for(ctx.state(), tab),
+            });
+        }
     }
     Ok(tab.id)
 }
 
+/// Does a page given to `tab` load now, whether or not the tab has a view? On screen (the selected
+/// tab, or its partner in split view, #28), and for a script, whose tab nothing else wakes (#168).
+/// Any other tab without a view waits until it is woken (R1).
+fn loads_now(ctx: &Ctx<'_>, tab: &Tab) -> bool {
+    ctx.state().on_screen(tab.id) || ctx.surface() == Surface::Script
+}
+
 /// The reader tab `tab` goes to the web page `url` (`navigate_tab`): it stops being a reader (its
 /// URL is no reader address any more, so the state forgets the page it kept), its reading view is
-/// destroyed, and the page loads in a view of its own: at once when the tab is selected, else when
-/// it is woken. Answers the tab.
+/// destroyed, and the page loads in a view of its own: now (`loads_now`), else when it is woken.
+/// Answers the tab.
 fn leave_reader(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> TabId {
-    let selected = ctx.state().strip.selected == Some(tab.id);
+    let now = loads_now(ctx, tab);
     dialog::drop_dialogs(ctx, tab);
     ctx.emit(Event::TabNavigated {
         id: tab.id,
@@ -995,7 +1007,7 @@ fn leave_reader(ctx: &mut Ctx<'_>, tab: &Tab, url: SiteUrl) -> TabId {
             snapshot: false,
         });
     }
-    if selected {
+    if now {
         ctx.effect(Effect::CreateView {
             tab: tab.id,
             url: Some(url),
@@ -1167,6 +1179,7 @@ impl Command for TabBack {
         // A reader tab has no history to move in.
         if !tab.is_reader() {
             dialog::drop_dialogs(ctx, tab);
+            super::vault::on_leaving(ctx, tab);
             ctx.effect(Effect::Back { tab: tab.id });
         }
         Ok(Outcome::Ready(()))
@@ -1196,6 +1209,7 @@ impl Command for TabForward {
         let tab = with_view(ctx, p.id)?;
         if !tab.is_reader() {
             dialog::drop_dialogs(ctx, tab);
+            super::vault::on_leaving(ctx, tab);
             ctx.effect(Effect::Forward { tab: tab.id });
         }
         Ok(Outcome::Ready(()))
@@ -1510,6 +1524,7 @@ impl Command for TabWebEvent {
             | WebEvent::SignInSent { .. }
             | WebEvent::SignInName { .. }
             | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInRefused { .. }
             | WebEvent::SignInChecked { .. }) => super::vault::on_web_event(ctx, &ev),
             WebEvent::PipChanged { tab, active } => {
                 if find(tab).is_some() {
@@ -1614,6 +1629,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::SignInSent { tab, .. }
         | WebEvent::SignInName { tab, .. }
         | WebEvent::SignInFormsGone { tab }
+        | WebEvent::SignInRefused { tab }
         | WebEvent::SignInChecked { tab, .. } => Some(*tab),
         // Handled before the internal-tab check: a pending view and a page's dialog must be
         // answered whatever the tab is now.

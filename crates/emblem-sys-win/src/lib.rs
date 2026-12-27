@@ -21,6 +21,7 @@ pub mod keyboard;
 pub mod keychain;
 pub mod lazy_menu;
 pub mod os;
+pub mod outside_watch;
 pub mod overlay;
 pub mod panels;
 pub mod pasteboard;

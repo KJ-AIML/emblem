@@ -5,7 +5,7 @@
 //! - Isolated world `"Emblem"` via `Page.createIsolatedWorld` + `Runtime.evaluate` (never touches
 //!   the page's main JS world);
 //! - Multi-frame discovery (`Page.getFrameTree` + OOPIF `Target.getTargets`/`Target.attachToTarget`
-//!   with `flatten: true`, capped at 32 frames per tab);
+//!   with `flatten: true`, only this tab's own, capped at 32 frames per tab);
 //! - Native trusted input (`is_trusted: true`) via CDP `Input.dispatchMouseEvent` and
 //!   `Input.dispatchKeyEvent` for main-frame `click`/`dblclick`/`hover`/`press`, with isolated-world
 //!   JS fallback (`is_trusted: false`) for `fill`/`select`/`check`/`scroll`/`focus`, subframe refs,
@@ -14,18 +14,20 @@
 //! - Host-drawn set-of-marks and element crops via `CapturePreview` + `emblem_engine::cmds::render_marks_on_png`
 //!   / `crop_png_to_rect` (never mutating the DOM).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{
-    AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim, FrameAimStep,
-    LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
-    agent_act_script, agent_facts_script, agent_fill_form_script, agent_find_refs_script,
-    agent_marks_script, agent_snapshot_script_for_frame, agent_wait_for_body, crop_png_to_rect,
-    facts_frame, format_agent_act_result, parse_agent_act_locate, parse_agent_marks_payload,
-    render_marks_on_png,
+    ACT_UNREAD_PREFIX, AgentAction, AgentWaitCondition, FRAME_NOT_FOUND_MESSAGE, FrameAim,
+    FrameAimStep, LocateOutcome, MAX_SNAPSHOT_EVAL_UNITS, SnapshotMode, agent_act_locate_script,
+    agent_act_script, agent_cancel_script, agent_facts_script, agent_fill_form_script,
+    agent_find_refs_script, agent_marks_script, agent_snapshot_script_for_frame,
+    agent_wait_for_body, crop_png_to_rect, facts_frame, format_agent_act_result,
+    parse_agent_act_locate, parse_agent_marks_payload, render_marks_on_png,
 };
 use emblem_primitives::ReplyId;
 use serde_json::{Value, json};
@@ -50,11 +52,82 @@ pub(crate) struct AgentFrames {
     entries: Rc<RefCell<Vec<(String, FrameTarget)>>>,
     /// The document (its CDP loader id) an off-screen action last drew ([`dispatch_off_screen`]).
     drawn: Rc<RefCell<Option<String>>>,
+    /// The calls whose session ended while they ran (`Effect::AgentCancel`).
+    stopped: Rc<RefCell<BTreeSet<ReplyId>>>,
+    /// How many times the tab started to go to another page, and whether the last one is still on
+    /// its way (nothing of it has arrived).
+    leaving: Rc<Cell<(u32, bool)>>,
+    /// How many documents the tab has begun to show.
+    documents: Rc<Cell<u32>>,
+    names: Rc<RefCell<FrameNames>>,
+}
+
+/// The labels given to the frames of one document (its CDP loader id): a frame keeps its own when
+/// others come and go, and no other frame gets it, so `f1:e3` is never an element of another one.
+#[derive(Default)]
+struct FrameNames {
+    document: Option<String>,
+    /// CDP frame ids; the first is `f1`.
+    frames: Vec<String>,
 }
 
 impl AgentFrames {
     pub(crate) fn clear(&self) {
         self.entries.borrow_mut().clear();
+        self.arrived();
+    }
+
+    /// The tab started to go to another page (`NavigationStarting`).
+    pub(crate) fn leaves(&self) {
+        self.leaving
+            .set((self.leaving.get().0.wrapping_add(1), true));
+    }
+
+    /// It begins to show a new document, at the same address too (`ContentLoading`).
+    pub(crate) fn shows_a_document(&self) {
+        self.documents.set(self.documents.get().wrapping_add(1));
+        self.arrived();
+    }
+
+    /// The labels start again when the tab shows another document.
+    fn names_of(&self, document: Option<String>) {
+        let mut names = self.names.borrow_mut();
+        if names.document != document || document.is_none() {
+            *names = FrameNames {
+                document,
+                frames: Vec::new(),
+            };
+        }
+    }
+
+    fn name(&self, frame_id: &str) -> String {
+        let frames = &mut self.names.borrow_mut().frames;
+        let known = frames.iter().position(|id| id == frame_id);
+        let at = known.unwrap_or_else(|| {
+            frames.push(frame_id.to_owned());
+            frames.len().saturating_sub(1)
+        });
+        format!("f{}", at.saturating_add(1))
+    }
+
+    /// It shows that page now, or will not.
+    pub(crate) fn arrived(&self) {
+        self.leaving.set((self.leaving.get().0, false));
+    }
+
+    /// Is the tab on its way to a page it started for after `since` starts?
+    fn is_leaving(&self, since: u32) -> bool {
+        let (starts, on_its_way) = self.leaving.get();
+        on_its_way && starts != since
+    }
+
+    fn stop(&self, reply: ReplyId) {
+        self.stopped.borrow_mut().insert(reply);
+    }
+
+    /// Asked right before input is sent: finding the target and drawing the page take time.
+    fn is_stopped(&self, reply: ReplyId) -> bool {
+        self.stopped.borrow().contains(&reply)
     }
 
     fn is_drawn(&self, document: &str) -> bool {
@@ -146,28 +219,44 @@ pub(crate) struct AgentScreenshotRequest {
     pub(crate) reply: ReplyId,
 }
 
-/// Parses `Target.getTargets` JSON for OOPIF `iframe` target IDs not already in `seen_ids`.
-fn parse_oopif_targets(targets_json: &str, seen_ids: &[String], budget: usize) -> Vec<String> {
+/// The OOPIF `iframe` target ids of this tab in a `Target.getTargets` reply, at most `budget`.
+///
+/// **The reply lists the frames of every tab, private ones too.** Only a frame whose parent is one of
+/// `own` (the main frame and the frames of its process), or a frame found that way, is this tab's.
+/// One that names no parent, or one that is not known, is left out.
+fn parse_oopif_targets(targets_json: &str, own: &[String], budget: usize) -> Vec<String> {
     let Ok(val) = serde_json::from_str::<Value>(targets_json) else {
         return Vec::new();
     };
     let Some(infos) = val.get("targetInfos").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for info in infos {
-        if out.len() >= budget {
+    // Id, and what it is in: the target (`parentId`) and the very frame (`parentFrameId`).
+    let mut left: Vec<(&str, [Option<&str>; 2])> = infos
+        .iter()
+        .filter(|info| info.get("type").and_then(Value::as_str) == Some("iframe"))
+        .filter_map(|info| {
+            let text = |key: &str| info.get(key).and_then(Value::as_str);
+            Some((text("targetId")?, [text("parentId"), text("parentFrameId")]))
+        })
+        .filter(|(id, _)| !own.iter().any(|o| o == id))
+        .collect();
+    let mut found: Vec<&str> = Vec::new();
+    // Each round takes the frames one level further down; the list is in no order.
+    loop {
+        let (mine, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, parents)| {
+            parents
+                .iter()
+                .flatten()
+                .any(|p| found.contains(p) || own.iter().any(|o| o == p))
+        });
+        if mine.is_empty() {
             break;
         }
-        let is_iframe = info.get("type").and_then(Value::as_str) == Some("iframe");
-        let Some(tid) = info.get("targetId").and_then(Value::as_str) else {
-            continue;
-        };
-        if is_iframe && !seen_ids.iter().any(|s| s == tid) {
-            out.push(tid.to_owned());
-        }
+        found.extend(mine.into_iter().map(|(id, _)| id));
+        left = others;
     }
-    out
+    found.into_iter().take(budget).map(str::to_owned).collect()
 }
 
 /// Discovers the main frame and child frames (same-process via `Page.getFrameTree` plus OOPIF
@@ -192,12 +281,12 @@ fn discover_frames(
             return;
         };
 
+        frames1.names_of(tree_json.as_deref().and_then(cdp::main_loader_id));
         let mut base_list: Vec<(String, FrameTarget)> = same_proc
             .iter()
-            .enumerate()
-            .map(|(i, fid)| {
+            .map(|fid| {
                 (
-                    format!("f{}", i + 1),
+                    frames1.name(fid),
                     FrameTarget {
                         frame_id: fid.clone(),
                         session_id: None,
@@ -216,11 +305,12 @@ fn discover_frames(
         }
 
         let wv2 = wv1.clone();
-        let seen_ids = same_proc;
+        let mut own = same_proc;
+        own.push(main_id.clone());
         cdp::call(&wv1, "Target.getTargets", &json!({}), move |targets_json| {
             let oopifs = targets_json
                 .as_deref()
-                .map(|j| parse_oopif_targets(j, &seen_ids, remaining_budget))
+                .map(|j| parse_oopif_targets(j, &own, remaining_budget))
                 .unwrap_or_default();
 
             if oopifs.is_empty() {
@@ -250,7 +340,7 @@ fn discover_frames(
                         if list.len() >= MAX_FRAMES_PER_TAB {
                             break;
                         }
-                        let label = format!("f{}", list.len() + 1);
+                        let label = self.frames.name(&target.frame_id);
                         list.push((label, target.clone()));
                     }
                     self.frames.replace(list.clone());
@@ -605,39 +695,135 @@ fn parse_cdp_key_chord(spec: &str) -> Option<CdpKeyChord> {
     })
 }
 
-fn finish_act_with_snapshot(
-    webview: ICoreWebView2,
-    frames: AgentFrames,
-    act_json: String,
+/// Can `action` (with these keys) follow a link, press a button or run what a page does on a choice?
+fn may_move_the_page(action: AgentAction, keys: Option<&str>) -> bool {
+    match action {
+        AgentAction::Click | AgentAction::Dblclick | AgentAction::Select | AgentAction::Check => {
+            true
+        }
+        AgentAction::Press => keys
+            .and_then(parse_cdp_key_chord)
+            .is_some_and(|chord| matches!(chord.key.as_str(), "Enter" | " ")),
+        _ => false,
+    }
+}
+
+/// How an action's answer is made, from what was true before it.
+struct ActEnd {
+    /// Can it change the tab's address (`may_move_the_page`)?
+    may_move: bool,
+    /// The tab's address.
+    before: Option<String>,
+    /// How often the tab had started for another page.
+    starts: u32,
+    /// How many documents it had begun to show.
+    documents: u32,
     max_chars: usize,
     reply: ReplyId,
     max_units: usize,
+}
+
+/// The action is done (`act_json`): the page is read, once it has had time to move.
+fn finish_act_with_snapshot(
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    end: ActEnd,
+    act_json: String,
     events: Events,
 ) {
-    let outer = Rc::clone(&events);
-    let combined: Events = Rc::new(move |ev| {
-        if let WebEvent::EvalResult { value, .. } = ev {
-            let wrapped =
-                value.map(|snap_json| format!(r#"{{"act":{act_json},"snapshot":{snap_json}}}"#));
-            outer(WebEvent::EvalResult {
-                reply,
-                value: wrapped,
-            });
-        }
+    wait_for_a_move(webview, frames, end, act_json, Instant::now(), events);
+}
+
+fn tab_address(webview: &ICoreWebView2) -> Option<String> {
+    view::read_source_url(webview).map(|url| url.as_str().to_owned())
+}
+
+/// Reads the page when the tab shows another address or document, when `MOVE_LIMIT` went by and it is not
+/// on its way anywhere, or after `LEAVE_LIMIT`. By the clock: Windows may bring the timers of a
+/// program that is not in front much later than asked. A page that draws itself changes its address a
+/// moment after the click; a link's page comes when its server answers.
+fn wait_for_a_move(
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    end: ActEnd,
+    act_json: String,
+    since: Instant,
+    events: Events,
+) {
+    let moved = tab_address(&webview) != end.before || frames.documents.get() != end.documents;
+    let leaving = frames.is_leaving(end.starts);
+    let limit = match (end.may_move, leaving) {
+        (false, _) => Duration::ZERO,
+        (true, false) => MOVE_LIMIT,
+        (true, true) => LEAVE_LIMIT,
+    };
+    if moved || since.elapsed() >= limit || frames.is_stopped(end.reply) {
+        let act = say_where_the_tab_went(act_json, &end, moved, frames.leaving.get().1);
+        read_after_act(webview, frames, end, act, true, events);
+        return;
+    }
+    crate::later::run_in(MOVE_LOOK_MS, move || {
+        wait_for_a_move(webview, frames, end, act_json, since, events);
     });
-    snapshot_tab(
-        &webview,
-        &frames,
-        SnapshotRequest {
-            mode: SnapshotMode::Interactive,
-            ref_id: None,
-            frame: None,
-            max_chars,
-            reply,
-            max_units,
-        },
-        combined,
-    );
+}
+
+/// `act_json` with the tab's own address of before the action (a frame knows only its own).
+fn say_where_the_tab_went(act_json: String, end: &ActEnd, moved: bool, leaving: bool) -> String {
+    let Ok(Value::Object(mut act)) = serde_json::from_str::<Value>(&act_json) else {
+        return act_json;
+    };
+    let said = act.get("navigated").and_then(Value::as_bool) == Some(true);
+    act.insert("navigated".to_owned(), json!(said || moved));
+    act.insert("url_before".to_owned(), json!(end.before));
+    act.insert("loading".to_owned(), json!(leaving));
+    Value::Object(act).to_string()
+}
+
+/// Reads the page and answers. The action is done, so a page that was replaced while it was read is
+/// read `again`, and an answer without the page says that the action was done.
+fn read_after_act(
+    webview: ICoreWebView2,
+    frames: AgentFrames,
+    end: ActEnd,
+    act_json: String,
+    again: bool,
+    events: Events,
+) {
+    let request = SnapshotRequest {
+        mode: SnapshotMode::Interactive,
+        ref_id: None,
+        frame: None,
+        max_chars: end.max_chars,
+        reply: end.reply,
+        max_units: end.max_units,
+    };
+    let wv = webview.clone();
+    let of_tab = frames.clone();
+    let rest = RefCell::new(Some((end, act_json)));
+    let read: Events = Rc::new(move |ev| {
+        let WebEvent::EvalResult { value, .. } = ev else {
+            return;
+        };
+        let Some((end, act_json)) = rest.borrow_mut().take() else {
+            return;
+        };
+        let value = match value {
+            Ok(snapshot) => Ok(format!(r#"{{"act":{act_json},"snapshot":{snapshot}}}"#)),
+            Err(_) if again => {
+                let (wv, frames, events) = (wv.clone(), of_tab.clone(), Rc::clone(&events));
+                crate::later::run_in(MOVE_LOOK_MS, move || {
+                    read_after_act(wv, frames, end, act_json, false, events);
+                });
+                return;
+            }
+            Err(e) => Err(format!("{ACT_UNREAD_PREFIX}{e}")),
+        };
+        events(WebEvent::EvalResult {
+            reply: end.reply,
+            value,
+        });
+    });
+    snapshot_tab(&webview, &frames, request, read);
 }
 
 fn dispatch_cdp_sequence(
@@ -669,6 +855,12 @@ fn is_mouse_move(params: &Value) -> bool {
 
 type AfterDraw = Box<dyn FnOnce(bool)>;
 
+/// How long an action waits for the tab to show another address, and how often it looks.
+const MOVE_LIMIT: Duration = Duration::from_millis(250);
+const MOVE_LOOK_MS: u32 = 40;
+/// The same, for a tab that is on its way to another page.
+const LEAVE_LIMIT: Duration = Duration::from_secs(4);
+
 /// How long an action waits for a page to be drawn.
 const DRAW_LIMIT_MS: u32 = 1_500;
 
@@ -699,13 +891,18 @@ fn draw_page(webview: &ICoreWebView2, then: impl FnOnce(bool) + 'static) {
 fn dispatch_off_screen(
     webview: ICoreWebView2,
     frames: &AgentFrames,
+    reply: ReplyId,
     document: String,
     action: AgentAction,
     steps: Vec<(&'static str, Value)>,
     on_done: impl FnOnce() + 'static,
 ) {
     let wv_input = webview.clone();
+    let stops = frames.clone();
     let input = move || {
+        if stops.is_stopped(reply) {
+            return;
+        }
         if action != AgentAction::Hover {
             dispatch_cdp_sequence(wv_input, steps, on_done);
             return;
@@ -870,8 +1067,16 @@ pub(crate) fn act_on_tab(
     events: Events,
 ) {
     let reply = req.reply;
-    let max_chars = req.max_chars;
     let max_units = req.max_units;
+    let end = ActEnd {
+        may_move: may_move_the_page(req.action, req.keys.as_deref()),
+        before: tab_address(webview),
+        starts: frames.leaving.get().0,
+        documents: frames.documents.get(),
+        max_chars: req.max_chars,
+        reply,
+        max_units,
+    };
 
     // Subframe ref (`f<M>:e<N>`) -> JS path in the tracked child frame.
     if let Some((fid, _)) = req.ref_id.split_once(':') {
@@ -889,6 +1094,7 @@ pub(crate) fn act_on_tab(
             req.value.as_deref(),
             req.keys.as_deref(),
             req.checked,
+            Some(req.reply),
         );
         let wv = webview.clone();
         let frames_run = frames.clone();
@@ -901,7 +1107,7 @@ pub(crate) fn act_on_tab(
                 &target.frame_id,
                 target.session_id.as_deref(),
                 script,
-                false,
+                true,
                 max_units,
                 move |res| match res {
                     Err(e) => events_run(WebEvent::EvalResult {
@@ -916,15 +1122,7 @@ pub(crate) fn act_on_tab(
                             });
                             return;
                         }
-                        finish_act_with_snapshot(
-                            wv_after,
-                            frames_after,
-                            act_json,
-                            max_chars,
-                            reply,
-                            max_units,
-                            events_run,
-                        );
+                        finish_act_with_snapshot(wv_after, frames_after, end, act_json, events_run);
                     }
                 },
             );
@@ -972,6 +1170,7 @@ pub(crate) fn act_on_tab(
         req.value.as_deref(),
         req.keys.as_deref(),
         req.checked,
+        Some(req.reply),
     );
     let action = req.action;
     let keys_owned = req.keys;
@@ -998,7 +1197,7 @@ pub(crate) fn act_on_tab(
                 &main_id,
                 None,
                 js_script,
-                false,
+                true,
                 max_units,
                 move |res| match res {
                     Err(e) => events(WebEvent::EvalResult {
@@ -1013,15 +1212,7 @@ pub(crate) fn act_on_tab(
                             });
                             return;
                         }
-                        finish_act_with_snapshot(
-                            wv_after,
-                            frames_after,
-                            act_json,
-                            max_chars,
-                            reply,
-                            max_units,
-                            events,
-                        );
+                        finish_act_with_snapshot(wv_after, frames_after, end, act_json, events);
                     }
                 },
             );
@@ -1061,22 +1252,20 @@ pub(crate) fn act_on_tab(
                                 .unwrap_or_default(),
                             _ => build_cdp_mouse_steps(action, x, y),
                         };
+                        if frames_owned.is_stopped(reply) {
+                            return;
+                        }
                         if !steps.is_empty() {
                             let wv_done = wv_loc.clone();
                             let frames_draw = frames_owned.clone();
                             let on_done = move || {
-                                let url_after = view::read_source_url(&wv_done)
-                                    .map(|u| u.as_str().to_owned())
-                                    .unwrap_or_default();
-                                let navigated = !url_after.is_empty() && url_after != url_before;
-                                let act_json = format_agent_act_result(&summary, true, navigated);
+                                let act_json =
+                                    format_agent_act_result(&summary, true, false, &url_before);
                                 finish_act_with_snapshot(
                                     wv_done,
                                     frames_owned,
+                                    end,
                                     act_json,
-                                    max_chars,
-                                    reply,
-                                    max_units,
                                     events,
                                 );
                             };
@@ -1086,6 +1275,7 @@ pub(crate) fn act_on_tab(
                                 dispatch_off_screen(
                                     wv_loc,
                                     &frames_draw,
+                                    reply,
                                     document,
                                     action,
                                     steps,
@@ -1100,7 +1290,7 @@ pub(crate) fn act_on_tab(
                             &main_for_fb,
                             None,
                             js_script,
-                            false,
+                            true,
                             max_units,
                             move |fb_res| match fb_res {
                                 Err(e) => events(WebEvent::EvalResult {
@@ -1118,10 +1308,8 @@ pub(crate) fn act_on_tab(
                                     finish_act_with_snapshot(
                                         wv_fb,
                                         frames_owned,
+                                        end,
                                         act_json,
-                                        max_chars,
-                                        reply,
-                                        max_units,
                                         events,
                                     );
                                 }
@@ -1135,7 +1323,7 @@ pub(crate) fn act_on_tab(
                             &main_for_fb,
                             None,
                             js_script,
-                            false,
+                            true,
                             max_units,
                             move |fb_res| match fb_res {
                                 Err(e) => events(WebEvent::EvalResult {
@@ -1153,10 +1341,8 @@ pub(crate) fn act_on_tab(
                                     finish_act_with_snapshot(
                                         wv_fb,
                                         frames_owned,
+                                        end,
                                         act_json,
-                                        max_chars,
-                                        reply,
-                                        max_units,
                                         events,
                                     );
                                 }
@@ -1179,7 +1365,7 @@ pub(crate) fn fill_form_on_tab(
     let reply = req.reply;
     let max_chars = req.max_chars;
     let max_units = req.max_units;
-    let script = agent_fill_form_script(&req.fields);
+    let script = agent_fill_form_script(&req.fields, Some(req.reply));
 
     let frame_prefix = req
         .fields
@@ -1258,7 +1444,7 @@ pub(crate) fn fill_form_on_tab(
             &target.frame_id,
             target.session_id.as_deref(),
             script,
-            false,
+            true,
             max_units,
             move |res| finish_fill(wv_after, frames_after, res, events),
         );
@@ -1276,9 +1462,35 @@ pub(crate) fn fill_form_on_tab(
             return;
         };
         let wv_after = wv.clone();
-        eval_agent_str(&wv, &main_id, None, script, false, max_units, move |res| {
+        eval_agent_str(&wv, &main_id, None, script, true, max_units, move |res| {
             finish_fill(wv_after, frames_owned, res, events);
         });
+    });
+}
+
+/// Executes `Effect::AgentCancel`: the call of `reply` sends no more input, and its script, in
+/// whichever frame, does nothing more.
+pub(crate) fn cancel_on_tab(webview: &ICoreWebView2, frames: &AgentFrames, reply: ReplyId) {
+    frames.stop(reply);
+    let stop = move |webview: &ICoreWebView2, frame_id: &str, session_id: Option<&str>| {
+        eval_agent_str(
+            webview,
+            frame_id,
+            session_id,
+            agent_cancel_script(reply),
+            false,
+            16,
+            |_| {},
+        );
+    };
+    for (_, frame) in frames.list() {
+        stop(webview, &frame.frame_id, frame.session_id.as_deref());
+    }
+    let wv = webview.clone();
+    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree| {
+        if let Some((main_id, _)) = tree.as_deref().and_then(cdp::collect_frame_tree) {
+            stop(&wv, &main_id, None);
+        }
     });
 }
 
@@ -1402,12 +1614,12 @@ pub(crate) fn find_refs_on_tab(
         reply,
         max_units,
     } = req;
-    let script = agent_find_refs_script(&query, max_results);
-    let children = frames.list();
+    let script = agent_find_refs_script(&query, max_results, "");
     let wv = webview.clone();
 
-    cdp::call(webview, "Page.getFrameTree", &json!({}), move |tree_json| {
-        let Some((main_id, _)) = tree_json.as_deref().and_then(cdp::collect_frame_tree) else {
+    // The frames of the page as it is now, not of the last snapshot.
+    discover_frames(webview, frames, move |found| {
+        let Some((main_id, children)) = found else {
             events(WebEvent::EvalResult {
                 reply,
                 value: Err("Page.getFrameTree failed".to_owned()),
@@ -1478,29 +1690,21 @@ pub(crate) fn find_refs_on_tab(
         }));
 
         let c_main = Rc::clone(&collector);
-        eval_agent_str(
-            &wv,
-            &main_id,
-            None,
-            script.clone(),
-            false,
-            max_units,
-            move |res| {
-                if let Ok(mut c) = c_main.try_borrow_mut() {
-                    c.main = Some(res);
-                    c.remaining = c.remaining.saturating_sub(1);
-                    c.maybe_finish();
-                }
-            },
-        );
+        eval_agent_str(&wv, &main_id, None, script, false, max_units, move |res| {
+            if let Ok(mut c) = c_main.try_borrow_mut() {
+                c.main = Some(res);
+                c.remaining = c.remaining.saturating_sub(1);
+                c.maybe_finish();
+            }
+        });
 
-        for (idx, (_fid, target)) in children.into_iter().enumerate() {
+        for (idx, (fid, target)) in children.into_iter().enumerate() {
             let c_child = Rc::clone(&collector);
             eval_agent_str(
                 &wv,
                 &target.frame_id,
                 target.session_id.as_deref(),
-                script.clone(),
+                agent_find_refs_script(&query, max_results, &format!("{fid}:")),
                 false,
                 max_units,
                 move |res| {
@@ -1637,18 +1841,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_oopif_targets_filters_iframes_and_deduplicates() {
+    fn parse_oopif_targets_keeps_only_the_frames_of_this_tab() {
         let raw = json!({
             "targetInfos": [
-                { "targetId": "page-1", "type": "page" },
-                { "targetId": "same-1", "type": "iframe" },
-                { "targetId": "oopif-1", "type": "iframe" },
-                { "targetId": "oopif-2", "type": "iframe" }
+                { "targetId": "deep", "type": "iframe", "parentId": "b", "parentFrameId": "in-b" },
+                { "targetId": "page", "type": "page" },
+                { "targetId": "same", "type": "iframe", "parentFrameId": "page" },
+                { "targetId": "a", "type": "iframe", "parentFrameId": "same" },
+                { "targetId": "b", "type": "iframe", "parentId": "page", "parentFrameId": "page" },
+                { "targetId": "other-page", "type": "page" },
+                { "targetId": "x", "type": "iframe", "parentId": "other-page" },
+                { "targetId": "in-x", "type": "iframe", "parentId": "x" },
+                { "targetId": "nameless", "type": "iframe" },
+                { "targetId": "worker", "type": "worker", "parentId": "page" }
             ]
         })
         .to_string();
-        let found = parse_oopif_targets(&raw, &["same-1".to_owned()], 10);
-        assert_eq!(found, vec!["oopif-1", "oopif-2"]);
+        let own = ["same".to_owned(), "page".to_owned()];
+        assert_eq!(parse_oopif_targets(&raw, &own, 10), ["a", "b", "deep"]);
+        assert_eq!(parse_oopif_targets(&raw, &own, 2), ["a", "b"]);
+        assert!(parse_oopif_targets(&raw, &["blank".to_owned()], 10).is_empty());
+        assert!(parse_oopif_targets("{}", &own, 10).is_empty());
     }
 
     #[test]

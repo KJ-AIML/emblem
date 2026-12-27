@@ -493,7 +493,23 @@ pub fn mode_sentence(mode: AgentMode) -> &'static str {
     }
 }
 
-/// The grant prompt's tab line: "Tab: Example Domain · 🤖 Agent" (MCP 3d-ii). Sessions act in
+/// Is `space` the Agent Space with the icon Emblem gave it? Then the agent's mark stands for that
+/// icon (`ui::mark::agent_mark`), and in a line of words only the name does. A space whose icon the
+/// person chose keeps it.
+pub fn has_agent_mark(space: &emblem_domain::Space) -> bool {
+    space.agent && space.icon == emblem_domain::spaces::AGENT_SPACE_ICON
+}
+
+/// A space in a line of words: "💼 Work", or "Agent" (`has_agent_mark`).
+pub fn space_words(space: &emblem_domain::Space) -> String {
+    if has_agent_mark(space) {
+        space.name.clone()
+    } else {
+        format!("{} {}", space.icon, space.name)
+    }
+}
+
+/// The grant prompt's tab line: "Tab: Example Domain · Agent" (MCP 3d-ii). Sessions act in
 /// spaces the person may not be looking at, and two tabs may share a title, so the line names the
 /// tab's space (its icon and name) for every space: the person always sees whether the agent works
 /// where their sign-ins are. A blank title is "Untitled"; a tab no space holds (closed meanwhile)
@@ -505,7 +521,7 @@ pub fn tab_line(title: &str, space: Option<&emblem_domain::Space>) -> String {
         title
     };
     match space {
-        Some(space) => format!("Tab: {title} \u{00b7} {} {}", space.icon, space.name),
+        Some(space) => format!("Tab: {title} \u{00b7} {}", space_words(space)),
         None => format!("Tab: {title}"),
     }
 }
@@ -991,7 +1007,7 @@ mod tests {
         let work = space(2, "Work", "\u{1F4BC}", false);
         assert_eq!(
             tab_line("Example Domain", Some(&agent)),
-            "Tab: Example Domain \u{00b7} \u{1F916} Agent"
+            "Tab: Example Domain \u{00b7} Agent"
         );
         assert_eq!(
             tab_line("Example Domain", Some(&personal)),
@@ -1005,11 +1021,13 @@ mod tests {
             tab_line("Example Domain", Some(&agent)),
             tab_line("Example Domain", Some(&personal))
         );
-        assert_eq!(
-            tab_line(" ", Some(&agent)),
-            "Tab: Untitled \u{00b7} \u{1F916} Agent"
-        );
+        assert_eq!(tab_line(" ", Some(&agent)), "Tab: Untitled \u{00b7} Agent");
         assert_eq!(tab_line("Inbox", None), "Tab: Inbox");
+        // An icon the person chose for the Agent Space is shown; a robot on their own space too.
+        let chosen = space(3, "Agent", "\u{1F3E0}", true);
+        assert_eq!(space_words(&chosen), "\u{1F3E0} Agent");
+        let own = space(4, "Robots", "\u{1F916}", false);
+        assert_eq!(space_words(&own), "\u{1F916} Robots");
     }
 
     #[test]

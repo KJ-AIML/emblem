@@ -170,6 +170,47 @@ pub struct WkEngine {
     /// Does this WebKit have the user style sheet SPI (`spi::has_user_style_sheets`)? A view gets
     /// find's colours only if so. A test can say it does not (`set_style_sheet_spi`).
     style_sheet_spi: bool,
+    /// Agent access was on at launch (`set_agent_access`, `tracks_agent_frames`).
+    agent_access: bool,
+}
+
+/// What this engine can do in `world`: what the app gives `Engine::execute`.
+pub(crate) fn capabilities_for(world: &World) -> Capabilities {
+    Capabilities {
+        engine: emblem_engine::EngineKind::WebKit,
+        content_rules: true,
+        user_scripts_at_start: true,
+        isolated_world: true,
+        session_state: spi::has_interaction_state(),
+        kill_for_test: world.is_test() && spi::can_kill_content(),
+        host_style_sheets: spi::has_host_sheets(),
+        pip: spi::has_picture_in_picture(),
+        inspector: page_tools::has_inspector(),
+        // P4: the forms script (`forms`): sign-in fields, holds and fills.
+        sign_in_forms: true,
+        passkeys: false,
+        // Mapping a page and acting in it: in every world (#175). A flag says what this engine can
+        // do; who may use it on the real profile is `Engine::gates` (ADR-010: Agent access on, a
+        // session the person approved, its mode, the site's grant) and `engine::confirm` (submits,
+        // passwords, high-risk sites). `real_profile_tests` holds the two together.
+        agent_snapshot: true,
+        agent_frames: true,
+        agent_trusted_input: true,
+        agent_js_input: true,
+        // Test worlds only until the owner decides (ADR-009).
+        agent_screenshot_marks: world.is_test(),
+        // Public WKWebView API cannot inspect subresource bodies or native console.
+        agent_network_bodies: false,
+        agent_console_native: false,
+    }
+}
+
+/// Do the pages of a new view get the script that tells of their frames (`agent_frames::install`)?
+/// In a test world always. On the real profile only when Agent access was on at launch, which is
+/// when its socket opens, and never in a private tab, which no agent reaches: with Agent access
+/// off, nothing of it is in any page.
+fn tracks_agent_frames(world: &World, agent_access: bool, private: bool) -> bool {
+    world.is_test() || (agent_access && !private)
 }
 
 impl WkEngine {
@@ -192,29 +233,7 @@ impl WkEngine {
             .ok_or_else(|| WebError::new("WkEngine must be made on the main thread"))?;
         let stores = Stores::new(world, mtm)?;
         let rule_store = open_rule_store(&profile_dir, mtm)?;
-        let caps = Capabilities {
-            engine: emblem_engine::EngineKind::WebKit,
-            content_rules: true,
-            user_scripts_at_start: true,
-            isolated_world: true,
-            session_state: spi::has_interaction_state(),
-            kill_for_test: world.is_test() && spi::can_kill_content(),
-            host_style_sheets: spi::has_host_sheets(),
-            pip: spi::has_picture_in_picture(),
-            inspector: page_tools::has_inspector(),
-            // P4: the forms script (`forms`): sign-in fields, holds and fills.
-            sign_in_forms: true,
-            passkeys: false,
-            // ADR-009 (emblem-mcp v2): turned on slice by slice in Phase 1 (1a-1f).
-            agent_snapshot: true,
-            agent_frames: world.is_test(),
-            agent_trusted_input: world.is_test(),
-            agent_js_input: world.is_test(),
-            agent_screenshot_marks: world.is_test(),
-            // Public WKWebView API cannot inspect subresource bodies or native console.
-            agent_network_bodies: false,
-            agent_console_native: false,
-        };
+        let caps = capabilities_for(world);
         let events: Events = Rc::from(events);
         let desk = Rc::new(Desk::default());
         let downloads = Downloads::new(mtm, downloads, Rc::clone(&events), Rc::downgrade(&desk));
@@ -252,10 +271,17 @@ impl WkEngine {
             caps,
             last_nap: 0,
             style_sheet_spi: spi::has_user_style_sheets(),
+            agent_access: false,
         };
         // What the last run could not erase: one more try, before any view is made.
         engine.erasures.retry_at_launch();
         Ok(engine)
+    }
+
+    /// Settings › Agent access as it was at launch, told before any view is made. A change needs a
+    /// restart, as the socket itself does (`tracks_agent_frames`).
+    pub fn set_agent_access(&mut self, on: bool) {
+        self.agent_access = on;
     }
 
     /// Says whether views get find's colours (the user style sheet SPI). `new` found out whether
@@ -579,7 +605,7 @@ impl WkEngine {
         // SAFETY: a property read of a live configuration on the main thread.
         let controller = unsafe { config.userContentController() };
         gesture::install(self.mtm, &controller, &self.gestures, &self.content_world);
-        if self.world.is_test() {
+        if tracks_agent_frames(&self.world, self.agent_access, private) {
             agent_frames::install(
                 self.mtm,
                 &controller,
@@ -1001,6 +1027,8 @@ impl WebEngine for WkEngine {
                 );
                 Ok(None)
             }
+            // Its scripts run to their end in one turn: nothing is left to stop.
+            Effect::AgentCancel { .. } => Ok(None),
             Effect::AgentElementFacts {
                 tab,
                 refs,
@@ -1459,9 +1487,29 @@ fn take_picture(
     unsafe { web.takeSnapshotWithConfiguration_completionHandler(None, &done) };
 }
 
+/// The same tests as on Windows, with this engine's flags: `crate::capabilities_for` and
+/// `crate::World` are each crate's own.
+#[cfg(test)]
+#[path = "../../emblem-web-wv2/src/real_profile_tests.rs"]
+mod real_profile_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_script_is_in_no_page_while_agent_access_is_off() {
+        for private in [false, true] {
+            assert!(!tracks_agent_frames(&World::Real, false, private));
+        }
+        assert!(tracks_agent_frames(&World::Real, true, false));
+        assert!(!tracks_agent_frames(&World::Real, true, true), "private");
+        let test = World::parse("t175").unwrap_or(World::Real);
+        assert!(test.is_test());
+        for (access, private) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(tracks_agent_frames(&test, access, private));
+        }
+    }
 
     #[test]
     fn the_page_zoom_asked_of_webkit_stays_between_thirty_and_five_hundred_percent() {

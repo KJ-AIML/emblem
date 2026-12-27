@@ -403,6 +403,9 @@ try {
         throw 'Shipped app must not enable bench-seed feature'
     }
 
+    # The installer that goes into the package must leave other apps' registry entries alone.
+    & (Join-Path $PSScriptRoot 'Test-InstallRegistry.ps1')
+
     # 3. Build release binary with --remap-path-prefix via CARGO_ENCODED_RUSTFLAGS (0x1f-separated).
     $exePath = Join-Path $repoRoot 'target\release\emblem.exe'
     if (-not $SkipBuild) {

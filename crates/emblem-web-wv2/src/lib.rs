@@ -84,6 +84,11 @@ pub(crate) type FocusSlot = Rc<RefCell<Option<FocusHandler>>>;
 pub type FullscreenHandler = Box<dyn Fn(SurfaceId, bool)>;
 pub(crate) type FullscreenSlot = Rc<RefCell<Option<FullscreenHandler>>>;
 
+/// Callback that draws a page's right-click menu and answers it (`context_menu`, #154). Without one,
+/// WebView2 shows its own menu.
+pub type ContextMenuHandler = Box<dyn Fn(context_menu::PageMenu)>;
+pub(crate) type ContextMenuSlot = Rc<RefCell<Option<ContextMenuHandler>>>;
+
 /// Download setup handed in at launch (mirrors `emblem_web_wk::DownloadSetup`).
 #[derive(Debug, Clone)]
 pub struct DownloadSetup {
@@ -400,11 +405,16 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         inspector: false,
         sign_in_forms: false,
         passkeys: false,
-        // ADR-009 (emblem-mcp v2): Phase 1 enabled in test worlds (Slice 1g); Phase 2 stays false.
-        agent_snapshot: world.is_test(),
-        agent_frames: world.is_test(),
-        agent_trusted_input: world.is_test(),
-        agent_js_input: world.is_test(),
+        // Mapping a page and acting in it: in every world. A flag says what this engine can do;
+        // who may use it on the real profile is `Engine::gates` (ADR-010: Agent access on, a
+        // session the person approved, its mode, the site's grant) and `engine::confirm` (submits,
+        // passwords, high-risk sites). `real_profile_tests` holds the two together.
+        agent_snapshot: true,
+        agent_frames: true,
+        agent_trusted_input: true,
+        agent_js_input: true,
+        // Test worlds only until the owner decides (ADR-009): the second locks in `apply`
+        // (`AgentNetworkBody`, `AgentStorage`) and `agent_diag` say the same.
         agent_screenshot_marks: world.is_test(),
         agent_network_bodies: world.is_test(),
         agent_console_native: world.is_test(),
@@ -433,6 +443,7 @@ pub struct WvEngine {
     on_accel: AcceleratorSlot,
     on_focus: FocusSlot,
     on_fullscreen: FullscreenSlot,
+    on_context_menu: ContextMenuSlot,
     on_browser_exit: BrowserExitCallback,
     on_controller_failed: ControllerFailedCallback,
     open_pending: OpenPendingCallback,
@@ -482,6 +493,7 @@ impl WvEngine {
         let on_accel: AcceleratorSlot = Rc::default();
         let on_focus: FocusSlot = Rc::default();
         let on_fullscreen: FullscreenSlot = Rc::default();
+        let on_context_menu: ContextMenuSlot = Rc::default();
 
         let env_for_exit = Rc::downgrade(&env_state);
         let spare_for_exit = Rc::downgrade(&spare);
@@ -622,6 +634,7 @@ impl WvEngine {
             let on_accel_cb = Rc::clone(&on_accel);
             let on_focus_cb = Rc::clone(&on_focus);
             let on_fullscreen_cb = Rc::clone(&on_fullscreen);
+            let on_context_menu_cb = Rc::clone(&on_context_menu);
             let on_exit_cb = Rc::clone(&on_browser_exit);
             let on_ctrl_fail_cb = Rc::clone(&on_controller_failed);
             let profile_dir_cb = profile_dir.clone();
@@ -655,6 +668,7 @@ impl WvEngine {
                         on_accel: Rc::clone(&on_accel_cb),
                         on_focus: Rc::clone(&on_focus_cb),
                         on_fullscreen: Rc::clone(&on_fullscreen_cb),
+                        on_context_menu: Rc::clone(&on_context_menu_cb),
                         on_browser_exit: Rc::clone(&on_exit_cb),
                         on_controller_failed: Rc::clone(&on_ctrl_fail_cb),
                         open_pending: Rc::clone(&noop_pending),
@@ -692,6 +706,7 @@ impl WvEngine {
             on_accel,
             on_focus,
             on_fullscreen,
+            on_context_menu,
             on_browser_exit,
             on_controller_failed,
             open_pending,
@@ -713,6 +728,11 @@ impl WvEngine {
     /// fullscreen inside a WebView2 surface.
     pub fn set_fullscreen_handler(&mut self, handler: FullscreenHandler) {
         *self.on_fullscreen.borrow_mut() = Some(handler);
+    }
+
+    /// Registers who draws a page's right-click menu.
+    pub fn set_context_menu_handler(&mut self, handler: ContextMenuHandler) {
+        *self.on_context_menu.borrow_mut() = Some(handler);
     }
 
     /// Asks `surface`'s document to exit HTML5 fullscreen (used when switching/closing tabs or
@@ -821,6 +841,10 @@ impl WvEngine {
 
     /// Password forms flag hook (no-op until W5; `Capabilities::sign_in_forms == false`).
     pub fn set_forms_enabled(&mut self, _on: bool) {}
+
+    /// Settings › Agent access at launch. Nothing to do: no script is put in a page for an agent
+    /// here, a tab's frames are asked of WebView2 when they are needed.
+    pub fn set_agent_access(&mut self, _on: bool) {}
 
     /// Vault hold hooks (no-ops until W5 while `sign_in_forms == false`).
     pub fn vault_with_hold<R>(&self, _hold: HoldId, _f: impl FnOnce(&Secret) -> R) -> Option<R> {
@@ -961,6 +985,7 @@ impl WvEngine {
             on_accel: Rc::clone(&self.on_accel),
             on_focus: Rc::clone(&self.on_focus),
             on_fullscreen: Rc::clone(&self.on_fullscreen),
+            on_context_menu: Rc::clone(&self.on_context_menu),
             on_browser_exit: Rc::clone(&self.on_browser_exit),
             on_controller_failed: Rc::clone(&self.on_controller_failed),
             open_pending: Rc::clone(&self.open_pending),
@@ -1372,6 +1397,10 @@ impl WebEngine for WvEngine {
                 )?;
                 Ok(None)
             }
+            Effect::AgentCancel { tab, reply } => {
+                self.run_on_view(*tab, PendingOp::AgentCancel(*reply))?;
+                Ok(None)
+            }
             Effect::AgentElementFacts {
                 tab,
                 refs,
@@ -1709,6 +1738,9 @@ impl WebEngine for WvEngine {
 }
 
 #[cfg(test)]
+mod real_profile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1721,11 +1753,13 @@ mod tests {
         assert!(!real.content_rules);
         assert!(!real.inspector);
         assert!(!real.sign_in_forms);
-        assert!(!real.agent_snapshot);
-        assert!(!real.agent_frames);
-        assert!(!real.agent_trusted_input);
-        assert!(!real.agent_js_input);
+        assert!(real.agent_snapshot);
+        assert!(real.agent_frames);
+        assert!(real.agent_trusted_input);
+        assert!(real.agent_js_input);
         assert!(!real.agent_screenshot_marks);
+        assert!(!real.agent_network_bodies);
+        assert!(!real.agent_console_native);
 
         let test_world = World::parse("b6test").unwrap();
         let test_caps = capabilities_for(&test_world);

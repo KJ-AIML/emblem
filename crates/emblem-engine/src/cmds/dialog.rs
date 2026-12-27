@@ -3,7 +3,8 @@
 //!
 //! - `WebEvent::Dialog` (from `tab.webEvent`, `on_dialog`): the dialog waits on its tab
 //!   (`Event::DialogQueued`). Only the selected tab's first dialog is shown
-//!   (`BrowserState::shown_dialog`), so a background tab's waits until it is selected. Answered
+//!   (`BrowserState::shown_dialog`), so a background tab's waits until it is selected, and one of
+//!   a space that is not on screen until the person goes there. Answered
 //!   at once with a cancel (`Effect::AnswerDialog`), and not queued: a dialog of a tab that is not
 //!   there or shows an internal page, and one past `dialogs::DIALOG_CAP` (a page that calls
 //!   `alert` in a loop never grows the queue past it). A certificate error for a site the person
@@ -60,8 +61,13 @@ pub(super) fn on_dialog(
     }
     let reply = |ctx: &mut Ctx<'_>, answer| ctx.effect(Effect::AnswerDialog { id, answer });
     // A page whose tab is gone, shows an internal page now, or has no view (a late report): no
-    // one will see it.
-    let Some(t) = ctx.state().strip.get(tab).filter(|t| t.life.has_view()) else {
+    // one will see it. A tab of a space that is not on screen (an agent's, most often) is there.
+    let state = ctx.state();
+    let Some(t) = state
+        .strip_holding(tab)
+        .and_then(|strip| strip.get(tab))
+        .filter(|t| t.life.has_view())
+    else {
         return reply(ctx, DialogAnswer::Cancel);
     };
     if matches!(kind, DialogKind::CertError { .. })

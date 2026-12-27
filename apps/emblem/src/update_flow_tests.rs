@@ -1462,7 +1462,7 @@ fn codesign_verifies(app: &Path) -> bool {
 
 /// A COPY of the real `dist/Emblem.app` (never the real one, never in place) is the app that is
 /// running (build 1000, in a temp `Applications` folder); another copy with a bumped plist
-/// (0.1.1), signed ad hoc, zipped with the runbook's `ditto` command, is the update. The update is
+/// (99.0.0), signed ad hoc, zipped with the runbook's `ditto` command, is the update. The update is
 /// found, downloaded, verified and staged by the real engine and bridge against a local feed, the
 /// next launch's swap puts it in place (real `codesign --verify`, real `renamex_np`), and the new
 /// bundle is then started in a test world and asked `window.probe` over its script socket.
@@ -1473,6 +1473,9 @@ fn codesign_verifies(app: &Path) -> bool {
 #[test]
 #[ignore = "needs dist/Emblem.app and a WindowServer session: starts a real app window (test world t15e2e)"]
 fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
+    // The bundle's own version, whatever release this is, and one that is always newer.
+    let ours = format!("<string>{}</string>", env!("CARGO_PKG_VERSION"));
+    let newer_version = "<string>99.0.0</string>";
     let dist = repo_root().join("dist/Emblem.app");
     assert!(
         dist.is_dir(),
@@ -1485,7 +1488,7 @@ fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
     let target = apps.join("Emblem.app");
     copy_bundle(&dist, &target)?;
     let old_binary = std::fs::read(target.join("Contents/MacOS/emblem"))?;
-    // The update: another copy, plist bumped to 0.1.1, signed ad hoc, zipped as the runbook says.
+    // The update: another copy, plist bumped to 99.0.0, signed ad hoc, zipped as the runbook says.
     let src = work.path().join("src");
     std::fs::create_dir(&src)?;
     let newer = src.join("Emblem.app");
@@ -1493,14 +1496,11 @@ fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
     let plist_path = newer.join("Contents/Info.plist");
     let text = std::fs::read_to_string(&plist_path)?;
     assert_eq!(
-        text.matches("<string>0.1.0</string>").count(),
+        text.matches(ours.as_str()).count(),
         2,
         "the plist's two versions"
     );
-    std::fs::write(
-        &plist_path,
-        text.replace("<string>0.1.0</string>", "<string>0.1.1</string>"),
-    )?;
+    std::fs::write(&plist_path, text.replace(ours.as_str(), newer_version))?;
     codesign_ad_hoc(&newer)?;
     assert!(codesign_verifies(&newer));
     let zip = work.path().join("Emblem.zip");
@@ -1520,7 +1520,7 @@ fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
     assert!(status.success());
     let zip_bytes = std::fs::metadata(&zip)?.len();
     // Serve it, find it, stage it.
-    let release = Release::serve(&zip, "0.1.1", 1_001, |_| {}, None, work)?;
+    let release = Release::serve(&zip, "99.0.0", 99_000_000, |_| {}, None, work)?;
     let mut rig = Rig::new(&release.feed_url(), release.signer.public_key(), false)?;
     let answer = rig.press("update.checkNow")?.map_err(|e| e.to_string())?;
     assert_eq!(answer["state"], json!("offer"));
@@ -1539,13 +1539,10 @@ fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
     };
     assert_eq!(
         relaunch::apply_staged(&install, &RealOps),
-        Applied::Installed { build: 1_001 }
+        Applied::Installed { build: 99_000_000 }
     );
     let plist_now = std::fs::read_to_string(target.join("Contents/Info.plist"))?;
-    assert!(
-        plist_now.contains("<string>0.1.1</string>"),
-        "the app is the new one"
-    );
+    assert!(plist_now.contains(newer_version), "the app is the new one");
     assert!(
         codesign_verifies(&target),
         "the installed bundle's signature verifies"
@@ -1556,10 +1553,7 @@ fn a_real_bundle_copy_updates_end_to_end() -> Res<()> {
         old_binary,
         "the old bundle is kept, byte for byte"
     );
-    assert!(
-        std::fs::read_to_string(previous.join("Contents/Info.plist"))?
-            .contains("<string>0.1.0</string>")
-    );
+    assert!(std::fs::read_to_string(previous.join("Contents/Info.plist"))?.contains(ours.as_str()));
     // The new bundle starts: a test world, its script socket, `window.probe`.
     let world = World::parse("t15e2e")?;
     let home = PathBuf::from(std::env::var("HOME")?);

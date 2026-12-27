@@ -238,6 +238,11 @@ impl NavTracker {
         self.crashed
     }
 
+    /// Is a navigation under way, whose `NavigationCompleted` is still to come?
+    pub(crate) fn in_flight(&self) -> bool {
+        self.current_id.is_some()
+    }
+
     /// URL of the currently in-flight navigation, if any (fallback for sleeping before commit).
     pub(crate) fn pending_url(&self) -> Option<SiteUrl> {
         self.pending_url.clone()

@@ -145,8 +145,8 @@ impl World {
             .filter(|t| t.surface.is_some_and(|s| self.web.pending.contains(&s)))
             .map(|t| t.id)
             .collect();
-        // Every page dialog the web engine holds waits on its tab's queue (or the page waits for
-        // ever), and none was answered twice.
+        // Every page dialog the web engine holds waits on its tab's queue, in whichever space (or
+        // the page waits for ever), and none was answered twice.
         let stranded: Vec<(DialogId, TabId)> = self
             .web
             .dialogs_open
@@ -154,8 +154,8 @@ impl World {
             .filter(|(id, tab)| {
                 !self
                     .state()
-                    .strip
-                    .get(**tab)
+                    .strip_holding(**tab)
+                    .and_then(|strip| strip.get(**tab))
                     .is_some_and(|t| t.dialogs.iter().any(|d| d.id == **id))
             })
             .map(|(id, tab)| (*id, *tab))
@@ -1534,6 +1534,75 @@ fn navigate_without_a_view_updates_the_url_only() -> Res<()> {
         ErrorCode::NotFound
     );
     Ok(())
+}
+
+/// #168: a script's `tab.navigate` loads the page now, whatever state the tab off screen is in:
+/// nothing else would wake it, and every page tool would refuse it. The selection stays, and the
+/// tab sleeps again by the normal rule, counted from now.
+#[test]
+fn a_scripts_navigate_wakes_a_tab_that_has_no_view() -> Res<()> {
+    let page = |id: TabId| -> Res<Effect> {
+        Ok(Effect::CreateView {
+            tab: id,
+            url: Some(url("https://c.example/")?),
+            private: false,
+            share_store_with: None,
+            store: StoreKey::World,
+        })
+    };
+    let go = |id: TabId| json!({ "id": id.0, "url": "https://c.example/" });
+    let awake = |w: &mut World, id: TabId, front: TabId, what: &str| -> Res<()> {
+        assert_eq!(w.selected(), Some(front), "{what}");
+        assert_eq!(w.life(id)?, Life::Background, "{what}");
+        assert!(w.tab(id)?.loading, "{what}");
+        // The next tick leaves it: it is in use now. It can be waited on and read.
+        w.internal("tabs.tick", json!({}))?;
+        assert_eq!(w.life(id)?, Life::Background, "{what}");
+        w.web_event(WebEvent::LoadFinished { tab: id })?;
+        w.script("tab.wait", json!({ "id": id.0, "timeout_ms": 1000 }))?;
+        Ok(())
+    };
+
+    // Asleep: the page it kept is forgotten, and the new one is the only one that loads.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    let n = w.web.applied.len();
+    w.script("tab.navigate", go(b))?;
+    let forget = Effect::DestroyView {
+        tab: b,
+        snapshot: false,
+    };
+    assert_eq!(w.web.applied.get(n..), Some(&[forget, page(b)?][..]));
+    awake(&mut w, b, a, "asleep")?;
+    // It sleeps again when its time has come.
+    w.clock.set(2 * SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+
+    // Restored and never loaded.
+    let mut w = World::new()?;
+    w.restore(&unpinned(&pages(2)), Some(0))?;
+    let (one, two) = (TabId(1), TabId(2));
+    assert_eq!(w.life(two)?, Life::Record);
+    w.clock.set(SLEEP_AFTER);
+    let n = w.web.applied.len();
+    w.script("tab.navigate", go(two))?;
+    assert_eq!(w.web.applied.get(n..), Some(&[page(two)?][..]));
+    awake(&mut w, two, one, "a record")?;
+
+    // Crashed.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.web_event(WebEvent::ContentCrashed { tab: b })?;
+    assert!(matches!(w.life(b)?, Life::Crashed { .. }));
+    w.script("tab.navigate", go(b))?;
+    assert_eq!(w.web.applied.last(), Some(&page(b)?));
+    awake(&mut w, b, a, "crashed")
 }
 
 #[test]
@@ -5515,6 +5584,7 @@ fn grants_end_with_their_session() -> Res<()> {
     w.engine.end_agent_session(
         s20,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     assert!(w.engine.agent_origins_of(s20).is_none());
@@ -6043,6 +6113,7 @@ fn a_sessions_scope_ends_with_it_and_survives_no_deleted_space() -> Res<()> {
     w.engine.end_agent_session(
         id,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     assert!(w.engine.agent_scope_of(id).is_none());
@@ -6433,7 +6504,13 @@ fn agent_snapshot_lifecycle_validation_and_truncation() -> Res<()> {
         .as_ref()
         .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::NotFound);
-    assert_eq!(stale_err.message, cmds::STALE_REF_MESSAGE);
+    assert_eq!(
+        stale_err.message,
+        format!(
+            "{}. The page the tab shows now (https://example.test/) does not have that element: the page changed, or the ref is from another page.",
+            cmds::STALE_REF_MESSAGE
+        )
+    );
 
     // 5. Host-side max_chars backstop truncates and adds marker.
     let Outcome::Pending(cut_reply) = w.engine.execute(
@@ -6862,8 +6939,89 @@ fn agent_act_lifecycle_validation_and_diff() -> Res<()> {
         .as_ref()
         .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::NotFound);
-    assert_eq!(stale_err.message, cmds::STALE_REF_MESSAGE);
+    assert!(
+        stale_err.message.starts_with(cmds::STALE_REF_MESSAGE)
+            && stale_err.message.contains("https://example.test/"),
+        "{}",
+        stale_err.message
+    );
 
+    // 5. The tab went to another page: the message names that one.
+    w.web_event(WebEvent::Committed {
+        tab: TabId(tab_id),
+        url: SiteUrl::parse("https://example.test/dashboard")?,
+    })?;
+    let gone = w.pending(
+        "agent.act",
+        json!({ "id": tab_id, "ref_id": "e1", "action": "click" }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::EvalResult {
+        reply: gone,
+        value: Ok(json!({ "error": cmds::STALE_REF_MESSAGE }).to_string()),
+    })?;
+    assert_eq!(
+        answer_of(&w, gone)?
+            .ok_or("no answer")?
+            .expect_err("stale")
+            .message,
+        format!(
+            "{}. The page the tab shows now (https://example.test/dashboard) does not have that element: the page changed, or the ref is from another page.",
+            cmds::STALE_REF_MESSAGE
+        )
+    );
+
+    Ok(())
+}
+
+/// `agent.act` says where the tab was when it answered: a page that changed its address after the
+/// click was looked at is `navigated`, one still on its way is `loading`, and a frame's address
+/// before the click is not the tab's.
+#[test]
+fn an_act_says_where_the_tab_is_when_it_answers() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    let before = "https://shop.example/checkout";
+    for (url_before, now, moved) in [
+        (json!(before), before, false),
+        (json!("https://SHOP.example/checkout"), before, false),
+        (json!(before), "https://shop.example/edit", true),
+        (Value::Null, "https://shop.example/edit", false),
+    ] {
+        for loading in [false, true] {
+            w.pending(
+                "agent.act",
+                json!({ "id": shop.0, "ref_id": "e1", "action": "hover" }),
+                act_call(s),
+            )
+            .map(|outer| {
+                let reply = acts_sent(&w).last().map(|(reply, _)| *reply);
+                (outer, reply)
+            })
+            .map_err(Into::into)
+            .and_then(|(outer, reply)| -> Res<()> {
+                if loading {
+                    w.web_event(WebEvent::Committed {
+                        tab: shop,
+                        url: SiteUrl::parse(before)?,
+                    })?;
+                } else {
+                    w.web_event(WebEvent::LoadFinished { tab: shop })?;
+                }
+                let mut said: Value = serde_json::from_str(&act_payload("hovered"))?;
+                said["act"]["url_before"] = url_before.clone();
+                said["snapshot"]["url"] = json!(now);
+                w.web_event(WebEvent::EvalResult {
+                    reply: reply.ok_or("not sent")?,
+                    value: Ok(said.to_string()),
+                })?;
+                let got = answer_of(&w, outer)?.ok_or("no answer")??;
+                assert_eq!(got["navigated"], moved, "{url_before} {now}");
+                assert_eq!(got["url"], now);
+                assert_eq!(got["loading"], loading);
+                Ok(())
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -13705,6 +13863,454 @@ fn a_submit_click_is_held_then_runs_after_allow() -> Res<()> {
     Ok(())
 }
 
+/// The page of `tab` asks something, as `origin`.
+fn page_asks(w: &mut World, tab: TabId, id: u64, kind: DialogKind, origin: &str) -> Res<()> {
+    w.web_event(WebEvent::Dialog {
+        tab,
+        id: DialogId(id),
+        origin: SiteUrl::parse(origin)?,
+        kind,
+    })?;
+    Ok(())
+}
+
+fn asks_ok(message: &str) -> DialogKind {
+    DialogKind::Confirm {
+        message: message.to_owned(),
+    }
+}
+
+/// The answers the page got to its questions.
+fn dialog_answers(w: &World) -> Vec<(DialogId, DialogAnswer)> {
+    w.web
+        .applied
+        .iter()
+        .filter_map(|e| match e {
+            Effect::AnswerDialog { id, answer } => Some((*id, answer.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #176: a button that is not held can open the page's own "Delete?", so OK to that is always the
+/// person's: **Deny** leaves the question waiting, **Allow once** answers it, once. What is typed
+/// into a `prompt` is not shown. An `alert`, a Cancel, and a plain script are not held.
+#[test]
+fn ok_to_a_pages_question_is_held_for_the_person() -> Res<()> {
+    let site = "https://shop.example/";
+    let answer = |tab: TabId, accept: bool| json!({ "id": tab.0, "accept": accept });
+    for test_world in [false, true] {
+        let (mut w, s, shop) = shop_world(test_world)?;
+        page_asks(&mut w, shop, 1, asks_ok("ลบถาวร?"), site)?;
+        let ok = answer(shop, true);
+        // Denied: the question still waits.
+        let outer = w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+        let (bar, _, tab, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+        assert_eq!(tab, Some(shop));
+        assert_eq!(
+            ask.summary(),
+            "answer OK to a question on https://shop.example"
+        );
+        assert_eq!(ask.element, "the page asks \u{201c}ลบถาวร?\u{201d}");
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: false,
+        })?;
+        let err = answer_of(&w, outer)?.ok_or("no answer")?;
+        assert_eq!(
+            err.expect_err("declined").message,
+            "the person declined: answer OK to a question on https://shop.example"
+        );
+        assert_eq!(dialog_answers(&w), []);
+        assert_eq!(w.tab(shop)?.dialogs.len(), 1);
+        // One ask at a time.
+        let outer = w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+        let second = w.exec("agent.handleDialog", ok, act_call(s));
+        assert_eq!(
+            second.expect_err("one ask").message,
+            cmds::AGENT_ASK_WAITING
+        );
+        // Allowed: answered, once.
+        let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+        for _ in 0..2 {
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed: true,
+            })?;
+        }
+        assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Accept)]);
+        let got = answer_of(&w, outer)?.ok_or("no answer")??;
+        assert_eq!(got["kind"], "confirm");
+        // A prompt, with what the agent types.
+        let prompt = DialogKind::Prompt {
+            message: "Type DELETE".to_owned(),
+            default: String::new(),
+        };
+        page_asks(&mut w, shop, 2, prompt, site)?;
+        let typed = json!({ "id": shop.0, "accept": true, "text": "s3cret" });
+        w.pending("agent.handleDialog", typed, act_call(s))?;
+        let (bar, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+        assert!(!format!("{ask:?}").contains("s3cret"));
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: true,
+        })?;
+        assert_eq!(
+            dialog_answers(&w).pop(),
+            Some((DialogId(2), DialogAnswer::Text("s3cret".to_owned())))
+        );
+        // With no text of the agent's, the page's own answer goes, and the bar says which.
+        let filled = DialogKind::Prompt {
+            message: "Go on?".to_owned(),
+            default: "DELETE ALL".to_owned(),
+        };
+        page_asks(&mut w, shop, 5, filled, site)?;
+        let outer = w.pending("agent.handleDialog", answer(shop, true), act_call(s))?;
+        let (bar, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+        assert!(
+            ask.element
+                .contains("own answer \u{201c}DELETE ALL\u{201d}")
+        );
+        w.web_event(WebEvent::AgentConfirmDecided {
+            reply: bar,
+            allowed: false,
+        })?;
+        assert!(matches!(answer_of(&w, outer)?, Some(Err(_))));
+        w.ui("dialog.answer", json!({ "id": 5, "answer": "cancel" }))?;
+        // Not held: a Cancel, an alert.
+        let asked = confirm_asks(&w).len();
+        page_asks(&mut w, shop, 3, asks_ok("Delete?"), site)?;
+        w.exec("agent.handleDialog", answer(shop, false), act_call(s))?;
+        let note = DialogKind::Alert {
+            message: "Saved".to_owned(),
+        };
+        page_asks(&mut w, shop, 4, note, site)?;
+        w.exec("agent.handleDialog", answer(shop, true), act_call(s))?;
+        assert_eq!(confirm_asks(&w).len(), asked);
+        assert_eq!(
+            dialog_answers(&w).split_off(3),
+            [
+                (DialogId(3), DialogAnswer::Cancel),
+                (DialogId(4), DialogAnswer::Accept)
+            ]
+        );
+    }
+    Ok(())
+}
+
+/// An agent works in a Space that is not on screen, and so do pages the person left in another one.
+/// Their questions wait there: not answered unseen, not over the page on screen, and the tab stays
+/// awake. The agent's OK is held for the person, and entering the Space shows what still waits.
+#[test]
+fn a_question_in_a_space_not_on_screen_waits() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    let site = "https://q.example/";
+    for test_world in [false, true] {
+        let mut w = if test_world {
+            origin_test_world()?
+        } else {
+            origin_world()?
+        };
+        w.open(json!({ "url": "https://p.example/" }))?;
+        let s = session_of(&approve_with(&mut w, AgentMode::Act, &[])?)?;
+        let agent = agent_space_of(&w).ok_or("no Agent Space")?.id;
+        let opened = w.exec("tab.new", json!({ "url": site }), act_call(s))?;
+        let q: TabId = serde_json::from_value(opened["id"].clone())?;
+        ask_origin(&mut w, q, "act", act_call(s), true)?;
+        assert_eq!(w.state().spaces.current(), SpaceId::FIRST, "not on screen");
+
+        page_asks(&mut w, q, 1, asks_ok("Delete everything?"), site)?;
+        assert_eq!(dialog_answers(&w), [], "{test_world}: held, not answered");
+        assert_eq!(w.state().find_tab(q).ok_or("no tab")?.dialogs.len(), 1);
+        assert!(w.state().shown_dialog().is_none(), "never over another tab");
+        w.clock.set(SLEEP_AFTER * 2);
+        w.internal("tabs.tick", json!({}))?;
+        assert_eq!(dialog_answers(&w), [], "{test_world}: kept awake");
+
+        let ok = json!({ "id": q.0, "accept": true });
+        for allowed in [false, true] {
+            let outer = w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+            let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed,
+            })?;
+            assert_eq!(answer_of(&w, outer)?.ok_or("no answer")?.is_ok(), allowed);
+            let waiting = w.state().find_tab(q).ok_or("no tab")?.dialogs.len();
+            assert_eq!(waiting, usize::from(!allowed), "{test_world} {allowed}");
+        }
+        assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Accept)]);
+
+        // The next one: the person goes there, sees it and answers it.
+        page_asks(&mut w, q, 2, asks_ok("Leave?"), site)?;
+        w.ui(
+            "settings.set",
+            json!({ "key": "flags.spaces", "value": true }),
+        )?;
+        w.ui("space.enter", json!({ "space": agent.get() }))?;
+        w.ui("tab.select", json!({ "id": q.0 }))?;
+        assert_eq!(w.state().shown_dialog().map(|d| d.id), Some(DialogId(2)));
+        w.ui("dialog.answer", json!({ "id": 2, "answer": "cancel" }))?;
+        // And one whose tab closes there is answered with a cancel.
+        page_asks(&mut w, q, 3, asks_ok("Stay?"), site)?;
+        w.ui("space.enter", json!({ "space": SpaceId::FIRST.get() }))?;
+        assert_eq!(dialog_answers(&w).len(), 2, "leaving answers nothing");
+        w.exec("tab.close", json!({ "id": q.0 }), act_call(s))?;
+        assert_eq!(
+            dialog_answers(&w).split_off(1),
+            [
+                (DialogId(2), DialogAnswer::Cancel),
+                (DialogId(3), DialogAnswer::Cancel)
+            ]
+        );
+    }
+    Ok(())
+}
+
+/// #183: a click that opens the page's own question is answered at once, and says so: the page can't
+/// be read while it waits, and "timed out" made agents click again. While it waits, nothing else is
+/// sent to the page, so no second click waits behind the question. Once it is answered, calls run.
+#[test]
+fn a_click_that_opens_a_question_says_so_and_nothing_queues_behind_it() -> Res<()> {
+    let site = "https://shop.example/";
+    for approved in [false, true] {
+        let (mut w, s, shop) = shop_world(true)?;
+        let call = || {
+            if approved {
+                act_call(s)
+            } else {
+                Call::script()
+            }
+        };
+        let reply = act(&mut w, shop, call())?;
+        if approved {
+            answer_facts(&mut w, vec![fact("button", "button", "Clear list", false)])?;
+        }
+        let sent = acts_sent(&w);
+        assert_eq!(sent.len(), 1);
+        page_asks(&mut w, shop, 1, asks_ok("Clear it?"), site)?;
+        let got = answer_of(&w, reply)?.ok_or("no answer")??;
+        assert_eq!(got["dialog_opened"], true);
+        assert_eq!(got["summary"], cmds::AGENT_ACT_ASKED);
+        assert_eq!(got["is_trusted"], false, "not known, so not claimed");
+        assert_eq!(got["snapshot_id"], "");
+        assert!(!got.to_string().contains("Clear it?"));
+        assert!(w.web.applied.contains(&Effect::AgentCancel {
+            tab: shop,
+            reply: sent[0].0,
+        }));
+        // The page's late answer and the timer are nobody's.
+        w.web_event(WebEvent::EvalResult {
+            reply: sent[0].0,
+            value: Ok(act_payload("clicked")),
+        })?;
+        w.web_event(WebEvent::TimerFired { reply: sent[0].0 })?;
+        assert!(answer_of(&w, reply)?.is_some(), "one answer");
+        // Nothing is sent to the page while it waits.
+        let applied = w.web.applied.len();
+        for (id, params) in [
+            (
+                "agent.act",
+                json!({ "id": shop.0, "ref_id": "e1", "action": "click" }),
+            ),
+            (
+                "agent.fillForm",
+                json!({ "id": shop.0, "fields": [{ "ref_id": "e1", "value": "x" }] }),
+            ),
+            ("agent.snapshot", json!({ "id": shop.0 })),
+            ("agent.findRefs", json!({ "id": shop.0, "query": "x" })),
+            (
+                "agent.waitFor",
+                json!({ "id": shop.0, "condition": "text", "value": "x" }),
+            ),
+            ("agent.pageInfo", json!({ "id": shop.0 })),
+            ("page.text", json!({ "id": shop.0 })),
+        ] {
+            let err = w.exec(id, params, call()).expect_err(id);
+            assert_eq!(err.message, cmds::AGENT_QUESTION_WAITS, "{id}");
+        }
+        assert_eq!(w.web.applied.len(), applied);
+        // Answered: the next click goes to the page.
+        let cancel = json!({ "id": shop.0, "accept": false });
+        w.exec("agent.handleDialog", cancel, call())?;
+        act(&mut w, shop, call())?;
+        if approved {
+            assert_eq!(facts_asked(&w).len(), 2);
+        } else {
+            assert_eq!(acts_sent(&w).len(), 2);
+        }
+    }
+    Ok(())
+}
+
+/// #183: the other calls a question cuts short say what is known, and a held click the person allowed
+/// after a question came is not made behind it. A question that does not stop the page (a camera) and
+/// one of another tab change nothing.
+#[test]
+fn a_question_ends_what_waits_on_its_page_only() -> Res<()> {
+    let site = "https://shop.example/";
+    let (mut w, s, shop) = shop_world(true)?;
+    let other = w.open(json!({ "url": "https://other.example/" }))?;
+    let fields = json!({ "id": shop.0, "fields": [{ "ref_id": "e1", "value": "x" }] });
+    let fill = w.pending("agent.fillForm", fields, Call::script())?;
+    let look = w.pending("agent.snapshot", json!({ "id": shop.0 }), Call::script())?;
+    let click = act(&mut w, shop, Call::script())?;
+    page_asks(
+        &mut w,
+        other,
+        1,
+        asks_ok("Leave?"),
+        "https://other.example/",
+    )?;
+    let camera = DialogKind::Permission {
+        what: emblem_domain::dialogs::Capture::Camera,
+    };
+    page_asks(&mut w, shop, 2, camera, site)?;
+    for reply in [fill, look, click] {
+        assert_eq!(answer_of(&w, reply)?, None);
+    }
+    page_asks(&mut w, shop, 3, asks_ok("Sure?"), site)?;
+    let words = |w: &World, reply| -> Res<String> {
+        Ok(answer_of(w, reply)?
+            .ok_or("no answer")?
+            .expect_err("ended")
+            .message)
+    };
+    assert_eq!(words(&w, fill)?, cmds::AGENT_FILL_ASKED);
+    assert_eq!(words(&w, look)?, cmds::AGENT_QUESTION_WAITS);
+    assert!(answer_of(&w, click)?.ok_or("no answer")?.is_ok());
+
+    // Held for the person, and the page asks before they press Allow once.
+    let (mut w, s2, shop) = {
+        drop(w);
+        let _ = s;
+        shop_world(true)?
+    };
+    let outer = act(&mut w, shop, act_call(s2))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+    page_asks(&mut w, shop, 1, asks_ok("Sure?"), site)?;
+    assert_eq!(answer_of(&w, outer)?, None, "the bar still waits");
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    assert_eq!(words(&w, outer)?, cmds::AGENT_QUESTION_WAITS);
+    assert!(acts_sent(&w).is_empty());
+    Ok(())
+}
+
+/// The person allowed one question, and that is the one answered: if it went (they answered it
+/// themselves) and another waits, the call does not run. On a high-risk site the same holds after
+/// the proof.
+#[test]
+fn an_allowed_ok_never_answers_another_question() -> Res<()> {
+    let site = "https://shop.example/";
+    for high_risk in [false, true] {
+        let (mut w, s, shop) = shop_world(false)?;
+        if high_risk {
+            w.ui(
+                "settings.set",
+                json!({ "key": "agent_confirm_hosts", "value": ["shop.example"] }),
+            )?;
+        }
+        page_asks(&mut w, shop, 1, asks_ok("Keep it?"), site)?;
+        page_asks(&mut w, shop, 2, asks_ok("Delete it?"), site)?;
+        let ok = json!({ "id": shop.0, "accept": true });
+        let outer = w.pending("agent.handleDialog", ok, act_call(s))?;
+        let bar = confirm_asks(&w).pop().ok_or("not held")?.0;
+        if high_risk {
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed: true,
+            })?;
+            assert_eq!(dialog_answers(&w), [], "not before the proof");
+        }
+        w.ui("dialog.answer", json!({ "id": 1, "answer": "cancel" }))?;
+        if high_risk {
+            let reply = w
+                .web
+                .applied
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Effect::ProveAgentConfirm { reply, .. } => Some(*reply),
+                    _ => None,
+                })
+                .ok_or("no proof asked")?;
+            w.web_event(WebEvent::AgentConfirmProved {
+                reply,
+                proof: Proof::Allowed,
+            })?;
+        } else {
+            w.web_event(WebEvent::AgentConfirmDecided {
+                reply: bar,
+                allowed: true,
+            })?;
+        }
+        assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Cancel)]);
+        let err = answer_of(&w, outer)?.ok_or("no answer")?;
+        assert_eq!(
+            err.expect_err("changed").message,
+            cmds::AGENT_CONFIRM_PAGE_CHANGED
+        );
+    }
+    Ok(())
+}
+
+/// A question asked by a frame is that frame's site's: OK needs that site's grant, and the bar
+/// names it.
+#[test]
+fn a_frames_question_needs_its_own_sites_grant() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    let ok = json!({ "id": shop.0, "accept": true });
+    page_asks(&mut w, shop, 1, asks_ok("Pay?"), "https://pay.example/")?;
+    let refused = w.exec("agent.handleDialog", ok.clone(), act_call(s));
+    let message = refused.expect_err("another site").message;
+    assert!(message.contains("https://pay.example"), "{message}");
+    let pay = w.open(json!({ "url": "https://pay.example/" }))?;
+    ask_origin(&mut w, pay, "act", act_call(s), true)?;
+    w.pending("agent.handleDialog", ok.clone(), act_call(s))?;
+    let (bar, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+    assert_eq!(
+        ask.summary(),
+        "answer OK to a question on https://pay.example"
+    );
+    w.web_event(WebEvent::AgentConfirmDecided {
+        reply: bar,
+        allowed: true,
+    })?;
+    // One that names no site is refused.
+    page_asks(&mut w, shop, 2, asks_ok("Pay?"), "about:blank")?;
+    let refused = w.exec("agent.handleDialog", ok, act_call(s));
+    assert_eq!(
+        refused.expect_err("no site").message,
+        cmds::AGENT_FRAME_NO_ORIGIN
+    );
+    assert_eq!(dialog_answers(&w).len(), 1);
+    Ok(())
+}
+
+/// #176: a button that sends by script and says so only in Thai is held as an English one is.
+#[test]
+fn a_thai_button_that_sends_by_script_is_held() -> Res<()> {
+    let (mut w, s, shop) = shop_world(false)?;
+    act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![fact("button", "button", "ลบบัญชี", false)])?;
+    let (_, _, _, _, ask) = confirm_asks(&w).pop().ok_or("not held")?;
+    assert_eq!(
+        ask.summary(),
+        "click \u{201c}ลบบัญชี\u{201d} on https://shop.example"
+    );
+    assert!(acts_sent(&w).is_empty());
+    let (mut w, s, shop) = shop_world(false)?;
+    act(&mut w, shop, act_call(s))?;
+    answer_facts(&mut w, vec![fact("button", "button", "ส่งออก", false)])?;
+    assert!(confirm_asks(&w).is_empty());
+    assert_eq!(acts_sent(&w).len(), 1);
+    Ok(())
+}
+
 /// **Deny** (and Esc, which the app sends as the same denial) and the 120 s timer answer the held
 /// call "the person declined: <what> on <origin>", and nothing reaches the page. A late Allow after
 /// the timer does nothing.
@@ -13762,6 +14368,7 @@ fn the_sessions_end_answers_its_held_call() -> Res<()> {
     w.engine.end_agent_session(
         s,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     for reply in [held, reading] {
@@ -15046,6 +15653,7 @@ fn the_sessions_end_answers_a_call_waiting_for_touch_id() -> Res<()> {
     w.engine.end_agent_session(
         s,
         emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
         &mut w.host,
     );
     let err = answer_of(&w, outer)?

@@ -30,13 +30,18 @@
   if (!state || state.doc !== document) {
     state = {
       doc: document,
-      nextRef: 1,
+      // `agent.findRefs` starts a page nobody has seen a snapshot of at a number of its own: its
+      // answer names a few elements only, so a ref kept from the page before must stay stale.
+      nextRef: opts && opts.firstRef > 0 ? opts.firstRef : 1,
       snapSeq: 0,
       elToRef: new WeakMap(),
       refToEl: new Map(),
     };
     globalThis.__emblemAgent = state;
   }
+  // The refs this pass gives: `refToEl` also keeps those of elements that are hidden now, and the
+  // ones an element had under another name.
+  state.current = new Set();
 
   // Prune disconnected elements from refToEl so stale refs are caught immediately.
   for (const [refKey, el] of state.refToEl.entries()) {
@@ -413,11 +418,13 @@
     const cached = state.elToRef.get(el);
     if (cached && cached.role === role && cached.name === name) {
       state.refToEl.set(cached.ref, el);
+      state.current.add(cached.ref);
       return cached.ref;
     }
     const ref = refPrefix + "e" + state.nextRef++;
     state.elToRef.set(el, { ref, role, name });
     state.refToEl.set(ref, el);
+    state.current.add(ref);
     return ref;
   }
 

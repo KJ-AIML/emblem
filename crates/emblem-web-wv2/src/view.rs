@@ -42,14 +42,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, CapturePreviewCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FocusChangedEventHandler, IsDefaultDownloadDialogOpenChangedEventHandler,
-    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
-    ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
-    WindowCloseRequestedEventHandler, take_pwstr,
+    ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+    IsDefaultDownloadDialogOpenChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
+    SourceChangedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -77,8 +77,8 @@ use crate::nav::{self, CrashAction, NavTracker, Scheme};
 use crate::popup::{PopupHandoff, Popups};
 use crate::scroll::{self, ScrollPos};
 use crate::{
-    AcceleratorKey, AcceleratorSlot, Events, FocusSlot, FullscreenSlot, collect, context_menu, env,
-    erase, later, pip, snapshot, wv,
+    AcceleratorKey, AcceleratorSlot, ContextMenuSlot, Events, FocusSlot, FullscreenSlot, collect,
+    context_menu, env, erase, later, pip, snapshot, wv,
 };
 
 /// Maximum bytes read from a `CapturePreview` PNG stream (64 MiB safety cap).
@@ -155,6 +155,7 @@ pub(crate) enum PendingOp {
     AgentAct(crate::agent::ActRequest),
     AgentFillForm(crate::agent::FillFormRequest),
     AgentFacts(crate::agent::FactsRequest),
+    AgentCancel(ReplyId),
     AgentWaitFor(crate::agent::WaitForRequest),
     AgentFindRefs(crate::agent::FindRefsRequest),
     AgentScreenshot(crate::agent::AgentScreenshotRequest),
@@ -208,6 +209,7 @@ pub(crate) struct ViewInner {
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
     pub(crate) on_fullscreen: FullscreenSlot,
+    pub(crate) on_context_menu: ContextMenuSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
     pub(crate) on_controller_failed: ControllerFailedCallback,
     pub(crate) open_pending: OpenPendingCallback,
@@ -245,7 +247,7 @@ pub(crate) struct ViewInner {
     /// `scroll_nav_seq` of a woken load whose `LoadFinished` waits for the scroll restore or for
     /// [`RESTORE_FINISH_TIMER`], whichever comes first.
     pub(crate) restore_finish_seq: Option<u64>,
-    /// A host-drawn context menu waiting for `WM_APP_CONTEXT_MENU` (G-09); dropping it completes
+    /// A context menu waiting for `WM_APP_CONTEXT_MENU` (G-09); dropping it completes
     /// WebView2's deferral with nothing picked.
     pub(crate) pending_menu: Option<context_menu::PendingMenu>,
     /// True while a sleeping view is briefly capturing its scroll offset before `destroy()` (G-08).
@@ -744,6 +746,7 @@ pub(crate) struct ViewParams {
     pub(crate) on_accel: AcceleratorSlot,
     pub(crate) on_focus: FocusSlot,
     pub(crate) on_fullscreen: FullscreenSlot,
+    pub(crate) on_context_menu: ContextMenuSlot,
     pub(crate) on_browser_exit: BrowserExitCallback,
     pub(crate) on_controller_failed: ControllerFailedCallback,
     pub(crate) open_pending: OpenPendingCallback,
@@ -772,6 +775,7 @@ impl View {
             on_accel,
             on_focus,
             on_fullscreen,
+            on_context_menu,
             on_browser_exit,
             on_controller_failed,
             open_pending,
@@ -827,6 +831,7 @@ impl View {
             on_accel,
             on_focus,
             on_fullscreen,
+            on_context_menu,
             on_browser_exit,
             on_controller_failed,
             open_pending,
@@ -1542,6 +1547,12 @@ fn register_event_handlers(
                     .on_nav_starting(&uri, redirected.as_bool());
                 if has_id {
                     inner.nav.on_starting(nav_id, target_url);
+                    // Another program's link (`mailto:`) leaves the page where it is.
+                    if nav::classify_scheme(&nav::scheme_of(&uri).unwrap_or_default())
+                        == Scheme::Web
+                    {
+                        inner.agent_frames.leaves();
+                    }
                 }
             });
             Ok(())
@@ -1554,12 +1565,17 @@ fn register_event_handlers(
     // 2. SourceChanged -> WebEvent::Committed (+ cancels dialogs of the previous document)
     {
         let weak = Rc::downgrade(rc);
-        let handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, args| {
             wv::guard(|| {
                 let Some(rc) = weak.upgrade() else { return };
                 let Some(wv) = sender else { return };
+                let mut new_document = BOOL(1);
+                if let Some(args) = args {
+                    // SAFETY: reads a flag of the live event args; it stays 1 if that fails.
+                    let _r = unsafe { args.IsNewDocument(&mut new_document) };
+                }
                 if let Some(url) = read_source_url(&wv) {
-                    let (changed, used_fallback, desk, surface) = {
+                    let (changed, used_fallback, loads, desk, surface) = {
                         let mut inner = rc.borrow_mut();
                         if inner.inactive() || inner.nav.is_crashed() {
                             return;
@@ -1575,6 +1591,7 @@ fn register_event_handlers(
                         {
                             return;
                         }
+                        inner.agent_frames.arrived();
                         let changed = inner.last_url.as_ref() != Some(&url);
                         let used_fallback = if changed {
                             inner.last_url = Some(url.clone());
@@ -1583,7 +1600,14 @@ fn register_event_handlers(
                         } else {
                             false
                         };
-                        (changed, used_fallback, inner.desk.upgrade(), inner.surface)
+                        let loads = new_document.as_bool() || inner.nav.in_flight();
+                        (
+                            changed,
+                            used_fallback,
+                            loads,
+                            inner.desk.upgrade(),
+                            inner.surface,
+                        )
                     };
                     if changed {
                         find::end(&wv, used_fallback);
@@ -1597,6 +1621,12 @@ fn register_event_handlers(
                                 url,
                             },
                         );
+                        // `pushState`: a new address on the same page. Nothing loads, so no
+                        // `NavigationCompleted` ends the load that `Committed` begins.
+                        if !loads {
+                            let _sent =
+                                emit_or_hold(&rc, WebEvent::LoadFinished { tab: PENDING_TAB });
+                        }
                     }
                 }
             });
@@ -1605,6 +1635,24 @@ fn register_event_handlers(
         let mut token = 0_i64;
         // SAFETY: registers guarded `SourceChanged` COM event handler on live `ICoreWebView2`.
         let _ok = unsafe { webview.add_SourceChanged(&handler, &mut token) };
+    }
+
+    // 2b. ContentLoading -> an agent's action hears of a new document, at the same address too
+    {
+        let weak = Rc::downgrade(rc);
+        let handler = ContentLoadingEventHandler::create(Box::new(move |_sender, _args| {
+            wv::guard(|| {
+                let Some(rc) = weak.upgrade() else { return };
+                let inner = rc.borrow();
+                if !inner.inactive() {
+                    inner.agent_frames.shows_a_document();
+                }
+            });
+            Ok(())
+        }));
+        let mut token = 0_i64;
+        // SAFETY: registers guarded `ContentLoading` COM event handler on live `ICoreWebView2`.
+        let _ok = unsafe { webview.add_ContentLoading(&handler, &mut token) };
     }
 
     // 3. DocumentTitleChanged -> WebEvent::Title (deduplicated, suppressed when crashed)
@@ -1685,6 +1733,9 @@ fn register_event_handlers(
                         http_status,
                         source_url.clone(),
                     );
+                    if completion.finished {
+                        inner.agent_frames.arrived();
+                    }
                     let succeeded = (ok || http_status >= 100) && completion.finished;
                     let committed = if succeeded {
                         inner.download_trust.on_page_committed();
@@ -2967,6 +3018,10 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
         PendingOp::AgentFacts(req) => {
             let frames = rc.borrow().agent_frames.clone();
             crate::agent::facts_on_tab(&webview, &frames, req, events);
+        }
+        PendingOp::AgentCancel(reply) => {
+            let frames = rc.borrow().agent_frames.clone();
+            crate::agent::cancel_on_tab(&webview, &frames, reply);
         }
         PendingOp::AgentWaitFor(req) => {
             let frames = rc.borrow().agent_frames.clone();

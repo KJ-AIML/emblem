@@ -39,6 +39,7 @@ mod win {
     use emblem_primitives::{
         DownloadId, ProfileId, ReplyId, SiteUrl, StoreKey, SurfaceId, TabId, World,
     };
+    use emblem_web_wv2::context_menu::{PageMenu, Row};
     use emblem_web_wv2::{DownloadSetup, WvEngine, wv};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -46,10 +47,11 @@ mod win {
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOP, MSG,
-        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent, SetWindowPos, ShowWindow,
-        TranslateMessage, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, HWND_TOP,
+        MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
+        RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetParent,
+        SetWindowPos, ShowWindow, TranslateMessage, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::w;
 
@@ -81,7 +83,12 @@ mod win {
         "a_refusal_an_older_emblem_left_is_forgotten",
         "hidden_tab_loads_promptly_and_stays_hidden",
         "agent_acts_on_a_tab_never_shown",
+        "the_app_draws_the_page_menu_and_answers_it",
         "agent_never_clicks_through_what_covers_a_frame",
+        "agent_sees_only_the_frames_of_its_own_tab",
+        "agent_keys_reach_only_the_element_they_name",
+        "agent_fills_what_the_page_keeps_and_says_when_it_does_not",
+        "agent_finds_without_a_snapshot_and_hears_where_the_tab_went",
     ];
 
     const T1: TabId = TabId(1);
@@ -248,6 +255,10 @@ mod win {
             }
             return;
         }
+        // A server that thinks before it answers.
+        if path == "/agent-slow" {
+            std::thread::sleep(Duration::from_millis(1_200));
+        }
         if path == "/dl/slow" {
             const TOTAL: usize = 131_072; // 128 KiB
             const CHUNK: usize = 8_192;
@@ -303,6 +314,44 @@ mod win {
                 "<!doctype html><html><head><title>Home Page</title></head><body><h1>Home</h1></body></html>"
                     .to_owned(),
             ),
+            "/menu" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>menu</title><body style='margin:0'>\
+                 <a href='/second' style='position:fixed;left:20px;top:20px;width:200px;\
+                 height:40px'>Second</a>"
+                    .to_owned(),
+            ),
+            "/agent-slow" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>slow</title><body><a href='/agent-slow'>Send it</a>\
+                 <button>Second</button><button>Arrived here</button>"
+                    .to_owned(),
+            ),
+            "/agent-leaves" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>frame</title><body><a href='#here'>Within the frame</a>\
+                 <a href='/agent-slow' target=_top>Whole tab</a>"
+                    .to_owned(),
+            ),
+            // Draws itself: an address and a button of its own once its server has answered.
+            "/agent-moves" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><title>moves</title><body><button id=go>Open editor</button>\
+                     <button onclick='this.textContent=`Like 4`;menu.hidden=true'>Like 3</button>\
+                     <div id=menu><button>Remove it</button></div>\
+                     <button>Stay here</button>\
+                     <iframe src='/agent-leaves'></iframe>\
+                     <iframe src='http://localhost:{port}/agent-leaf-clear'></iframe>\
+                     <script>go.onclick=()=>fetch('/second').then(()=>{{history.pushState(0,'','/agent-moves/edit');\
+                     const b=document.createElement('button');b.textContent='Publish draft';\
+                     document.body.append(b);go.remove()}})</script>"
+                ),
+            ),
             "/agent-cover" => (
                 "200 OK",
                 "",
@@ -327,6 +376,44 @@ mod win {
                  box.onkeydown=e=>log.push('key-'+e.isTrusted);</script>"
                     .to_owned(),
             ),
+            "/agent-keys" => (
+                "200 OK",
+                "",
+                "<!doctype html><title>keys</title><body>\
+                 <form id=f><button id=next>Next</button>\
+                 <input id=secret type=password aria-label=Secret></form>\
+                 <div role=button aria-label=Plain>Plain</div>\
+                 <div role=textbox aria-label=Message contenteditable>hi</div>\
+                 <label>Notes <textarea></textarea></label>\
+                 <form id=g><x-send role=button aria-label=Wrapped></x-send>\
+                 <x-type role=textbox aria-label=Shell></x-type>\
+                 <x-slot role=button aria-label=Slotted>Go on</x-slot>\
+                 <x-word>Delete it</x-word><x-kind type=submit>Then</x-kind>\
+                 <div role=group><div role=gridcell tabindex=0 aria-label=Cell style='width:90px'>\
+                 <button style='width:100%'>Inner</button></div></div>\
+                 <div role=combobox tabindex=0 aria-label=Pick aria-controls=opts>pick</div>\
+                 <div id=opts role=listbox><button role=option>Go</button>\
+                 <div role=option onclick='log.push(`chose`)'>Plum</div></div></form>\
+                 <script>window.log=[];\
+                 for(const n of ['x-send','x-type'])document.querySelector(n).attachShadow({mode:'open',delegatesFocus:true})\
+                 .innerHTML='<button aria-label=Core'+n.slice(2)+'>Core</button>';\
+                 for(const n of ['x-slot','x-word','x-kind']){const e=document.querySelector(n);\
+                 e.attachShadow({mode:'open'}).innerHTML='<button type=button><slot></slot></button>';\
+                 e.shadowRoot.firstChild.onclick=()=>log.push(n)};\
+                 document.querySelector('x-send').shadowRoot.firstChild.onclick=()=>g.requestSubmit();\
+                 g.onsubmit=e=>{e.preventDefault();log.push('sent')};\
+                 f.onsubmit=e=>{e.preventDefault();log.push('sent')};</script>"
+                    .to_owned(),
+            ),
+            "/agent-editor" => ("200 OK", "", include_str!("agent_editor.html").to_owned()),
+            "/agent-editor-framed" => (
+                "200 OK",
+                "",
+                format!(
+                    "<!doctype html><title>framed editor</title><iframe width=700 height=500 \
+                     src='http://localhost:{port}/agent-editor'></iframe>"
+                ),
+            ),
             // #156: two frames of another origin (`localhost`), and something the page draws over one.
             "/agent-framed" => (
                 "200 OK",
@@ -341,7 +428,24 @@ mod win {
                      background:#eee'>Cookies</div>"
                 ),
             ),
-            "/agent-leaf-clear" | "/agent-leaf-under" => (
+            // Another site's frame, in it one of that site, in that one a frame of this site.
+            "/agent-nested" => (
+                "200 OK",
+                "",
+                format!("<!doctype html><title>nested</title><iframe src='http://localhost:{port}/agent-nested-1'></iframe>"),
+            ),
+            "/agent-nested-1" => (
+                "200 OK",
+                "",
+                "<!doctype html><button>outer</button><iframe src='/agent-nested-2'></iframe>"
+                    .to_owned(),
+            ),
+            "/agent-nested-2" => (
+                "200 OK",
+                "",
+                format!("<!doctype html><iframe src='http://127.0.0.1:{port}/agent-leaf-deep'></iframe>"),
+            ),
+            "/agent-leaf-clear" | "/agent-leaf-under" | "/agent-leaf-deep" => (
                 "200 OK",
                 "",
                 format!(
@@ -599,6 +703,30 @@ mod win {
             )
         }
         .map_err(|e| format!("CreateWindowExW host failed: {e}"))
+    }
+
+    /// A right click at (`x`, `y`) of the page in `container`, as Windows would post it to WebView2.
+    fn right_click(container: HWND, x: u16, y: u16) -> bool {
+        let mut hwnd = container;
+        for class in [w!("Chrome_WidgetWin_0"), w!("Chrome_WidgetWin_1")] {
+            // SAFETY: looks for a child window by class; both strings are static.
+            let Ok(child) = (unsafe { FindWindowExW(Some(hwnd), None, class, None) }) else {
+                return false;
+            };
+            hwnd = child;
+        }
+        let at = LPARAM(isize::try_from((u32::from(y) << 16) | u32::from(x)).unwrap_or(0));
+        const RIGHT_HELD: usize = 2;
+        [
+            (WM_MOUSEMOVE, 0),
+            (WM_RBUTTONDOWN, RIGHT_HELD),
+            (WM_RBUTTONUP, 0),
+        ]
+        .into_iter()
+        .all(|(msg, held)| {
+            // SAFETY: posts plain mouse messages to WebView2's own window.
+            unsafe { PostMessageW(Some(hwnd), msg, WPARAM(held), at) }.is_ok()
+        })
     }
 
     fn pump_once(wait_ms: u32) {
@@ -3555,6 +3683,151 @@ mod win {
                 );
             }
 
+            "the_app_draws_the_page_menu_and_answers_it" => {
+                // #154: the rows go to the app, and what it answers goes back to WebView2.
+                // SAFETY: `h.host_hwnd` is our test-owned off-screen window on the UI thread.
+                let _shown = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                let Some(s1) =
+                    create_and_load(&mut h, T1, url(port, "/menu"), false, StoreKey::World, r)
+                else {
+                    h.shutdown();
+                    return;
+                };
+                h.place(s1);
+                h.pump_for(500);
+                let asked: Rc<RefCell<Vec<PageMenu>>> = Rc::default();
+                let into = Rc::clone(&asked);
+                h.engine
+                    .set_context_menu_handler(Box::new(move |menu| into.borrow_mut().push(menu)));
+                let menu_at = |h: &Harness, x: u16, y: u16| {
+                    let container = h.engine.native_view(s1)?;
+                    if !right_click(container, x, y) {
+                        return None;
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while asked.borrow().is_empty() && Instant::now() < deadline {
+                        pump_once(15);
+                    }
+                    asked.borrow_mut().pop()
+                };
+                // The enabled commands: label, name, id.
+                let commands = |menu: &PageMenu| -> Vec<(String, String, i32)> {
+                    menu.rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            Row::Item {
+                                label,
+                                name,
+                                command_id,
+                                enabled: true,
+                                ..
+                            } => Some((label.clone(), name.clone(), *command_id)),
+                            _ => None,
+                        })
+                        .collect()
+                };
+
+                // A link: Emblem's own row, and nothing happens until the app answers.
+                let _ = h.take_events();
+                let Some(menu) = menu_at(&h, 60, 40) else {
+                    r.check(false, "a right click on a link asks the app for a menu");
+                    h.shutdown();
+                    return;
+                };
+                let offered = commands(&menu);
+                r.check(menu.surface == s1, "the menu names its page");
+                let open = offered.iter().find(|(l, _, _)| l == "Open Link in New Tab");
+                r.check(open.is_some(), &format!("our own row: {offered:?}"));
+                r.check(
+                    offered.iter().any(|(_, n, _)| n == "saveLinkAs"),
+                    &format!("Save link: {offered:?}"),
+                );
+                if let Some((_, _, id)) = open {
+                    menu.answer.pick(*id);
+                }
+                let opened = h.wait_for(10_000, |e| matches!(e, WebEvent::Opened { .. }));
+                r.check(
+                    opened
+                        == Some(WebEvent::Opened {
+                            opener: T1,
+                            surface: None,
+                            url: Some(url(port, "/second")),
+                            gesture: true,
+                            background: true,
+                        }),
+                    &format!("the link opens behind, got {opened:?}"),
+                );
+
+                // Nothing picked: nothing happens, and the page can ask again.
+                let closed = menu_at(&h, 60, 40);
+                r.check(closed.is_some(), "a second menu");
+                drop(closed);
+                h.pump_for(500);
+                let after = h.take_events();
+                r.check(
+                    !after.iter().any(|e| {
+                        matches!(
+                            e,
+                            WebEvent::Opened { .. } | WebEvent::DownloadStarted { .. }
+                        )
+                    }),
+                    &format!("nothing picked does nothing: {after:?}"),
+                );
+
+                // The empty page: one of WebView2's own commands runs, one it never offered does not.
+                let Some(menu) = menu_at(&h, 400, 400) else {
+                    r.check(false, "a menu on the empty page");
+                    h.shutdown();
+                    return;
+                };
+                menu.answer.pick(-12_345);
+                h.pump_for(500);
+                r.check(
+                    !h.take_events()
+                        .iter()
+                        .any(|e| matches!(e, WebEvent::LoadFinished { .. })),
+                    "a command that was not offered does nothing",
+                );
+                let menu = menu_at(&h, 400, 400);
+                let reload = menu.as_ref().and_then(|m| {
+                    commands(m)
+                        .into_iter()
+                        .find(|(_, n, _)| n == "reload")
+                        .map(|(_, _, id)| id)
+                });
+                r.check(reload.is_some(), "Refresh is offered");
+                if let (Some(menu), Some(id)) = (menu, reload) {
+                    menu.answer.pick(id);
+                }
+                r.check(
+                    h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 })
+                        .is_some(),
+                    "picking Refresh reloads the page",
+                );
+
+                // The page goes while its menu is open: a late answer does no harm. (The reloaded
+                // page takes no input before its first frame.)
+                h.pump_for(500);
+                let menu = menu_at(&h, 60, 40);
+                r.check(menu.is_some(), "a last menu");
+                let _ = h.apply(&Effect::DestroyView {
+                    tab: T1,
+                    snapshot: false,
+                });
+                let _ = h.take_events();
+                if let Some(menu) = menu {
+                    let id = commands(&menu).first().map_or(0, |(_, _, id)| *id);
+                    menu.answer.pick(id);
+                }
+                h.pump_for(300);
+                r.check(
+                    !h.take_events()
+                        .iter()
+                        .any(|e| matches!(e, WebEvent::Opened { .. })),
+                    "an answer after the page has gone does nothing",
+                );
+            }
+
             "agent_acts_on_a_tab_never_shown" => {
                 // #103: a tab opened behind had a 1 x 1 page. An agent's click there was not
                 // trusted and went through whatever covered its target, and a key press answered
@@ -3723,6 +3996,748 @@ mod win {
                     after.contains("clear clicked") && !after.contains("under clicked"),
                     &format!("only the clear one was clicked: {after:.600}"),
                 );
+            }
+
+            "agent_keys_reach_only_the_element_they_name" => {
+                // A native key goes to what has the focus. Emblem judges the element the agent
+                // names, so a key meant for one that takes no focus must not press another.
+                let page = url(port, "/agent-keys");
+                let made = create_and_load(&mut h, T1, page, false, StoreKey::World, r);
+                r.check(made.is_some(), "the page loads");
+                let tree = h
+                    .agent(|reply| Effect::AgentSnapshot {
+                        tab: T1,
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_default();
+                let ref_of = |name: &str| {
+                    // A button whose words are in a slot has none in the snapshot: by its place.
+                    let nth = match name {
+                        "Delete it" => Some(2),
+                        "Then" => Some(3),
+                        _ => None,
+                    };
+                    let after = match nth {
+                        Some(n) => tree.split("button [ref=").nth(n),
+                        None => tree
+                            .split_once(name)
+                            .and_then(|(_, after)| after.split_once("[ref="))
+                            .map(|(_, id)| id),
+                    };
+                    after
+                        .and_then(|id| id.split_once(']'))
+                        .map(|(id, _)| id.to_owned())
+                        .unwrap_or_default()
+                };
+                let press = |h: &mut Harness, name: &str, keys: &str| {
+                    let ref_id = ref_of(name);
+                    h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id,
+                        action: AgentAction::Press,
+                        value: None,
+                        keys: Some(keys.to_owned()),
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                for (focused, keys) in [("next", "Enter"), ("next", "Space"), ("secret", "a")] {
+                    let _ = h.eval(T1, &format!("{focused}.focus()"));
+                    let said = press(&mut h, "Plain", keys);
+                    r.check(
+                        said.contains("not focused: "),
+                        &format!("{keys} with {focused} focused is refused: {said:.160}"),
+                    );
+                }
+                let moved = press(&mut h, "Plain", "Escape");
+                r.check(
+                    moved.contains(r#""is_trusted":true"#),
+                    &format!("Escape is pressed wherever the focus is: {moved:.160}"),
+                );
+                let seen = h.eval(T1, "log.join(',')+'|'+secret.value");
+                r.check(
+                    seen.as_deref() == Ok("|"),
+                    &format!("nothing got through: {seen:?}"),
+                );
+                let _ = press(&mut h, "Next", "Enter");
+                let _ = press(&mut h, "Next", "Space");
+                let seen = h.eval(T1, "log.join(',')");
+                r.check(
+                    seen.as_deref() == Ok("sent,sent"),
+                    &format!("Enter and Space on the button itself submit: {seen:?}"),
+                );
+                // What would be pressed is another control inside the one named: not pressed.
+                let mut act = |name: &str, action, keys: Option<&str>, value: Option<&str>| {
+                    let ref_id = ref_of(name);
+                    h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id,
+                        action,
+                        value: value.map(str::to_owned),
+                        keys: keys.map(str::to_owned),
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                for (name, action, value) in [
+                    ("Wrapped", AgentAction::Click, None),
+                    ("Slotted", AgentAction::Click, None),
+                    ("Cell", AgentAction::Click, None),
+                    ("Cell", AgentAction::Check, None),
+                    ("Pick", AgentAction::Select, Some("Go")),
+                ] {
+                    let said = act(name, action, None, value);
+                    r.check(
+                        said.contains("another control inside: "),
+                        &format!("{action:?} on {name} is refused: {said:.200}"),
+                    );
+                }
+                let plum = act("Pick", AgentAction::Select, None, Some("Plum"));
+                r.check(
+                    plum.contains("selected"),
+                    &format!("an option: {plum:.160}"),
+                );
+                let word = act("Delete it", AgentAction::Click, None, None);
+                r.check(
+                    word.contains(r#""is_trusted":true"#),
+                    &format!("a button is clicked through the words in its slot: {word:.200}"),
+                );
+                let _ = h.eval(
+                    T1,
+                    "document.querySelector('x-type').shadowRoot.firstChild.focus()",
+                );
+                let shell = press(&mut h, "Shell", "a");
+                r.check(
+                    shell.contains("not focused: "),
+                    &format!("a key on what hands its focus to a button in it: {shell:.160}"),
+                );
+                let seen = h.eval(T1, "log.join(',')");
+                r.check(
+                    seen.as_deref() == Ok("sent,sent,chose,x-word"),
+                    &format!("none of them sent the form: {seen:?}"),
+                );
+                // What the gate reads of a rich text editor, and of a text area in a label.
+                for (name, tag, editable) in [
+                    ("Message", "div", true),
+                    ("Notes", "textarea", false),
+                    ("Next", "button", false),
+                    // The button in the web component submits the form around it.
+                    ("Coresend", "button", false),
+                    // Its words are the page's, in a slot; its host says that it submits.
+                    ("Delete it", "button", false),
+                    ("Then", "button", false),
+                ] {
+                    let refs = vec![ref_of(name)];
+                    let said = h
+                        .agent(|reply| Effect::AgentElementFacts {
+                            tab: T1,
+                            refs,
+                            reply,
+                            max_units: MAX_EVAL,
+                        })
+                        .unwrap_or_else(|e| e);
+                    r.check(
+                        said.contains(&format!(r#""tag":"{tag}""#))
+                            && said.contains(&format!(r#""editable":{editable}"#))
+                            && said.contains(&format!(r#""origin":"http://127.0.0.1:{port}""#))
+                            && (tag != "button" || !said.contains(r#""form":null"#)),
+                        &format!("the facts of {name}: {said:.300}"),
+                    );
+                    let more = match name {
+                        "Delete it" => r#""name":"Delete it""#,
+                        "Then" => r#""type":"submit""#,
+                        _ => "",
+                    };
+                    r.check(
+                        said.contains(more),
+                        &format!("{name} is judged by {more}: {said:.300}"),
+                    );
+                }
+            }
+
+            "agent_finds_without_a_snapshot_and_hears_where_the_tab_went" => {
+                let page = url(port, "/agent-moves");
+                let made = create_and_load(&mut h, T1, page, false, StoreKey::World, r);
+                r.check(made.is_some(), "the page loads");
+                h.pump_for(500);
+                let find = |h: &mut Harness, query: &str| {
+                    h.agent(|reply| Effect::AgentFindRefs {
+                        tab: T1,
+                        query: query.to_owned(),
+                        max_results: 20,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e)
+                };
+                let ref_in = |found: &str| {
+                    found
+                        .split_once("\"ref_id\":\"")
+                        .and_then(|(_, after)| after.split_once('"'))
+                        .map(|(id, _)| id.to_owned())
+                        .unwrap_or_default()
+                };
+                let click = |h: &mut Harness, ref_id: &str| {
+                    let started = Instant::now();
+                    let said = h.agent(|reply| Effect::AgentAct {
+                        tab: T1,
+                        ref_id: ref_id.to_owned(),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    (said.unwrap_or_else(|e| e), started.elapsed())
+                };
+                // No snapshot was ever taken.
+                let open = find(&mut h, "open editor");
+                r.check(
+                    ref_in(&open).starts_with('e'),
+                    &format!("found: {open:.300}"),
+                );
+                let framed = find(&mut h, "whole tab");
+                r.check(
+                    ref_in(&framed).starts_with("f1:e"),
+                    &format!("found in a frame, by the frame's name: {framed:.300}"),
+                );
+                let other_site = find(&mut h, "clear");
+                r.check(
+                    ref_in(&other_site).starts_with("f2:e"),
+                    &format!("found in another site's frame: {other_site:.300}"),
+                );
+                // Another frame is put before them: each keeps its name.
+                let put = h.eval(
+                    T1,
+                    "document.body.prepend(Object.assign(document.createElement('iframe'),\
+                     {src:'/menu'})),1",
+                );
+                h.pump_for(500);
+                let (still, new) = (find(&mut h, "whole tab"), find(&mut h, "second"));
+                r.check(
+                    put.is_ok()
+                        && ref_in(&still) == ref_in(&framed)
+                        && ref_in(&new).starts_with("f3:"),
+                    &format!("a frame keeps its name: {still:.200} {new:.300}"),
+                );
+                let like = find(&mut h, "like");
+                let (_, _) = click(&mut h, &ref_in(&like));
+                let (like, hidden) = (find(&mut h, "like"), find(&mut h, "remove it"));
+                r.check(
+                    like.contains("Like 4")
+                        && like.contains("\"count\":1")
+                        && ref_in(&hidden).is_empty(),
+                    &format!("only what the page shows now: {like:.300} {hidden:.100}"),
+                );
+                let stay = find(&mut h, "stay here");
+                let (stayed, took) = click(&mut h, &ref_in(&stay));
+                r.check(
+                    stayed.contains("\"navigated\":false")
+                        && stayed.contains("\"loading\":false")
+                        && (Duration::from_millis(200)..Duration::from_secs(2)).contains(&took),
+                    &format!("a click that goes nowhere ({took:?}): {stayed:.200}"),
+                );
+                let within = find(&mut h, "within the frame");
+                let (within, _) = click(&mut h, &ref_in(&within));
+                r.check(
+                    within.contains("\"navigated\":false"),
+                    &format!("a frame moved, not the tab: {within:.200}"),
+                );
+                h.events.borrow_mut().clear();
+                let (moved, _) = click(&mut h, &ref_in(&open));
+                r.check(
+                    moved.contains("\"navigated\":true")
+                        && moved.contains("/agent-moves/edit")
+                        && moved.contains("Publish draft"),
+                    &format!("the page is read after it moved: {moved:.600}"),
+                );
+                // The address changed without a new page: the tab must not stay "loading".
+                h.pump_for(500);
+                let events = h.events.borrow().clone();
+                let committed = events
+                    .iter()
+                    .rposition(|e| matches!(e, WebEvent::Committed { .. }));
+                let finished = events
+                    .iter()
+                    .rposition(|e| matches!(e, WebEvent::LoadFinished { .. }));
+                r.check(
+                    committed.is_some() && finished > committed,
+                    &format!("the load ends after `pushState`: {committed:?} {finished:?}"),
+                );
+                let publish = find(&mut h, "publish");
+                r.check(
+                    publish.contains("\"count\":1"),
+                    &format!("what the page added since is found: {publish:.300}"),
+                );
+                let (gone, _) = click(&mut h, &ref_in(&open));
+                r.check(
+                    gone.contains("stale-ref"),
+                    &format!("a gone button: {gone:.200}"),
+                );
+                // Off the frame's link, the whole tab goes to a page whose server is slow.
+                let top = find(&mut h, "whole tab");
+                let (left, took) = click(&mut h, &ref_in(&top));
+                r.check(
+                    left.contains("\"navigated\":true") && left.contains("/agent-slow"),
+                    &format!("a slow page is waited for ({took:?}): {left:.300}"),
+                );
+                // The same page again, new: no snapshot names anything on it.
+                h.events.borrow_mut().clear();
+                let again = h.apply(&Effect::Navigate {
+                    tab: T1,
+                    url: url(port, "/agent-slow"),
+                });
+                let fin = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab: T1 });
+                r.check(again.is_ok() && fin.is_some(), "the slow page loads again");
+                let there = find(&mut h, "arrived here");
+                r.check(
+                    ref_in(&there)
+                        .strip_prefix('e')
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|n| n > 2_000),
+                    &format!("a page only `find` has seen has numbers of its own: {there:.300}"),
+                );
+                let (old, _) = click(&mut h, "e2");
+                r.check(
+                    old.contains("stale-ref"),
+                    &format!("a ref of the page before names nothing here: {old:.200}"),
+                );
+                // A link to the address the tab is on.
+                for _ in 0..2 {
+                    let send = find(&mut h, "send it");
+                    let (sent, took) = click(&mut h, &ref_in(&send));
+                    r.check(
+                        sent.contains("\"navigated\":true"),
+                        &format!(
+                            "a new page at the same address ({took:?}): {sent:.200} {send:.300}"
+                        ),
+                    );
+                    h.pump_for(300);
+                }
+            }
+            "agent_fills_what_the_page_keeps_and_says_when_it_does_not" => {
+                // `agent_editor.html`: `kept` is what the page keeps, whatever the fields show.
+                let words = "ช่างภาพ \"บันทึก\" วันหยุดที่ริมทะเล และเล่าว่าเช้านั้นลมแรงกว่าปกติ ".repeat(6);
+                let words = words.trim();
+                let long = format!(
+                    "{words}\n\n- ข้อแรก “หนึ่ง”\n- ข้อสอง 'สอง'\n- ข้อสาม\n\n{words}\n\n{words}"
+                );
+                r.check(long.chars().count() > 1_200, "a long text");
+                let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                // The tab is shown, then one that was never shown: an agent works in either.
+                // SAFETY: `h.host_hwnd` is our test-owned off-screen window on the UI thread.
+                let _shown = unsafe { ShowWindow(h.host_hwnd, SW_SHOWNOACTIVATE) };
+                for (tab, form) in [(T1, false), (T2, true)] {
+                    let page = url(port, "/agent-editor");
+                    let loaded = if form {
+                        // Never placed: a tab opened behind another.
+                        let made = h.apply(&Effect::CreateView {
+                            tab,
+                            url: Some(page),
+                            private: false,
+                            share_store_with: None,
+                            store: StoreKey::World,
+                        });
+                        made.is_ok()
+                            && h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab })
+                                .is_some()
+                    } else {
+                        create_and_load(&mut h, tab, page, false, StoreKey::World, r).is_some()
+                    };
+                    r.check(loaded, "the page loads");
+                    let tree = h
+                        .agent(|reply| Effect::AgentSnapshot {
+                            tab,
+                            mode: SnapshotMode::Interactive,
+                            ref_id: None,
+                            frame: None,
+                            max_chars: 20_000,
+                            reply,
+                            max_units: MAX_EVAL,
+                        })
+                        .unwrap_or_default();
+                    let ref_of = |name: &str| {
+                        tree.split_once(&format!("\\\"{name}\\\""))
+                            .and_then(|(_, after)| after.split_once("[ref="))
+                            .and_then(|(_, id)| id.split_once(']'))
+                            .map(|(id, _)| id.to_owned())
+                            .unwrap_or_default()
+                    };
+                    let fill = |h: &mut Harness, fields: &[(&str, &str)]| {
+                        let pairs: Vec<_> = fields
+                            .iter()
+                            .map(|(name, value)| (ref_of(name), (*value).to_owned()))
+                            .collect();
+                        let said = h.agent(|reply| {
+                            if form {
+                                return Effect::AgentFillForm {
+                                    tab,
+                                    fields: pairs,
+                                    max_chars: 20_000,
+                                    reply,
+                                    max_units: MAX_EVAL,
+                                };
+                            }
+                            let (ref_id, value) = pairs.first().cloned().unwrap_or_default();
+                            Effect::AgentAct {
+                                tab,
+                                ref_id,
+                                action: AgentAction::Fill,
+                                value: Some(value),
+                                keys: None,
+                                checked: None,
+                                max_chars: 20_000,
+                                reply,
+                                max_units: MAX_EVAL,
+                            }
+                        });
+                        // The words of the result, without the snapshot after it.
+                        let said = said.unwrap_or_else(|e| e);
+                        said.split("\"snapshot\":")
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    let filled =
+                        |said: &str| said.contains("filled ") && !said.contains("not filled");
+                    for name in ["Story", "Plain", "Area"] {
+                        let said = fill(&mut h, &[(name, &long)]);
+                        r.check(
+                            filled(&said),
+                            &format!("{name} is filled (form: {form}): {said:.200}"),
+                        );
+                        let kept = h.eval(tab, &format!("kept('{name}')")).unwrap_or_default();
+                        r.check(
+                            flat(&kept) == flat(&long),
+                            &format!("the page keeps the text of {name}, and only it: {kept:.300}"),
+                        );
+                        r.check(
+                            kept.lines().count() >= 7,
+                            &format!("{name} keeps its lines: {}", kept.lines().count()),
+                        );
+                    }
+                    let said = fill(&mut h, &[("City", "เชียงใหม่")]);
+                    let kept = h.eval(tab, "kept('City')").unwrap_or_default();
+                    r.check(
+                        filled(&said) && kept == "เชียงใหม่",
+                        &format!("a scripted input takes the text: {kept} {said:.200}"),
+                    );
+                    // What the page refuses, changes or moves is not said to be filled.
+                    for (name, why) in [
+                        ("Stubborn", "does not hold the text"),
+                        ("Slow", "does not hold the text"),
+                        ("Short", "does not hold the text"),
+                        ("Nopaste", "does not hold the text"),
+                        ("Swapped", "put another field in its place"),
+                        ("Jumpy", "moved the keyboard away"),
+                        ("Locked", "switched off or read-only"),
+                    ] {
+                        if form && name != "Slow" {
+                            continue; // the same code, and each waits a second in a hidden tab
+                        }
+                        let said = fill(&mut h, &[(name, "secret words")]);
+                        r.check(
+                            said.contains("not filled: ") && said.contains(why),
+                            &format!("{name} says it is not filled (form: {form}): {said:.300}"),
+                        );
+                    }
+                    let other = h.eval(tab, "document.querySelector('[aria-label=Other]').value");
+                    r.check(
+                        other.as_deref() == Ok(""),
+                        &format!("nothing typed elsewhere: {other:?}"),
+                    );
+                    if !form {
+                        // Held, in the page's own way: that is not a failure, and is said.
+                        for (name, value) in [
+                            ("Phone", "0812345678"),
+                            ("Card", "4111111111111111"),
+                            ("When", "2026-12-26 10:00:00"),
+                            ("Tint", "#FF00AA"),
+                            ("Listed", "- one\n- two"),
+                            ("Grouped", "1234567"),
+                            ("Later", "0812345678"),
+                        ] {
+                            let said = fill(&mut h, &[(name, value)]);
+                            r.check(
+                                filled(&said)
+                                    && said.contains("in its own way")
+                                    && !said.contains("4111"),
+                                &format!("{name} is filled in the page's way: {said:.300}"),
+                            );
+                        }
+                        for (name, value) in [
+                            ("Minus", "-5"),
+                            ("Joined", "one\n\ntwo"),
+                            ("Oneline", "one\n\ntwo"),
+                            ("Digits", "1,5"),
+                            ("Digits", "1/2"),
+                            ("Dated", "1/12/2026"),
+                            ("Lower", "My-Pass"),
+                            ("Chip", ""),
+                        ] {
+                            let said = fill(&mut h, &[(name, value)]);
+                            r.check(
+                                said.contains("not filled: "),
+                                &format!("{name} lost some of {value}: {said:.300}"),
+                            );
+                        }
+                        for name in ["Story", "Plain", "City"] {
+                            let said = fill(&mut h, &[(name, "")]);
+                            let kept = h.eval(tab, &format!("kept('{name}')")).unwrap_or_default();
+                            r.check(
+                                filled(&said) && kept.trim().is_empty(),
+                                &format!("{name} is emptied: {kept} {said:.300}"),
+                            );
+                        }
+                    }
+                    let code = fill(&mut h, &[("Code", "998877")]);
+                    r.check(
+                        code.contains("not filled: ")
+                            && !code.contains("998877")
+                            && !code.contains("4455"),
+                        &format!("what a code field holds is not told: {code:.300}"),
+                    );
+                    if form {
+                        let said = fill(
+                            &mut h,
+                            &[
+                                ("Story", "one"),
+                                ("Plain", "two"),
+                                ("Agree", "true"),
+                                ("Red", "true"),
+                                ("Weekly", "true"),
+                                ("Stuck", "true"),
+                                ("Undone", "x"),
+                                ("Undoer", "y"),
+                            ],
+                        );
+                        let kept = h.eval(
+                            tab,
+                            "['Story','Plain','Agree','Red','Weekly'].map(kept).join('|')",
+                        );
+                        r.check(
+                            kept.as_deref() == Ok("one|two|true|true|true"),
+                            &format!("one call fills each kind of field: {kept:?}"),
+                        );
+                        r.check(
+                            said.matches("\"ok\":true").count() == 6
+                                && said.matches("\"ok\":false").count() == 2,
+                            &format!("and says which two did not hold: {said:.1500}"),
+                        );
+                    }
+                    if form {
+                        let said = fill(&mut h, &[("Later", "0812345678")]);
+                        r.check(
+                            said.contains("in its own way"),
+                            &format!("what the page did a moment later is said: {said:.300}"),
+                        );
+                        // Judged as a plain field, and a password by the time it is its turn.
+                        let said = fill(&mut h, &[("Turner", "x"), ("Turned", "y")]);
+                        r.check(
+                            said.contains("made the field something else"),
+                            &format!("a field that changed is left alone: {said:.500}"),
+                        );
+                        // Too many slow fields for one call: it answers in time and says which.
+                        let many: Vec<_> = ["Plain", "Nopaste", "Listed", "Joined", "Story"]
+                            .into_iter()
+                            .chain(["Turner", "Plain", "Nopaste"])
+                            .map(|name| (name, "late"))
+                            .collect();
+                        let said = fill(&mut h, &many);
+                        r.check(
+                            said.contains("\"results\":") && said.contains("out of time"),
+                            &format!("a long call says what is left: {said:.900}"),
+                        );
+                        // Stop, while it works: nothing more is typed.
+                        let _ = h.eval(tab, "$('City').value=''");
+                        let fields = vec![
+                            (ref_of("Plain"), "stopped here".to_owned()),
+                            (ref_of("City"), "after stop".to_owned()),
+                        ];
+                        let _ = h.apply(&Effect::AgentFillForm {
+                            tab,
+                            fields,
+                            max_chars: 20_000,
+                            reply: ReplyId(999_999),
+                            max_units: MAX_EVAL,
+                        });
+                        h.pump_for(300);
+                        let _ = h.apply(&Effect::AgentCancel {
+                            tab,
+                            reply: ReplyId(999_999),
+                        });
+                        h.pump_for(4_000);
+                        let after = h.eval(tab, "$('City').value+'|'+kept('Plain')");
+                        r.check(
+                            after
+                                .as_ref()
+                                .is_ok_and(|t| t.starts_with('|') && !t.contains("stopped here")),
+                            &format!("nothing is typed after Stop: {after:?}"),
+                        );
+                    }
+                    let sent = h.eval(tab, "sent.join(',')");
+                    r.check(
+                        sent.as_deref() == Ok(""),
+                        &format!("nothing was sent: {sent:?}"),
+                    );
+                }
+                // The same editor in another site's frame, which is a process of its own.
+                let page = url(port, "/agent-editor-framed");
+                let made = create_and_load(&mut h, T3, page, false, StoreKey::World, r);
+                r.check(made.is_some(), "the page loads");
+                h.pump_for(500);
+                let look = |h: &mut Harness| {
+                    h.agent(|reply| Effect::AgentSnapshot {
+                        tab: T3,
+                        mode: SnapshotMode::Full,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_default()
+                };
+                let ref_id = look(&mut h)
+                    .split_once("\\\"Story\\\"")
+                    .and_then(|(_, after)| after.split_once("[ref="))
+                    .and_then(|(_, id)| id.split_once(']'))
+                    .map(|(id, _)| id.to_owned())
+                    .unwrap_or_default();
+                r.check(
+                    ref_id.starts_with('f'),
+                    &format!("a ref in the frame: {ref_id}"),
+                );
+                let said = h
+                    .agent(|reply| Effect::AgentFillForm {
+                        tab: T3,
+                        fields: vec![(ref_id, "framed words".to_owned())],
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    })
+                    .unwrap_or_else(|e| e);
+                let after = look(&mut h);
+                r.check(
+                    said.contains("\"ok\":true")
+                        && after.contains("framed words")
+                        && !after.contains("old wordsframed"),
+                    &format!("an editor in a frame is filled: {said:.300}"),
+                );
+                // Stop, while a page never drawn is being drawn for a click: no click.
+                for (tab, stop) in [(TabId(4), true), (TabId(5), false)] {
+                    let made = h.apply(&Effect::CreateView {
+                        tab,
+                        url: Some(url(port, "/agent-leaf-clear")),
+                        private: false,
+                        share_store_with: None,
+                        store: StoreKey::World,
+                    });
+                    let loaded = h.wait_for(10_000, |e| *e == WebEvent::LoadFinished { tab });
+                    r.check(made.is_ok() && loaded.is_some(), "the page loads");
+                    let _ = h.agent(|reply| Effect::AgentSnapshot {
+                        tab,
+                        mode: SnapshotMode::Interactive,
+                        ref_id: None,
+                        frame: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    let reply = ReplyId(888_888);
+                    let _ = h.apply(&Effect::AgentAct {
+                        tab,
+                        ref_id: "e1".to_owned(),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    if stop {
+                        let _ = h.apply(&Effect::AgentCancel { tab, reply });
+                    }
+                    h.pump_for(2_500);
+                    let shown = h.eval(tab, "document.querySelector('button').textContent");
+                    r.check(
+                        shown.as_ref().is_ok_and(|t| t.contains("clicked") != stop),
+                        &format!("clicked unless stopped ({stop}): {shown:?}"),
+                    );
+                }
+            }
+
+            "agent_sees_only_the_frames_of_its_own_tab" => {
+                // WebView2 lists the frames of every tab; a tab's answers may only hold its own.
+                for (tab, path, private) in [
+                    (T1, "/agent-nested", false),
+                    (T2, "/agent-framed", false),
+                    (T3, "/agent-framed", true),
+                    (TabId(4), "/second", false),
+                    (TabId(5), "/second", true),
+                ] {
+                    let page = url(port, path);
+                    let made = create_and_load(&mut h, tab, page, private, StoreKey::World, r);
+                    r.check(made.is_some(), "the page loads");
+                }
+                h.pump_for(1_000);
+                for (tab, mine) in [
+                    (T1, &["outer", "deep"][..]),
+                    (T2, &["clear", "under"]),
+                    (T3, &["clear", "under"]),
+                    (TabId(4), &[]),
+                    (TabId(5), &[]),
+                ] {
+                    let tree = h
+                        .agent(|reply| Effect::AgentSnapshot {
+                            tab,
+                            mode: SnapshotMode::Interactive,
+                            ref_id: None,
+                            frame: None,
+                            max_chars: 20_000,
+                            reply,
+                            max_units: MAX_EVAL,
+                        })
+                        .unwrap_or_else(|e| e);
+                    for name in ["outer", "deep", "clear", "under"] {
+                        let seen = tree.matches(&format!("button \\\"{name}")).count();
+                        let want = usize::from(mine.contains(&name));
+                        r.check(
+                            seen == want,
+                            &format!("{tab:?}: button {name} seen {seen} times, not {want}"),
+                        );
+                    }
+                    // A frame that is not its own cannot be named either.
+                    let act = h.agent(|reply| Effect::AgentAct {
+                        tab,
+                        ref_id: format!("f{}:e1", mine.len().saturating_add(1)),
+                        action: AgentAction::Click,
+                        value: None,
+                        keys: None,
+                        checked: None,
+                        max_chars: 20_000,
+                        reply,
+                        max_units: MAX_EVAL,
+                    });
+                    r.check(
+                        !act.as_ref().is_ok_and(|a| a.contains("clicked")),
+                        &format!("{tab:?}: no click in another tab's frame: {act:?}"),
+                    );
+                }
             }
 
             other => {

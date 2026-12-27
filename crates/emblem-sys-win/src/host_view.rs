@@ -16,13 +16,13 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use emblem_primitives::SurfaceId;
-use gpui::{Bounds, Pixels};
+use gpui::{Bounds, Pixels, Point, point, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
-    HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_OR, SetWindowRgn,
-    ValidateRect,
+    HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_OR, ScreenToClient,
+    SetWindowRgn, ValidateRect,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
@@ -326,6 +326,20 @@ pub(crate) fn physical_rect(bounds: Bounds<Pixels>, scale: f32) -> (i32, i32, i3
     (x, y, w, h)
 }
 
+/// Physical client pixels as logical ones, at `scale`.
+fn logical_point(at: (i32, i32), scale: f32) -> Point<Pixels> {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let logical = |v: i32| {
+        let v = i16::try_from(v.clamp(-30_000, 30_000)).unwrap_or(0);
+        px(f32::from(v) / s)
+    };
+    point(logical(at.0), logical(at.1))
+}
+
 /// Converts logical GPUI `bounds` relative to `parent_hwnd`'s client area into screen physical
 /// `(x, y, w, h)` for an owned popup window.
 pub(crate) fn screen_physical_rect(
@@ -515,6 +529,14 @@ impl HostView {
     /// The Win32 `HWND` GPUI draws into.
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// A point of the screen, in physical pixels, as a point of the window in logical ones.
+    pub fn from_screen(&self, at: (i32, i32)) -> Point<Pixels> {
+        let mut pt = POINT { x: at.0, y: at.1 };
+        // SAFETY: `ScreenToClient` converts a point for our live window.
+        let _ok = unsafe { ScreenToClient(self.hwnd, &mut pt) };
+        logical_point((pt.x, pt.y), dpi_scale(self.hwnd))
     }
 
     /// Registers an owned overlay to move automatically with the main window.
@@ -734,6 +756,12 @@ impl HostView {
         };
         // SAFETY: `IsWindow` and `SetFocus` on a live child `HWND` on the UI thread.
         unsafe { IsWindow(Some(hwnd)).as_bool() && SetFocus(Some(hwnd)).is_ok() }
+    }
+
+    /// Does the main window itself hold the keyboard: no page in it, and no overlay above it?
+    pub fn gpui_has_focus(&self) -> bool {
+        // SAFETY: `GetFocus` returns the calling thread's focused window (or null).
+        unsafe { GetFocus() == self.hwnd }
     }
 
     /// The page surface that currently holds Win32 keyboard focus (its container or any WebView2
@@ -1162,6 +1190,13 @@ mod tests {
         assert_eq!(physical_rect(b, 1.25), (250, 45, 1000, 750));
         assert_eq!(physical_rect(b, 1.5), (300, 54, 1200, 900));
         assert_eq!(physical_rect(b, 2.0), (400, 72, 1600, 1200));
+    }
+
+    #[test]
+    fn a_physical_point_is_logical_at_the_windows_scale() {
+        assert_eq!(logical_point((300, 54), 1.0), point(px(300.0), px(54.0)));
+        assert_eq!(logical_point((300, 54), 1.5), point(px(200.0), px(36.0)));
+        assert_eq!(logical_point((300, -54), 0.0), point(px(300.0), px(-54.0)));
     }
 
     #[test]
