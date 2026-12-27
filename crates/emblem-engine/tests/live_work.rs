@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use emblem_blueprint::{Flags, Settings};
 use emblem_domain::{BrowserState, Life, Tab};
+use emblem_engine::agent_access::{AgentGrant, AgentMode};
 use emblem_engine::{Call, Capabilities, Effect, Engine, Outcome, Registry, WebEvent, cmds};
-use emblem_primitives::{ReplyId, SiteUrl, TabId};
+use emblem_primitives::{ReplyId, SiteUrl, SpaceId, TabId};
 use emblem_testkit::{FakeClock, FakeHost, FakeWeb};
 use serde_json::{Value, json};
 
@@ -363,6 +364,56 @@ fn a_pin_that_was_behind_already_sleeps_at_once() -> Res<()> {
     w.ui("space.new", json!({ "name": "Elsewhere" }))?;
     assert_eq!(w.tab(pin)?.life, Life::Sleeping);
     assert_eq!(w.asks(pin).len(), 1);
+    Ok(())
+}
+
+/// An agent gives a sleeping pin of a space it may use a page (#168): the pin wakes for it. It held
+/// nothing before, so nothing ended, and the page is there for the agent's next call.
+#[test]
+fn a_pin_an_agent_woke_in_a_space_not_shown_stays_awake_for_it() -> Res<()> {
+    let (mut w, pin) = pin_left(|_, _| {})?;
+    w.answer(pin, false, false)?;
+    assert_eq!(w.tab(pin)?.life, Life::Sleeping);
+
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_access", "value": true }),
+    )?;
+    let asked = w.engine.execute(
+        "agent.requestSession",
+        json!({
+            "client": "test", "version": "1", "mode": "act", "approval": false,
+            "peer": { "pid": 42, "path": "/bin/agent", "signing": "none" },
+        }),
+        Call::script(),
+        &mut w.web,
+        &mut w.host,
+    )?;
+    let Outcome::Pending(reply) = asked else {
+        return Err("no session was asked for".into());
+    };
+    w.event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(AgentMode::Act),
+        once: false,
+        spaces: vec![SpaceId::FIRST],
+    });
+    let answer = w.host.replies.iter().find(|(r, _)| *r == reply);
+    let session = answer.ok_or("no answer")?.1.clone()?["session"]
+        .as_u64()
+        .ok_or("no session")?;
+    let agent = Call::script_for_agent(AgentGrant::approved(session, AgentMode::Act));
+    w.run(
+        "tab.navigate",
+        json!({ "id": pin, "url": "https://music.example/next" }),
+        agent,
+    )?;
+    assert_eq!(w.tab(pin)?.life, Life::Background, "it woke");
+    w.event(WebEvent::Committed {
+        tab: pin,
+        url: SiteUrl::parse("https://music.example/next")?,
+    });
+    assert_eq!(w.tab(pin)?.life, Life::Background, "and stays");
     Ok(())
 }
 

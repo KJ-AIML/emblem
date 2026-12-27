@@ -192,8 +192,8 @@ pub(super) fn on_timer(ctx: &mut Ctx<'_>, reply: ReplyId) {
     }
 }
 
-/// `tab` holds `hold` now, and floats a video or not. A pin of a space that is not shown, with
-/// nothing left to hold it, goes to sleep as it would have when the space was left.
+/// `tab` holds `hold` now, and floats a video or not. A pin of a space that is not shown, whose last
+/// hold this ended, goes to sleep as it would have when the space was left.
 fn change(ctx: &mut Ctx<'_>, tab: &Tab, hold: Hold, pip: bool) {
     if hold != tab.hold {
         ctx.emit(Event::TabHold { id: tab.id, hold });
@@ -205,7 +205,10 @@ fn change(ctx: &mut Ctx<'_>, tab: &Tab, hold: Hold, pip: bool) {
         });
     }
     let st = ctx.state();
-    if !ctx.caps().live_work || !tab.pinned || st.strip.get(tab.id).is_some() {
+    // Something has to have ended: a pin an agent just woke there (#168) held nothing before either,
+    // and goes by the normal timer.
+    let held = tab.hold.any() || tab.pip;
+    if !ctx.caps().live_work || !held || !tab.pinned || st.strip.get(tab.id).is_some() {
         return;
     }
     let alone = Strip {
