@@ -45,7 +45,7 @@ use crate::{eval, wk};
 const HANDLER_NAME: &str = "emblemAgentFrame";
 
 /// Maximum tracked child frames per tab (bounds memory and parallel eval fan-out).
-const MAX_FRAMES_PER_TAB: usize = 32;
+pub(crate) const MAX_FRAMES_PER_TAB: usize = 32;
 
 /// Isolated-world script injected into every frame (`forMainFrameOnly: false`).
 const FRAME_REGISTER_SCRIPT: &str = "\
@@ -179,7 +179,7 @@ pub(crate) fn install(
 
 /// Runs `script` in `world` on `web` in `frame` (`None` = main frame), calling `on_done` on the
 /// main thread with `Result<String, String>`.
-fn eval_in_frame(
+pub(crate) fn eval_in_frame(
     web: &WKWebView,
     world: &WKContentWorld,
     frame: Option<&WKFrameInfo>,

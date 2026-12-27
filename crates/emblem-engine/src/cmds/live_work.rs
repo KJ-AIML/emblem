@@ -35,6 +35,75 @@ pub(super) fn all() -> Vec<CommandSpec> {
     vec![spec::<TabAskLiveWork>()]
 }
 
+/// The question. Its answer is `none`, `text`, `floats` or `both`.
+///
+/// Text counts when a text field's value is not the one the page came with, when the person changed
+/// the field (`:user-valid`, `:user-invalid`: a page may write the typed value back as the field's
+/// default, as React does), or when the field has the caret and is not empty (what was typed last is
+/// not "changed" until the caret leaves). A rich editor with anything in it counts, since nothing
+/// says who wrote it. Fields inside a closed shadow root cannot be seen.
+pub const LIVE_WORK_SCRIPT: &str = r#"(() => {
+  const NOT_TEXT = ['hidden', 'button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'range',
+    'color', 'file'];
+  const changed = (el) => {
+    try { return el.matches(':user-valid, :user-invalid'); } catch (e) { return false; }
+  };
+  const field = (el, root) => el.value !== '' &&
+    (el.value !== el.defaultValue || changed(el) || root.activeElement === el);
+  const text = (root) => {
+    for (const el of root.querySelectorAll('input, textarea')) {
+      if ((el.localName === 'textarea' || !NOT_TEXT.includes(el.type)) && field(el, root)) {
+        return true;
+      }
+    }
+    for (const el of root.querySelectorAll('[contenteditable]')) {
+      if (el.isContentEditable && el.textContent.trim() !== '') { return true; }
+    }
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot && text(el.shadowRoot)) { return true; }
+    }
+    return false;
+  };
+  const typed = text(document) ||
+    (document.designMode === 'on' && !!document.body && document.body.textContent.trim() !== '');
+  const own = globalThis.documentPictureInPicture;
+  const floats = !!document.pictureInPictureElement || !!(own && own.window);
+  return typed ? (floats ? 'both' : 'text') : (floats ? 'floats' : 'none');
+})()"#;
+
+/// The longest word a frame may answer with, in UTF-16 units.
+pub const LIVE_WORK_WORD_UNITS: usize = 8;
+
+/// What a page said to `LIVE_WORK_SCRIPT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LiveWorkAnswer {
+    pub text: bool,
+    pub floats: bool,
+}
+
+impl LiveWorkAnswer {
+    /// One frame's word. `None` for anything else.
+    pub fn from_word(word: &str) -> Option<LiveWorkAnswer> {
+        let (text, floats) = match word {
+            "none" => (false, false),
+            "text" => (true, false),
+            "floats" => (false, true),
+            "both" => (true, true),
+            _ => return None,
+        };
+        Some(LiveWorkAnswer { text, floats })
+    }
+
+    /// Two frames of one page together.
+    #[must_use]
+    pub fn and(self, other: LiveWorkAnswer) -> LiveWorkAnswer {
+        LiveWorkAnswer {
+            text: self.text || other.text,
+            floats: self.floats || other.floats,
+        }
+    }
+}
+
 /// How long after its sound stopped a page is still held.
 pub(crate) const SOUND_GAP_MS: u64 = 30_000;
 
@@ -229,5 +298,36 @@ fn change(ctx: &mut Ctx<'_>, tab: &Tab, hold: Hold, pip: bool) {
             tab: tab.id,
             snapshot: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_answers_with_one_of_four_words_and_nothing_else() {
+        let yes_no = |w: &str| LiveWorkAnswer::from_word(w).map(|a| (a.text, a.floats));
+        assert_eq!(yes_no("none"), Some((false, false)));
+        assert_eq!(yes_no("text"), Some((true, false)));
+        assert_eq!(yes_no("floats"), Some((false, true)));
+        assert_eq!(yes_no("both"), Some((true, true)));
+        for other in ["", "None", "my secret", "text "] {
+            assert_eq!(yes_no(other), None, "{other}");
+        }
+        let longest = ["none", "text", "floats", "both"].map(str::len);
+        assert!(longest.iter().all(|n| *n <= LIVE_WORK_WORD_UNITS));
+    }
+
+    /// Nothing a page holds may come back in the answer: every way out of the script is one of the
+    /// four words.
+    #[test]
+    fn the_script_returns_only_the_words() {
+        assert_eq!(LIVE_WORK_SCRIPT.matches("return typed ?").count(), 1);
+        let last = LIVE_WORK_SCRIPT.lines().rev().nth(1).unwrap_or_default();
+        assert_eq!(
+            last.trim(),
+            "return typed ? (floats ? 'both' : 'text') : (floats ? 'floats' : 'none');"
+        );
     }
 }

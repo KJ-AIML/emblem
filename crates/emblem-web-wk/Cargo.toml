@@ -41,6 +41,7 @@ libc.workspace = true
 sha1_smol.workspace = true
 
 [dev-dependencies]
+emblem-blueprint.workspace = true
 emblem-testkit.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

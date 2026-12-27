@@ -1281,6 +1281,7 @@ version = "0.1.7"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
+ "emblem-blueprint",
  "emblem-domain",
  "emblem-engine",
  "emblem-primitives",

@@ -167,6 +167,7 @@ pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
 pub use field::NO_SUCH_PAGE;
 pub(crate) use live_work::can_be_asked;
+pub use live_work::{LIVE_WORK_SCRIPT, LIVE_WORK_WORD_UNITS, LiveWorkAnswer};
 pub(crate) use page::text_answer;
 pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, page_text_script};
 pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
