@@ -1536,6 +1536,75 @@ fn navigate_without_a_view_updates_the_url_only() -> Res<()> {
     Ok(())
 }
 
+/// #168: a script's `tab.navigate` loads the page now, whatever state the tab off screen is in:
+/// nothing else would wake it, and every page tool would refuse it. The selection stays, and the
+/// tab sleeps again by the normal rule, counted from now.
+#[test]
+fn a_scripts_navigate_wakes_a_tab_that_has_no_view() -> Res<()> {
+    let page = |id: TabId| -> Res<Effect> {
+        Ok(Effect::CreateView {
+            tab: id,
+            url: Some(url("https://c.example/")?),
+            private: false,
+            share_store_with: None,
+            store: StoreKey::World,
+        })
+    };
+    let go = |id: TabId| json!({ "id": id.0, "url": "https://c.example/" });
+    let awake = |w: &mut World, id: TabId, front: TabId, what: &str| -> Res<()> {
+        assert_eq!(w.selected(), Some(front), "{what}");
+        assert_eq!(w.life(id)?, Life::Background, "{what}");
+        assert!(w.tab(id)?.loading, "{what}");
+        // The next tick leaves it: it is in use now. It can be waited on and read.
+        w.internal("tabs.tick", json!({}))?;
+        assert_eq!(w.life(id)?, Life::Background, "{what}");
+        w.web_event(WebEvent::LoadFinished { tab: id })?;
+        w.script("tab.wait", json!({ "id": id.0, "timeout_ms": 1000 }))?;
+        Ok(())
+    };
+
+    // Asleep: the page it kept is forgotten, and the new one is the only one that loads.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    let n = w.web.applied.len();
+    w.script("tab.navigate", go(b))?;
+    let forget = Effect::DestroyView {
+        tab: b,
+        snapshot: false,
+    };
+    assert_eq!(w.web.applied.get(n..), Some(&[forget, page(b)?][..]));
+    awake(&mut w, b, a, "asleep")?;
+    // It sleeps again when its time has come.
+    w.clock.set(2 * SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+
+    // Restored and never loaded.
+    let mut w = World::new()?;
+    w.restore(&unpinned(&pages(2)), Some(0))?;
+    let (one, two) = (TabId(1), TabId(2));
+    assert_eq!(w.life(two)?, Life::Record);
+    w.clock.set(SLEEP_AFTER);
+    let n = w.web.applied.len();
+    w.script("tab.navigate", go(two))?;
+    assert_eq!(w.web.applied.get(n..), Some(&[page(two)?][..]));
+    awake(&mut w, two, one, "a record")?;
+
+    // Crashed.
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.web_event(WebEvent::ContentCrashed { tab: b })?;
+    assert!(matches!(w.life(b)?, Life::Crashed { .. }));
+    w.script("tab.navigate", go(b))?;
+    assert_eq!(w.web.applied.last(), Some(&page(b)?));
+    awake(&mut w, b, a, "crashed")
+}
+
 #[test]
 fn navigate_a_selected_tab_without_a_view_creates_it() -> Res<()> {
     let mut w = World::new()?;

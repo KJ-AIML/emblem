@@ -791,6 +791,9 @@ impl BrowserState {
             Event::TabLoadBegan { id, at } => {
                 if let Some(tab) = self.tab_mut(*id) {
                     tab.load_began = Some(*at);
+                    // Asked for now, so in use now: a tab woken off screen for a script (#168) does
+                    // not go back to sleep at the next tick for the time it slept.
+                    tab.last_used = *at;
                     // Another load (a reload, a history move): what failed before is not this one.
                     tab.failed = None;
                 }
