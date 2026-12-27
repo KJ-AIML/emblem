@@ -2838,6 +2838,7 @@ impl Engine {
             | WebEvent::SignInSent { .. }
             | WebEvent::SignInName { .. }
             | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInRefused { .. }
             | WebEvent::SignInChecked { .. } => {}
         }
         None

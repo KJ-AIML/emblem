@@ -580,6 +580,9 @@ pub enum WebEvent {
     },
     /// The sign-in form went away in place.
     SignInFormsGone { tab: TabId },
+    /// The person moved on from a sign-in this page sent, its password box still there: the page
+    /// did not take the password.
+    SignInRefused { tab: TabId },
     /// The answer to an `Effect::VaultCheckSignIn`: is a password box still on the page?
     SignInChecked {
         tab: TabId,
@@ -795,6 +798,7 @@ mod tests {
                 user: Username::new("t4-user").unwrap(),
             },
             WebEvent::SignInFormsGone { tab: TabId(1) },
+            WebEvent::SignInRefused { tab: TabId(1) },
             WebEvent::SignInChecked {
                 tab: TabId(1),
                 hold: HoldId(3),

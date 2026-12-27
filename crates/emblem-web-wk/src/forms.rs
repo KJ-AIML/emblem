@@ -25,7 +25,7 @@
 //! (`frameInfo.securityOrigin`) is that page's (review H1: a page that is leaving is never
 //! named by the site it goes to); at most `RATE_PER_S` messages a second per view (`Bucket`, monotonic clock). The body is a
 //! dictionary whose keys are exactly the kind's, `kind` one of `focus`, `left`, `sent`, `name`,
-//! `gone`, every value of its exact type (a boolean is not a number), a user name at most
+//! `gone`, `refused`, every value of its exact type (a boolean is not a number), a user name at most
 //! `MAX_USER_CHARS` characters, a password 1 to `MAX_PASSWORD_BYTES` bytes, neither with a control
 //! character (nor half a surrogate pair), a rectangle's four numbers finite and in
 //! `0..=MAX_RECT`. Anything else is dropped, and nothing of its content is logged.
@@ -161,6 +161,7 @@ pub(crate) enum Msg {
         user: Username,
     },
     Gone,
+    Refused,
 }
 
 /// The type of a value in a message's body.
@@ -248,7 +249,7 @@ fn rect_of<D: Dict>(rect: &D) -> Option<PageRect> {
     })
 }
 
-/// The message `body` holds, or `None` when it is not exactly one of the five.
+/// The message `body` holds, or `None` when it is not exactly one of the six.
 pub(crate) fn read_message<D: Dict>(body: &D) -> Option<Msg> {
     match word(body, "kind")?.as_str() {
         "focus" => {
@@ -267,6 +268,7 @@ pub(crate) fn read_message<D: Dict>(body: &D) -> Option<Msg> {
         }
         "left" => exactly(body, &["kind"]).then_some(Msg::Left),
         "gone" => exactly(body, &["kind"]).then_some(Msg::Gone),
+        "refused" => exactly(body, &["kind"]).then_some(Msg::Refused),
         "sent" => {
             if !exactly(body, &["kind", "user", "password"]) {
                 return None;
@@ -891,6 +893,7 @@ impl Forms {
             },
             Msg::Left => WebEvent::SignInFieldLeft { tab },
             Msg::Gone => WebEvent::SignInFormsGone { tab },
+            Msg::Refused => WebEvent::SignInRefused { tab },
             Msg::Name { user } => WebEvent::SignInName { tab, page, user },
             Msg::Sent { user, password } => {
                 let Some(site) = Site::of_url(&page) else {
@@ -1376,6 +1379,10 @@ mod tests {
             read_message(&fake(&[("kind", s("gone"))])),
             Some(Msg::Gone)
         ));
+        assert!(matches!(
+            read_message(&fake(&[("kind", s("refused"))])),
+            Some(Msg::Refused)
+        ));
         match read_message(&sent(s(" t4-user "), s("Throwaway-Pass-1"))) {
             Some(Msg::Sent { user, password }) => {
                 assert_eq!(user.as_str(), "t4-user");
@@ -1411,6 +1418,10 @@ mod tests {
             (
                 "gone with an extra key",
                 fake(&[("kind", s("gone")), ("tab", V::N(1.0))]),
+            ),
+            (
+                "refused with an extra key",
+                fake(&[("kind", s("refused")), ("user", s("a"))]),
             ),
             (
                 "focus: unknown field",

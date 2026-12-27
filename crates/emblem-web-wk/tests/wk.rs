@@ -181,6 +181,7 @@ const TESTS: &[&str] = &[
     "forms_sent_then_checked",
     "forms_focus_says_where_the_field_is",
     "forms_gone_in_place",
+    "forms_a_refusal_in_place_is_told_when_the_person_moves_on",
     "forms_frame_gives_no_events",
     "forms_a_same_origin_frame_is_not_heard",
     "forms_first_step_gives_its_name",
@@ -5365,6 +5366,9 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         "forms_sent_then_checked" => forms_sent_then_checked(mtm, port, r),
         "forms_focus_says_where_the_field_is" => forms_focus_says_where_the_field_is(mtm, port, r),
         "forms_gone_in_place" => forms_gone_in_place(mtm, port, r),
+        "forms_a_refusal_in_place_is_told_when_the_person_moves_on" => {
+            forms_a_refusal_in_place_is_told_when_the_person_moves_on(mtm, port, r)
+        }
         "forms_frame_gives_no_events" => forms_frame_gives_no_events(mtm, port, r),
         "forms_a_same_origin_frame_is_not_heard" => {
             forms_a_same_origin_frame_is_not_heard(mtm, port, r)
@@ -12965,6 +12969,21 @@ fn vault_page(path: &str) -> String {
              </script>",
             inplace = name == "inplace"
         ),
+        "nope" => format!(
+            "{VAULT_FORM}<script>\
+             var f = document.getElementById('f');\
+             f.addEventListener('submit', function (e) {{ e.preventDefault(); }});\
+             f.insertAdjacentHTML('beforeend', '<button id=\"inform\">Forgot password?</button>');\
+             </script><div style=\"position:absolute;left:40px;top:260px\">\
+             <p><a id=\"link\" href=\"/vault/ok\">Help</a> <a id=\"blink\" role=\"button\" href=\"/vault/ok\">Help</a>\
+             <a id=\"slink\" role=\"button\" href=\"/vault/ok\" onclick=\"event.preventDefault()\">Sign in</a>\
+             <a id=\"hash\" href=\"#more\">More</a> <a id=\"hashlost\" href=\"#/lost\">Forgot?</a></p>\
+             <p><button id=\"lost\">Forgot password?</button> <button id=\"thai\">ลืมรหัสผ่าน</button>\
+             <button id=\"other\">Continue with Google</button> <button id=\"close\" aria-label=\"Close\"></button>\
+             <button id=\"cross\">×</button></p>\
+             <p><button id=\"again\">Sign in</button> <button id=\"eye\">Show</button>\
+             <button id=\"reset\">Reset password</button></p><p id=\"blank\">Wrong password</p></div>"
+        ),
         "step1" => "<form id=\"f\" action=\"/vault/step2\" style=\"margin:40px\">\
              <label for=\"e\">Email</label><input id=\"e\" type=\"email\" name=\"email\" autocomplete=\"username\">\
              <button id=\"n\" type=\"submit\">Next</button></form>\
@@ -13095,6 +13114,7 @@ fn is_sign_in(e: &WebEvent) -> bool {
             | WebEvent::SignInSent { .. }
             | WebEvent::SignInName { .. }
             | WebEvent::SignInFormsGone { .. }
+            | WebEvent::SignInRefused { .. }
             | WebEvent::SignInChecked { .. }
     )
 }
@@ -13704,6 +13724,186 @@ fn forms_gone_in_place(mtm: MainThreadMarker, port: u16, r: &mut Report) {
         sent.is_some() && gone == Some(WebEvent::SignInFormsGone { tab: T1 }) && ms >= 300,
         format!("{sent:?} {gone:?} {ms} ms"),
     );
+}
+
+/// #15: a page that refuses a password without loading another leaves its box there. The person
+/// moving on from it says so (`SignInRefused`); a button that gives the sign-in up never sends what
+/// is in the boxes; and nothing the page's own script presses counts.
+fn forms_a_refusal_in_place_is_told_when_the_person_moves_on(
+    mtm: MainThreadMarker,
+    port: u16,
+    r: &mut Report,
+) {
+    let Some(mut h) = vault_harness(mtm, port, true, r) else {
+        return;
+    };
+    let told = |h: &H| {
+        (
+            h.count(|e| matches!(e, WebEvent::SignInRefused { tab } if *tab == T1)),
+            h.count(|e| matches!(e, WebEvent::SignInSent { .. })) > 0,
+        )
+    };
+    // (what is pressed, SignInRefused, is it sent again)
+    for (id, refused, sent) in [
+        ("link", 1, false),
+        ("blink", 1, false),
+        ("hashlost", 1, false),
+        ("lost", 1, false),
+        ("inform", 1, false),
+        ("thai", 1, false),
+        ("other", 1, false),
+        ("close", 1, false),
+        ("cross", 1, false),
+        ("slink", 0, true),
+        ("again", 0, true),
+        ("eye", 0, true),
+        ("reset", 0, true),
+        ("hash", 0, false),
+        ("blank", 0, false),
+    ] {
+        // The page a link went to has loaded too: its events are not this page's.
+        h.seen.clear();
+        h.open(T1, "/vault/nope", false);
+        let _ = submit_sign_in(&mut h, T1);
+        let first = h.wait(3000, |e| matches!(e, WebEvent::SignInSent { .. }));
+        h.spin(50);
+        h.seen.clear();
+        let clicked = click_id(&mut h, T1, id);
+        h.spin(300);
+        r.check(
+            &format!("after a refusal in place, a click on #{id}"),
+            first.is_some() && clicked && told(&h) == (refused, sent),
+            format!("clicked {clicked}, (refused, sent) {:?}", told(&h)),
+        );
+        let _ = h.apply(Effect::DestroyView {
+            tab: T1,
+            snapshot: false,
+        });
+    }
+
+    // Half a password that was never sent, then "Forgot password?": nothing is held.
+    h.open(T1, "/vault/nope", false);
+    let _ = h.eval(T1, "document.getElementById('p').value = 'half'; 1");
+    h.seen.clear();
+    let clicked = click_id(&mut h, T1, "lost") && click_id(&mut h, T1, "inform");
+    h.spin(300);
+    r.check(
+        "a password never sent, then the button: nothing is sent or told",
+        clicked && told(&h) == (0, false),
+        format!("{:?}", told(&h)),
+    );
+
+    // Another password typed over the one sent: told once.
+    let _ = submit_sign_in(&mut h, T1);
+    let _ = h.wait(3000, |e| matches!(e, WebEvent::SignInSent { .. }));
+    let _ = h.eval(T1, "document.getElementById('p').focus(); 1");
+    h.spin(50);
+    h.seen.clear();
+    press_key(&h, T1, "a", 0);
+    h.spin(200);
+    press_key(&h, T1, "a", 0);
+    h.spin(200);
+    let typed = h.eval(T1, "String(document.getElementById('p').value.length)");
+    r.check(
+        "typing over the password that was sent: told once",
+        told(&h) == (1, false) && typed.as_deref() != Ok("16"),
+        format!("{:?} length {typed:?}", told(&h)),
+    );
+
+    let _ = submit_sign_in(&mut h, T1);
+    let _ = h.wait(3000, |e| matches!(e, WebEvent::SignInSent { .. }));
+    h.spin(50);
+    h.seen.clear();
+    press_key(&h, T1, "\u{1b}", 53);
+    h.spin(200);
+    r.check(
+        "Escape with the box still there: told",
+        told(&h) == (1, false),
+        format!("{:?}", told(&h)),
+    );
+
+    // The page's own script presses its link when the sign-in worked: the next page decides.
+    let _ = submit_sign_in(&mut h, T1);
+    let _ = h.wait(3000, |e| matches!(e, WebEvent::SignInSent { .. }));
+    h.spin(50);
+    h.seen.clear();
+    let _ = h.eval(T1, "document.getElementById('link').click(); 1");
+    let went = h.wait(3000, |e| matches!(e, WebEvent::Committed { .. }));
+    r.check(
+        "a link the page's own script presses is not the person moving on",
+        went.is_some() && told(&h) == (0, false),
+        format!("{went:?} {:?}", told(&h)),
+    );
+
+    // Leaving by the browser: the page being left answers before the next one is there.
+    h.open(T2, "/vault/nope", false);
+    let _ = submit_sign_in(&mut h, T2);
+    let Some(WebEvent::SignInSent { hold, .. }) =
+        h.wait(3000, |e| matches!(e, WebEvent::SignInSent { .. }))
+    else {
+        r.check("a sign-in is sent", false, String::new());
+        return;
+    };
+    h.seen.clear();
+    let _ = h.apply(Effect::VaultCheckSignIn { tab: T2, hold });
+    let to = h.url("/vault/ok");
+    let _ = h.apply(Effect::Navigate { tab: T2, url: to });
+    let _ = h.wait(3000, |e| matches!(e, WebEvent::LoadFinished { .. }));
+    let answer = h.seen.iter().position(|e| {
+        matches!(
+            e,
+            WebEvent::SignInChecked {
+                password_box: true,
+                ..
+            }
+        )
+    });
+    let commit = h
+        .seen
+        .iter()
+        .position(|e| matches!(e, WebEvent::Committed { .. }));
+    r.check(
+        "asked, then sent elsewhere: the old page's answer comes first",
+        answer.is_some() && commit.is_some() && answer < commit,
+        format!("answer {answer:?}, commit {commit:?}"),
+    );
+}
+
+/// A real click in the middle of `#id` of `tab`'s page.
+fn click_id(h: &mut H, tab: TabId, id: &str) -> bool {
+    let (Some([x, y, w, t]), Some(web)) = (css_rect(h, tab, id), h.web(tab)) else {
+        return false;
+    };
+    let height = web.bounds().size.height;
+    let (x, y) = (f64::from(x + w / 2.0), f64::from(y + t / 2.0));
+    w > 0.0 && h.click(tab, x, height - y, NSEventModifierFlags::empty())
+}
+
+/// A real key press on `tab`'s view.
+fn press_key(h: &H, tab: TabId, chars: &str, code: u16) {
+    let Some(web) = h.web(tab) else {
+        return;
+    };
+    let chars = NSString::from_str(chars);
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let key = |kind| {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            uptime,
+            h.window.windowNumber(),
+            None,
+            &chars,
+            &chars,
+            false,
+            code,
+        )
+    };
+    if let (Some(down), Some(up)) = (key(NSEventType::KeyDown), key(NSEventType::KeyUp)) {
+        web.keyDown(&down);
+        web.keyUp(&up);
+    }
 }
 
 fn forms_frame_gives_no_events(mtm: MainThreadMarker, port: u16, r: &mut Report) {

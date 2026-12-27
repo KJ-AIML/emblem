@@ -623,6 +623,11 @@ pub fn sign_in_forms_gone(tab: TabId) -> WebEvent {
     WebEvent::SignInFormsGone { tab }
 }
 
+/// `WebEvent::SignInRefused`.
+pub fn sign_in_refused(tab: TabId) -> WebEvent {
+    WebEvent::SignInRefused { tab }
+}
+
 /// `WebEvent::SignInChecked`: the page's answer to `Effect::VaultCheckSignIn`.
 pub fn sign_in_checked(tab: TabId, hold: HoldId, password_box: bool) -> WebEvent {
     WebEvent::SignInChecked {
