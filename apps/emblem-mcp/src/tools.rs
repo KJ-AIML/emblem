@@ -436,7 +436,7 @@ fn all_definitions() -> Value {
         },
         {
             "name": "navigate",
-            "description": "Loads another page in an existing tab. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted.",
+            "description": "Loads another page in an existing tab; one that sleeps, crashed or never loaded wakes for it, in the background. Only http:// and https:// addresses (and about:blank), with no user name in them, are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "tab": tab, "url": url },
@@ -546,7 +546,7 @@ fn all_definitions() -> Value {
         {
             "name": "snapshot",
             "description": format!(
-                "Captures a compact ARIA-like page tree with stable element refs (`e1`, `e2`, ..., and `f1:e1` in child frames) computed in an isolated world that the page cannot see or forge. Password, one-time-code, and payment (`cc-*`) values are masked as `•••`. Pass `since` (a prior `snapshot_id`) for a compact line diff. Note: requires an awake tab with a web view; a sleeping tab returns an `unavailable` error (wake/select the tab first). All page-derived output is returned inside a nonce-delimited untrusted block. Default `max_chars` {DEFAULT_READ_CHARS}, max {MAX_READ_CHARS}."
+                "Captures a compact ARIA-like page tree with stable element refs (`e1`, `e2`, ..., and `f1:e1` in child frames) computed in an isolated world that the page cannot see or forge. Password, one-time-code, and payment (`cc-*`) values are masked as `•••`. Pass `since` (a prior `snapshot_id`) for a compact line diff. Note: requires an awake tab with a web view; a sleeping tab returns an `unavailable` error (`navigate` it to its address to wake it). All page-derived output is returned inside a nonce-delimited untrusted block. Default `max_chars` {DEFAULT_READ_CHARS}, max {MAX_READ_CHARS}."
             ),
             "inputSchema": {
                 "type": "object",
