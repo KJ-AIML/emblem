@@ -1,6 +1,7 @@
 //! `WKFrameInfo` tracking and multi-frame `Effect::AgentSnapshot` evaluation (ADR-009 Slice 1b).
 //!
-//! Only installed in test worlds (`world.is_test()`). Uses public WebKit API exclusively:
+//! Installed in test worlds, and on the real profile when Agent access was on at launch, never in a
+//! private tab there (`crate::tracks_agent_frames`). Uses public WebKit API exclusively:
 //! - a `WKUserScript` (`forMainFrameOnly: false`) in `WKContentWorld` `"Emblem"` posts a tiny
 //!   `"ready"` message from every child iframe (`window !== window.top`);
 //! - `AgentFrameHandler` (`WKScriptMessageHandler` in the `"Emblem"` world) captures each child
@@ -46,7 +47,7 @@ const HANDLER_NAME: &str = "emblemAgentFrame";
 /// Maximum tracked child frames per tab (bounds memory and parallel eval fan-out).
 const MAX_FRAMES_PER_TAB: usize = 32;
 
-/// Isolated-world script injected into every frame (`forMainFrameOnly: false`) in test worlds.
+/// Isolated-world script injected into every frame (`forMainFrameOnly: false`).
 const FRAME_REGISTER_SCRIPT: &str = "\
 (function(){try{if(window!==window.top&&window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.emblemAgentFrame){window.webkit.messageHandlers.emblemAgentFrame.postMessage('ready');}}catch(_){}})();";
 
@@ -147,7 +148,7 @@ impl AgentFrameHandler {
 }
 
 /// Installs the isolated-world frame-registration user script and handler on `controller`.
-/// Called only in test worlds (`world.is_test()`), once per fresh `WKUserContentController`.
+/// Called where `crate::tracks_agent_frames` says so, once per fresh `WKUserContentController`.
 pub(crate) fn install(
     mtm: MainThreadMarker,
     controller: &WKUserContentController,

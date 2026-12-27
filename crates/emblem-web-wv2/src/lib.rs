@@ -842,6 +842,10 @@ impl WvEngine {
     /// Password forms flag hook (no-op until W5; `Capabilities::sign_in_forms == false`).
     pub fn set_forms_enabled(&mut self, _on: bool) {}
 
+    /// Settings › Agent access at launch. Nothing to do: no script is put in a page for an agent
+    /// here, a tab's frames are asked of WebView2 when they are needed.
+    pub fn set_agent_access(&mut self, _on: bool) {}
+
     /// Vault hold hooks (no-ops until W5 while `sign_in_forms == false`).
     pub fn vault_with_hold<R>(&self, _hold: HoldId, _f: impl FnOnce(&Secret) -> R) -> Option<R> {
         None
