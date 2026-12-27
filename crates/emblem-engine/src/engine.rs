@@ -1506,7 +1506,8 @@ impl Engine {
     /// new tab, a copy, a tab that woke, one that came back, a crashed page loaded again), so none
     /// of them can leave a zoomed site at actual size.
     fn zoom_a_new_view(&mut self, tab: TabId, web: &mut dyn WebEngine, host: &mut dyn Host) {
-        let Some(t) = self.state.strip.get(tab) else {
+        let holding = self.state.strip_holding(tab);
+        let Some(t) = holding.and_then(|strip| strip.get(tab)) else {
             return;
         };
         let level = crate::cmds::level_for_new_view(&self.state, t);
@@ -1664,7 +1665,8 @@ impl Engine {
         let Effect::AdoptView { tab, .. } = effect else {
             return;
         };
-        let Some(t) = self.state.strip.get(*tab) else {
+        let holding = self.state.strip_holding(*tab);
+        let Some(t) = holding.and_then(|strip| strip.get(*tab)) else {
             return;
         };
         if t.life != Life::Record {

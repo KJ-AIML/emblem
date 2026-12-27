@@ -257,6 +257,14 @@ impl Strip {
         }
     }
 
+    /// Opens `tab` right after `other`, or after the pair `other` is a page of (never between its two
+    /// pages). It does not select it.
+    pub fn insert_after(&mut self, tab: Tab, other: TabId) -> bool {
+        let last = self.pair_of(other).map_or(other, |pair| pair.right);
+        let at = self.position(last).map_or(self.tabs.len(), |i| i + 1);
+        self.insert_at(tab, at)
+    }
+
     /// `move_to` that keeps pairs whole, with split view on (plan decision 3): a page of a pair
     /// moves with its partner, in their order, so that the page named ends at `to` where it can
     /// (the pair is kept among the unpinned tabs); any other tab that would land between the two
@@ -531,6 +539,21 @@ mod tests {
         assert!(s.insert_after_on_screen(tab(7, Life::Record, 0), false));
         assert_eq!(ids(&s), [1, 2, 7, 3, 8, 9, 4]);
         assert!(s.pairs_hold() && s.splits.is_empty());
+    }
+
+    #[test]
+    fn a_tab_opened_from_a_page_goes_beside_it_or_after_its_pair() {
+        let mut s = strip_of(4, 1);
+        assert!(s.insert_after(tab(9, Life::Record, 0), TabId(3)));
+        assert_eq!(ids(&s), [1, 2, 3, 9, 4]);
+        // From either page of a pair: after both.
+        let mut s = strip_of(4, 1);
+        assert!(s.make_pair(TabId(2), TabId(3), PAIR_EVEN));
+        assert!(s.insert_after(tab(9, Life::Record, 0), TabId(2)));
+        assert!(s.insert_after(tab(8, Life::Record, 0), TabId(3)));
+        assert_eq!(ids(&s), [1, 2, 3, 8, 9, 4]);
+        assert!(!s.pairs_hold(), "the pair still holds");
+        assert_eq!(s.selected, Some(TabId(1)));
     }
 
     #[test]

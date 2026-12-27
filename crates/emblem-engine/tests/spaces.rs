@@ -1571,6 +1571,145 @@ fn a_pop_up_closed_by_its_page_in_a_parked_space_leaves_its_neighbour_for_the_sl
     Ok(())
 }
 
+/// #183: a page of a space that is not on screen opens its tab beside itself, in that space, and
+/// nothing on screen changes.
+#[test]
+fn a_page_in_a_parked_space_opens_its_tab_beside_it() -> Res<()> {
+    let ask = |opener, surface, to: &str, gesture| -> Res<WebEvent> {
+        Ok(WebEvent::Opened {
+            opener,
+            surface,
+            url: Some(emblem_primitives::SiteUrl::parse(to)?),
+            gesture,
+            background: false,
+        })
+    };
+    let mut w = W::standard()?;
+    let a = w.id("a.test")?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    let (here, shown, there) = (w.here(), w.selected(), w.parked(1));
+    let remembered = |w: &W| w.state().parked.get(&sid(1)).and_then(|s| s.selected);
+    let kept = remembered(&w);
+
+    // `window.open` after a press: the page's pending view is adopted, not thrown away.
+    let surface = emblem_primitives::SurfaceId(902);
+    w.web.open_pending(surface);
+    w.web_event(ask(a, Some(surface), "https://login.test/", true)?)?;
+    let pop = w.id("login.test")?;
+    assert_eq!(w.web.adopted, [(pop, surface)]);
+    assert!(w.web.rejected.is_empty());
+    let beside = |w: &W, host: &str| {
+        let strip = w.parked(1);
+        let at = strip.iter().position(|h| h == "a.test")?;
+        (strip.get(at + 1)? == host).then_some(strip.len())
+    };
+    assert_eq!(beside(&w, "login.test"), Some(there.len() + 1));
+    assert_eq!(w.life("login.test")?, Life::Background);
+
+    // No pending view (a new one is made), on the store of the page's own space.
+    w.web_event(ask(a, None, "https://linked.test/", true)?)?;
+    assert_eq!(beside(&w, "linked.test"), Some(there.len() + 2));
+    assert!(
+        w.created_with()
+            .contains(&("linked.test".to_owned(), StoreKey::World))
+    );
+
+    // Its site is zoomed: the new page shows at that level from the start, off screen too.
+    w.ui("space.enter", json!({ "space": 1 }))?;
+    w.ui("page.zoom", json!({ "step": "in" }))?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    w.web_event(ask(a, None, "https://a.test/more", true)?)?;
+    let more = w
+        .state()
+        .tabs_everywhere()
+        .find(|t| {
+            t.url
+                .as_ref()
+                .is_some_and(|u| u.as_str().ends_with("/more"))
+        })
+        .ok_or("no tab on /more")?
+        .id;
+    assert_eq!(w.state().zoom.of_tab(more), 1100);
+    w.web_event(WebEvent::CloseRequested { tab: more })?;
+
+    // Nobody asked for this one: listed on the page, and no tab.
+    let surface = emblem_primitives::SurfaceId(903);
+    w.web.open_pending(surface);
+    w.web_event(ask(a, Some(surface), "https://ad.test/", false)?)?;
+    assert_eq!(w.web.rejected, [surface]);
+    assert_eq!(w.tab("a.test")?.blocked.len(), 1);
+    assert_eq!(w.parked(1).len(), there.len() + 2);
+
+    // The space on screen, its selection and what the other one remembers are as they were.
+    assert_eq!((w.here(), w.selected()), (here, shown));
+    assert_eq!(remembered(&w), kept);
+    Ok(())
+}
+
+/// #183: the tab is as private, and as signed out, as the page that opened it, and a pending view that
+/// went away is made again off screen too.
+#[test]
+fn a_tab_opened_from_a_parked_space_keeps_its_store_and_its_privacy() -> Res<()> {
+    let ask = |opener, surface, to: &str| -> Res<WebEvent> {
+        Ok(WebEvent::Opened {
+            opener,
+            surface,
+            url: Some(emblem_primitives::SiteUrl::parse(to)?),
+            gesture: true,
+            background: false,
+        })
+    };
+    let mut w = W::standard()?;
+    // Space 3 is signed out: it has a store of its own.
+    w.ui("space.enter", json!({ "space": 3 }))?;
+    w.ui("tab.new", json!({ "url": "https://out.test/" }))?;
+    w.ui(
+        "tab.new",
+        json!({ "url": "https://secret.test/", "private": true }),
+    )?;
+    let (out, secret) = (w.id("out.test")?, w.id("secret.test")?);
+    w.ui("space.enter", json!({ "space": 1 }))?;
+
+    // The view it asked for is gone: one is made, on the store of space 3 and not of space 1.
+    w.web.refuse = Some(|e| matches!(e, Effect::AdoptView { .. }));
+    let sent = w.engine.on_web_event(
+        ask(
+            out,
+            Some(emblem_primitives::SurfaceId(904)),
+            "https://out2.test/",
+        )?,
+        &mut w.web,
+        &mut w.host,
+    );
+    sent?;
+    w.web.refuse = None;
+    assert!(w.tab("out2.test")?.life.has_view());
+    assert_eq!(
+        w.created_with().last(),
+        Some(&(
+            "out2.test".to_owned(),
+            StoreKey::Space(ProfileId::personal(), sid(3))
+        ))
+    );
+
+    w.web_event(ask(secret, None, "https://secret2.test/")?)?;
+    assert!(w.tab("secret2.test")?.private);
+    assert_eq!(
+        w.parked(3),
+        [
+            "blank",
+            "out.test",
+            "out2.test",
+            "secret.test",
+            "secret2.test"
+        ]
+    );
+    let saved = serde_json::to_string(&w.last_session()?)?;
+    assert!(saved.contains("out2.test"), "the new tab is saved");
+    assert!(!saved.contains("secret"), "a private one never is");
+    Ok(())
+}
+
 #[test]
 fn the_pressure_sleeper_reaches_the_neighbour_of_a_tab_closed_in_a_parked_space() -> Res<()> {
     let mut w = W::standard()?;
