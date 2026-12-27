@@ -31,6 +31,10 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Done on the Mac 2026-12-28; open on Windows (Mac agent, `fix/pop-up-from-a-parked-space`, #183):** a page in a Space that is not on screen opens a tab.
+- `popup::on_opened` and `Event::TabOpened` (shared code, no OS branch): the tab goes beside its page, in that Space and on its store, in the background. It was thrown away before.
+- **Please check on Windows,** with a real page: a button that calls `window.open` or clicks a `target=_blank` link 0.8 s later, and another Space entered in between. The tab must be there on the way back, with its page, and `window.opener` must still work (`PopupHandoff`).
+
 **Checked on the Mac 2026-12-27, for 0.1.6 (Windows agent, `fix/agent-tells-the-truth`):** what `find` and `act` answer.
 - `agent_find_refs_script(query, max, ref_prefix)` maps the page before it searches, so `find` needs no snapshot first. `emblem-web-wk/src/agent_frames.rs` passes `""` for the main frame and `f<N>:` for the others.
 - `agent.act` answers `url` and `loading` too; `format_agent_act_result` takes the address of before the action. The Mac does not wait for a page to move after a click (G-14), and for a ref in a frame `navigated` is always `false` there.
