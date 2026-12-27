@@ -18,6 +18,10 @@ from this repository:
 cargo build --release -p emblem-mcp     # target/release/emblem-mcp
 ```
 
+An agent finds the order of work, and what to do when a call is refused, in the skill
+[`.claude/skills/emblem-browser`](../../.claude/skills/emblem-browser/SKILL.md). Claude Code picks it up
+in this repository; to use it elsewhere, copy that folder to `~/.claude/skills/`.
+
 ## Test worlds
 
 `emblem-mcp --world NAME` drives a test world with plain script calls, as it always has, and **it
