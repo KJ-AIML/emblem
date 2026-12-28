@@ -2,8 +2,10 @@
 //! day (Today, Yesterday, then the date), newest first. A row shows the title, the site and the
 //! time of the last visit; clicking it opens the page in a new tab (`tab.new`: the history is an
 //! internal tab, which `tab.navigate` would turn into the page). Hovering a row shows **Remove**
-//! (`history.remove`). **Clear…** opens a menu of three ranges (the last hour, the last 24 hours,
-//! all history); a range asks for a confirmation before `history.clear` runs.
+//! (`history.remove`). **Clear…** opens a card: what to clear (the history, cookies and site data, the
+//! cache; `Kinds`) and three ranges (the last hour, the last 24 hours, everything); a range asks for a
+//! confirmation before `history.clear` and `data.clear` run. Where the web engine can clear the
+//! history only (Windows, parity G-17) it is the three ranges alone.
 //!
 //! The list is what `history.search` answers (the address field's fuzzy scorer, at most 200 pages,
 //! days counted on the person's clock). The page asks again when the text changes or the state's
@@ -186,12 +188,93 @@ pub fn time_label(at_ms: u64, tz_offset_min: i32) -> String {
 
 // ---- what the buttons do ----------------------------------------------------------------------
 
-/// The ranges of **Clear…**, as `history.clear` names them, with the menu's words.
+/// The ranges of **Clear…**, as `history.clear` and `data.clear` name them, with the menu's words.
 pub const RANGES: [(&str, &str); 3] = [
     ("hour", "Last hour"),
     ("day", "Last 24 hours"),
     ("all", "All history"),
 ];
+
+/// The last range where more than the history can be cleared.
+const ALL_TIME: &str = "All time";
+
+/// What **Clear…** clears (#8). The history alone to begin with, as it always was: nobody is signed
+/// out who did not ask for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kinds {
+    pub history: bool,
+    /// Cookies and site data, sign-ins with them.
+    pub cookies: bool,
+    pub cache: bool,
+}
+
+impl Default for Kinds {
+    fn default() -> Kinds {
+        Kinds {
+            history: true,
+            cookies: false,
+            cache: false,
+        }
+    }
+}
+
+/// The rows of `Kinds`: what each is called, and what goes with it.
+const KINDS: [(&str, &str); 3] = [
+    ("History", "The pages you visited"),
+    (
+        "Cookies and site data",
+        "Your sign-ins, and what sites keep in this browser",
+    ),
+    (
+        "Cache",
+        "Files kept to load pages faster. You stay signed in",
+    ),
+];
+
+impl Kinds {
+    /// As `KINDS` lists them.
+    fn on(self) -> [bool; 3] {
+        [self.history, self.cookies, self.cache]
+    }
+
+    fn any(self) -> bool {
+        self.on().contains(&true)
+    }
+
+    fn flip(&mut self, row: usize) {
+        match row {
+            0 => self.history = !self.history,
+            1 => self.cookies = !self.cookies,
+            _ => self.cache = !self.cache,
+        }
+    }
+}
+
+/// What the person confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clearing {
+    pub range: &'static str,
+    pub kinds: Kinds,
+}
+
+impl Clearing {
+    /// The commands that do it. The history goes first: it is there at once, and the notice at the end
+    /// of `data.clear` is true of both.
+    pub fn commands(self) -> Vec<(&'static str, Value)> {
+        let Clearing { range, kinds } = self;
+        let mut run = Vec::new();
+        if kinds.history {
+            run.push(("history.clear", json!({ "range": range })));
+        }
+        if kinds.cookies || kinds.cache {
+            run.push((
+                "data.clear",
+                json!({ "range": range, "cookies": kinds.cookies, "cache": kinds.cache }),
+            ));
+        }
+        run
+    }
+}
 
 /// A key in the **Clear…** menu or its question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,15 +302,20 @@ impl ClearKey {
     }
 }
 
-/// The **Clear…** menu (P3e decision 11): closed, open on its three ranges, or asking about the
-/// range chosen. `focus` is the button with the keyboard: a range's index in the menu; in the
-/// question 0 is **Cancel** (the default: Return on a question just opened cancels) and 1 **Clear**.
+/// The **Clear…** menu (P3e decision 11): closed, open on its kinds and three ranges, or asking about
+/// the range chosen. `focus` is the button with the keyboard: a range's index in the menu, and after
+/// the ranges the kinds (they are drawn above the ranges; the keyboard goes round); in the question 0
+/// is **Cancel** (the default: Return on a question just opened cancels) and 1 **Clear**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClearMenu {
     pub open: bool,
     /// The range that waits for a confirmation.
     pub confirming: Option<&'static str>,
     pub focus: usize,
+    pub kinds: Kinds,
+    /// More than the history can be cleared (`BrowserState::can_clear_site_data`): the kinds are
+    /// offered.
+    pub offers_kinds: bool,
 }
 
 /// The question's buttons, in their order on screen and for the keyboard.
@@ -236,11 +324,11 @@ const CLEAR: usize = 1;
 
 impl ClearMenu {
     /// The menu open on its ranges, the keyboard on the first one, nothing asked yet.
-    pub fn opened() -> ClearMenu {
+    pub fn opened(offers_kinds: bool) -> ClearMenu {
         ClearMenu {
             open: true,
-            confirming: None,
-            focus: 0,
+            offers_kinds,
+            ..ClearMenu::default()
         }
     }
 
@@ -249,20 +337,31 @@ impl ClearMenu {
         *self = ClearMenu::default();
     }
 
-    /// A range was chosen (a click, or Return on it): the question, on **Cancel**.
+    /// A range was chosen (a click, or Return on it): the question, on **Cancel**. With nothing
+    /// ticked there is nothing to ask.
     pub fn choose(&mut self, range: &'static str) {
-        self.confirming = Some(range);
-        self.focus = CANCEL;
+        if self.kinds.any() {
+            self.confirming = Some(range);
+            self.focus = CANCEL;
+        }
     }
 
-    /// A key: what it does to the menu, and the range to clear when it pressed **Clear** (the only
+    /// The row `row` of `KINDS` was pressed.
+    pub fn flip(&mut self, row: usize) {
+        self.kinds.flip(row);
+        self.focus = RANGES.len() + row;
+    }
+
+    /// A key: what it does to the menu, and what to clear when it pressed **Clear** (the only
     /// way to one). Keys do nothing while the menu is closed.
-    pub fn key(&mut self, key: ClearKey) -> Option<&'static str> {
+    pub fn key(&mut self, key: ClearKey) -> Option<Clearing> {
         if !self.open {
             return None;
         }
         let buttons = if self.confirming.is_some() {
             2
+        } else if self.offers_kinds {
+            RANGES.len() + KINDS.len()
         } else {
             RANGES.len()
         };
@@ -271,14 +370,14 @@ impl ClearMenu {
             ClearKey::Next => self.focus = (self.focus + 1) % buttons,
             ClearKey::Prev => self.focus = (self.focus + buttons - 1) % buttons,
             ClearKey::Press => match self.confirming {
-                None => {
-                    if let Some((range, _)) = RANGES.get(self.focus) {
-                        self.choose(range);
-                    }
-                }
+                None => match RANGES.get(self.focus) {
+                    Some((range, _)) => self.choose(range),
+                    None => self.flip(self.focus - RANGES.len()),
+                },
                 Some(range) if self.focus == CLEAR => {
+                    let kinds = self.kinds;
                     self.close();
-                    return Some(range);
+                    return Some(Clearing { range, kinds });
                 }
                 // Cancel: back to the ranges, on the one that was chosen.
                 Some(range) => {
@@ -291,15 +390,19 @@ impl ClearMenu {
     }
 }
 
-/// What Clear History… does to the page, given how to run a command: it opens (or selects) the
+/// What Clear Browsing Data… does to the page, given how to run a command: it opens (or selects) the
 /// History page and opens its **Clear…** menu on the ranges. Nothing else runs: no range is chosen
 /// and nothing is cleared.
-pub fn begin_clear(menu: &mut ClearMenu, run: &mut dyn FnMut(&'static str, Value)) {
+pub fn begin_clear(
+    menu: &mut ClearMenu,
+    offers_kinds: bool,
+    run: &mut dyn FnMut(&'static str, Value),
+) {
     run("page.open", json!({ "page": "history" }));
-    *menu = ClearMenu::opened();
+    *menu = ClearMenu::opened(offers_kinds);
 }
 
-/// Clear History… (⇧⌘⌫, P3e decision 11): opens (or selects) the History page with its **Clear…**
+/// Clear Browsing Data… (⇧⌘⌫, P3e decision 11): opens (or selects) the History page with its **Clear…**
 /// menu open and the keyboard on it. It never clears: a range and then **Clear** must be pressed,
 /// and the question's default is Cancel. The page is drawn after `page.open` (it is not on screen
 /// yet when another tab was selected), so the keyboard is given to the menu after the next frame.
@@ -310,8 +413,11 @@ pub fn ask_clear(
     cx: &mut App,
 ) {
     let mut asked = Vec::new();
+    let offers_kinds = browser.read(cx).state().can_clear_site_data;
     page.update(cx, |page, _| {
-        begin_clear(&mut page.clear, &mut |id, params| asked.push((id, params)));
+        begin_clear(&mut page.clear, offers_kinds, &mut |id, params| {
+            asked.push((id, params));
+        });
     });
     for (id, params) in asked {
         with_browser(browser, cx, |b, cx| b.ui(id, params, cx));
@@ -325,15 +431,55 @@ pub fn ask_clear(
     });
 }
 
-/// The question that comes before `history.clear {range}` runs.
-pub fn confirm_text(range: &str) -> &'static str {
-    match range {
-        "hour" => "Clear the last hour of history?",
-        "day" => "Clear the last 24 hours of history?",
-        _ => {
-            "Clear all history? Visited pages, their icons and where downloads came from are erased."
+/// The question that comes before anything is cleared.
+pub fn confirm_text(Clearing { range, kinds }: Clearing) -> String {
+    if !kinds.cookies && !kinds.cache {
+        return match range {
+            "hour" => "Clear the last hour of history?",
+            "day" => "Clear the last 24 hours of history?",
+            _ => {
+                "Clear all history? Visited pages, their icons and where downloads came from are erased."
+            }
         }
+        .to_owned();
     }
+    let what = match (kinds.history, kinds.cookies, kinds.cache) {
+        (true, true, true) => "history, cookies, site data and the cache",
+        (true, true, false) => "history, cookies and site data",
+        (true, false, _) => "history and the cache",
+        (false, true, true) => "cookies, site data and the cache",
+        (false, true, false) => "cookies and site data",
+        (false, false, _) => "the cache",
+    };
+    match range {
+        "hour" => format!("Clear {what} from the last hour?"),
+        "day" => format!("Clear {what} from the last 24 hours?"),
+        _ => format!("Clear all {}?", what.replace("the cache", "cached files")),
+    }
+}
+
+/// What signing out means for the range, said in the question when cookies go.
+pub fn signed_out_text(Clearing { range, kinds }: Clearing) -> Option<&'static str> {
+    kinds.cookies.then_some(if range == "all" {
+        "You will be signed out of every site, and what sites keep in this browser is erased."
+    } else {
+        "You will be signed out of sites that set their cookies in that time."
+    })
+}
+
+/// What a clear covers: every space of the profile the person is in, and nothing else.
+pub fn covers_text(profile: &str, spaces: usize, profiles: usize) -> String {
+    let mut text = if spaces > 1 {
+        format!("Covers the {spaces} Spaces of the profile {profile}, signed-out ones too.")
+    } else {
+        format!("Covers the profile {profile}.")
+    };
+    text.push_str(if profiles > 1 {
+        " Other profiles and open private tabs keep their data."
+    } else {
+        " Open private tabs keep their data until you close them."
+    });
+    text
 }
 
 /// The command that clicking a row runs: the page opens in the selected tab, or in a new tab when
@@ -365,7 +511,7 @@ pub struct HistoryPage {
     asked: Option<(u64, String)>,
     /// The **Clear…** menu and its question.
     clear: ClearMenu,
-    /// The keyboard of the Clear menu (Clear History… gives it to the menu).
+    /// The keyboard of the Clear menu (Clear Browsing Data… gives it to the menu).
     clear_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -486,8 +632,14 @@ impl HistoryPage {
             .into_any_element()
     }
 
-    /// A key while the Clear menu has the keyboard (`ClearMenu::key`); **Clear** pressed runs
-    /// `history.clear` for its range, the one place that does.
+    /// What **Clear** in the question runs, the one place that clears.
+    fn clear_now(&mut self, what: Clearing, cx: &mut Context<HistoryPage>) {
+        for (command, params) in what.commands() {
+            self.run(command, params, cx);
+        }
+    }
+
+    /// A key while the Clear menu has the keyboard (`ClearMenu::key`).
     fn clear_key(&mut self, e: &KeyDownEvent, cx: &mut Context<HistoryPage>) {
         let m = &e.keystroke.modifiers;
         if m.platform || m.control || m.alt || m.function {
@@ -496,8 +648,8 @@ impl HistoryPage {
         let Some(key) = ClearKey::named(&e.keystroke.key, m.shift) else {
             return;
         };
-        if let Some(range) = self.clear.key(key) {
-            self.run("history.clear", json!({ "range": range }), cx);
+        if let Some(what) = self.clear.key(key) {
+            self.clear_now(what, cx);
         }
         cx.stop_propagation();
         cx.notify();
@@ -519,20 +671,58 @@ impl HistoryPage {
                  cx: &mut Context<HistoryPage>| this.clear_key(e, cx),
             )))
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .py(px(8.));
+            .gap(px(8.));
+        let offers_kinds = self.clear.offers_kinds;
+        let panel = if offers_kinds {
+            // The Passwords page's card.
+            panel
+                .p(px(12.))
+                .my(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.rule)
+                .bg(theme.panel)
+        } else {
+            panel.items_center().py(px(8.))
+        };
         let focus = self.clear.focus;
+        let dim = |text: String| {
+            div()
+                .text_size(px(11.))
+                .text_color(theme.ink_dim)
+                .child(text)
+        };
+        let covers = offers_kinds.then(|| {
+            let state = self.browser.read(cx).state();
+            let profiles = &state.profiles;
+            covers_text(
+                &profiles.current_profile().name,
+                state.spaces.list().len(),
+                profiles.list().len(),
+            )
+        });
         if let Some(range) = self.clear.confirming {
+            let what = Clearing {
+                range,
+                kinds: self.clear.kinds,
+            };
             // Cancel first: the default, and what Return presses on a question just opened.
             let panel = panel
+                .items_center()
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
                         .flex_1()
                         .min_w_0()
                         .text_size(px(13.))
                         .text_color(theme.ink)
-                        .child(confirm_text(range)),
+                        .child(confirm_text(what))
+                        .children(
+                            signed_out_text(what).map(|text| div().text_size(px(12.)).child(text)),
+                        )
+                        .children(covers.map(dim)),
                 )
                 .child(self.button(
                     "history-clear-cancel",
@@ -554,16 +744,21 @@ impl HistoryPage {
                     cx,
                     move |this, cx| {
                         this.clear.focus = CLEAR;
-                        if let Some(range) = this.clear.key(ClearKey::Press) {
-                            this.run("history.clear", json!({ "range": range }), cx);
+                        if let Some(what) = this.clear.key(ClearKey::Press) {
+                            this.clear_now(what, cx);
                         }
                         cx.notify();
                     },
                 ));
             return Some(panel.into_any_element());
         }
-        let mut panel = panel;
+        let mut ranges = div().flex().items_center().gap(px(8.));
         for (n, (range, label)) in RANGES.into_iter().enumerate() {
+            let label = if offers_kinds && range == "all" {
+                ALL_TIME
+            } else {
+                label
+            };
             let id: &'static str = [
                 "history-range-hour",
                 "history-range-day",
@@ -572,14 +767,95 @@ impl HistoryPage {
             .get(n)
             .copied()
             .unwrap_or("history-range");
-            panel = panel.child(
-                self.button(id, label, theme, focus == n, cx, move |this, cx| {
-                    this.clear.choose(range);
-                    cx.notify();
-                }),
-            );
+            ranges =
+                ranges.child(
+                    self.button(id, label, theme, focus == n, cx, move |this, cx| {
+                        this.clear.choose(range);
+                        cx.notify();
+                    }),
+                );
         }
-        Some(panel.into_any_element())
+        if !offers_kinds {
+            return Some(panel.child(ranges).into_any_element());
+        }
+        // Nothing ticked: a range has nothing to ask about.
+        if !self.clear.kinds.any() {
+            ranges = ranges.opacity(0.4);
+        }
+        let rows = (0..KINDS.len()).map(|row| self.kind_row(row, theme, cx));
+        let rows: Vec<AnyElement> = rows.collect();
+        Some(
+            panel
+                .flex_col()
+                .children(rows)
+                .children(covers.map(dim))
+                .child(ranges)
+                .into_any_element(),
+        )
+    }
+
+    /// One of `KINDS` with its switch, as a row of Settings; a click anywhere on it flips it.
+    fn kind_row(&self, row: usize, theme: Theme, cx: &mut Context<HistoryPage>) -> AnyElement {
+        let (label, note) = KINDS.get(row).copied().unwrap_or_default();
+        let on = self.clear.kinds.on().get(row).copied().unwrap_or_default();
+        let focused = self.clear.focus == RANGES.len() + row;
+        let switch = div()
+            .relative()
+            .flex_none()
+            .w(px(36.))
+            .h(px(20.))
+            .rounded(px(10.))
+            .bg(if on { theme.accent } else { theme.tile })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(if on { 18. } else { 2. }))
+                    .size(px(16.))
+                    .rounded(px(8.))
+                    .bg(theme.page),
+            );
+        // The ring of the row that has the keyboard.
+        let ring: gpui::Hsla = if focused {
+            theme.accent.into()
+        } else {
+            gpui::transparent_black()
+        };
+        div()
+            .id(("history-clear-kind", row))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    crate::platform::sys::trampoline::guard(|| {
+                        this.clear.flip(row);
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(13.)).text_color(theme.ink).child(label))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.ink_dim)
+                            .child(note),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .border_2()
+                    .border_color(ring)
+                    .rounded(px(12.))
+                    .child(switch),
+            )
+            .into_any_element()
     }
 
     fn row(&self, n: usize, row: &Row, theme: Theme, cx: &mut Context<HistoryPage>) -> AnyElement {
@@ -687,7 +963,8 @@ impl Render for HistoryPage {
                     if this.clear.open {
                         this.clear.close();
                     } else {
-                        this.clear = ClearMenu::opened();
+                        let offers_kinds = this.browser.read(cx).state().can_clear_site_data;
+                        this.clear = ClearMenu::opened(offers_kinds);
                     }
                     cx.notify();
                 },
@@ -799,10 +1076,146 @@ mod tests {
         assert_eq!(RANGES.map(|(r, _)| r), ["hour", "day", "all"]);
         for (range, label) in RANGES {
             assert!(!label.is_empty());
-            assert!(confirm_text(range).contains('?'), "{range}");
+            let kinds = Kinds::default();
+            assert!(
+                confirm_text(Clearing { range, kinds }).contains('?'),
+                "{range}"
+            );
         }
         // Everything says what goes with it.
-        assert!(confirm_text("all").contains("icons"));
+        let all = Clearing {
+            range: "all",
+            kinds: Kinds::default(),
+        };
+        assert!(confirm_text(all).contains("icons"));
+        assert_eq!(signed_out_text(all), None);
+    }
+
+    const COOKIES: Kinds = Kinds {
+        history: false,
+        cookies: true,
+        cache: false,
+    };
+
+    #[test]
+    fn the_question_names_what_goes_and_says_that_cookies_sign_you_out() {
+        let ask = |range, history, cookies, cache| {
+            confirm_text(Clearing {
+                range,
+                kinds: Kinds {
+                    history,
+                    cookies,
+                    cache,
+                },
+            })
+        };
+        assert_eq!(
+            ask("hour", true, true, true),
+            "Clear history, cookies, site data and the cache from the last hour?"
+        );
+        assert_eq!(
+            ask("day", false, true, false),
+            "Clear cookies and site data from the last 24 hours?"
+        );
+        assert_eq!(ask("all", false, false, true), "Clear all cached files?");
+        assert_eq!(
+            ask("all", true, true, true),
+            "Clear all history, cookies, site data and cached files?"
+        );
+        for (range, _) in RANGES {
+            let cache = Kinds {
+                cookies: false,
+                cache: true,
+                ..COOKIES
+            };
+            let said = |kinds| signed_out_text(Clearing { range, kinds });
+            assert!(said(COOKIES).is_some_and(|s| s.contains("signed out")));
+            assert_eq!(said(cache), None);
+        }
+    }
+
+    #[test]
+    fn the_card_says_what_is_covered() {
+        assert_eq!(
+            covers_text("Work", 3, 2),
+            "Covers the 3 Spaces of the profile Work, signed-out ones too. \
+             Other profiles and open private tabs keep their data."
+        );
+        assert_eq!(
+            covers_text("Personal", 1, 1),
+            "Covers the profile Personal. Open private tabs keep their data until you close them."
+        );
+    }
+
+    #[test]
+    fn a_clear_runs_the_command_of_each_kind() {
+        let run = |kinds| {
+            Clearing {
+                range: "day",
+                kinds,
+            }
+            .commands()
+        };
+        assert_eq!(
+            run(Kinds::default()),
+            [("history.clear", json!({ "range": "day" }))]
+        );
+        let data = |cookies: bool, cache: bool| {
+            (
+                "data.clear",
+                json!({ "range": "day", "cookies": cookies, "cache": cache }),
+            )
+        };
+        assert_eq!(run(COOKIES), [data(true, false)]);
+        let all = Kinds {
+            history: true,
+            cookies: true,
+            cache: true,
+        };
+        assert_eq!(
+            run(all),
+            [
+                ("history.clear", json!({ "range": "day" })),
+                data(true, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_kinds_are_after_the_ranges_for_the_keyboard_and_start_as_history_only() {
+        let mut menu = ClearMenu::opened(true);
+        assert_eq!(menu.kinds, Kinds::default());
+        // ⇧Tab from the first range: the row above it, Cache; then Cookies.
+        menu.key(ClearKey::Prev);
+        menu.key(ClearKey::Prev);
+        assert_eq!(menu.key(ClearKey::Press), None);
+        assert!(menu.kinds.cookies && menu.confirming.is_none());
+        // Untick History, and round to the first range.
+        menu.key(ClearKey::Prev);
+        menu.key(ClearKey::Press);
+        assert_eq!(menu.kinds, COOKIES);
+        for _ in 0..3 {
+            menu.key(ClearKey::Next);
+        }
+        assert_eq!(menu.focus, 0);
+        menu.key(ClearKey::Press);
+        assert_eq!((menu.confirming, menu.focus), (Some("hour"), CANCEL));
+        // Cancel keeps what was ticked; Clear clears that and forgets it.
+        menu.key(ClearKey::Press);
+        assert_eq!((menu.kinds, menu.focus), (COOKIES, 0));
+        menu.key(ClearKey::Press);
+        menu.key(ClearKey::Next);
+        let what = Clearing {
+            range: "hour",
+            kinds: COOKIES,
+        };
+        assert_eq!(menu.key(ClearKey::Press), Some(what));
+        assert_eq!(menu, ClearMenu::default());
+        // Nothing ticked: a range asks nothing.
+        let mut menu = ClearMenu::opened(true);
+        menu.flip(0);
+        menu.choose("all");
+        assert_eq!(menu.confirming, None);
     }
 
     #[test]
@@ -835,28 +1248,29 @@ mod tests {
     fn clear_history_opens_the_menu_and_runs_nothing_but_the_page() {
         let mut menu = ClearMenu::default();
         let mut ran = Vec::new();
-        begin_clear(&mut menu, &mut |id, params| ran.push((id, params)));
+        begin_clear(&mut menu, false, &mut |id, params| ran.push((id, params)));
         assert_eq!(ran, [("page.open", json!({ "page": "history" }))]);
         assert!(menu.open);
         assert_eq!(menu.confirming, None);
         assert_eq!(menu.focus, 0);
         // Again while it is open (⇧⌘⌫ twice): the menu, still nothing asked.
         menu.choose("all");
-        begin_clear(&mut menu, &mut |id, params| ran.push((id, params)));
-        assert_eq!(menu, ClearMenu::opened());
+        begin_clear(&mut menu, false, &mut |id, params| ran.push((id, params)));
+        assert_eq!(menu, ClearMenu::opened(false));
         assert!(ran.iter().all(|(id, _)| *id == "page.open"));
     }
 
     #[test]
     fn the_clear_history_action_never_names_the_clearing_command() {
-        // The action's whole path (`begin_clear`, `ask_clear`) runs no `history.clear`: only the
-        // menu's Clear button and Return on it do (`clear_key`, `clear_panel`).
+        // The action's whole path (`begin_clear`, `ask_clear`) clears nothing: only the menu's
+        // Clear button and Return on it do (`clear_now`).
         let source = include_str!("history.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
         let path = &source[source.find("pub fn begin_clear(").unwrap()
             ..source.find("/// The question that comes before").unwrap()];
         assert!(path.contains("pub fn ask_clear("));
         assert!(!path.contains("history.clear"), "{path}");
+        assert!(!path.contains("data.clear") && !path.contains("clear_now"));
         assert!(!path.contains(".choose("), "the action chooses no range");
         // And the window's handler only calls it.
         let window = include_str!("../window.rs");
@@ -868,7 +1282,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_moves_through_the_ranges_and_the_question_defaults_to_cancel() {
-        let mut menu = ClearMenu::opened();
+        let mut menu = ClearMenu::opened(false);
         assert_eq!(menu.key(ClearKey::Next), None);
         assert_eq!(menu.focus, 1);
         assert_eq!(menu.key(ClearKey::Next), None);
@@ -886,13 +1300,17 @@ mod tests {
         menu.key(ClearKey::Press);
         assert_eq!(menu.key(ClearKey::Next), None);
         assert_eq!(menu.focus, CLEAR);
-        assert_eq!(menu.key(ClearKey::Press), Some("all"));
+        let what = Clearing {
+            range: "all",
+            kinds: Kinds::default(),
+        };
+        assert_eq!(menu.key(ClearKey::Press), Some(what));
         assert_eq!(menu, ClearMenu::default());
         // Esc closes the menu, and the question.
-        let mut menu = ClearMenu::opened();
+        let mut menu = ClearMenu::opened(false);
         menu.key(ClearKey::Escape);
         assert_eq!(menu, ClearMenu::default());
-        let mut menu = ClearMenu::opened();
+        let mut menu = ClearMenu::opened(false);
         menu.choose("hour");
         assert_eq!(menu.key(ClearKey::Escape), None);
         assert_eq!(menu, ClearMenu::default());

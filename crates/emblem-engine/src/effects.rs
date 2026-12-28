@@ -6,8 +6,8 @@ use emblem_domain::update::Offer;
 use emblem_domain::vault::Site;
 use emblem_domain::{DialogAnswer, ExternalUrl, FindQuery, FindStep, IconKey};
 use emblem_primitives::{
-    DialogId, DownloadId, HoldId, LoginId, PadId, ProfileId, ReplyId, SecretRef, SiteUrl, StoreKey,
-    SurfaceId, TabId, Username,
+    DialogId, DownloadId, HoldId, LoginId, Millis, PadId, ProfileId, ReplyId, SecretRef, SiteUrl,
+    StoreKey, SurfaceId, TabId, Username,
 };
 
 /// Text for the clipboard (`Effect::CopyText`). Its `Debug` shows only how long it is: it is an
@@ -181,6 +181,17 @@ pub enum Effect {
     /// (S2 implements it). A key with no store does nothing; `StoreKey::World` is never erased.
     EraseStore {
         key: StoreKey,
+    },
+    /// Clear what sites keep in each of `stores` since `since` (0: ever), with or without a view on
+    /// it (`data.clear`, #8): `cookies` is cookies and every kind of site data, `cache` the files
+    /// kept to load pages faster. The stores stay, and so do their views. Answered once by
+    /// `WebEvent::DataCleared` with `reply`, when all of it is gone.
+    ClearData {
+        stores: Vec<StoreKey>,
+        cookies: bool,
+        cache: bool,
+        since: Millis,
+        reply: ReplyId,
     },
     /// Make `profile` the current profile (`profile.switch`, `profile.new`): the app, which owns the
     /// stores, flushes the writer, opens that profile's file and hands the engine a state built from

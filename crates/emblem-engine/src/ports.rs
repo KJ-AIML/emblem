@@ -91,6 +91,9 @@ pub struct Capabilities {
     /// `WebEvent::Capturing`, and answers `Effect::AskLiveWork`. Without it no page is asked and
     /// the sleeper goes by time alone, as before.
     pub live_work: bool,
+    /// Cookies, site data and the cache of a store can be cleared (`Effect::ClearData`, #8). Without
+    /// it `data.clear` is `Unavailable` and the window offers to clear the history only.
+    pub clear_data: bool,
 }
 
 /// Why a vault port refused (P4). Its `Debug` shows no user data: an `OSStatus` at most.
@@ -380,6 +383,12 @@ pub enum WebEvent {
         reply: ReplyId,
         value: Result<u64, String>,
     },
+    /// The answer to an `Effect::ClearData`: everything asked is gone from every store, or why not
+    /// (what could be cleared is).
+    DataCleared {
+        reply: ReplyId,
+        value: Result<(), String>,
+    },
     /// The answer to an `Effect::Find`: the page's `FindStatus`, or the page's error text (the
     /// text never has the query in it). R4: nothing of a search is in any other event.
     FindResult {
@@ -668,6 +677,14 @@ mod tests {
             WebEvent::PageSaved {
                 reply: ReplyId(5),
                 value: Err("disk full".to_owned()),
+            },
+            WebEvent::DataCleared {
+                reply: ReplyId(5),
+                value: Ok(()),
+            },
+            WebEvent::DataCleared {
+                reply: ReplyId(5),
+                value: Err("no store".to_owned()),
             },
             WebEvent::TimerFired { reply: ReplyId(6) },
             WebEvent::AgentSessionDecided {

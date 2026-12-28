@@ -75,7 +75,7 @@ use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::agent_activity::SessionEnd;
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, Proof, SaveKind, WebEvent};
-use emblem_primitives::{Clock, DownloadId, ReplyId, TabId};
+use emblem_primitives::{BookmarkId, Clock, DownloadId, ReplyId, TabId};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -85,12 +85,13 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::agent_session::{AgentBoard, Choice};
-use crate::menu::{CardKind, MenuModel};
+use crate::menu::{CardKind, Change, KeptPage, MenuModel};
 use crate::net::NetBridge;
 use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
 use crate::platform::{self, PageEngine};
 use crate::script::{self, Router};
 use crate::timers;
+use crate::ui::bookmark_edit::{self, BookmarkEdit};
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
 use crate::ui::notice::{self, Board, Down, FailureNotice, Notice};
 use crate::ui::window::WindowView;
@@ -99,11 +100,18 @@ use crate::wiring::{self, AppHost, ProfileOp, RecordKind, SystemClock, Web, log}
 /// The command ⇧⌘R runs: pending while the page is asked for its HTML (`Browser::reap_reader`).
 pub(crate) const READER_TOGGLE: &str = "reader.toggle";
 
+/// The command ⇧⌘B runs: on a page that is bookmarked it opens the card instead (`Browser::ui`).
+const BOOKMARK_ADD: &str = "bookmark.add";
+
 /// The command ⇧⌘H runs: pending while the person chooses an element (`Browser::reap_pick`).
 pub(crate) const CURTAIN_PICK: &str = "curtain.pick";
 
 /// The command ⇧⌘P runs: pending while the page floats its video (`Browser::reap_pip`).
 pub(crate) const PIP_TOGGLE: &str = "pip.toggle";
+
+/// The command that clears cookies, site data and the cache: pending until the web engine is done
+/// (`Browser::reap_clears`).
+const DATA_CLEAR: &str = "data.clear";
 
 /// The command "Check for Updates…" and the Settings button run: pending while the feed is fetched
 /// (`Browser::reap_update`).
@@ -161,6 +169,9 @@ pub struct Browser {
     notice_timer: Option<Task<()>>,
     /// Which failed load of the selected tab the bar says (`FailureNotice`).
     failure: FailureNotice,
+    /// The bookmark being edited (issue #7), and how many times its card was asked for.
+    bookmark_edit: Option<BookmarkEdit>,
+    bookmark_edits: u64,
     /// The kinds the last call dropped a record for (`AppHost::take_dropped`), for `ui`.
     dropped: Vec<RecordKind>,
     /// The find bar (⌘F): what it searches, its text, its answer (`find_bar::FindModel`). R4: only
@@ -176,6 +187,9 @@ pub struct Browser {
     pick_wait: Option<ReplyId>,
     /// The reply of the `pip.toggle` that is out, until its answer is taken (`reap_pip`).
     pip_wait: Option<ReplyId>,
+    /// The replies of the `data.clear`s that are out, until each answer is taken (`reap_clears`): a
+    /// second one is never dropped, or what it was to clear would stay.
+    clear_waits: Vec<ReplyId>,
     /// Paste and Go, while the page is asked whether it is being typed in: the question's reply, the
     /// tab that was asked, and the `field.submit` params it waits to run (the clipboard's text: never
     /// logged).
@@ -247,12 +261,15 @@ impl Browser {
             board: Board::default(),
             notice_timer: None,
             failure: FailureNotice::default(),
+            bookmark_edit: None,
+            bookmark_edits: 0,
             dropped: Vec::new(),
             find: FindModel::default(),
             find_timer: None,
             reader_wait: None,
             pick_wait: None,
             pip_wait: None,
+            clear_waits: Vec::new(),
             paste_wait: None,
             update_wait: None,
             announced_update: None,
@@ -337,6 +354,92 @@ impl Browser {
             self.start_notice_timer(next, cx);
         }
         cx.notify();
+    }
+
+    // ---- the bookmark card (its model is `ui::bookmark_edit`, its view `ui::bookmark_card`) ---------
+
+    /// The bookmark being edited, for the card to draw.
+    pub fn bookmark_edit(&self) -> Option<&BookmarkEdit> {
+        self.bookmark_edit.as_ref()
+    }
+
+    /// Opens the card on the bookmark `id`, in place of another one's; asked for again on the same
+    /// one it keeps what was typed and takes the keyboard. The page has the keyboard first, so an
+    /// edit of the address field ends (the card waits for one: `ui::ask_bar`).
+    pub fn edit_bookmark(&mut self, id: BookmarkId, cx: &mut Context<Browser>) {
+        self.bookmark_edits = self.bookmark_edits.wrapping_add(1);
+        let serial = self.bookmark_edits;
+        match &mut self.bookmark_edit {
+            Some(open) if open.id() == id => open.show_again(serial),
+            _ => {
+                self.bookmark_edit = BookmarkEdit::open(self.engine.snapshot(), id, serial);
+            }
+        }
+        if self.bookmark_edit.is_some() {
+            cx.emit(BrowserEvent::FocusPage);
+        }
+        cx.notify();
+    }
+
+    /// The card's fields hold `draft` now.
+    pub fn bookmark_typed(&mut self, draft: bookmark_edit::Draft, cx: &mut Context<Browser>) {
+        if let Some(open) = &mut self.bookmark_edit
+            && open.set_draft(draft)
+        {
+            cx.notify();
+        }
+    }
+
+    /// **Save**: the card closes when the bookmark is saved, and says why when it is not.
+    pub fn bookmark_save(&mut self, cx: &mut Context<Browser>) {
+        let Some(open) = &self.bookmark_edit else {
+            return;
+        };
+        if open.fault(&self.state().bookmarks).is_some() {
+            return;
+        }
+        let params = open.save_params();
+        match self.run("bookmark.edit", params, Call::ui(), cx) {
+            Ok(_) => self.bookmark_edit = None,
+            Err(e) => {
+                log(&format!("bookmark.edit: {e}"));
+                if let Some(open) = &mut self.bookmark_edit {
+                    open.refuse(&e.message);
+                }
+            }
+        }
+        self.say_after(None, cx);
+        cx.notify();
+    }
+
+    /// **Remove**: this bookmark goes, and the card with it (`reap_bookmark_edit`).
+    pub fn bookmark_remove(&mut self, cx: &mut Context<Browser>) {
+        let Some(id) = self.bookmark_edit.as_ref().map(BookmarkEdit::id) else {
+            return;
+        };
+        let said = match self.run("bookmark.remove", json!({ "id": id.0 }), Call::ui(), cx) {
+            Ok(_) => Some(Notice::info(notice::BOOKMARK_REMOVED)),
+            Err(e) => {
+                log(&format!("bookmark.remove: {e}"));
+                notice::for_result("bookmark.remove", &Err(e))
+            }
+        };
+        self.say_after(said, cx);
+    }
+
+    /// **Cancel** or Escape: nothing is saved.
+    pub fn bookmark_cancel(&mut self, cx: &mut Context<Browser>) {
+        self.bookmark_edit = None;
+        cx.notify();
+    }
+
+    /// The card goes when its bookmark went, or another tab, space or profile came on screen.
+    fn reap_bookmark_edit(&mut self) {
+        if let Some(open) = &self.bookmark_edit
+            && !open.stands(self.engine.snapshot())
+        {
+            self.bookmark_edit = None;
+        }
     }
 
     // ---- find on page (the bar's model is `find_bar::FindModel`) -----------------------------------
@@ -681,6 +784,16 @@ impl Browser {
         if id == PIP_TOGGLE && self.pip_wait.is_some() {
             return None;
         }
+        // ⇧⌘B on a page that is bookmarked: its card (issue #7). Here, because the key, the menu's
+        // item and the App Menu's row all come this way. Without a page to keep (a private tab, R4,
+        // an Emblem page) there is none, and the command says why, as before.
+        if id == BOOKMARK_ADD
+            && params.get("tab").is_none()
+            && let Some(kept) = self.state().kept_page()
+        {
+            self.edit_bookmark(kept, cx);
+            return None;
+        }
         let out = self.run(id, params, Call::ui(), cx);
         let shown = match out {
             Ok(Outcome::Ready(v)) => Ok(v),
@@ -692,6 +805,11 @@ impl Browser {
                 if id == PIP_TOGGLE {
                     self.pip_wait = Some(reply);
                     self.reap_pip(cx);
+                }
+                if id == DATA_CLEAR {
+                    self.clear_waits.push(reply);
+                    self.show_notice(Notice::info(notice::CLEARING), cx);
+                    self.reap_clears(cx);
                 }
                 if id == UPDATE_CHECK_NOW || id == UPDATE_INSTALL {
                     self.update_wait = Some((
@@ -715,21 +833,23 @@ impl Browser {
             }
             Err(e) => Err(e),
         };
-        // A success is not said over a write that was dropped ("Bookmarked" while nothing was
-        // kept): `Board::after_ui` says why instead, or leaves what is showing.
-        let dropped = std::mem::take(&mut self.dropped);
-        if let Some(serial) = self
-            .board
-            .after_ui(notice::for_result(id, &shown), &dropped)
-        {
-            self.start_notice_timer(serial, cx);
-        }
+        self.say_after(notice::for_result(id, &shown), cx);
         match shown {
             Ok(v) => Some(v),
             Err(e) => {
                 log(&format!("{id}: {e}"));
                 None
             }
+        }
+    }
+
+    /// Puts what a command the window ran has to say in the notice bar. A success is not said over a
+    /// write that was dropped ("Bookmarked" while nothing was kept): `Board::after_ui` says why
+    /// instead, or leaves what is showing.
+    fn say_after(&mut self, said: Option<Notice>, cx: &mut Context<Browser>) {
+        let dropped = std::mem::take(&mut self.dropped);
+        if let Some(serial) = self.board.after_ui(said, &dropped) {
+            self.start_notice_timer(serial, cx);
         }
     }
 
@@ -821,6 +941,23 @@ impl Browser {
             &self.engine.snapshot().update.state
         {
             self.announced_update = Some(offer.build);
+        }
+    }
+
+    /// The answers of the `data.clear`s that are out, those that have come: "cleared" is said only
+    /// here, when the web engine is done.
+    fn reap_clears(&mut self, cx: &mut Context<Browser>) {
+        for reply in std::mem::take(&mut self.clear_waits) {
+            let Some(answer) = self.host.take_reply(reply) else {
+                self.clear_waits.push(reply);
+                continue;
+            };
+            if let Err(e) = &answer {
+                log(&format!("{DATA_CLEAR}: {e}"));
+            }
+            if let Some(notice) = notice::for_result(DATA_CLEAR, &answer) {
+                self.show_notice(notice, cx);
+            }
         }
     }
 
@@ -1048,12 +1185,14 @@ impl Browser {
         // Find: the bar leaves a page that is not the one it opened on, and takes its answers.
         self.sync_find();
         self.reap_find();
+        self.reap_bookmark_edit();
         self.reap_reader(cx);
         self.reap_pick(cx);
         self.reap_pip(cx);
         self.reap_paste(cx);
         self.reap_update(cx);
         self.reap_saves(cx);
+        self.reap_clears(cx);
         self.announce_update(cx);
         cx.notify();
     }
@@ -2074,7 +2213,9 @@ pub const FIELD_CONTEXT: &str = "EmblemField";
 /// keys, registers what they do, and builds the menu bar from them (GPUI takes each item's
 /// shortcut from its binding).
 pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
-    let mut shown = MenuModel::of(browser.read(cx).state());
+    let mut kept = KeptPage::default();
+    let mut model = move |state: &BrowserState| MenuModel::with(state, kept.of(state));
+    let mut shown = model(browser.read(cx).state());
     bind_keys(&shown.key_flags(), cx);
     install_command_handlers(browser, cx);
     set_menu_bar(&shown, browser, cx);
@@ -2084,14 +2225,20 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
     // The observer's body runs under the guard (R5): it calls AppKit, from GPUI's effect flush.
     cx.observe(browser, move |browser, cx| {
         trampoline::guard(|| {
-            let now = MenuModel::of(browser.read(cx).state());
+            let now = model(browser.read(cx).state());
             // `spaces`, `web_inspector` or `tab_switching`: each gates keys (P3e).
             let flag_changed = now.key_flags() != shown.key_flags();
-            if crate::menu::refresh(&mut shown, now) {
-                if flag_changed {
-                    bind_keys(&shown.key_flags(), cx);
+            match crate::menu::refresh(&mut shown, now) {
+                Change::Nothing => {}
+                // Add This Page or Edit Bookmark…: the item's own words, no new bar.
+                Change::PageWords { from, to }
+                    if platform::sys::rename_menu_item(crate::menu::BOOKMARKS_MENU, from, to) => {}
+                Change::PageWords { .. } | Change::Bar => {
+                    if flag_changed {
+                        bind_keys(&shown.key_flags(), cx);
+                    }
+                    set_menu_bar(&shown, &browser, cx);
                 }
-                set_menu_bar(&shown, &browser, cx);
             }
         });
     })
@@ -2106,7 +2253,7 @@ pub fn install_keys_and_menus(browser: &Entity<Browser>, cx: &mut App) {
             let now = platform::keys::layout();
             if now != bound_in {
                 bound_in = now;
-                let flags = MenuModel::of(browser.read(cx).state()).key_flags();
+                let flags = MenuModel::with(browser.read(cx).state(), false).key_flags();
                 bind_keys(&flags, cx);
             }
         });
@@ -2897,7 +3044,7 @@ mod tests {
         }
         assert!(
             off.iter().any(|a| a == clear),
-            "Clear History… is always bound"
+            "Clear Browsing Data… is always bound"
         );
         let on = Flags {
             web_inspector: true,

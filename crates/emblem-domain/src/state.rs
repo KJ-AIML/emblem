@@ -6,7 +6,7 @@ use emblem_blueprint::Settings;
 use emblem_primitives::{IdGen, Millis, SpaceId, TabId};
 
 use crate::Persistence;
-use crate::bookmarks::BookmarkTree;
+use crate::bookmarks::{BookmarkId, BookmarkTree, page_to_keep};
 use crate::curtain::{Curtain, PendingPick};
 use crate::dialogs::{self, Capture, Device, Dialog};
 use crate::downloads::{DownloadEntry, DownloadState, Downloads};
@@ -111,6 +111,10 @@ pub struct BrowserState {
     /// sets it before the engine starts; the Settings page reads it to dim Shield controls. False
     /// by default.
     pub content_rules_missing: bool,
+    /// True when the web engine can clear cookies, site data and the cache of a store
+    /// (`Capabilities::clear_data`, #8). The app sets it before the engine starts; `data.clear` and
+    /// the History page's **Clear…** read it. False by default.
+    pub can_clear_site_data: bool,
     /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
     /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
     /// The app sets it only in a test world, and the Shield commands ignore it unless
@@ -183,7 +187,8 @@ pub struct BrowserState {
     /// `sidebar_hides` flag on starts folded (`BrowserState::with_settings`). Only
     /// `Event::SidebarFolded` changes it.
     pub sidebar_folded: bool,
-    /// How big each page is shown (`page.zoom`): per tab and per site. Runtime only: never written.
+    /// How big each page is shown (`page.zoom`): per tab (this run only) and per site (written, one
+    /// row per site of the profile, #9).
     pub zoom: Zoom,
     /// Passwords (P4): the saved sign-ins' index, the offer list, the save prompt, the sign-in
     /// tracker and the Never sites. Only `never` is written (the world file, `Record::VaultNever`).
@@ -216,6 +221,7 @@ impl Default for BrowserState {
             has_sign_in_forms: false,
             reader_missing: false,
             content_rules_missing: false,
+            can_clear_site_data: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icon_recency: IconRecency::default(),
@@ -545,6 +551,31 @@ impl BrowserState {
             .into_iter()
             .chain(open.flat_map(|strip| &strip.tabs))
             .find(|t| t.hold.in_use.any())
+    }
+
+    /// The folder a new bookmark goes in: the Bar while the bookmarks bar is on, else the root.
+    pub fn bookmark_folder(&self) -> BookmarkId {
+        if self.settings.flags.bookmarks_bar {
+            BookmarkTree::BAR
+        } else {
+            BookmarkTree::ROOT
+        }
+    }
+
+    /// The bookmark of the selected tab's page, if that page may be kept (`page_to_keep`: never a
+    /// private tab's, R4) and is. Of several, the one in `bookmark_folder` (where `bookmark.add`
+    /// looks), else the one made first. Costs a pass over the bookmarks: not for every frame.
+    pub fn kept_page(&self) -> Option<BookmarkId> {
+        let url = page_to_keep(self.strip.selected_tab()?).ok()?;
+        let folder = self.bookmark_folder();
+        let mut first = None;
+        for id in self.bookmarks.links_to(&url) {
+            if self.bookmarks.get(id).and_then(|i| i.parent) == Some(folder) {
+                return Some(id);
+            }
+            first = first.or(Some(id));
+        }
+        first
     }
 
     /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
@@ -1052,7 +1083,17 @@ impl BrowserState {
                     self.zoom.set_tab(*id, *permille);
                 }
             }
-            Event::SiteZoomed { host, permille } => self.zoom.set_site(host, *permille),
+            // Only a normal tab's: a private or bench tab leaves no site behind, whoever sent the
+            // event (R4), so a normal tab never reads a level from one.
+            Event::SiteZoomed {
+                host, permille, at, ..
+            } => {
+                if e.persistence(self) == Persistence::Always {
+                    self.zoom.set_site(host, *permille, *at);
+                }
+            }
+            Event::SiteZoomForgotten { host } => self.zoom.forget_site(host),
+            Event::SiteZoomsCleared => self.zoom.forget_sites(),
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.tab_mut(*id) {
                     tab.reload_spent = true;
@@ -1739,6 +1780,7 @@ mod tests {
         assert!(!st.pip_missing);
         assert!(!st.reader_missing);
         assert!(!st.content_rules_missing);
+        assert!(!st.can_clear_site_data);
         assert!(st.shield_test_extra.is_empty());
         let mut st = st;
         assert_eq!(st.ids.next_tab(), TabId(1));
@@ -3137,6 +3179,68 @@ mod tests {
     }
 
     #[test]
+    fn the_kept_page_is_the_one_in_the_folder_a_new_bookmark_goes_in() {
+        let mut st = BrowserState::default();
+        let mut t = tab(1, Life::Record, 0);
+        t.url = Some(url("https://a.example/"));
+        st.apply(&Event::TabOpened(t));
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(1),
+        });
+        assert_eq!(st.kept_page(), None);
+
+        let page = url("https://a.example/");
+        let mut tree = BookmarkTree::new();
+        let reading = tree.new_folder(BookmarkTree::ROOT, "Reading").unwrap();
+        let in_reading = tree.add(reading, "A", &page).unwrap().id;
+        let keep = |st: &mut BrowserState, tree: &BookmarkTree| {
+            st.apply(&Event::BookmarksChanged(Box::new(tree.clone())));
+        };
+        keep(&mut st, &tree);
+        assert_eq!(st.kept_page(), Some(in_reading));
+
+        // Of several, the one ⇧⌘B would have made; which that is follows the bar's switch.
+        let in_bar = tree.add(BookmarkTree::BAR, "A", &page).unwrap().id;
+        let in_root = tree.add(BookmarkTree::ROOT, "A", &page).unwrap().id;
+        keep(&mut st, &tree);
+        st.settings.flags.bookmarks_bar = false;
+        assert_eq!(st.kept_page(), Some(in_root));
+        st.settings.flags.bookmarks_bar = true;
+        assert_eq!(st.kept_page(), Some(in_bar));
+
+        // Another page is not kept.
+        st.apply(&Event::TabNavigated {
+            id: TabId(1),
+            url: url("https://a.example/other"),
+        });
+        assert_eq!(st.kept_page(), None);
+    }
+
+    #[test]
+    fn a_private_tab_never_has_a_kept_page() {
+        // R4: the window must not even show that the person keeps the page a private tab is on.
+        let mut st = BrowserState::default();
+        let page = url("https://a.example/");
+        let mut t = tab(1, Life::Record, 0);
+        t.private = true;
+        t.url = Some(page.clone());
+        st.apply(&Event::TabOpened(t));
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(1),
+        });
+        let mut tree = BookmarkTree::new();
+        tree.add(BookmarkTree::BAR, "A", &page).unwrap();
+        st.apply(&Event::BookmarksChanged(Box::new(tree)));
+        assert_eq!(st.kept_page(), None);
+        assert_eq!(
+            page_to_keep(st.strip.selected_tab().unwrap()),
+            Err("nothing from this tab is kept")
+        );
+    }
+
+    #[test]
     fn clearing_history_leaves_the_bookmarks_alone() {
         // Bookmarks are not history: a clear takes pages, icons and download origins, and the
         // person's bookmarks (and the reopen list's pages are another matter) stay.
@@ -3309,8 +3413,10 @@ mod tests {
             permille: 1210,
         });
         st.apply(&Event::SiteZoomed {
+            tab: TabId(1),
             host: "a.example".to_owned(),
             permille: 1210,
+            at: Millis(1),
         });
         assert_eq!(st.zoom.of_tab(TabId(1)), 1210);
         assert_eq!(st.zoom.of_site("a.example"), 1210);
@@ -3324,10 +3430,25 @@ mod tests {
         st.apply(&Event::TabClosed(TabId(1)));
         assert_eq!(st.zoom.tab_count(), 0);
         assert_eq!(st.zoom.of_site("a.example"), 1210);
-        st.apply(&Event::SiteZoomed {
-            host: "a.example".to_owned(),
-            permille: 1000,
+        // Actual size, off the list, and the whole list: each forgets.
+        open(&mut st, 2, Life::Record);
+        let zoomed = |host: &str, permille: u16| Event::SiteZoomed {
+            tab: TabId(2),
+            host: host.to_owned(),
+            permille,
+            at: Millis(2),
+        };
+        st.apply(&zoomed("a.example", 1000));
+        assert_eq!(st.zoom.site_count(), 0);
+        for host in ["a.example", "b.example", "c.example"] {
+            st.apply(&zoomed(host, 1100));
+        }
+        st.apply(&Event::SiteZoomForgotten {
+            host: "b.example".to_owned(),
         });
+        assert_eq!(st.zoom.of_site("b.example"), 1000);
+        assert_eq!(st.zoom.site_count(), 2);
+        st.apply(&Event::SiteZoomsCleared);
         assert_eq!(st.zoom.site_count(), 0);
     }
 

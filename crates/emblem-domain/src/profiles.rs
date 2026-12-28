@@ -19,6 +19,7 @@ use crate::icons::{IconKey, IconRecency, Png};
 use crate::spaces::{HOME_NAME, SPACE_ICONS, Space, Spaces, repair_name};
 use crate::state::BrowserState;
 use crate::vault::VaultState;
+use crate::zoom::Zoom;
 
 /// One profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +227,8 @@ pub struct ProfileParts {
     pub downloads: BTreeMap<DownloadId, DownloadEntry>,
     pub bookmarks: BookmarkTree,
     pub curtain: Curtain,
+    /// The zoom of its sites (`Zoom::from_rows`: no tab in it).
+    pub zoom: Zoom,
 }
 
 impl ProfileParts {
@@ -240,6 +243,7 @@ impl ProfileParts {
             downloads: BTreeMap::new(),
             bookmarks: BookmarkTree::new(),
             curtain: Curtain::default(),
+            zoom: Zoom::default(),
         }
     }
 }
@@ -274,13 +278,13 @@ impl BrowserState {
     ///   given twice in a run, so a late event of a view the old profile had destroyed names no tab
     ///   of this one), the pressure, the world and engine facts the app set at start (`world_is_test`,
     ///   `kill_for_test`, `sheets_missing`, `pip_missing`, `has_inspector`, `has_sign_in_forms`,
-    ///   `reader_missing`, `content_rules_missing`, `shield_test_extra`), the updater, the
+    ///   `reader_missing`, `content_rules_missing`, `can_clear_site_data`, `shield_test_extra`), the updater, the
     ///   sidebar fold, the count of failed loads, the profiles registry (with its current profile) and the world's vault (its
     ///   index, Never sites and last import; P4).
     /// - **Replaced by `parts`:** the spaces, the history, the icons and their order, the
-    ///   downloads, the bookmarks and the Curtain's rules.
+    ///   downloads, the bookmarks, the Curtain's rules and the zoom of each site.
     /// - **Emptied:** the tabs and the parked strips (the session restore fills them), what only
-    ///   the tabs had (readers, picks, a private or bench tab's hidden rules, zoom) and the
+    ///   the tabs had (readers, picks, a private or bench tab's hidden rules, a tab's own zoom) and the
     ///   run's choices about sites (certificate bypasses, downloads allowed without a gesture).
     ///   `history_rev` and `bookmarks_rev` move on, so a view that shows them asks again.
     ///
@@ -308,6 +312,7 @@ impl BrowserState {
             has_sign_in_forms,
             reader_missing,
             content_rules_missing,
+            can_clear_site_data,
             shield_test_extra,
             icons: _,
             icon_recency: _,
@@ -337,6 +342,7 @@ impl BrowserState {
             downloads,
             bookmarks,
             curtain,
+            zoom,
         } = parts;
         BrowserState {
             spaces,
@@ -356,6 +362,7 @@ impl BrowserState {
             has_sign_in_forms,
             reader_missing,
             content_rules_missing,
+            can_clear_site_data,
             shield_test_extra,
             // What the store gave back is on disk already.
             icons_persisted: icons.keys().cloned().collect(),
@@ -363,6 +370,7 @@ impl BrowserState {
             icons,
             downloads: Downloads::restored(downloads),
             curtain,
+            zoom,
             update,
             sidebar_folded,
             // The count of failed loads goes on, like the ids: a failure the window said before
@@ -701,6 +709,8 @@ mod tests {
         old.kill_for_test = true;
         old.apply(&Event::TabOpened(Tab::new(TabId(1), Millis(0))));
         old.apply(&Event::TabOpened(Tab::new(TabId(2), Millis(0))));
+        old.zoom.set_tab(TabId(1), 1100);
+        old.zoom.set_site("old.test", 1100, Millis(1));
         old.history.record(
             &SiteUrl::parse("https://old.test/").unwrap(),
             "Old",
@@ -726,7 +736,9 @@ mod tests {
         let next_tab = old.ids.clone().next_tab();
         assert_eq!(next_tab, TabId(4));
 
-        let new = old.enter_profile(parts_with_history("https://new.test/"));
+        let mut parts = parts_with_history("https://new.test/");
+        parts.zoom.set_site("new.test", 1210, Millis(2));
+        let new = old.enter_profile(parts);
 
         // The browser's own: settings, the world's flags, the registry (with the current profile),
         // the id counters (a tab id is never given twice, so a late event of a destroyed view
@@ -751,6 +763,9 @@ mod tests {
             new.capture_allow.is_empty(),
             "a private Allow stays with its profile"
         );
+        // The zoom of its sites, and none of the old profile's sites or tabs.
+        assert_eq!((new.zoom.site_count(), new.zoom.tab_count()), (1, 0));
+        assert_eq!(new.zoom.of_site("new.test"), 1210);
         assert_eq!(new.bookmarks.len(), crate::BookmarkTree::new().len());
         // What a view of the history or the bookmarks asks "did it change" with has moved.
         assert_eq!(new.history_rev, 10);

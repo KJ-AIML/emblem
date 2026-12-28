@@ -1361,6 +1361,8 @@ impl WindowView {
         // The pill is in this window: if the peek's panel was the key window (a click in it), the
         // keyboard comes back here first.
         self.peek_give_keyboard_back();
+        // And so if it was the asking pill's (⌘L in one of its fields).
+        ask_bar::give_keyboard_back();
         self.with_host(|host| host.focus_gpui());
     }
 
@@ -1410,6 +1412,7 @@ impl WindowView {
         self.find.update(cx, |find, cx| find.select_all(cx));
         let focus = self.find.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        ask_bar::give_keyboard_back();
         self.with_host(|host| host.focus_gpui());
         cx.on_next_frame(window, |this, window, cx| {
             trampoline::guard(|| {
@@ -1952,7 +1955,7 @@ impl WindowView {
         crate::ui::switcher::input(&mut self.switcher, parts, input, window, cx);
     }
 
-    /// Clear History… (⇧⌘⌫, P3e): the History page's Clear menu, which asks (`history::ask_clear`).
+    /// Clear Browsing Data… (⇧⌘⌫, P3e): the History page's Clear menu, which asks (`history::ask_clear`).
     pub(crate) fn ask_clear_history(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
         crate::ui::pages::history::ask_clear(&self.browser, &self.history, window, cx);
         // The menu's keys go to GPUI, whatever had the keyboard (a page's web view).

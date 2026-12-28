@@ -66,7 +66,7 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_KEYS: usize = 256;
 
 /// How long after the first emptying of a store it is emptied again.
-const EMPTY_AGAIN: Duration = Duration::from_secs(2);
+pub(crate) const EMPTY_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long to wait after try `attempt - 1` before try `attempt` (0, 1, 2), so that the tries fall
 /// at 0, 3 and 15 seconds after the effect: 0 s, 3 s and 12 s. `None` after the last.
@@ -251,7 +251,7 @@ impl Erasures {
         if let Some(store) = store {
             self.empty(&store);
             // Held until then: what the closing views were still writing goes too.
-            self.after(EMPTY_AGAIN, {
+            after(self.mtm, EMPTY_AGAIN, {
                 let me = self.me.clone();
                 move || {
                     if let Some(me) = me.upgrade() {
@@ -422,7 +422,7 @@ impl Erasures {
         };
         let me = self.me.clone();
         let named = key.clone();
-        self.after(delay, move || {
+        after(self.mtm, delay, move || {
             let Some(me) = me.upgrade() else { return };
             if let Err(why) = me.attempt(&named, chain, n.saturating_add(1)) {
                 wk::report(&format!("data store {}: cannot erase: {why}", named.text()));
@@ -454,20 +454,18 @@ impl Erasures {
         }
         self.forget(key);
     }
+}
 
-    /// Runs `run` once, on the main thread, after `delay`.
-    fn after(&self, delay: Duration, run: impl Fn() + 'static) {
-        let tick = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-            wk::guard(&run);
-        });
-        // SAFETY: the timer is made and added on the main thread's run loop (`self.mtm` proves we
-        // are on it), so its block, which holds a weak reference only, is called there; the run
-        // loop keeps the timer until it has fired once.
-        unsafe {
-            let timer =
-                NSTimer::timerWithTimeInterval_repeats_block(delay.as_secs_f64(), false, &tick);
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
-        }
+/// Runs `run` once, on the main thread, after `delay`.
+pub(crate) fn after(_mtm: MainThreadMarker, delay: Duration, run: impl Fn() + 'static) {
+    let tick = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+        wk::guard(&run);
+    });
+    // SAFETY: the timer is made and added on the main thread's run loop (`_mtm` proves we are on
+    // it), so its block is called there; the run loop keeps the timer until it has fired once.
+    unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(delay.as_secs_f64(), false, &tick);
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
     }
 }
 

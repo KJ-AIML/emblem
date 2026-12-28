@@ -31,6 +31,11 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Done on the Mac 2026-12-28; to build on Windows (Mac agent, `feat/8-clear-browsing-data`, #8, G-17):** **Clear…** on the History page clears cookies, site data and the cache too.
+- On Windows nothing changes yet: `Capabilities::clear_data` is `false`, the page offers the history's three ranges as before, and `Effect::ClearData` is refused. **Please check** that the page looks as it did.
+- **To build it:** `ICoreWebView2Profile2::ClearBrowsingDataInTimeRange` (`ClearBrowsingData` for `since` 0) on the profile of **each** key in `stores`, also one with no view. `cache` is `COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE`; `cookies` is `ALL_SITE` (check that service workers go with it). Never the kinds for passwords, autofill or history. Send `WebEvent::DataCleared` once, after the last profile's handler, then set the capability.
+- **Check there too:** a Basic Auth sign-in must be asked for again after the cookies went, and a file that came a second before the clear must be gone. WebKit needed something extra for both.
+
 **Done on the Mac 2026-12-28; nothing to do on Windows (Mac agent, `feat/80-mac-camera-mic`, #80):** the window shows what uses the camera, the microphone or the screen, with a **Stop**.
 - `WebEvent::InUse` and `Effect::StopCapture` are the Mac's. WebView2 keeps sending `Capturing`, so Windows shows nothing (G-16). If you find a way to see a capture end, send `InUse` in its place and the window does the rest.
 

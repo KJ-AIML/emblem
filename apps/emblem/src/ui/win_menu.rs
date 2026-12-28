@@ -16,6 +16,7 @@
 
 use emblem_blueprint::{Keymap, SystemAction, WindowAction};
 use emblem_domain::BrowserState;
+use emblem_domain::bookmarks::page_to_keep;
 use emblem_primitives::TabId;
 use gpui::{
     AnyElement, App, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -285,6 +286,14 @@ pub fn rows_for_chrome(state: &BrowserState, chrome: Chrome) -> Vec<Row<MenuActi
             if tab.pinned { "Unpin Tab" } else { "Pin Tab" },
             MenuAction::TogglePin,
         ));
+        // A page that is never kept (a private tab's, R4) has no row for it.
+        if page_to_keep(tab).is_ok() {
+            rows.push(item_row(
+                &km,
+                model.page_words(),
+                MenuAction::cmd("bookmark.add"),
+            ));
+        }
         if is_web {
             rows.push(item_row(
                 &km,
@@ -1095,6 +1104,37 @@ mod tests {
                 "{chrome:?}"
             );
         }
+    }
+
+    /// Issue #7: the menu has the page's bookmark row on both systems, in the words of the Mac's
+    /// menu bar and with the system's own key, and none for a page that is never kept.
+    #[test]
+    fn the_page_row_adds_or_edits_and_a_private_page_has_none() {
+        let mut st = BrowserState::default();
+        let mut tab = emblem_domain::Tab::new(TabId(1), emblem_primitives::Millis(0));
+        tab.url = Some(emblem_primitives::SiteUrl::parse("https://a.example/").unwrap());
+        st.strip.tabs.push(tab);
+        st.strip.selected = Some(TabId(1));
+        let row = |st: &BrowserState, chrome| {
+            rows_for_chrome(st, chrome)
+                .into_iter()
+                .find(|r| r.action == Some(MenuAction::cmd("bookmark.add")))
+                .map(|r| (r.label, r.hint.unwrap_or_default()))
+        };
+        let said = |words: &str, key: &str| Some((words.to_owned(), key.to_owned()));
+        assert_eq!(
+            row(&st, Chrome::Windows),
+            said("Add This Page", "Ctrl+Shift+B")
+        );
+        let page = emblem_primitives::SiteUrl::parse("https://a.example/").unwrap();
+        st.bookmarks
+            .add(emblem_domain::BookmarkTree::ROOT, "A", &page)
+            .unwrap();
+        let edit = "Edit Bookmark\u{2026}";
+        assert_eq!(row(&st, Chrome::Windows), said(edit, "Ctrl+Shift+B"));
+        assert_eq!(row(&st, Chrome::Mac), said(edit, "\u{21e7}\u{2318}B"));
+        st.strip.tabs[0].private = true;
+        assert_eq!(row(&st, Chrome::Windows), None);
     }
 
     /// G-07: Windows App Menu exposes Pin/Unpin, Duplicate, Rename, Close Other Tabs, Copy Clean

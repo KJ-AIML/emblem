@@ -25,8 +25,11 @@ use emblem_engine::WebError;
 use emblem_primitives::{StoreKey, World};
 use objc2::rc::Retained;
 use objc2::{ClassType, MainThreadMarker, sel};
-use objc2_foundation::{NSDate, NSString, NSUUID};
-use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
+use objc2_foundation::{NSDate, NSSet, NSString, NSUUID};
+use objc2_web_kit::{
+    WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache,
+    WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
+};
 
 use crate::wk;
 
@@ -194,13 +197,60 @@ pub(crate) fn empty_store(
 ) {
     // SAFETY: a class method that makes a set, on the main thread (`mtm`).
     let types = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
-    let since = NSDate::distantPast();
+    remove_data(store, &types, &NSDate::distantPast(), done);
+}
+
+/// WebKit's name (`WKWebsiteDataRecordPrivate.h`) for the passwords of Basic Auth it keeps for the
+/// session.
+const CREDENTIALS: &str = "_WKWebsiteDataTypeCredentials";
+
+/// WebKit's names for the cache, for everything else a site keeps (`cookies`), or for both
+/// (`clear_data`).
+pub(crate) fn data_types(
+    cookies: bool,
+    cache: bool,
+    mtm: MainThreadMarker,
+) -> Retained<NSSet<NSString>> {
+    // SAFETY: immutable framework constants.
+    let caches = unsafe {
+        [
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache,
+        ]
+    };
+    // SAFETY: a class method that makes a set, on the main thread (`mtm`).
+    let all = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
+    let mut chosen: Vec<Retained<NSString>> = all
+        .iter()
+        .filter(|kind| {
+            if caches.iter().any(|c| **c == **kind) {
+                cache
+            } else {
+                cookies
+            }
+        })
+        .collect();
+    if cookies {
+        chosen.push(NSString::from_str(CREDENTIALS));
+    }
+    NSSet::from_retained_slice(&chosen)
+}
+
+/// Removes the data of `types` that `store` got since `since`. `done` is called once WebKit has; a
+/// view may be using the store.
+pub(crate) fn remove_data(
+    store: &WKWebsiteDataStore,
+    types: &NSSet<NSString>,
+    since: &NSDate,
+    done: impl Fn() + 'static,
+) {
     let handler = block2::RcBlock::new(move || {
         wk::guard(&done);
     });
-    // SAFETY: `store`, the set, the date and the handler are live; WebKit copies the handler and
-    // calls it once, on the main thread.
-    unsafe { store.removeDataOfTypes_modifiedSince_completionHandler(&types, &since, &handler) };
+    // SAFETY: `store` (a main-thread object), the set, the date and the handler are live; WebKit
+    // copies the handler and calls it once, on the main thread.
+    unsafe { store.removeDataOfTypes_modifiedSince_completionHandler(types, since, &handler) };
 }
 
 /// A fresh, empty, in-memory data store for one private tab.

@@ -44,6 +44,8 @@ use objc2_web_kit::{
     WKWebsiteDataStore,
 };
 
+#[path = "wk/clear_data.rs"]
+mod clear_data;
 #[path = "wk/live_work.rs"]
 mod live_work;
 
@@ -268,6 +270,7 @@ fn answer(mut stream: TcpStream) {
     }
     let mut authorization = None;
     let mut range: Option<usize> = None;
+    let mut cookie = None;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -278,6 +281,11 @@ fn answer(mut stream: TcpStream) {
                     && name.eq_ignore_ascii_case("authorization")
                 {
                     authorization = Some(value.trim().to_owned());
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("cookie")
+                {
+                    cookie = Some(value.trim().to_owned());
                 }
                 if let Some((name, value)) = line.split_once(':')
                     && name.eq_ignore_ascii_case("range")
@@ -291,6 +299,9 @@ fn answer(mut stream: TcpStream) {
         }
     }
     let path = first.split(' ').nth(1).unwrap_or("/").to_owned();
+    if clear_data::answer(&mut stream, &path, cookie.as_deref()) {
+        return;
+    }
     if path.starts_with("/agent/obscured") {
         return reply(
             &mut stream,
@@ -5417,6 +5428,7 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
             agent_element_facts_read_twice_agree(mtm, port, r)
         }
         _ if live_work::run(name, mtm, port, r) => {}
+        _ if clear_data::run(name, mtm, port, r) => {}
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -14261,6 +14273,7 @@ fn main() {
     let chosen: Vec<&str> = TESTS
         .iter()
         .chain(live_work::TESTS)
+        .chain(clear_data::TESTS)
         .copied()
         .filter(|t| filter.is_empty() || filter.iter().any(|f| t.contains(f.as_str())))
         .collect();

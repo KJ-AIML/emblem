@@ -36,6 +36,7 @@
 //! | (`pip_active`, not an effect) | `WebEngine::pip_active(tab)`: does the view's page float a video now? `-[WKWebView _allMediaPresentationsClosed]`, `_isInFullscreen`, `_isPictureInPictureActive` (`spi`), asked only when the engine's sleeper is about to run |
 //! | `FocusField`, `Timer`, `FetchIcon`, `OpenExternal`, `RevealInFinder`, `CopyText`, `UpdateFetchFeed`, `UpdateStage` | nothing: the app's, not the page's (`Ok(None)`) |
 //! | `EraseStore`            | the engine's store of the key is emptied at once (`removeDataOfTypes:`) and 2 s later; the key is written to `pending-erase.txt`, and WebKit is asked to remove the store itself (`removeDataStoreForIdentifier:`) at 0, 3 and 15 s (it refuses while a view uses it, and for the rest of the run once one has); the outcome is a log line; what is still listed at the next launch is tried once more, before any view (`erase`). `Err` for `StoreKey::World`, never erased this way |
+//! | `ClearData`            | `removeDataOfTypes:modifiedSince:` on every store named, with or without a view; one `WebEvent::DataCleared` when the last is done (`clear_data`) |
 //! | `SwitchProfile`, `DeleteProfile` | nothing: the app's (it owns the profile files), not the page's (`Ok(None)`) |
 //! | `Print`                | the print operation of the tab's view as a sheet on the window (`page_tools`); `Err` for a view in no window |
 //! | `SavePage`             | `createPDFWithConfiguration:` or `createWebArchiveData`, written atomically (`O_NOFOLLOW`, a temporary file then a rename); `WebEvent::PageSaved` (`page_tools`); a link, a folder or a missing folder at the path is a `PageSaved` error |
@@ -70,6 +71,7 @@
 mod agent_frames;
 mod agent_input;
 mod agent_network;
+mod clear_data;
 mod collect;
 pub mod config;
 mod context_menu;
@@ -207,6 +209,7 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         agent_console_native: false,
         // #114: sound, capture and floating videos from WebKit itself, text by asking the page.
         live_work: spi::has_live_work(),
+        clear_data: true,
     }
 }
 
@@ -1383,6 +1386,24 @@ impl WebEngine for WkEngine {
                     self.downloads.cancel_for_store(store);
                 }
                 self.erasures.start(key, store).map(|()| None)
+            }
+            Effect::ClearData {
+                stores,
+                cookies,
+                cache,
+                since,
+                reply,
+            } => {
+                self.clear_data(
+                    stores,
+                    clear_data::What {
+                        cookies: *cookies,
+                        cache: *cache,
+                    },
+                    *since,
+                    *reply,
+                );
+                Ok(None)
             }
             // The app swaps the profile; the web engine has nothing to do (S3 implements).
             Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => Ok(None),
