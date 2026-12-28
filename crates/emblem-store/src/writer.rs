@@ -18,6 +18,9 @@
 //!   retry), then deletes the rows (`Store::clear_history`) and compacts the file, on this
 //!   thread, which owns the store. Records that come after it are pending again. A clear that
 //!   fails is tried again at the start of each window, before any record, until it works.
+//! - **A clear of the zoomed sites is one too** (`WriterMsg::ClearZoom`, from
+//!   `Record::SiteZoomsCleared`), done the same way (`Store::clear_zoom`). The zoom of one site is an
+//!   ordinary record, the latest per site, so ten presses of `⌘+` are one row in one write.
 //! - `WriterHandle::shutdown` (and dropping the handle) writes what is pending at once, joins
 //!   the thread and reports the first write error.
 //! - **The profile's lock lives as long as the handle.** The thread and the handle share the store,
@@ -79,7 +82,8 @@ impl WriterStats {
         self.inner.failed.load(Ordering::Relaxed)
     }
 
-    /// How many clears of the history the writer has done (rows deleted and the file compacted).
+    /// How many clears (of the history, of the zoomed sites) the writer has done: rows deleted and the
+    /// file compacted.
     pub fn clears(&self) -> u64 {
         self.inner.clears.load(Ordering::Relaxed)
     }
@@ -94,6 +98,8 @@ enum WriterMsg {
     Record(Box<Persisted<Record>>),
     /// Clear the history from `since` on, and compact (see the module docs).
     ClearHistory { since: Millis },
+    /// Forget every zoomed site, and compact.
+    ClearZoom,
     /// Write what is pending, then run the job on the store (see `WriterHandle::with_store`).
     With(Job),
     /// Write what is pending and end.
@@ -121,6 +127,7 @@ impl Writer {
             stats: stats.clone(),
             first_error: None,
             owed_clear: None,
+            owed_zoom_clear: false,
         };
         let spawned = spawn_thread(move || core.run(&rx));
         let (join, start_error) = match spawned {
@@ -176,6 +183,8 @@ struct Core {
     /// A clear of the history that failed, and must be done before anything else is written: the
     /// earliest `since` of those that failed.
     owed_clear: Option<Millis>,
+    /// The same for a clear of the zoomed sites.
+    owed_zoom_clear: bool,
 }
 
 /// The records that wait for the window to close.
@@ -208,6 +217,8 @@ struct Pending {
     downloads_dropped: BTreeSet<emblem_primitives::DownloadId>,
     /// The latest row of each host of the Curtain.
     curtain: BTreeMap<String, Persisted<Record>>,
+    /// The latest zoom of each site.
+    zoom: BTreeMap<String, Persisted<Record>>,
 }
 
 impl Pending {
@@ -252,9 +263,13 @@ impl Pending {
                 let host = host.clone();
                 self.curtain.insert(host, record);
             }
-            // `WriterHandle::submit` sends a clear as `WriterMsg::ClearHistory`, never as a
-            // record to wait in a window: it is done in order, at once (`Core::clear`).
-            Record::HistoryCleared { .. } => {}
+            Record::SiteZoom { host, .. } => {
+                let host = host.clone();
+                self.zoom.insert(host, record);
+            }
+            // `WriterHandle::submit` sends a clear as a message of its own, never as a record to
+            // wait in a window: it is done in order, at once (`Core::clear`, `Core::clear_zoom`).
+            Record::HistoryCleared { .. } | Record::SiteZoomsCleared => {}
         }
     }
 
@@ -291,6 +306,7 @@ impl Pending {
             .chain(self.icons.values())
             .chain(self.downloads.values())
             .chain(self.curtain.values())
+            .chain(self.zoom.values())
     }
 
     fn is_empty(&self) -> bool {
@@ -306,6 +322,7 @@ impl Pending {
             && self.downloads.is_empty()
             && self.downloads_dropped.is_empty()
             && self.curtain.is_empty()
+            && self.zoom.is_empty()
     }
 
     fn clear(&mut self) {
@@ -357,6 +374,10 @@ impl Core {
                     // What a failed clear or write left waits for a window of its own.
                     window_end = self.next_window();
                 }
+                Some(WriterMsg::ClearZoom) => {
+                    self.clear_zoom();
+                    window_end = self.next_window();
+                }
                 Some(WriterMsg::With(job)) => {
                     // What was handed over before the read is in the file first. A read that
                     // panics ends its own call (its answer never comes) and not this thread: the
@@ -377,7 +398,7 @@ impl Core {
 
     /// The end of a window that opens now, if anything is pending.
     fn next_window(&self) -> Option<Instant> {
-        if self.pending.is_empty() && self.owed_clear.is_none() {
+        if self.pending.is_empty() && self.owed_clear.is_none() && !self.owed_zoom_clear {
             None
         } else {
             Instant::now().checked_add(self.debounce)
@@ -394,18 +415,41 @@ impl Core {
         self.pending.forget_cleared(since);
         let since = self.owed_clear.map_or(since, |owed| owed.min(since));
         self.owed_clear = Some(since);
-        self.try_owed_clear();
+        self.try_owed_clears();
     }
 
-    /// Does the clear that is owed, if any. Did it work (or was none owed)?
-    fn try_owed_clear(&mut self) -> bool {
-        let Some(since) = self.owed_clear else {
-            return true;
-        };
-        let cleared = self.store().clear_history(since);
-        match cleared {
+    /// Forgets every zoomed site, in order, as `clear` does the history.
+    fn clear_zoom(&mut self) {
+        self.flush();
+        // Still pending only when its write failed: it must not come back with a retry.
+        self.pending.zoom.clear();
+        self.owed_zoom_clear = true;
+        self.try_owed_clears();
+    }
+
+    /// Does the clears that are owed, if any. Did they work (or was none owed)?
+    fn try_owed_clears(&mut self) -> bool {
+        if let Some(since) = self.owed_clear {
+            let cleared = self.store().clear_history(since);
+            if !self.cleared(cleared) {
+                return false;
+            }
+            self.owed_clear = None;
+        }
+        if self.owed_zoom_clear {
+            let cleared = self.store().clear_zoom();
+            if !self.cleared(cleared) {
+                return false;
+            }
+            self.owed_zoom_clear = false;
+        }
+        true
+    }
+
+    /// Counts a clear that was done, or its error. Was it done?
+    fn cleared(&mut self, result: Result<(), StoreError>) -> bool {
+        match result {
             Ok(()) => {
-                self.owed_clear = None;
                 self.stats.inner.clears.fetch_add(1, Ordering::Relaxed);
                 true
             }
@@ -419,7 +463,7 @@ impl Core {
     /// Writes everything pending in one transaction.
     fn flush(&mut self) {
         // A clear that failed comes first: nothing is written past it until it is done.
-        if !self.try_owed_clear() || self.pending.is_empty() {
+        if !self.try_owed_clears() || self.pending.is_empty() {
             return;
         }
         let mut wrote = 0_usize;
@@ -483,6 +527,7 @@ impl WriterHandle {
         let msg = match record.get() {
             // A clear is not coalesced with the records around it: it is done in order.
             Record::HistoryCleared { since } => WriterMsg::ClearHistory { since: *since },
+            Record::SiteZoomsCleared => WriterMsg::ClearZoom,
             _ => WriterMsg::Record(Box::new(record)),
         };
         // `Err` only when the thread is gone, and then there is nobody to give it to.
@@ -948,6 +993,7 @@ mod tests {
             stats: stats.clone(),
             first_error: None,
             owed_clear: None,
+            owed_zoom_clear: false,
         };
         let record = session_record("flood");
         for _ in 0..100_000 {
@@ -1576,5 +1622,82 @@ mod tests {
         // page that waited when the disk failed did not come back with the retry.
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.raw_keys(VISITS), ["https://example.com/after"]);
+    }
+
+    /// Tab 1 (`Browser::open`) zooms `host`.
+    fn zoomed(b: &mut Browser, host: &str, permille: u16, at: u64) -> Persisted<Record> {
+        b.emit(Event::SiteZoomed {
+            tab: TabId(1),
+            host: host.to_owned(),
+            permille,
+            at: Millis(at),
+        })
+        .unwrap()
+    }
+
+    /// A held `⌘+` is one row in one write: the writer keeps the latest level of each site.
+    #[test]
+    fn zooming_in_steps_is_one_row_in_one_write() {
+        let (dir, store) = temp_store();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        let stats = writer.stats();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        for step in 1..=20 {
+            writer.submit(zoomed(&mut b, "a.test", 1000 + step * 10, u64::from(step)));
+        }
+        writer.shutdown().unwrap();
+        assert_eq!((stats.writes(), stats.records()), (1, 1));
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.load_zoom().unwrap(), b.state.zoom);
+        assert_eq!(b.state.zoom.of_site("a.test"), 1200);
+    }
+
+    #[test]
+    fn clearing_the_zoomed_sites_is_done_in_order_and_leaves_no_name_in_the_file() {
+        let (dir, store) = temp_store();
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let writer = Writer::spawn(store, Duration::from_secs(60));
+        // Enough of them for many pages of the file: the later writes would go over a few by chance.
+        let long = "x".repeat(200);
+        for n in 0..400 {
+            let host = format!("zoom-marker-{n}.{long}.test");
+            writer.submit(zoomed(&mut b, &host, 1100, n));
+        }
+        writer.shutdown().unwrap();
+        let held = std::fs::read(file_of(dir.path())).unwrap();
+        assert!(contains(&held, "zoom-marker"));
+
+        let writer = Writer::spawn(Store::open(dir.path()).unwrap(), Duration::from_secs(60));
+        let stats = writer.stats();
+        writer.submit(zoomed(&mut b, "zoom-marker-two.test", 1100, 2));
+        writer.submit(b.emit(Event::SiteZoomsCleared).unwrap());
+        writer.submit(zoomed(&mut b, "after.test", 1210, 3));
+        writer.shutdown().unwrap();
+        assert_eq!((stats.clears(), stats.failed_writes()), (1, 0));
+        let bytes = std::fs::read(file_of(dir.path())).unwrap();
+        assert!(!contains(&bytes, "zoom-marker"));
+        let zoom = Store::open(dir.path()).unwrap().load_zoom().unwrap();
+        assert_eq!((zoom.site_count(), zoom.of_site("after.test")), (1, 1210));
+    }
+
+    #[test]
+    fn a_failed_clear_of_the_zoomed_sites_is_tried_again_and_nothing_comes_back() {
+        let (dir, store) = temp_store();
+        // The write of what waits fails, and so does the clear.
+        store.fail_writes.store(2, Ordering::Relaxed);
+        let mut b = Browser::new();
+        b.open(1, "https://a.test/", "A", false).unwrap();
+        let writer = Writer::spawn(store, Duration::from_millis(30));
+        let stats = writer.stats();
+        writer.submit(zoomed(&mut b, "waiting.test", 1100, 1));
+        writer.submit(b.emit(Event::SiteZoomsCleared).unwrap());
+        writer.submit(zoomed(&mut b, "after.test", 1100, 2));
+        wait_until(|| stats.clears() == 1);
+        assert!(writer.shutdown().is_err());
+        assert_eq!(stats.failed_writes(), 2);
+        let zoom = Store::open(dir.path()).unwrap().load_zoom().unwrap();
+        assert_eq!((zoom.site_count(), zoom.of_site("after.test")), (1, 1100));
     }
 }

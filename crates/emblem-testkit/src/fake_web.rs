@@ -518,6 +518,8 @@ impl WebEngine for FakeWeb {
                 self.erased.push(key.clone());
                 None
             }
+            // `applied` keeps it; a test sends `WebEvent::DataCleared` itself.
+            Effect::ClearData { .. } => None,
             Effect::SwitchProfile { .. } | Effect::DeleteProfile { .. } => None, // S3 implements
             Effect::Print { tab } => {
                 self.printed.push(*tab);

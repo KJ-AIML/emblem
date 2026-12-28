@@ -10,6 +10,7 @@
 //! | `downloads`  | the id, 20 digits            | the `DownloadEntry`                    |
 //! | `bookmarks`  | `current`                    | the bookmarks document (`BookmarkTree`) |
 //! | `curtain`    | the host (`curtain::valid_host`) | `{"rules": [...]}`: what is hidden there |
+//! | `zoom`       | the host (`zoom::valid_host`) | `{permille, at}`: how big the site is shown (#9) |
 //! | `spaces`     | `current`                    | the profile's spaces, the current one and the next id (`SpacesDoc`) |
 //! | `profiles`   | `current`                    | the person's profiles, the current one and the next number (`ProfilesDoc`) |
 //! | `vault_never`| `current`                    | the vault's Never sites (`VaultNeverDoc`), world file only (P4) |
@@ -44,6 +45,9 @@ pub(crate) const SETTINGS: Table = TableDefinition::new("settings");
 pub(crate) const BOOKMARKS: Table = TableDefinition::new("bookmarks");
 /// What the person hid on sites (the Curtain): one row per host.
 pub(crate) const CURTAIN: Table = TableDefinition::new("curtain");
+/// The zoom of the sites the person zoomed (#9): one row per host, none for a site at 100 %. Added
+/// after 0.1.7, which never touches it (see `META`).
+pub(crate) const ZOOM: Table = TableDefinition::new("zoom");
 /// The profile's spaces: one row, `CURRENT`, the whole list and which space is current.
 pub(crate) const SPACES: Table = TableDefinition::new("spaces");
 /// The person's profiles: one row, `CURRENT`, the whole list and which profile is current. Read from
@@ -68,7 +72,7 @@ pub(crate) const FORMAT_KEY: &str = "profile_format";
 pub(crate) const CURRENT: &str = "current";
 
 /// Every table, so `Store::open` can create them all and a read never meets a missing one.
-pub(crate) const ALL: [Table; 12] = [
+pub(crate) const ALL: [Table; 13] = [
     SESSION,
     VISITS,
     SETTINGS,
@@ -76,6 +80,7 @@ pub(crate) const ALL: [Table; 12] = [
     DOWNLOADS,
     BOOKMARKS,
     CURTAIN,
+    ZOOM,
     SPACES,
     PROFILES,
     VAULT_NEVER,

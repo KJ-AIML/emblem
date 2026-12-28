@@ -1499,6 +1499,7 @@ impl Command for TabWebEvent {
             | WebEvent::EvalResult { .. }
             | WebEvent::ScreenshotDone { .. }
             | WebEvent::PageSaved { .. }
+        | WebEvent::DataCleared { .. }
             | WebEvent::FindResult { .. }
             | WebEvent::Opened { .. }
             | WebEvent::Dialog { .. }
@@ -1661,6 +1662,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::EvalResult { .. }
         | WebEvent::ScreenshotDone { .. }
         | WebEvent::PageSaved { .. }
+        | WebEvent::DataCleared { .. }
         | WebEvent::FindResult { .. }
         | WebEvent::TimerFired { .. }
         | WebEvent::AgentSessionDecided { .. }

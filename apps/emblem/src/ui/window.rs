@@ -1952,7 +1952,7 @@ impl WindowView {
         crate::ui::switcher::input(&mut self.switcher, parts, input, window, cx);
     }
 
-    /// Clear History… (⇧⌘⌫, P3e): the History page's Clear menu, which asks (`history::ask_clear`).
+    /// Clear Browsing Data… (⇧⌘⌫, P3e): the History page's Clear menu, which asks (`history::ask_clear`).
     pub(crate) fn ask_clear_history(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
         crate::ui::pages::history::ask_clear(&self.browser, &self.history, window, cx);
         // The menu's keys go to GPUI, whatever had the keyboard (a page's web view).

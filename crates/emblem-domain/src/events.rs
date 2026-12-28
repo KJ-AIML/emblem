@@ -307,17 +307,29 @@ pub enum Event {
     /// is never written (`BrowserState::sidebar_folded`).
     SidebarFolded(bool),
     /// The page of tab `id` is shown at `permille` thousandths (page zoom, `zoom::stepped`): 1000 is
-    /// actual size. Runtime only: a zoom is never written.
+    /// actual size. Runtime only: a tab's zoom is never written, its site's is (`SiteZoomed`).
     TabZoomed {
         id: TabId,
         permille: u16,
     },
-    /// The site `host` is zoomed to `permille` from now on (set from a normal tab only: a private
-    /// tab remembers no site); 1000 forgets it. Runtime only, never written (`zoom`).
+    /// Tab `tab`, on the site `host`, zoomed it to `permille` at `at`: the site is at that level from
+    /// now on; 1000 forgets it. **Written like any event about its tab** (#9): for a private or a
+    /// bench tab it is `Never`, and the state does not take it either (R4).
     SiteZoomed {
+        tab: TabId,
         host: String,
         permille: u16,
+        at: Millis,
     },
+    /// The site `host` is no longer remembered as zoomed: taken off the list in Settings
+    /// (`zoom.remove`), or it made room for another (`zoom::Zoom::to_make_room`). It is about the
+    /// person's list, not a tab, so it is always written: the row goes.
+    SiteZoomForgotten {
+        host: String,
+    },
+    /// No site is remembered as zoomed any more (`zoom.clear`): every row goes, and the file is
+    /// compacted.
+    SiteZoomsCleared,
     /// A space was made (`space.new`): it joins the list, after the others. The profile's whole
     /// list of spaces is written (`Record::Spaces`). Applied by S1.
     SpaceAdded {
@@ -457,7 +469,8 @@ impl Event {
     /// holds of one is in memory only); `PressureChanged`, `TabCrashReloaded`, `TabLoading`,
     /// `TabLoadBegan`, `TabLoadFailed`, `PopupBlocked` and `PopupTaken`, `DialogQueued`, `DialogClosed`,
     /// `ReaderOpened`, `PickBegan`, `PickEnded`, `PipChanged`, `UpdateChanged`, `SidebarFolded`,
-    /// `TabZoomed`, `SiteZoomed` and `CertBypassed` are `Never` (they belong to this run). An event
+    /// `TabZoomed` and `CertBypassed` are `Never` (they belong to this run); `SiteZoomForgotten` and
+    /// `SiteZoomsCleared` only take rows away and are `Always`, like `HiddenRemoved`. An event
     /// about a tab the state does not know is `Never`, so a mistake can only lose a write, not leak
     /// a private tab.
     ///
@@ -481,6 +494,8 @@ impl Event {
             | Event::HistoryCleared { .. }
             | Event::BookmarksChanged(_)
             | Event::HiddenRemoved { .. }
+            | Event::SiteZoomForgotten { .. }
+            | Event::SiteZoomsCleared
             | Event::SpaceAdded { .. }
             | Event::SpaceRenamed { .. }
             | Event::SpaceIconSet { .. }
@@ -510,7 +525,6 @@ impl Event {
             | Event::UpdateChanged { .. }
             | Event::SidebarFolded(_)
             | Event::TabZoomed { .. }
-            | Event::SiteZoomed { .. }
             | Event::TabLoadBegan { .. }
             | Event::TabLoadFailed { .. }
             | Event::VaultIndexLoaded { .. }
@@ -533,6 +547,7 @@ impl Event {
             | Event::VisitTitled { tab: id, .. }
             | Event::IconStored { tab: id, .. }
             | Event::HiddenAdded { tab: id, .. }
+            | Event::SiteZoomed { tab: id, .. }
             | Event::TabMovedToSpace { tab: id, .. }
             | Event::DownloadStarted { tab: id, .. }
             | Event::SplitSeparated { tab: id }
@@ -634,6 +649,12 @@ mod tests {
                     label: "div Ad".to_owned(),
                     at: Millis(5),
                 },
+            },
+            Event::SiteZoomed {
+                tab: id,
+                host: "example.com".to_owned(),
+                permille: 1100,
+                at: Millis(5),
             },
         ]
     }
@@ -795,26 +816,44 @@ mod tests {
     }
 
     #[test]
-    fn a_zoom_is_this_runs_only_whatever_the_tab() {
-        // R4 holds trivially: how big a page is shown, and how big a site is, are never written,
-        // private tab or not, and the events keep their wire form.
+    fn a_tabs_zoom_is_this_runs_only_and_a_sites_is_written_for_a_normal_tab_only() {
         let st = state();
-        for tab in [1, 2, 3, 99] {
+        let wire = |e: &Event| {
+            let json = serde_json::to_string(e).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), *e, "{json}");
+        };
+        // Tab 1 is the person's; 2 is private, 3 the bench's, 99 is not there (R4).
+        for (tab, site) in [
+            (1, Persistence::Always),
+            (2, Persistence::Never),
+            (3, Persistence::Never),
+            (99, Persistence::Never),
+        ] {
             let e = Event::TabZoomed {
                 id: TabId(tab),
                 permille: 1210,
             };
             assert_eq!(e.persistence(&st), Persistence::Never, "{tab}");
-            let json = serde_json::to_string(&e).unwrap();
-            assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
+            wire(&e);
+            let e = Event::SiteZoomed {
+                tab: TabId(tab),
+                host: "a.example".to_owned(),
+                permille: 1500,
+                at: Millis(5),
+            };
+            assert_eq!(e.persistence(&st), site, "{tab}");
+            wire(&e);
         }
-        let e = Event::SiteZoomed {
-            host: "a.example".to_owned(),
-            permille: 1500,
-        };
-        assert_eq!(e.persistence(&st), Persistence::Never);
-        let json = serde_json::to_string(&e).unwrap();
-        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e, "{json}");
+        // What only takes rows away is about the person's list, not a tab.
+        for e in [
+            Event::SiteZoomForgotten {
+                host: "a.example".to_owned(),
+            },
+            Event::SiteZoomsCleared,
+        ] {
+            assert_eq!(e.persistence(&st), Persistence::Always);
+            wire(&e);
+        }
     }
 
     fn download_entry() -> DownloadEntry {

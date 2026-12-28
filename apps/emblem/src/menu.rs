@@ -684,7 +684,7 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
             bound("Show All History", "page.open", "cmd-y"),
             bound("Show Downloads", "page.open", "cmd-shift-j"),
             MenuItem::separator(),
-            MenuItem::action("Clear History\u{2026}", ClearHistory),
+            MenuItem::action("Clear Browsing Data\u{2026}", ClearHistory),
         ]),
         Menu::new(WINDOW_MENU).items([
             MenuItem::action("Minimize", Minimize),
@@ -948,7 +948,7 @@ mod tests {
         "Show All History = page.open {\"page\":\"history\"}",
         "Show Downloads = page.open {\"page\":\"downloads\"}",
         "-",
-        "Clear History… = emblem::ClearHistory",
+        "Clear Browsing Data… = emblem::ClearHistory",
         "# Window",
         "Minimize = emblem::Minimize",
         "Zoom = emblem::Zoom",
@@ -2098,6 +2098,10 @@ mod tests {
         ("bookmark.remove", "the Bookmarks page"),
         ("bookmark.rename", "the Bookmarks page"),
         ("curtain.remove", "the Hidden page"),
+        (
+            "data.clear",
+            "the History page's Clear\u{2026}, with the history",
+        ),
         ("dialog.answer", "the banner a page's dialog puts up"),
         ("download.cancel", "the Downloads page"),
         ("download.clear", "the Downloads page"),
@@ -2125,6 +2129,8 @@ mod tests {
         ("tab.move", "dragging a tab"),
         ("tab.navigate", "the address field"),
         ("tab.select", "clicking a tab"),
+        ("zoom.clear", "the Settings page, Zoomed sites"),
+        ("zoom.remove", "the Settings page, Zoomed sites"),
         // P4: the vault's, from the offer list, the save prompt and the Passwords page (R7: a
         // click with its gesture, never a key).
         ("vault.add", "the Passwords page's Add"),

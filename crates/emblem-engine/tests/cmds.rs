@@ -4415,6 +4415,8 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("tab.copyCleanLink", &[Surface::Ui]),
     ("tab.closeOthers", &[Surface::Ui]),
     ("page.zoom", &[Surface::Ui]),
+    ("zoom.remove", &[Surface::Ui]),
+    ("zoom.clear", &[Surface::Ui]),
     ("page.editing", &[Surface::Ui]),
     ("tab.navigate", &[Surface::Ui, Surface::Script]),
     ("tab.reload", &[Surface::Ui, Surface::Script]),
@@ -4468,6 +4470,8 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("history.search", &[Surface::Ui]),
     ("history.remove", &[Surface::Ui]),
     ("history.clear", &[Surface::Ui]),
+    // #8.
+    ("data.clear", &[Surface::Ui]),
     // P3 Task 7.
     ("bookmark.add", &[Surface::Ui]),
     ("bookmark.move", &[Surface::Ui]),
@@ -4596,7 +4600,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 156);
+    assert_eq!(registry.len(), 159);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -7909,6 +7913,14 @@ fn example_world(id: &str) -> Res<World> {
         World::updates_world()?
     } else if id.starts_with("vault.") {
         vault_example_world()?
+    } else if id.starts_with("data.") {
+        // A web engine that can empty its stores (#8).
+        World::with_state(BrowserState {
+            world_is_test: true,
+            kill_for_test: true,
+            can_clear_site_data: true,
+            ..BrowserState::default()
+        })?
     } else {
         World::test_world()?
     };
@@ -7969,6 +7981,14 @@ fn example_world(id: &str) -> Res<World> {
         if id == "curtain.finish" {
             w.pending("curtain.pick", json!({ "id": 1 }), Call::ui())?;
         }
+    }
+    if id == "zoom.remove" {
+        // Tab 1 is on the site the examples name, zoomed.
+        w.web_event(WebEvent::Committed {
+            tab: TabId(1),
+            url: url("https://news.example/front")?,
+        })?;
+        w.ui("page.zoom", json!({ "step": "in" }))?;
     }
     if id == "update.finish" {
         // A check is out, so there is something for its answer to end.
@@ -13426,15 +13446,142 @@ fn zoom_is_for_a_web_page_in_the_window_only() -> Res<()> {
         code(w.ui("page.zoom", json!({ "step": "in" })))?,
         ErrorCode::Unavailable
     );
-    // A zoom is never written.
+    // A site's level is one record; the tab's own is never written.
     w.ui("tab.select", json!({ "id": a.0 }))?;
     let written = w.host.persisted.len();
     zoom(&mut w, "in")?;
-    assert_eq!(w.host.persisted.len(), written);
+    assert_eq!(
+        zoom_records(&w)[..],
+        [
+            ("a.example".to_owned(), 1100),
+            ("a.example".to_owned(), 1210)
+        ]
+    );
+    assert_eq!(w.host.persisted.len(), written + 1);
     // The tab's level goes with the tab; the site's stays.
     w.ui("tab.close", json!({ "id": a.0 }))?;
     assert_eq!(w.state().zoom.tab_count(), 0);
     assert_eq!(w.state().zoom.of_site("a.example"), 1210);
+    Ok(())
+}
+
+/// What the engine handed the store about zoomed sites, in order: the site and its level, 0 for a
+/// row that goes and `("*", 0)` for all of them.
+fn zoom_records(w: &World) -> Vec<(String, u16)> {
+    w.host
+        .persisted
+        .iter()
+        .filter_map(|r| match r {
+            Record::SiteZoom { host, level } => {
+                Some((host.clone(), level.map_or(0, |l| l.permille)))
+            }
+            Record::SiteZoomsCleared => Some(("*".to_owned(), 0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// R4, through the commands: nothing a private tab does with the zoom is handed to the store, and a
+/// normal tab opened on the same site is at actual size.
+#[test]
+fn a_private_tabs_zoom_is_never_handed_to_the_store_nor_given_to_a_normal_tab() -> Res<()> {
+    let mut w = World::new()?;
+    let private = w.open(json!({ "url": "https://secret.example/", "private": true }))?;
+    for step in ["in", "in", "reset", "out"] {
+        zoom(&mut w, step)?;
+    }
+    assert_eq!(w.state().zoom.of_tab(private), 909);
+    assert!(zoom_records(&w).is_empty());
+    let normal = w.open(json!({ "url": "https://secret.example/" }))?;
+    assert_eq!(w.state().zoom.of_tab(normal), 1000);
+    assert!(zoom_effects(&w, normal).is_empty());
+    // The person's own zoom of that site leaves the private tab alone, and so does forgetting it.
+    zoom(&mut w, "in")?;
+    w.ui("zoom.remove", json!({ "host": "secret.example" }))?;
+    zoom(&mut w, "in")?;
+    w.ui("zoom.clear", json!({}))?;
+    assert_eq!(w.state().zoom.of_tab(private), 909);
+    assert_eq!(zoom_effects(&w, private).last(), Some(&909));
+    Ok(())
+}
+
+#[test]
+fn a_site_taken_off_the_list_is_at_actual_size_at_once_in_every_tab_on_it() -> Res<()> {
+    let mut w = World::new()?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    zoom(&mut w, "in")?;
+    let b = w.open(json!({ "url": "https://b.example/" }))?;
+    zoom(&mut w, "in")?;
+    // A second tab on a.example, off screen; and one that sleeps.
+    let more = w.open(json!({ "url": "https://a.example/two" }))?;
+    assert_eq!(w.state().zoom.of_tab(more), 1100);
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+
+    w.ui("zoom.remove", json!({ "host": "a.example" }))?;
+    for tab in [a, more] {
+        assert_eq!(w.state().zoom.of_tab(tab), 1000);
+        assert_eq!(zoom_effects(&w, tab), [1100, 1000]);
+    }
+    // The other site keeps its level, and the row of this one goes.
+    assert_eq!(w.state().zoom.of_tab(b), 1100);
+    assert_eq!(zoom_effects(&w, b), [1100]);
+    assert_eq!(zoom_records(&w).last(), Some(&("a.example".to_owned(), 0)));
+    assert_eq!(
+        code(w.ui("zoom.remove", json!({ "host": "a.example" })))?,
+        ErrorCode::NotFound
+    );
+    // A new page of it opens at actual size.
+    let new = w.open(json!({ "url": "https://a.example/three" }))?;
+    assert!(zoom_effects(&w, new).is_empty());
+
+    // All of them: a tab that sleeps has no view to tell, and wakes at actual size.
+    zoom(&mut w, "out")?;
+    w.ui("tab.select", json!({ "id": a.0 }))?;
+    w.clock.set(SLEEP_AFTER);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Sleeping);
+    w.ui("zoom.clear", json!({}))?;
+    assert_eq!(w.state().zoom.site_count(), 0);
+    assert_eq!(w.state().zoom.tab_count(), 0);
+    assert_eq!(zoom_effects(&w, b), [1100]);
+    assert_eq!(zoom_records(&w).last(), Some(&("*".to_owned(), 0)));
+    w.ui("tab.select", json!({ "id": b.0 }))?;
+    assert_eq!(zoom_effects(&w, b), [1100]);
+    // The window only.
+    for id in ["zoom.remove", "zoom.clear"] {
+        assert_eq!(
+            code(w.script(id, json!({ "host": "a.example" })))?,
+            ErrorCode::SurfaceDenied
+        );
+    }
+    Ok(())
+}
+
+/// The list is full: the site zoomed longest ago gives way, and the store is told, so its row does
+/// not stay. A site that goes back to actual size needs no room.
+#[test]
+fn a_site_too_many_drops_the_one_zoomed_longest_ago_from_the_store_too() -> Res<()> {
+    let most = emblem_domain::zoom::MAX_SITES;
+    let mut w = World::new()?;
+    let tab = w.open(json!({ "url": "https://s0.example/" }))?;
+    for n in 0..=most {
+        w.clock.set(1 + u64::try_from(n)?);
+        w.web_event(WebEvent::Committed {
+            tab,
+            url: url(&format!("https://s{n}.example/"))?,
+        })?;
+        zoom(&mut w, "in")?;
+    }
+    assert_eq!(w.state().zoom.site_count(), most);
+    assert_eq!(w.state().zoom.of_site("s0.example"), 1000);
+    let records = zoom_records(&w);
+    assert_eq!(
+        records[most..],
+        [
+            ("s0.example".to_owned(), 0),
+            (format!("s{most}.example"), 1100)
+        ]
+    );
     Ok(())
 }
 

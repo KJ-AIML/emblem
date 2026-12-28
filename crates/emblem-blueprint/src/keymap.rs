@@ -134,7 +134,7 @@ pub enum WindowAction {
     RecentTab,
     /// The recent-tab switcher, the other way: ⌃⇧Tab.
     RecentTabBack,
-    /// Clear History… (P3e): opens the History page's Clear menu; it never clears by itself.
+    /// Clear Browsing Data… (P3e, #8; Windows clears the history only): opens the History page's Clear menu; it never clears by itself.
     ClearHistory,
 }
 
@@ -258,7 +258,7 @@ impl Default for Keymap {
                     "ctrl-shift-tab",
                     "tab_switching",
                 ),
-                // Clear History… ⇧⌘⌫ (Search's key for Clear Browsing Data): it only asks.
+                // Clear Browsing Data… ⇧⌘⌫ (Search's key): it only asks.
                 window(WindowAction::ClearHistory, "cmd-shift-backspace"),
             ],
             bindings: vec![
