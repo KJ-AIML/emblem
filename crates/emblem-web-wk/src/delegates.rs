@@ -33,16 +33,22 @@
 //! the camera" sheet, and then Emblem's own question for the site. A **Don't Allow** there leaves
 //! WebKit to refuse the page without asking the delegate.
 //!
-//! **Screen and location: Emblem never grants them** (R6). One public delegate method answers deny:
+//! **What is in use** (#80) is `live_work`'s: `WebEvent::InUse`, shown in the window with a **Stop**.
+//!
+//! **Location: Emblem never grants it** (R6). One public delegate method answers deny:
 //! - `webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:` (location,
 //!   public on this macOS). It only makes WebKit's own default explicit: with no location method
 //!   WebKit on macOS completes the request with "no", and a "no" never starts CoreLocation, so no
 //!   system question comes (the location usage sentence is never shown).
 //!
-//! Screen capture (`getDisplayMedia`) has no handler: on macOS WebKit refuses it without asking the
-//! delegate's private method. The private selectors that ask the same (screen, and the two older
-//! location ones) are not answered: a private selector would change nothing here and its block
-//! type is checked on one OS build only. The two methods' signatures were compared with the shipping
+//! **Screen (`getDisplayMedia`): macOS asks, not Emblem.** By WebKit's source (`UIDelegate.mm`,
+//! `DisplayCaptureSessionManager.mm`, read 2026-12-28), a click on the page opens the system's own
+//! picker and the page gets the screen or window the person picks there, that time only, whether or
+//! not the delegate answers the private method. `flags.site_permissions` has no part in it. Until
+//! that day this said WebKit refuses it; with WebKit's test devices, which skip the picker, a page
+//! got a screen in the released 0.1.7. The private selectors that ask the same (screen, and the two
+//! older location ones) are not answered: a private selector would change nothing here and its
+//! block type is checked on one OS build only. The two methods' signatures were compared with the shipping
 //! protocol's extended encodings on macOS 27.2 (build 26B123, WebKit 22625.2.8.11.9), with an ObjC
 //! probe. Window test: `media_and_location_are_denied_by_the_delegate`.
 //!
@@ -101,7 +107,7 @@ use block2::RcBlock;
 use emblem_domain::ExternalUrl;
 use emblem_domain::dialogs::{self, cert_excused};
 use emblem_domain::popups::GESTURE_WINDOW_MS;
-use emblem_domain::{Capture, DialogKind, LoadFailure};
+use emblem_domain::{Capture, DialogKind, InUse, LoadFailure};
 use emblem_engine::WebEvent;
 use emblem_primitives::SurfaceId;
 use emblem_primitives::{SiteUrl, TabId};
@@ -208,7 +214,7 @@ pub(crate) fn retarget(e: WebEvent, tab: TabId) -> WebEvent {
         WebEvent::CloseRequested { .. } => WebEvent::CloseRequested { tab },
         WebEvent::PipChanged { active, .. } => WebEvent::PipChanged { tab, active },
         WebEvent::Sound { playing, .. } => WebEvent::Sound { tab, playing },
-        WebEvent::Capturing { on, .. } => WebEvent::Capturing { tab, on },
+        WebEvent::InUse { what, .. } => WebEvent::InUse { tab, what },
         other => other,
     }
 }
@@ -818,8 +824,9 @@ define_class!(
                     // The engine takes the last page's capture as over. WebKit is slow to say that
                     // one ended (up to 3 s), and says nothing when this page starts its own before
                     // that: so it is told what WebKit says now, and the end when it comes.
-                    if live_work::captures(web) {
-                        self.captures(true);
+                    let what = live_work::in_use(web);
+                    if what.any() {
+                        self.in_use(what);
                     }
                 }
                 self.title_of(web);
@@ -1157,7 +1164,7 @@ define_class!(
                         playing: crate::spi::plays_sound(web),
                     });
                 } else if live_work::is_capture(&key) {
-                    self.captures(live_work::captures(web));
+                    self.in_use(live_work::in_use(web));
                 }
             });
         }
@@ -1250,10 +1257,10 @@ impl Delegate {
         live_work::watched().filter(move |_| page)
     }
 
-    fn captures(&self, on: bool) {
-        self.send(WebEvent::Capturing {
+    fn in_use(&self, what: InUse) {
+        self.send(WebEvent::InUse {
             tab: self.tab_or_held(),
-            on,
+            what,
         });
     }
 

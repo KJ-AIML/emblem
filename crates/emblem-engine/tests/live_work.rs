@@ -7,7 +7,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use emblem_blueprint::{Flags, Settings};
-use emblem_domain::{BrowserState, Life, Tab};
+use emblem_domain::{BrowserState, InUse, Life, Tab};
 use emblem_engine::agent_access::{AgentGrant, AgentMode};
 use emblem_engine::{Call, Capabilities, Effect, Engine, Outcome, Registry, WebEvent, cmds};
 use emblem_primitives::{ReplyId, SiteUrl, SpaceId, TabId};
@@ -209,6 +209,49 @@ fn a_capture_holds_a_page_until_it_ends_or_the_page_goes() -> Res<()> {
         url: SiteUrl::parse("https://a.example/bye")?,
     });
     assert!(w.asleep_after(a, 0)?, "another document captures nothing");
+    Ok(())
+}
+
+/// #80: a web engine that says which device is used, and when it ends.
+#[test]
+fn what_a_page_uses_is_known_and_can_be_stopped() -> Res<()> {
+    let camera = InUse {
+        camera: true,
+        ..InUse::default()
+    };
+    let (mut w, a) = behind()?;
+    w.ui("tab.stopCapture", json!({ "id": a }))?;
+    assert_eq!(w.web.capture_stopped, [], "nothing to end");
+    w.event(WebEvent::InUse {
+        tab: a,
+        what: camera,
+    });
+    assert_eq!(w.tab(a)?.hold.in_use, camera);
+    assert!(!w.asleep_after(a, 60 * MIN)?, "while it captures");
+    // Also from another space.
+    w.ui("space.new", json!({ "name": "Elsewhere" }))?;
+    let seen = w.engine.snapshot().capturing_tab().map(|t| t.id);
+    assert_eq!(seen, Some(a));
+    w.ui("tab.stopCapture", json!({ "id": a }))?;
+    assert_eq!(w.web.capture_stopped, [a]);
+    // The page's tracks ended: the web engine says so.
+    w.event(WebEvent::InUse {
+        tab: a,
+        what: InUse::default(),
+    });
+    assert!(w.engine.snapshot().capturing_tab().is_none());
+    assert!(!w.tab(a)?.hold.capture);
+
+    let (mut w, a) = behind()?;
+    w.event(WebEvent::InUse {
+        tab: a,
+        what: camera,
+    });
+    w.event(WebEvent::Committed {
+        tab: a,
+        url: SiteUrl::parse("https://a.example/bye")?,
+    });
+    assert_eq!(w.tab(a)?.hold.in_use, InUse::default(), "the page went");
     Ok(())
 }
 

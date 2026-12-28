@@ -13,7 +13,7 @@ The Mac part of the signals. The shared code and the Windows part are in `2026-1
 |---|---|
 | Sound | `_isPlayingAudio` (private, observed); also right while the view is hidden |
 | Camera, microphone | `cameraCaptureState`, `microphoneCaptureState` (public, observed) |
-| Screen | `_displayCaptureState` (private, observed); Emblem does not let a page share the screen yet, so not run |
+| Screen | `_displayCaptureState` (private, observed); run later the same day with WebKit's test screen (`2026-12-28-mac-capture-indicator.md`) |
 | Frames, those of other sites too | `_frames:` (private) |
 | Typed text | nothing found: the page is asked |
 

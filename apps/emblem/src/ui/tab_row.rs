@@ -914,13 +914,16 @@ pub(super) fn tab(
                 .when(mark(t, look) == Some(Mark::Dot), |d| {
                     d.child(private_dot(theme))
                 })
+                .children(crate::ui::capture::dot(t, theme))
                 .into_any_element();
         }
         return base
+            .relative()
             .flex_none()
             .w(px(30.))
             .justify_center()
             .child(tile)
+            .children(crate::ui::capture::dot(t, theme))
             .into_any_element();
     }
     // The top strip keeps its "×"; the sidebar's rows have the close icon, shown on hover.
@@ -1011,6 +1014,7 @@ pub(super) fn tab(
             )
         })
         .children(blocked_popups::badge(t, theme))
+        .children(crate::ui::capture::mark(t, theme))
         .child(close)
         .when(split_drop, |d| {
             d.child(split_drop_zones(
@@ -1327,6 +1331,7 @@ fn pair_half(
                 .text_size(px(13.))
                 .child(title_of(t)),
         )
+        .children(crate::ui::capture::mark(t, hands.theme))
         .child(pair_button(
             ("close-page", id.0),
             Icon::Close,

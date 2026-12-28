@@ -22,6 +22,8 @@
 //!   are tiles and which rows;
 //! - `toolbar`: the toolbar at the top of the page's card (P6): the sidebar toggle, back, forward,
 //!   reload and the address pill; its pure part places the pill and says which buttons act;
+//! - `capture`: what uses the camera, the microphone or the screen now: the toolbar's indicator with
+//!   its **Stop**, and the mark in a tab's row (#80);
 //! - `foot`: the bottom bar of the sidebar (P6) on every left-tabs window: the downloads button, and
 //!   with the `spaces` flag on the space dots and the chevron that opens the space menu; its model
 //!   (`FootModel`) is pure;
@@ -80,6 +82,7 @@ pub mod agent_sheet;
 pub mod ask_bar;
 pub mod blocked_popups;
 pub mod bookmarks_bar;
+pub mod capture;
 pub mod dialog_banner;
 pub mod field;
 pub mod field_text;

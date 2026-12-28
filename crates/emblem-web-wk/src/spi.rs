@@ -193,6 +193,19 @@ pub(crate) fn captures_display(web: &WKWebView) -> bool {
     }
 }
 
+/// Ends the screen or window `web`'s page captures, if this WebKit can.
+pub(crate) fn stop_display_capture(web: &WKWebView) {
+    if web.respondsToSelector(sel!(_setDisplayCaptureState:completionHandler:)) {
+        let done = block2::RcBlock::new(|| {
+            crate::wk::guard(|| {});
+        });
+        // SAFETY: the object answers the selector (just asked); it takes an `NSInteger` enum whose 0
+        // is "none", which ends every display capture, and a block with no argument; main thread.
+        let () =
+            unsafe { msg_send![web, _setDisplayCaptureState: 0isize, completionHandler: &*done] };
+    }
+}
+
 /// Tells `done` every frame of `web`'s page, the main one first. `None` when WebKit cannot say.
 pub(crate) fn frames(web: &WKWebView, done: impl Fn(Option<Vec<Retained<WKFrameInfo>>>) + 'static) {
     if !web.respondsToSelector(sel!(_frames:)) {

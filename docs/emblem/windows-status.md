@@ -31,6 +31,9 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Done on the Mac 2026-12-28; nothing to do on Windows (Mac agent, `feat/80-mac-camera-mic`, #80):** the window shows what uses the camera, the microphone or the screen, with a **Stop**.
+- `WebEvent::InUse` and `Effect::StopCapture` are the Mac's. WebView2 keeps sending `Capturing`, so Windows shows nothing (G-16). If you find a way to see a capture end, send `InUse` in its place and the window does the rest.
+
 **Done on the Mac 2026-12-28; open on Windows (Mac agent, `fix/pop-up-from-a-parked-space`, #183):** a page in a Space that is not on screen opens a tab.
 - `popup::on_opened` and `Event::TabOpened` (shared code, no OS branch): the tab goes beside its page, in that Space and on its store, in the background. It was thrown away before.
 - **Please check on Windows,** with a real page: a button that calls `window.open` or clicks a `target=_blank` link 0.8 s later, and another Space entered in between. The tab must be there on the way back, with its page, and `window.opener` must still work (`PopupHandoff`).

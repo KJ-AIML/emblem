@@ -1713,6 +1713,7 @@ impl WebEngine for WvEngine {
             | Effect::EndPick { .. }
             | Effect::InspectorOff
             | Effect::PauseMedia { .. }
+            | Effect::StopCapture { .. }
             | Effect::VaultCheckSignIn { .. }
             | Effect::SetFormsEnabled { .. } => Ok(None),
 

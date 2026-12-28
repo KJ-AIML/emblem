@@ -43,6 +43,7 @@
 //! | `StopLoading`          | `stopLoading`, and WebKit's cancel of the load in flight is its one `LoadFinished` (`page_tools`) |
 //! | `ReloadFromOrigin`     | `reloadFromOrigin`, a load like `Reload` (`page_tools`) |
 //! | `PauseMedia`           | `pauseAllMediaPlaybackWithCompletionHandler:` (`page_tools`) |
+//! | `StopCapture`          | the view's camera, microphone and screen capture states are set to none (`live_work`) |
 //! | `ChooseSavePath`, `Share` | nothing: the app's (a save panel, the share picker), not the page's (`Ok(None)`) |
 //! | `SetFormsEnabled`      | the vault's forms script, its page-world passkey shim and its `emblemVault` handler (world `EmblemVault`) on every live view that is not private, or off every view with every hold dropped (`forms`, P4) |
 //! | `VaultCheckSignIn`     | `hasPassword()` in the `EmblemVault` world (`callAsyncJavaScript`); `WebEvent::SignInChecked`, an error or no view counting as a password box still there (`forms`) |
@@ -1397,6 +1398,10 @@ impl WebEngine for WkEngine {
             Effect::StopLoading { tab } => self.stop_loading(*tab).map(|()| None),
             Effect::ReloadFromOrigin { tab } => self.reload_from_origin(*tab).map(|()| None),
             Effect::PauseMedia { tab } => self.pause_media(*tab).map(|()| None),
+            Effect::StopCapture { tab } => {
+                live_work::stop_capture(&self.view(*tab)?.web);
+                Ok(None)
+            }
             Effect::InspectorOff => {
                 self.inspectors_off();
                 Ok(None)

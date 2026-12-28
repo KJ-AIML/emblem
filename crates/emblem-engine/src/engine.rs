@@ -1612,6 +1612,7 @@ impl Engine {
             | Effect::Inspect { tab, .. }
             | Effect::StopLoading { tab }
             | Effect::PauseMedia { tab }
+            | Effect::StopCapture { tab }
             | Effect::Back { tab }
             | Effect::Forward { tab }
             | Effect::Eval { tab, .. }
@@ -2885,6 +2886,7 @@ impl Engine {
             | WebEvent::PipChanged { .. }
             | WebEvent::Sound { .. }
             | WebEvent::Capturing { .. }
+            | WebEvent::InUse { .. }
             | WebEvent::LiveWork { .. }
             | WebEvent::Dialog { .. }
             | WebEvent::SignInField { .. }

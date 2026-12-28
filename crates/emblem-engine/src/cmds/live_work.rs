@@ -5,6 +5,8 @@
 //!   while nothing stopped.
 //! - **Camera and microphone** (`WebEvent::Capturing`): held while the page captures, or until it
 //!   loads another document (`Committed`).
+//!   `WebEvent::InUse` is the same from a web engine that says which device and when it ends: the
+//!   window shows it (`Hold::in_use`), and `tab.stopCapture` (#80) ends it.
 //! - **Typed text and a floating video** (`tab.askLiveWork`, `Effect::AskLiveWork`,
 //!   `WebEvent::LiveWork`): the page is asked once, when it leaves the screen. Until it answers it is
 //!   held (`Hold::asking`): a page nobody could ask is not known to be idle. An answer to an older
@@ -26,13 +28,14 @@ use emblem_primitives::{ErrorCode, ReplyId, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::OneTab;
 use crate::{
     Access, CmdError, Command, CommandSpec, Ctx, Effect, Example, Kind, Outcome, Surfaces, Wait,
     WebEvent, spec,
 };
 
 pub(super) fn all() -> Vec<CommandSpec> {
-    vec![spec::<TabAskLiveWork>()]
+    vec![spec::<TabAskLiveWork>(), spec::<TabStopCapture>()]
 }
 
 /// The question. Its answer is `none`, `text`, `floats` or `both`.
@@ -171,7 +174,40 @@ impl Command for TabAskLiveWork {
     }
 }
 
-/// `Sound`, `Capturing`, `LiveWork` and `PipChanged` about `tab`, which is not a reader tab.
+/// `tab.stopCapture {id}`, UI only (#80): ends what the page captures now, its camera, microphone
+/// and shared screen. The site keeps its Allow: it may start again.
+pub(crate) struct TabStopCapture;
+
+impl Command for TabStopCapture {
+    const ID: &'static str = "tab.stopCapture";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = OneTab;
+    type Output = ();
+
+    fn examples() -> Vec<Example<OneTab>> {
+        vec![Example::err(
+            OneTab { id: TabId(99) },
+            ErrorCode::NotFound,
+            "no such tab",
+        )]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: OneTab) -> Result<Outcome<()>, CmdError> {
+        let tab = ctx
+            .state()
+            .find_tab(p.id)
+            .ok_or_else(|| CmdError::not_found("the tab is gone"))?;
+        // Nothing left to end (it just did): the click is not an error.
+        if tab.life.has_view() && tab.hold.in_use.any() {
+            ctx.effect(Effect::StopCapture { tab: tab.id });
+        }
+        Ok(Outcome::Ready(()))
+    }
+}
+
+/// `Sound`, `Capturing`, `InUse`, `LiveWork` and `PipChanged` about `tab`, which is not a reader tab.
 pub(super) fn on_web_event(ctx: &mut Ctx<'_>, tab: &Tab, event: &WebEvent) {
     let hold = tab.hold;
     match *event {
@@ -209,6 +245,18 @@ pub(super) fn on_web_event(ctx: &mut Ctx<'_>, tab: &Tab, event: &WebEvent) {
                 tab,
                 Hold {
                     capture: on,
+                    ..hold
+                },
+                tab.pip,
+            );
+        }
+        WebEvent::InUse { what, .. } => {
+            change(
+                ctx,
+                tab,
+                Hold {
+                    capture: what.any(),
+                    in_use: what,
                     ..hold
                 },
                 tab.pip,
