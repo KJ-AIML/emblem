@@ -1430,12 +1430,7 @@ mod tests {
             .collect();
         assert_eq!(
             not_yet,
-            [
-                "flags.search_suggest",
-                "flags.easylist",
-                "flags.lite_tabs",
-                "flags.several_windows"
-            ]
+            ["flags.search_suggest", "flags.easylist", "flags.lite_tabs",]
         );
         for key in [
             "shield",

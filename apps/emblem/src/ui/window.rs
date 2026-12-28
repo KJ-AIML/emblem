@@ -54,13 +54,14 @@ use std::time::{Duration, Instant};
 use crate::platform::sys::{HostView, Overlay, Pointer, trampoline};
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, TabsPosition};
 use emblem_domain::{BrowserState, Life};
-use emblem_primitives::{SpaceId, SurfaceId, TabId};
+use emblem_engine::Call;
+use emblem_primitives::{SpaceId, SurfaceId, TabId, WindowId};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Background, BorderStyle,
     Bounds, ContentMask, Context, CursorStyle, Div, Entity, FocusHandle, Global, Hsla, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollHandle, ScrollStrategy,
-    Subscription, TitlebarOptions, UniformListScrollHandle, WeakEntity, Window, WindowBounds,
-    WindowControlArea, WindowHandle, WindowOptions, canvas, div, linear_color_stop,
+    SharedString, Subscription, Task, TitlebarOptions, UniformListScrollHandle, WeakEntity, Window,
+    WindowBounds, WindowControlArea, WindowHandle, WindowOptions, canvas, div, linear_color_stop,
     linear_gradient, point, prelude::*, px, quad, size, transparent_black,
 };
 use serde_json::json;
@@ -97,6 +98,7 @@ use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::{self, FrameColours, Theme};
 use crate::ui::toolbar;
 use crate::ui::win_menu::{self, MenuAction, WinMenuPanel};
+use crate::ui::windows;
 use crate::wiring::log;
 
 pub(super) type SharedOverlay = Rc<RefCell<Option<Overlay<Suggestions>>>>;
@@ -753,6 +755,13 @@ struct Planned {
 
 pub struct WindowView {
     browser: Entity<Browser>,
+    /// Which of the browser's windows this is (`ui::windows`).
+    id: WindowId,
+    /// Waits until the window has been still for a moment before its place is kept (`moved`).
+    /// It exists only then, so a window at rest has no timer for this.
+    still: Option<Task<()>>,
+    /// The title the window system has (the Window menu, Mission Control).
+    title: SharedString,
     field: Entity<Field>,
     /// The agent ask that last ended an edit of the address field, so that each does it once.
     agent_ask: Option<ask_bar::Ask>,
@@ -831,6 +840,23 @@ pub struct WindowView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// How long the window is still before its place is kept.
+const STILL: Duration = Duration::from_millis(500);
+
+/// See `WindowView::set_title`.
+fn window_title(state: &BrowserState) -> SharedString {
+    let named = state
+        .strip
+        .selected_tab()
+        .filter(|tab| state.settings.flags.several_windows && !tab.private)
+        .map(|tab| tab.name.as_deref().unwrap_or(&tab.title).trim())
+        .filter(|title| !title.is_empty());
+    match named {
+        Some(title) => title.chars().take(120).collect::<String>().into(),
+        None => "Emblem".into(),
+    }
+}
+
 /// The list of Spaces as the animation reads it (`space_motion::Lookup`).
 struct SpaceList<'a>(&'a emblem_domain::spaces::Spaces);
 
@@ -861,7 +887,6 @@ fn motion_now(state: &BrowserState) -> SpaceMotion {
     }
 }
 
-/// Opens the browser window (and its suggestions overlay, hidden).
 /// The browser window's options: a transparent titlebar (the page and the sidebar reach the
 /// window's top edge and the traffic lights float over them, 14 pt in and 13 pt down), a minimum
 /// size the sidebar and the card fit in, and the titlebar left to the app: AppKit neither drags the
@@ -881,11 +906,22 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
-pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
+/// Opens the browser window `id` at `bounds` (and its suggestions overlay, hidden). `front` says
+/// whether it takes the keyboard. `ui::windows` is the one that calls it.
+pub(super) fn open(
+    browser: Entity<Browser>,
+    id: WindowId,
+    front: bool,
+    bounds: Bounds<Pixels>,
+    cx: &mut App,
+) -> Result<WindowHandle<WindowView>, String> {
     let host: SharedHost = Rc::default();
     let overlay: SharedOverlay = Rc::default();
-    let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-    let options = window_options(bounds);
+    let options = WindowOptions {
+        focus: front,
+        ..window_options(bounds)
+    };
+    let looked_at = browser.clone();
     let (built_host, built_overlay) = (host.clone(), overlay.clone());
     let handle = cx
         .open_window(options, move |window, cx| {
@@ -894,7 +930,12 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
                 Ok(view) => *built_host.borrow_mut() = Some(view),
                 Err(e) => log(&format!("no native view for pages: {e}")),
             }
-            cx.new(|cx| WindowView::new(browser, built_host, built_overlay, window, cx))
+            let before = windows::look(&browser, id, cx);
+            let view = cx.new(|cx| {
+                WindowView::new(browser.clone(), id, built_host, built_overlay, window, cx)
+            });
+            windows::look_back(&browser, before, cx);
+            view
         })
         .map_err(|e| e.to_string())?;
 
@@ -915,14 +956,17 @@ pub fn open(browser: Entity<Browser>, cx: &mut App) -> Result<(), String> {
         Some(Err(e)) => log(&format!("no suggestions panel: {e}")),
         None => {}
     }
-    handle
-        .update(cx, |root, window, cx| root.opened(window, cx))
-        .map_err(|e| e.to_string())
+    let before = windows::look(&looked_at, id, cx);
+    let opened = handle.update(cx, |root, window, cx| root.opened(window, cx));
+    windows::look_back(&looked_at, before, cx);
+    opened.map_err(|e| e.to_string())?;
+    Ok(handle)
 }
 
 impl WindowView {
     fn new(
         browser: Entity<Browser>,
+        id: WindowId,
         host: SharedHost,
         overlay: SharedOverlay,
         window: &mut Window,
@@ -947,7 +991,22 @@ impl WindowView {
             cx.observe_in(&browser, window, |this, browser, window, cx| {
                 trampoline::guard(|| this.browser_changed(&browser, window, cx));
             }),
+            // The person went to this window: the state follows.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    trampoline::guard(|| {
+                        windows::came_to_front(&this.browser.clone(), this.id, cx)
+                    });
+                }
+            }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                trampoline::guard(|| this.moved(window, cx));
+            }),
             cx.subscribe_in(&browser, window, |this, _, e: &BrowserEvent, window, cx| {
+                // What the browser says is for the window in front.
+                if this.browser.read(cx).state().windows.front() != this.id {
+                    return;
+                }
                 trampoline::guard(|| match e {
                     BrowserEvent::FocusField => this.focus_field(Asked::Address, window, cx),
                     BrowserEvent::FocusFind => this.focus_find(window, cx),
@@ -991,6 +1050,9 @@ impl WindowView {
         let selection = selection_of(browser.read(cx).state());
         WindowView {
             browser,
+            id,
+            still: None,
+            title: "Emblem".into(),
             field,
             agent_ask: None,
             find,
@@ -1053,7 +1115,10 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Took {
-        if motion_now(self.browser.read(cx).state()) != SpaceMotion::Follow {
+        let state = self.browser.read(cx).state();
+        // A swipe over a window behind changes no Space: the one in front is not the one under the
+        // pointer.
+        if state.windows.front() != self.id || motion_now(state) != SpaceMotion::Follow {
             return Took::Passed;
         }
         let now = Instant::now();
@@ -1309,10 +1374,9 @@ impl WindowView {
                     }));
             });
         }
-        let browser = self.browser.clone();
+        let (browser, id) = (self.browser.clone(), self.id);
         window.on_window_should_close(cx, move |_, cx| {
-            trampoline::guard(|| Browser::quit(&browser, cx));
-            true
+            trampoline::guard(|| windows::close(&browser, id, cx))
         });
         // The page has the keyboard (`first_focus`: with the tabs on the left the pill is never
         // asked, so it never has a caret nobody expects).
@@ -1377,7 +1441,24 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<WindowView>,
     ) {
+        if !browser.read(cx).state().windows.contains(self.id) {
+            // Closed: the window itself goes at the end of the turn (`ui::windows`).
+            return;
+        }
+        let before = windows::look(browser, self.id, cx);
+        self.follow_browser(browser, window, cx);
+        windows::look_back(browser, before, cx);
+    }
+
+    /// `browser_changed`, with the state pointed at this window.
+    fn follow_browser(
+        &mut self,
+        browser: &Entity<Browser>,
+        window: &mut Window,
+        cx: &mut Context<WindowView>,
+    ) {
         prune_pages(browser, &self.host, cx);
+        self.set_title(window, cx);
         let now = selection_of(browser.read(cx).state());
         if edit_is_stale(self.field.read(cx).is_editing(), self.selection, now) {
             self.leave_field(cx);
@@ -1389,6 +1470,47 @@ impl WindowView {
         }
         self.selection = now;
         cx.notify();
+    }
+
+    /// The window's name for the window system: its page's, with several windows on; "Emblem" for a
+    /// private page (Mission Control and the Window menu show it to anyone) and with one window.
+    fn set_title(&mut self, window: &mut Window, cx: &App) {
+        let title = window_title(self.browser.read(cx).state());
+        if self.title != title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+    }
+
+    /// The person moved or resized the window: once it has been still for a moment its place is
+    /// kept, for the next launch. Only with several windows on: without it the window opens in the
+    /// middle of the screen, as it always did.
+    fn moved(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        if !self.browser.read(cx).state().settings.flags.several_windows {
+            return;
+        }
+        self.still = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(STILL).await;
+            let _gone = this.update_in(cx, |this, window, cx| {
+                trampoline::guard(|| this.keep_place(window, cx));
+            });
+        }));
+    }
+
+    fn keep_place(&mut self, window: &mut Window, cx: &mut Context<WindowView>) {
+        let Some(frame) = windows::frame_of(window.window_bounds().get_bounds()) else {
+            return;
+        };
+        let known = self.browser.read(cx).state().window_view(self.id);
+        if known.is_none_or(|view| view.frame == Some(frame)) {
+            return;
+        }
+        let params = json!({ "id": self.id.0, "frame": frame });
+        with_browser(&self.browser, cx, |b, cx| {
+            if let Err(e) = b.run("window.setFrame", params, Call::ui(), cx) {
+                log(&format!("window.setFrame: {e}"));
+            }
+        });
     }
 
     /// The window's first keyboard focus (`opens_in_field`): the page, which for a blank tab is the
@@ -1436,7 +1558,10 @@ impl WindowView {
         if !self.focus_selected_page(cx) {
             cx.on_next_frame(window, |this, _, cx| {
                 trampoline::guard(|| {
+                    let browser = this.browser.clone();
+                    let before = windows::look(&browser, this.id, cx);
                     this.focus_selected_page(cx);
+                    windows::look_back(&browser, before, cx);
                 });
             });
         }
@@ -1521,6 +1646,8 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<WindowView>,
     ) {
+        // GPUI hears of the page's click only here: this window is the front one now.
+        windows::came_to_front(&self.browser.clone(), self.id, cx);
         self.close_win_menu(false, None, cx);
         self.leave_field(cx);
         window.focus(&self.slot_focus, cx);
@@ -2227,7 +2354,25 @@ fn apply_overlay(overlay: &SharedOverlay, place: &SharedPlace, cx: &mut AsyncApp
 }
 
 impl Render for WindowView {
+    /// The window, drawn with the state pointed at it (`windows::InWindow`): here for what this view
+    /// reads, and by the element for what the views in it read.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (browser, id) = (self.browser.clone(), self.id);
+        if !browser.read(cx).state().windows.contains(id) {
+            // Closed, and still on screen for this frame: nothing, and above all not the page of the
+            // window in front.
+            return div().size_full().into_any_element();
+        }
+        let before = windows::look(&browser, id, cx);
+        let child = self.draw(window, cx).into_any_element();
+        windows::look_back(&browser, before, cx);
+        windows::InWindow { browser, id, child }.into_any_element()
+    }
+}
+
+impl WindowView {
+    /// The whole of the window.
+    fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = theme::chrome_theme(window.appearance(), self.browser.read(cx).state());
         // Where the parts go: the sidebar, the card with its toolbar, the lights' room (`layout`).
         // A full screen change resizes the window, so the next frame is planned again.
@@ -2259,7 +2404,9 @@ impl Render for WindowView {
         // The sidebar is in the layout, or squeezed out (the window is too narrow for it): the peek
         // is for the person's fold only.
         let sidebar_shown = plan.sidebar.is_some() || plan.squeezed;
-        let wanted = peek_wanted(PEEK_OVERLAY_ON, self.peek_failed, left, sidebar_shown);
+        // A window behind has no peek: its panel would draw the tabs of the one in front.
+        let behind = self.browser.read(cx).behind();
+        let wanted = !behind && peek_wanted(PEEK_OVERLAY_ON, self.peek_failed, left, sidebar_shown);
         let setting = f32_of(self.browser.read(cx).state().settings.sidebar_width);
         self.peek
             .borrow_mut()
@@ -2565,7 +2712,7 @@ impl Render for WindowView {
                     },
                     toolbar::Slots {
                         leading: folded_menu,
-                        field: (pill.shown && !ask_bar::covers_field())
+                        field: (pill.shown && (behind || !ask_bar::covers_field()))
                             .then(|| field.into_any_element()),
                         trailing,
                     },
@@ -3376,6 +3523,42 @@ mod tests {
         }
     }
 
+    /// #29: with the setting off a window opens in the middle of the screen, as it always did, so
+    /// no place of it is written to the session.
+    #[test]
+    fn a_windows_place_is_kept_only_with_several_windows() {
+        let source = include_str!("window.rs");
+        let moved = &source[source
+            .find("    fn moved(&mut self, window: &mut Window")
+            .unwrap()..];
+        let moved = &moved[..moved.find("\n    }\n").unwrap()];
+        let off = moved.find(".settings.flags.several_windows {\n            return;");
+        assert!(
+            moved.contains("if !self.browser.read(cx).state()"),
+            "{moved}"
+        );
+        assert!(
+            off.unwrap() < moved.find("this.keep_place(").unwrap(),
+            "{moved}"
+        );
+    }
+
+    #[test]
+    fn a_windows_title_is_its_pages_only_with_several_windows_and_never_a_private_one() {
+        let mut state = loaded_state();
+        if let Some(tab) = state.strip.tabs.first_mut() {
+            tab.title = " Rust ".to_owned();
+        }
+        assert_eq!(window_title(&state), "Emblem");
+        state.settings.flags.several_windows = true;
+        assert_eq!(window_title(&state), "Rust");
+        if let Some(tab) = state.strip.tabs.first_mut() {
+            tab.private = true;
+        }
+        assert_eq!(window_title(&state), "Emblem");
+        assert_eq!(window_title(&BrowserState::default()), "Emblem");
+    }
+
     /// A tab showing a page: an address and a live view.
     fn loaded_state() -> BrowserState {
         let mut state = blank_state();
@@ -3488,7 +3671,7 @@ mod tests {
         let squeezed: String = render.split_whitespace().collect();
         assert!(
             squeezed.contains(
-                "field:(pill.shown&&!ask_bar::covers_field()).then(||field.into_any_element()),"
+                "field:(pill.shown&&(behind||!ask_bar::covers_field())).then(||field.into_any_element()),"
             ),
             "the toolbar must be handed the field only where the pill is shown, and not under a question"
         );

@@ -526,10 +526,19 @@ const fn corner_mask(top: bool) -> usize {
     if top { 1 | 2 | 4 | 8 } else { 1 | 2 }
 }
 
-/// `page`'s view (if it is still alive) out of its container, and the container out of the window.
+/// `page`'s view (if it is still alive) out of its container, and the container out of the window. A
+/// view that another window's container has taken meanwhile (the tab moved there) stays there.
 fn take_out(page: &Page) {
     if let Some(view) = page.view.load() {
-        view.removeFromSuperview();
+        // SAFETY: the main thread's; `superview` is read and dropped here.
+        let holder = unsafe { view.superview() };
+        let moved = holder.is_some_and(|holder| {
+            holder.downcast_ref::<PageContainer>().is_some()
+                && !view.isDescendantOf(&page.container)
+        });
+        if !moved {
+            view.removeFromSuperview();
+        }
     }
     page.container.removeFromSuperview();
 }

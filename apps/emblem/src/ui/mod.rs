@@ -122,6 +122,7 @@ pub mod toolbar;
 pub mod win_caption;
 pub mod win_menu;
 pub mod window;
+pub mod windows;
 #[cfg(any(windows, test))]
 pub mod wv2_missing;
 
@@ -364,10 +365,11 @@ mod tests {
     ///   `cx.listener(guarded(...))`, which the scan above holds to `guarded(`.
     #[test]
     fn every_gpui_hook_of_the_foot_and_its_cards_is_guarded() {
-        const CLOSURE_HOOKS: [&str; 7] = [
+        const CLOSURE_HOOKS: [&str; 8] = [
             "cx.defer_in(",
             "cx.on_focus_out(",
             "cx.observe_window_activation(",
+            "windows::follow(",
             "cx.observe(",
             "cx.subscribe_in(",
             "cx.subscribe(",

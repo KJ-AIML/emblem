@@ -437,6 +437,23 @@ fn a_call_that_fails_for_a_window_behind_leaves_the_front_one_in_front() -> Res<
 // ---- the sleeper ---------------------------------------------------------------------------------
 
 #[test]
+fn a_look_from_a_window_behind_that_never_ended_is_ended() -> Res<()> {
+    let mut w = W::two_windows()?;
+    let front = w.windows().front();
+    let shows = w.selected(front);
+    let behind = if front == W1 { W2 } else { W1 };
+    assert!(!w.engine.look_ends(), "nobody looks");
+    assert_eq!(w.engine.look_from(behind), Some(front));
+    assert_eq!(w.windows().current(), behind);
+    assert!(w.engine.look_ends());
+    assert_eq!(w.windows().current(), front);
+    assert_eq!(w.selected(front), shows, "nothing else changed");
+    w.all_agree()?;
+    assert!(!w.engine.look_ends());
+    Ok(())
+}
+
+#[test]
 fn the_page_each_window_shows_stays_awake_and_the_others_sleep() -> Res<()> {
     let mut w = W::two_windows()?;
     let a = w.id("a.test")?;

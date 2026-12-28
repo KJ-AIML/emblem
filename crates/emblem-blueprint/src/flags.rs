@@ -347,8 +347,7 @@ impl Flags {
                 "Several windows",
                 SEVERAL_WINDOWS_HELP,
                 FieldKind::Bool,
-            )
-            .not_yet(),
+            ),
         ];
         FIELDS
     }

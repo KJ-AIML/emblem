@@ -236,6 +236,7 @@ pub struct Availability {
     pub passwords: bool,
     pub script_socket: bool,
     pub content_rules: bool,
+    pub several_windows: bool,
     pub pc: bool,
 }
 
@@ -247,6 +248,7 @@ impl Availability {
             passwords: state.has_sign_in_forms,
             script_socket: crate::platform::HAS_SCRIPT_SOCKET,
             content_rules: !state.content_rules_missing,
+            several_windows: state.windows.host,
             pc: crate::ui::os_copy::IS_WINDOWS,
         }
     }
@@ -256,6 +258,7 @@ impl Availability {
         let supported = match key {
             "flags.web_inspector" => self.inspector,
             "flags.passwords" => self.passwords,
+            "flags.several_windows" => self.several_windows,
             "script_socket" => self.script_socket,
             "shield" | "shield_paused_hosts" => self.content_rules,
             _ => true,
@@ -864,7 +867,7 @@ impl SettingsPage {
             ),
             // A setting changed (this page's, or the tab strip's own toggle), or the page was
             // selected: draw again.
-            cx.observe(&browser, |this, _, cx| {
+            crate::ui::windows::follow(&browser, cx, |this, cx| {
                 if this.on_screen(cx) {
                     cx.notify();
                 }
@@ -2109,6 +2112,7 @@ mod tests {
                 passwords: true,
                 script_socket: true,
                 content_rules: true,
+                several_windows: true,
                 pc: false,
             },
         )
@@ -2882,6 +2886,7 @@ mod tests {
             passwords: false,
             script_socket: false,
             content_rules: false,
+            several_windows: false,
             pc: true,
         };
         let badge = crate::ui::os_copy::OsCopy::WINDOWS.settings_unavailable;
@@ -2889,6 +2894,7 @@ mod tests {
         for key in [
             "flags.web_inspector",
             "flags.passwords",
+            "flags.several_windows",
             "script_socket",
             "shield",
             "shield_paused_hosts",

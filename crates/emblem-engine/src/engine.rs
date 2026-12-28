@@ -70,7 +70,7 @@ use emblem_domain::curtain::MAX_SELECTOR_CHARS;
 use emblem_domain::tabs::lifecycle;
 use emblem_domain::update::{UpdateFailure, UpdateStep};
 use emblem_domain::{BrowserState, Event, Life, Pressure};
-use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, SpaceId, TabId};
+use emblem_primitives::{Clock, ErrorCode, Millis, ReplyId, SiteUrl, SpaceId, TabId, WindowId};
 use emblem_store::Persisted;
 use serde_json::Value;
 
@@ -383,12 +383,7 @@ impl Engine {
         let acting = elsewhere.is_some_and(|window| self.state.act_for(window));
         let out = self.run_command_here(id, params, call, confirmed, web, host);
         if acting && elsewhere == Some(self.state.windows.current()) {
-            // Back to the window this call found: the front one, or the one an outer call acts for.
-            if here == self.state.windows.front() {
-                self.state.stop_acting();
-            } else {
-                self.state.act_for(here);
-            }
+            self.state.act_back(here);
         }
         out
     }
@@ -396,12 +391,7 @@ impl Engine {
     /// The window a call is about when that is not the state's current one: the one that holds the
     /// tab it names. For a new tab of an agent session, the one that has tabs of the space it opens
     /// in, so a session's tabs stay together. `None` with one window, at the cost of one check.
-    fn window_of_call(
-        &self,
-        id: &str,
-        params: &Value,
-        call: &Call,
-    ) -> Option<emblem_primitives::WindowId> {
+    fn window_of_call(&self, id: &str, params: &Value, call: &Call) -> Option<WindowId> {
         if !self.state.windows.several() {
             return None;
         }
@@ -1299,6 +1289,30 @@ impl Engine {
     /// The state as it is now. Read-only: only `execute` changes it.
     pub fn snapshot(&self) -> &BrowserState {
         &self.state
+    }
+
+    /// `snapshot` is the state as the window `id` has it until `look_back`: for the app, while it
+    /// draws that window or tells it of a change. Nothing the person sees or keeps changes. The
+    /// answer is what `look_back` takes; `None` when `snapshot` is that window's already.
+    pub fn look_from(&mut self, id: WindowId) -> Option<WindowId> {
+        let before = self.state.windows.current();
+        self.state.act_for(id).then_some(before)
+    }
+
+    /// Ends the `look_from` that answered `before`.
+    pub fn look_back(&mut self, before: Option<WindowId>) {
+        if let Some(before) = before {
+            self.state.act_back(before);
+        }
+    }
+
+    /// `snapshot` is the front window's again, whatever a `look_from` left: for the app, between two
+    /// turns, where nothing looks. One that never got its `look_back` (a draw that failed half way)
+    /// would have the next command work in a window behind. Says whether there was one.
+    pub fn look_ends(&mut self) -> bool {
+        let left = self.state.windows.acting();
+        self.state.stop_acting();
+        left
     }
 
     /// Puts the state that `next` makes of the current one in its place: the browser has entered

@@ -680,6 +680,8 @@ pub struct Owed {
     pub focus_field: bool,
     /// Test worlds: the window content size `window.resizeForTest` asked for, in points.
     pub resize: Option<(u32, u32)>,
+    /// `Effect::FocusWindow`: the window to bring to the front (`ui::windows::raise`).
+    pub raise: Option<emblem_primitives::WindowId>,
     /// For the network bridge (`net::NetBridge`), never fetched here.
     pub fetches: Vec<IconFetch>,
     /// `Effect::OpenExternal`: links for other apps, and whether the person said **Open**
@@ -831,6 +833,13 @@ impl<P: WebEngine> WebEngine for AppWeb<P> {
             }
             Effect::FocusField => {
                 self.owed.focus_field = true;
+                Ok(None)
+            }
+            // The app's windows follow the state (`ui::windows`): opening and closing one needs no
+            // word of its own.
+            Effect::OpenWindow { .. } | Effect::CloseWindow { .. } => Ok(None),
+            Effect::FocusWindow { id } => {
+                self.owed.raise = Some(*id);
                 Ok(None)
             }
             Effect::ResizeWindowForTest { width, height } => {
@@ -2281,6 +2290,15 @@ mod tests {
         // A page tool of the web engine's goes to the page side.
         let print = Effect::Print { tab: TabId(1) };
         assert_eq!(web.apply(&print), Ok(Some(SurfaceId(7))));
+        // The windows are the app's (`ui::windows`).
+        let id = emblem_primitives::WindowId(2);
+        for effect in [
+            Effect::OpenWindow { id, frame: None },
+            Effect::CloseWindow { id },
+            Effect::FocusWindow { id },
+        ] {
+            assert_eq!(web.apply(&effect), Ok(None));
+        }
         // The page side never sees a fetch (R2: only the bridge's NetWorker does), nor a copy, nor
         // a vault effect.
         assert_eq!(web.page.0, vec![forms, reload, print]);
@@ -2290,6 +2308,7 @@ mod tests {
                 timers: vec![(250, ReplyId(3))],
                 focus_field: true,
                 resize: Some((900, 600)),
+                raise: Some(emblem_primitives::WindowId(2)),
                 fetches: vec![IconFetch {
                     key: IconKey::of(&page).unwrap(),
                     url: page.clone(),

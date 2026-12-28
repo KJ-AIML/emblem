@@ -26,7 +26,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
-| New Window | `⌘N` | P5 | One window by design (ADR-001 F1; several windows are F14). Search's Dock menu has New Window too (`Links.swift`); Emblem has no Dock menu. |
+| New Window | `⌘N` | added in #29 (flag) | `window.new`, shown and bound only with the `several_windows` flag on (Settings, default off, R6). Emblem's Dock menu has New Window too, as Search's does (`Links.swift`). Beyond Search: File > Reopen Closed Window and Tabs > Move Tab to New Window. macOS only for now (`G-18`). |
 | Profile > (profiles), New Profile… | none | added in P5a | File > Profile, only with the `spaces` flag on. The profiles are listed (a check on the current one, `profile.switch`) once there are two; New Profile… is there from the first, and so is Rename Profile…; Delete Profile… is there for every profile but Personal. Rename and Delete act on the current profile. The three that need a name or a confirmation end in an ellipsis and open a card of the sidebar foot (`app::open_space_card`; the integration wires the card), so a menu never asks. Search's menu has no Rename or Delete (they are in its Settings card). |
 | New Tab | `⌘T` | has | `tab.new`. |
 | New Private Tab | `⇧⌘N` | has | `tab.newPrivate`. |
@@ -34,7 +34,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Open Address… | `⌘L` | has (moved in P3e) | File > "Open Location…" (`field.focus`; in the Tabs menu before P3e). `⌘L` in the field's Search Tabs or Rename mode ends the mode and edits the address, as Search's `⌘L` always does. The address is the pill in the page's toolbar (P6), which a folded sidebar does not hide: `⌘L` and `⌘T` leave the fold as it is. On a blank tab the new-tab page's search box takes the keyboard. |
 | Bring Things Over… | none | needs feature: import from other browsers | Emblem imports a bookmarks HTML file from the Bookmarks page (`bookmark.import`, the page runs the file panel); a menu item needs the panel lifted out of the page. |
 | Close Tab | `⌘W` | has | `tab.close`. |
-| Close Window | `⇧⌘W` | added in P3d | Does what the red button does: closes the one window, which quits the app (`Browser::quit`). Search keeps running after its last window closes; Emblem has always quit. See "Still open" in the devlog. |
+| Close Window | `⇧⌘W` | added in P3d | Does what the red button does: closes this window. With another one open (#29) that one stays; closing the last one quits the app (`Browser::quit`). Search keeps running after its last window closes; Emblem has always quit. See "Still open" in the devlog. |
 | Share… | none | added in P3e | `page.share` (UI only): `NSSharingServicePicker` with the address only, 12 pt in from the page card's top-right. A test world shows nothing and logs one line. |
 | Save Page As… | none | added in P3e | `page.savePage`: a web archive (`.webarchive`), `NSSavePanel` sheet in Downloads, Search's name rule (`suggested_file_name`); the web engine writes atomically. A test world saves to `<world>/saved/` with no panel. Says "Saved <name>" or "Couldn't save page". |
 | Export as PDF… | none | added in P3e | `page.exportPdf`: `createPDF`, the same panel and name rule, `.pdf`. Says "Saved <name>" or "Couldn't export page". |
@@ -167,4 +167,4 @@ Done in P3e: Copy as Markdown Link, Reload From Origin, Rename Tab, Print, Save 
 1. **P4b**: passkeys and security keys while Passwords is on (hidden today), same-origin iframe sign-ins, keyboard selection in the offer list.
 2. **Dynamic menu state, the rest**: items greyed by state through listeners (Reopen, Back, Forward), favicons in the lazy menus, grouped closes in Recently Closed.
 3. **Mute Tab** and a page's own `window.print()` (both SPI), land-on-release for `⌘K`, pin rows and letters, tab groups.
-4. **P5**: New Window `⌘N` (several windows). Profile and Spaces `⌃1` to `⌃9` are done (P5a).
+4. **P5**: done: New Window `⌘N` (several windows, #29, macOS), profile and Spaces `⌃1` to `⌃9` (P5a).

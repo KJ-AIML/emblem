@@ -35,7 +35,7 @@ use crate::platform::sys::{Overlay, trampoline};
 use emblem_domain::BrowserState;
 use emblem_domain::vault::{PromptAnswer, SavePrompt};
 use emblem_engine::Call;
-use emblem_primitives::HoldId;
+use emblem_primitives::{HoldId, WindowId};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, MouseUpEvent, Render, Subscription, Window, canvas, div, prelude::*, px,
@@ -165,11 +165,13 @@ struct Placed {
     overlay: Option<Overlay<SavePromptBar>>,
     wanted: Option<Want>,
     applied: Option<Option<Want>>,
+    /// The browser window the overlay is a child of: another one in front needs its own.
+    of: Option<WindowId>,
     scheduled: bool,
 }
 
 thread_local! {
-    /// The window's save prompt overlay (one browser window; main thread only).
+    /// The save prompt overlay: one in the app, in the front window (main thread only).
     static PLACED: RefCell<Placed> = RefCell::new(Placed::default());
     /// Where the overlay is (points of the main window), while it is shown: for the probe.
     static SHOWN: Cell<Option<Frame>> = const { Cell::new(None) };
@@ -184,6 +186,9 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement 
     canvas(
         move |bounds, _, cx| {
             trampoline::guard(|| {
+                if browser.read(cx).behind() {
+                    return;
+                }
                 let slot = Frame::anchor(browser.read(cx).state(), bounds);
                 want(&browser, &host, slot, cx);
             });
@@ -199,14 +204,16 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement 
 /// Records what this frame wants; starts a task when that differs from what is applied.
 fn want(browser: &Entity<Browser>, host: &SharedHost, slot: Frame, cx: &mut App) {
     let wanted = want_of(browser.read(cx).state(), slot);
+    let of = browser.read(cx).state().windows.front();
     let go = PLACED.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else {
             return false;
         };
         let applied_none = p.applied.is_none() && p.overlay.is_none();
+        let moved = p.overlay.is_some() && p.of != Some(of);
         p.wanted = wanted;
         if (applied_none && p.wanted.is_none())
-            || p.applied.as_ref() == Some(&p.wanted)
+            || (p.applied.as_ref() == Some(&p.wanted) && !moved)
             || p.scheduled
         {
             return false;
@@ -217,22 +224,32 @@ fn want(browser: &Entity<Browser>, host: &SharedHost, slot: Frame, cx: &mut App)
     if go {
         let (browser, host) = (browser.clone(), host.clone());
         cx.spawn(async move |cx: &mut AsyncApp| {
-            trampoline::guard(|| apply(&browser, &host, cx));
+            trampoline::guard(|| apply(&browser, &host, of, cx));
         })
         .detach();
     }
 }
 
 /// Shows, moves or closes the overlay as the latest frame wanted, outside any GPUI update.
-fn apply(browser: &Entity<Browser>, host: &SharedHost, cx: &mut AsyncApp) {
+fn apply(browser: &Entity<Browser>, host: &SharedHost, of: WindowId, cx: &mut AsyncApp) {
     let (wanted, overlay) = PLACED.with(|p| match p.try_borrow_mut() {
         Ok(mut p) => {
             p.scheduled = false;
             p.applied = Some(p.wanted.clone());
-            (p.wanted.clone(), p.overlay.take())
+            let left = p.of.replace(of) != Some(of);
+            (p.wanted.clone(), p.overlay.take().map(|o| (o, left)))
         }
         Err(_) => (None, None),
     });
+    let overlay = match overlay {
+        // It hangs from the window that was in front.
+        Some((overlay, true)) => {
+            cx.update(|cx| overlay.close(cx));
+            None
+        }
+        Some((overlay, false)) => Some(overlay),
+        None => None,
+    };
     let Some(want) = wanted else {
         SHOWN.with(|s| s.set(None));
         if let Some(overlay) = overlay {

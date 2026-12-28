@@ -115,6 +115,11 @@ impl Windows {
         self.front.unwrap_or(self.current)
     }
 
+    /// The state's own fields are those of a window behind now (`BrowserState::act_for`).
+    pub fn acting(&self) -> bool {
+        self.front.is_some_and(|front| front != self.current)
+    }
+
     /// The window the state's own fields belong to: the front one, but while a command runs for
     /// another (`BrowserState::act_for`).
     pub fn current(&self) -> WindowId {
@@ -274,6 +279,16 @@ impl BrowserState {
             self.windows.front = Some(front);
         }
         swapped
+    }
+
+    /// Ends one `act_for` of several: the state's own fields are `before`'s again, the window they
+    /// were when that one began (the front one, or the one an outer `act_for` works for).
+    pub fn act_back(&mut self, before: WindowId) {
+        if before == self.windows.front() {
+            self.stop_acting();
+        } else {
+            self.act_for(before);
+        }
     }
 
     /// Ends `act_for`: the state's own fields are the front window's again.
@@ -585,6 +600,19 @@ mod tests {
         st.stop_acting();
         assert_eq!(st.windows.front(), W2, "twice is once");
         assert!(!st.act_for(WindowId(9)));
+        // One in another: each ends where it began.
+        assert!(st.act_for(W1) && st.windows.acting());
+        assert!(
+            st.act_for(W2) && !st.windows.acting(),
+            "the front one's own turn"
+        );
+        assert_eq!(st.windows.front(), W2);
+        st.act_back(W1);
+        assert_eq!((st.windows.current(), st.windows.front()), (W1, W2));
+        assert!(st.windows.acting());
+        st.act_back(W2);
+        assert_eq!((st.windows.current(), st.windows.front()), (W2, W2));
+        assert!(!st.windows.acting());
     }
 
     #[test]

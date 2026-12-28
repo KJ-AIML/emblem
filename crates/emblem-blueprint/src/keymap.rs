@@ -262,6 +262,9 @@ impl Default for Keymap {
                 window(WindowAction::ClearHistory, "cmd-shift-backspace"),
             ],
             bindings: vec![
+                // Several windows (#29), only with `several_windows` on: off, ⌘N reaches the page.
+                // No PC key yet: the app draws one window there (parity `G-18`).
+                key_if("window.new", "cmd-n", "several_windows"),
                 key("tab.new", "cmd-t"),
                 key("tab.close", "cmd-w"),
                 key("tab.reopen", "cmd-shift-t"),
@@ -923,24 +926,25 @@ mod tests {
     fn exactly_the_designed_bindings_exist() {
         // Twenty-six single bindings (P3e: Reload From Origin, Stop, Stop Sound, Print), the nine
         // `tab.selectIndex` ones, the nine `space.enterIndex` ones, the five pages (P4: Passwords),
-        // the four zoom keys, the three inspector keys (P3e, flag `web_inspector`) and the three
-        // split-view keys (#28, flag `split_view`).
+        // the four zoom keys, the three inspector keys (P3e, flag `web_inspector`), the three
+        // split-view keys (#28, flag `split_view`) and New Window (#29, flag `several_windows`).
         assert_eq!(
             Keymap::default().bindings().len(),
-            26 + 9 + 9 + 5 + 4 + 3 + 3
+            26 + 9 + 9 + 5 + 4 + 3 + 3 + 1
         );
     }
 
     /// Every combination of the flags that gate a key (and `spaces`, whose keys the app gates on
-    /// its own): sixteen sets of flags.
+    /// its own): thirty-two sets of flags.
     fn flag_combinations() -> Vec<Flags> {
         let mut all = Vec::new();
-        for bits in 0..16_u8 {
+        for bits in 0..32_u8 {
             all.push(Flags {
                 web_inspector: bits & 1 != 0,
                 tab_switching: bits & 2 != 0,
                 spaces: bits & 4 != 0,
                 split_view: bits & 8 != 0,
+                several_windows: bits & 16 != 0,
                 ..Flags::default()
             });
         }
@@ -973,8 +977,8 @@ mod tests {
             assert!(names.contains(gate), "{gate} is not a flag");
             seen += 1;
         }
-        // Three inspector keys, two ⌃Tab commands, three split keys, three window keys.
-        assert_eq!(seen, 11);
+        // Three inspector keys, two ⌃Tab commands, three split keys, New Window, three window keys.
+        assert_eq!(seen, 12);
     }
 
     #[test]
@@ -1142,6 +1146,24 @@ mod tests {
                 b.accel
             );
         }
+    }
+
+    #[test]
+    fn new_window_is_cmd_n_only_with_several_windows_and_has_no_pc_key() {
+        let on = Flags {
+            several_windows: true,
+            ..Flags::default()
+        };
+        let keymap = Keymap::default();
+        assert!(
+            !keymap
+                .accelerators_for(&Flags::default())
+                .contains(&"cmd-n")
+        );
+        assert!(keymap.accelerators_for(&on).contains(&"cmd-n"));
+        assert_eq!(keymap.command_for("cmd-n"), Some("window.new"));
+        let pc = Keymap::default().for_pc();
+        assert!(!pc.accelerators_for(&on).contains(&"ctrl-n"));
     }
 
     #[test]
@@ -1484,8 +1506,8 @@ mod tests {
         let mac = Keymap::default();
         let pc = Keymap::for_pc(&mac);
         // Plus `space.prev` / `space.next` and the hard reload (`PC_HARD_RELOAD`), minus split
-        // view's two arrow chords (D-06).
-        assert_eq!(pc.bindings().len(), mac.bindings().len() + 2 + 1 - 2);
+        // view's two arrow chords (D-06) and New Window (`G-18`).
+        assert_eq!(pc.bindings().len(), mac.bindings().len() + 2 + 1 - 2 - 1);
         for n in 1..=9 {
             assert_eq!(
                 pc.command_for(&format!("ctrl-{n}")),

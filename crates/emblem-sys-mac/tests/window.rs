@@ -1408,6 +1408,41 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         h.remove(kept_page);
     }
 
+    // ---- #29: a tab that moved to another window ----
+    // The other window places the page while this one still has its container: letting go of it here
+    // must not pull the page out of the window it is in now. A second `HostView` stands in for the
+    // other window.
+    let moved_page = SurfaceId(6);
+    let second = handle
+        .update(cx, |_, window, _| HostView::attach(window).ok())
+        .ok()
+        .flatten();
+    let (placed, still_there, let_go) = match second {
+        Some(mut second) => {
+            let page = KeyProbe::new_view(mtm);
+            let bounds = Bounds::new(point(px(0.0), px(BAR)), size(px(200.0), px(200.0)));
+            if let Some(h) = host.borrow_mut().as_mut() {
+                h.place(moved_page, page.clone(), bounds);
+            }
+            second.place(moved_page, page.clone(), bounds);
+            let there = second.container(moved_page);
+            let inside = |page: &NSView| there.as_ref().is_some_and(|c| page.isDescendantOf(c));
+            let placed = inside(&page);
+            if let Some(h) = host.borrow_mut().as_mut() {
+                h.prune(&std::collections::BTreeSet::new());
+            }
+            let still_there = inside(&page);
+            second.remove(moved_page);
+            (placed, still_there, !page.isDescendantOf(&gpui_view))
+        }
+        None => (false, false, false),
+    };
+    r.check(
+        "moved tab: the window it left does not pull its page out of the new one",
+        placed && still_there && let_go,
+        format!("placed {placed}, still there {still_there}, let go at the end {let_go}"),
+    );
+
     // ---- element fullscreen: WebKit moves the page view into a window of its own ----
     // A video's full-screen button makes `WKFullScreenWindowController` take the web view out of its
     // container and put it in a full-screen window (a Space of its own). The slot places the page

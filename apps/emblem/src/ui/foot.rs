@@ -650,14 +650,16 @@ pub fn entity(
     if !FootModel::is_visible(browser.read(cx).state()) {
         return None;
     }
+    let behind = browser.read(cx).behind();
     let browser = browser.clone();
     let foot = window.use_keyed_state("sidebar-foot", cx, move |window, cx| {
         Foot::new(browser, root, panel, window, cx)
     });
     foot.update(cx, |foot, _| foot.width = usable(width));
-    // The main window's bar is where the new-tab page's chip finds it (set when it changes: setting
+    // The front window's bar is where the new-tab page's chip finds it (set when it changes: setting
     // a global every frame would queue an effect every frame).
     if !panel
+        && !behind
         && cx
             .try_global::<MainFoot>()
             .is_none_or(|g| g.0.entity_id() != foot.entity_id())
@@ -706,7 +708,7 @@ impl Foot {
                 trampoline::guard(|| this.window_activation(window.is_window_active(), cx));
             })
         });
-        let watch = cx.observe(&browser, |this, _, cx| {
+        let watch = crate::ui::windows::follow(&browser, cx, |this, cx| {
             trampoline::guard(|| this.state_changed(cx));
         });
         let release = cx.on_release(|this: &mut Foot, cx: &mut App| {
@@ -2395,7 +2397,7 @@ mod tests {
         assert!(released.contains("self.session.ended(how)"), "{released}");
         // The hooks that call them.
         assert!(production.contains("cx.on_release("));
-        assert!(production.contains("cx.observe(&browser"));
+        assert!(production.contains("windows::follow(&browser"));
         assert!(production.contains("cx.on_focus_out("));
         // Only `say` sends an event for the foot's own words; nobody tells the page by hand.
         assert!(

@@ -20,8 +20,8 @@
 //! - **No offer, no window.** The overlay window is made when an offer shows and closed when it
 //!   goes (idle cost 0). It is placed from the page slot's canvas (`anchor`, mounted in
 //!   `page_slot`), after the frame, as the suggestions panel is (`window::apply_overlay`: AppKit's
-//!   resize must not happen inside GPUI's draw). One browser window, so the overlay's state is the
-//!   main thread's (`PLACE`).
+//!   resize must not happen inside GPUI's draw). One in the app, in the front window, so the overlay's
+//!   state is the main thread's (`PLACE`).
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -30,7 +30,7 @@ use crate::platform::sys::{Overlay, trampoline};
 use emblem_domain::BrowserState;
 use emblem_domain::vault::{Kept, OfferShown, PageRect, Site};
 use emblem_engine::Call;
-use emblem_primitives::{LoginId, TabId};
+use emblem_primitives::{LoginId, TabId, WindowId};
 use gpui::{
     App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, Pixels, Render, Window, canvas, div, point, prelude::*, px, size,
@@ -254,11 +254,13 @@ struct Place {
     overlay: Option<Overlay<OfferRows>>,
     wanted: Option<Want>,
     applied: Option<Option<Want>>,
+    /// The browser window the overlay is a child of: another one in front needs its own.
+    of: Option<WindowId>,
     scheduled: bool,
 }
 
 thread_local! {
-    /// The window's offer overlay (one browser window; main thread only).
+    /// The offer overlay: one in the app, in the front window (main thread only).
     static PLACE: RefCell<Place> = RefCell::new(Place::default());
     /// The page slot as the last frame measured it (points of the window): a test world's
     /// `window.probe` adds it (`save_prompt::probe_ui`), so a drive can turn
@@ -278,6 +280,9 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement 
     canvas(
         move |bounds, _, cx| {
             trampoline::guard(|| {
+                if browser.read(cx).behind() {
+                    return;
+                }
                 let slot = Frame::anchor(browser.read(cx).state(), bounds);
                 want(&browser, &host, slot, cx);
             });
@@ -295,14 +300,16 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost) -> impl IntoElement 
 fn want(browser: &Entity<Browser>, host: &SharedHost, slot: Frame, cx: &mut App) {
     SLOT.with(|s| s.set(Some(slot)));
     let wanted = want_of(browser.read(cx).state(), slot);
+    let of = browser.read(cx).state().windows.front();
     let go = PLACE.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else {
             return false;
         };
         let applied_none = p.applied.is_none() && p.overlay.is_none();
+        let moved = p.overlay.is_some() && p.of != Some(of);
         p.wanted = wanted;
         if (applied_none && p.wanted.is_none())
-            || p.applied.as_ref() == Some(&p.wanted)
+            || (p.applied.as_ref() == Some(&p.wanted) && !moved)
             || p.scheduled
         {
             return false;
@@ -313,22 +320,32 @@ fn want(browser: &Entity<Browser>, host: &SharedHost, slot: Frame, cx: &mut App)
     if go {
         let (browser, host) = (browser.clone(), host.clone());
         cx.spawn(async move |cx: &mut AsyncApp| {
-            trampoline::guard(|| apply(&browser, &host, cx));
+            trampoline::guard(|| apply(&browser, &host, of, cx));
         })
         .detach();
     }
 }
 
 /// Shows, moves or closes the overlay as the latest frame wanted, outside any GPUI update.
-fn apply(browser: &Entity<Browser>, host: &SharedHost, cx: &mut AsyncApp) {
+fn apply(browser: &Entity<Browser>, host: &SharedHost, of: WindowId, cx: &mut AsyncApp) {
     let (wanted, overlay) = PLACE.with(|p| match p.try_borrow_mut() {
         Ok(mut p) => {
             p.scheduled = false;
             p.applied = Some(p.wanted.clone());
-            (p.wanted.clone(), p.overlay.take())
+            let left = p.of.replace(of) != Some(of);
+            (p.wanted.clone(), p.overlay.take().map(|o| (o, left)))
         }
         Err(_) => (None, None),
     });
+    let overlay = match overlay {
+        // It hangs from the window that was in front.
+        Some((overlay, true)) => {
+            cx.update(|cx| overlay.close(cx));
+            None
+        }
+        Some((overlay, false)) => Some(overlay),
+        None => None,
+    };
     let Some(want) = wanted else {
         // No offer: no window.
         if let Some(overlay) = overlay {

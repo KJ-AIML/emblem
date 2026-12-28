@@ -75,7 +75,7 @@ use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::agent_activity::SessionEnd;
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, Proof, SaveKind, WebEvent};
-use emblem_primitives::{BookmarkId, Clock, DownloadId, ReplyId, TabId};
+use emblem_primitives::{BookmarkId, Clock, DownloadId, ReplyId, TabId, WindowId};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -177,6 +177,8 @@ pub struct Browser {
     /// The find bar (⌘F): what it searches, its text, its answer (`find_bar::FindModel`). R4: only
     /// here and in its field, never stored or logged.
     find: FindModel,
+    /// The find bar of the windows behind (`find`): never open.
+    no_find: FindModel,
     /// The debounce timer of the find field: it exists only while a typed change waits to be
     /// searched (dropping it cancels it), so an idle browser has no timer for this.
     find_timer: Option<Task<()>>,
@@ -265,6 +267,7 @@ impl Browser {
             bookmark_edits: 0,
             dropped: Vec::new(),
             find: FindModel::default(),
+            no_find: FindModel::default(),
             find_timer: None,
             reader_wait: None,
             pick_wait: None,
@@ -288,9 +291,29 @@ impl Browser {
         self
     }
 
-    /// What the notice bar says now.
+    /// The state as the window `id` has it, until `look_back` (`ui::windows`).
+    pub(crate) fn look_from(&mut self, id: WindowId) -> Option<WindowId> {
+        self.engine.look_from(id)
+    }
+
+    pub(crate) fn look_back(&mut self, before: Option<WindowId>) {
+        self.engine.look_back(before);
+    }
+
+    /// Between two turns: no window looks (`Engine::look_ends`).
+    pub(crate) fn look_ends(&mut self) -> bool {
+        self.engine.look_ends()
+    }
+
+    /// What reads the browser now is a window that is not in front (`ui::windows`): what there is
+    /// one of (the notice, the find bar, the asking pill, the vault's panels) is not in it.
+    pub fn behind(&self) -> bool {
+        self.state().windows.acting()
+    }
+
+    /// What the notice bar says now, in the window in front.
     pub fn notice(&self) -> Option<&Notice> {
-        self.board.showing()
+        self.board.showing().filter(|_| !self.behind())
     }
 
     /// Puts `notice` in the notice bar, in place of any other, and starts the one timer that takes
@@ -444,9 +467,13 @@ impl Browser {
 
     // ---- find on page (the bar's model is `find_bar::FindModel`) -----------------------------------
 
-    /// The find bar's state, for the bar to draw.
+    /// The find bar's state, for the bar to draw: closed in a window that is not in front.
     pub fn find(&self) -> &FindModel {
-        &self.find
+        if self.behind() {
+            &self.no_find
+        } else {
+            &self.find
+        }
     }
 
     /// ⌘F: opens the find bar on the selected tab's page and gives its field the keyboard. A page
@@ -1052,7 +1079,16 @@ impl Browser {
 
     /// What a call left: the port errors, the timers, the icon fetches, the field focus; then a
     /// redraw.
+    ///
+    /// It is about the window in front, also when a view of a window behind made the call.
     fn settle(&mut self, what: &str, cx: &mut Context<Browser>) {
+        let front = self.engine.snapshot().windows.front();
+        let before = self.engine.look_from(front);
+        self.settle_front(what, cx);
+        self.engine.look_back(before);
+    }
+
+    fn settle_front(&mut self, what: &str, cx: &mut Context<Browser>) {
         for e in self.engine.last_effect_errors() {
             log(&format!("{what}: {e}"));
         }
@@ -1164,6 +1200,9 @@ impl Browser {
         // The Dock follows the downloads list (no timer: only after a call or an event).
         let downloads = &self.engine.snapshot().downloads;
         self.dock.show(downloads.running(), downloads.progress());
+        if let Some(id) = owed.raise {
+            crate::ui::windows::raise(id, cx);
+        }
         if owed.focus_field {
             cx.emit(BrowserEvent::FocusField);
         }
@@ -2069,11 +2108,7 @@ pub fn silent_without_spaces(id: &str, spaces_on: bool) -> bool {
 /// An action runs while GPUI is updating the window the key or the menu reached, and a window
 /// cannot be updated again inside its own update, so the open is done at the end of the turn.
 pub fn open_space_card(kind: CardKind, cx: &mut App) {
-    let Some(main) = cx
-        .windows()
-        .into_iter()
-        .find_map(|w| w.downcast::<WindowView>())
-    else {
+    let Some(main) = crate::ui::windows::front(cx) else {
         return;
     };
     cx.defer(move |cx| {
@@ -2166,6 +2201,7 @@ pub fn every_key_flag_on() -> Flags {
         web_inspector: true,
         tab_switching: true,
         split_view: true,
+        several_windows: true,
         ..Flags::default()
     }
 }
@@ -2471,6 +2507,7 @@ fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
             // ⌘W with the About panel in front closed that panel: no tab closes (QA F-D).
             return;
         }
+        crate::ui::windows::before_command(&runner, cx);
         let ran = with_browser(&runner, cx, |b, cx| {
             run_unless_silent(command.id, b.state().settings.flags.spaces, || {
                 b.ui(command.id, command.params(), cx)
@@ -2486,6 +2523,7 @@ fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     });
     let runner = browser.clone();
     cx.on_action(move |command: &RunCommandWith, cx: &mut App| {
+        crate::ui::windows::before_command(&runner, cx);
         let ran = with_browser(&runner, cx, |b, cx| {
             run_unless_silent(command.id, b.state().settings.flags.spaces, || {
                 b.ui(command.id, command.value(), cx)
@@ -2498,14 +2536,17 @@ fn install_command_handlers(browser: &Entity<Browser>, cx: &mut App) {
     });
     let finder = browser.clone();
     cx.on_action(move |_: &FindOpen, cx: &mut App| {
+        crate::ui::windows::before_command(&finder, cx);
         with_browser(&finder, cx, |b, cx| b.find_open(cx));
     });
     let finder = browser.clone();
     cx.on_action(move |_: &FindNext, cx: &mut App| {
+        crate::ui::windows::before_command(&finder, cx);
         with_browser(&finder, cx, |b, cx| b.find_step(FindStep::Next, cx));
     });
     let finder = browser.clone();
     cx.on_action(move |_: &FindPrev, cx: &mut App| {
+        crate::ui::windows::before_command(&finder, cx);
         with_browser(&finder, cx, |b, cx| b.find_step(FindStep::Prev, cx));
     });
     // The chord yields to a page that is being typed in; the menu item does not (a person who
@@ -2553,11 +2594,7 @@ fn on_window_view(
     cx: &mut App,
     f: impl FnOnce(&mut WindowView, &mut gpui::Window, &mut Context<WindowView>) + 'static,
 ) {
-    let Some(main) = cx
-        .windows()
-        .into_iter()
-        .find_map(|w| w.downcast::<WindowView>())
-    else {
+    let Some(main) = crate::ui::windows::front(cx) else {
         return;
     };
     cx.defer(move |cx| {
@@ -2571,6 +2608,7 @@ fn on_window_view(
 /// (`menu_lists::attach_all`: a rebuilt bar has new, empty submenus).
 fn set_menu_bar(model: &MenuModel, browser: &Entity<Browser>, cx: &mut App) {
     cx.set_menus(crate::menu::menus_for(model));
+    cx.set_dock_menu(crate::menu::dock_menu_for(model));
     crate::menu_lists::attach_all(browser, cx);
     // After the bar is set (a rebuilt bar is new menus): AppKit puts its search field in the Help
     // menu.
@@ -2582,6 +2620,7 @@ fn set_menu_bar(model: &MenuModel, browser: &Entity<Browser>, cx: &mut App) {
 /// Paste and Go from the person's key press or menu click: the clipboard is read here, and nowhere
 /// else (R7).
 fn paste_and_go_from_clipboard(browser: &Entity<Browser>, ask_page: bool, cx: &mut App) {
+    crate::ui::windows::before_command(browser, cx);
     let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
     with_browser(browser, cx, |b, cx| {
         b.paste_and_go(clipboard.as_deref(), ask_page, cx);
@@ -2634,10 +2673,65 @@ mod tests {
         assert!(new[..200].contains("browser.shutdown()"));
     }
 
+    /// #29: a key or a menu item is about the window that is active, so each handler that runs
+    /// something on the browser asks which that is first.
+    #[test]
+    fn a_key_or_a_menu_item_is_about_the_active_window() {
+        let app = include_str!("app.rs");
+        let handlers = &app[app.find("fn install_command_handlers(").unwrap()..];
+        let handlers = &handlers[..handlers.find("\n}\n").unwrap()];
+        let paste = &app[app.find("fn paste_and_go_from_clipboard(").unwrap()..];
+        let paste = &paste[..paste.find("\n}\n").unwrap()];
+        let mut run = 0;
+        for handler in handlers.split("cx.on_action(").skip(1).chain([paste]) {
+            let Some(runs) = handler.find("with_browser(") else {
+                continue;
+            };
+            run += 1;
+            assert!(
+                handler[..runs].contains("windows::before_command("),
+                "{handler}"
+            );
+        }
+        assert_eq!(
+            run, 6,
+            "both kinds of command, the three of the find bar, Paste and Go"
+        );
+    }
+
+    /// #29: what there is one of is the front window's, and what a call left is dealt with as the
+    /// front window's also when a view of a window behind made the call.
+    #[test]
+    fn what_there_is_one_of_belongs_to_the_window_in_front() {
+        let app = include_str!("app.rs");
+        let body = |head: &str| {
+            let from = &app[app.find(head).unwrap()..];
+            &from[..from.find("\n    }\n").unwrap()]
+        };
+        assert!(body("    pub fn notice(&self)").contains("filter(|_| !self.behind())"));
+        assert!(body("    pub fn find(&self)").contains("if self.behind() {"));
+        let settle = body("    fn settle(");
+        let steps = [
+            "windows.front()",
+            "let before = self.engine.look_from(front);",
+            "self.settle_front(what, cx);",
+            "self.engine.look_back(before);",
+        ]
+        .map(|step| {
+            settle
+                .find(step)
+                .unwrap_or_else(|| panic!("{step}: {settle}"))
+        });
+        assert!(steps.is_sorted(), "{settle}");
+    }
+
     #[test]
     fn the_saves_are_watched_and_reaped_after_every_call() {
         let app = include_str!("app.rs");
-        let settle = &app[app.find("    fn settle(").unwrap()..];
+        let every_call = &app[app.find("    fn settle(").unwrap()..];
+        let every_call = &every_call[..every_call.find("\n    }\n").unwrap()];
+        assert!(every_call.contains("self.settle_front(what, cx);"));
+        let settle = &app[app.find("    fn settle_front(").unwrap()..];
         let settle = &settle[..settle.find("\n    }\n").unwrap()];
         assert!(settle.contains("self.reap_saves(cx);"), "{settle}");
         let watch = &app[app.find("    pub(crate) fn watch_save(").unwrap()..];
