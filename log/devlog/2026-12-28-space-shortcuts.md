@@ -22,8 +22,15 @@ The owner asked whether the shortcuts are the same in every Space. They were; th
 ## Checked by breaking it
 No fallback to the shared set, an own set that starts without the shared pins, a change that reaches the shared set as well, and an emptied set that falls back: each made one or more tests fail in `emblem-engine` (`tests/spaces.rs`), the first and the last in `emblem-domain` too, and was put back.
 
+## In the real Mac app (a test world, by mouse and keys)
+- Two shortcuts pinned with Spaces off show in both Spaces after it is turned on. A third pinned in Work is only in Work, also after a relaunch.
+- × in Work takes a shortcut from Work only; Undo puts it back; the Undo pill is gone in the other Space. Work emptied stays empty after leaving and coming back.
+- A background chosen in Work is there in Personal too. A private tab in Work shows no shortcut. With Spaces off the first two are there.
+- The drawer says "These shortcuts are only in Work." or "Shared shortcuts. Change one and Personal gets its own."
+
 ## Not run
-- The app itself, on the Mac or on Windows; what Windows must look at is in `windows-status.md`.
+- The app on Windows; what it must look at is in `windows-status.md`.
+- A second profile and renaming a Space with the drawer open, by hand (the first has a test).
 
 ## Still open
 - With Spaces on nothing changes the shared set any more; it is changed with Spaces off.
