@@ -131,7 +131,7 @@ pub(super) fn frame_gradient(colours: &FrameColours) -> Background {
     linear_gradient(
         180.,
         linear_color_stop(colours.sidebar_top, 0.),
-        linear_color_stop(colours.sidebar_bottom, 1.),
+        linear_color_stop(colours.sidebar_bottom, colours.fade),
     )
 }
 
@@ -638,7 +638,7 @@ fn page_radii(card_radius: f32, native_on: bool) -> Radii {
 /// show at the two bottom corners (the card's top is the toolbar, which has no ground of its own on
 /// the card's rounded one). A quad with a border wider than the corner reaches draws exactly the
 /// part outside a rounded rectangle of the card's size (its inner edge has the card's `radius`): in
-/// the frame's bottom colour (`corner`), over the corners, kept to a band along the card's bottom
+/// the frame's colour there (`corner`, `theme::corner_colour`), over the corners, kept to a band along the card's bottom
 /// so that the top, which the frame's gradient shows through, is left alone. The edge ring goes on
 /// top of that. Both are inside the card's box, outside the one-point padding the page sits in, so a
 /// web view (a native view that covers GPUI) leaves them visible; they are painted from the theme
@@ -2228,7 +2228,7 @@ fn apply_overlay(overlay: &SharedOverlay, place: &SharedPlace, cx: &mut AsyncApp
 
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = theme::chrome_theme(window.appearance(), self.browser.read(cx).state());
         // Where the parts go: the sidebar, the card with its toolbar, the lights' room (`layout`).
         // A full screen change resizes the window, so the next frame is planned again.
         let Planned {
@@ -2352,8 +2352,9 @@ impl Render for WindowView {
                 accent_of(blend.to),
                 blend.t,
                 theme.dark,
+                theme.finish,
             ),
-            None => theme::frame_colours(theme::current_accent(state), theme.dark),
+            None => theme::frame_colours(theme::current_accent(state), theme.dark, theme.finish),
         };
         // The name in the top row while it changes, and the wash of the new space's colour (Fade).
         let name_swap = pose.and_then(|p| p.name).map(|n| sidebar::NameSwap {
@@ -2373,7 +2374,8 @@ impl Render for WindowView {
                 let (w, h) = window_size;
                 let centre = (if wash.side > 0. { w } else { 0. }, h * 0.5);
                 let radius = wash.radius * w;
-                let colour = theme::frame_colours(accent_of(blend.to), theme.dark).sidebar_bottom;
+                let colour = theme::frame_colours(accent_of(blend.to), theme.dark, theme.finish)
+                    .sidebar_bottom;
                 div()
                     .absolute()
                     .top_0()
@@ -2579,6 +2581,9 @@ impl Render for WindowView {
                 .overflow_hidden()
                 .rounded(px(plan.radius))
                 .bg(colours.card)
+                .when(is_card, |d| {
+                    d.shadow(theme::card_shadows(theme.finish, theme.dark))
+                })
                 .children(bar)
                 .children(agent_banner)
                 .children(notice)
@@ -2590,7 +2595,7 @@ impl Render for WindowView {
                 .when(is_card, |d| {
                     d.child(card_overlay(
                         plan.radius,
-                        colours.sidebar_bottom,
+                        theme::corner_colour(&colours, theme.finish, theme.dark),
                         colours.card_edge,
                     ))
                 });

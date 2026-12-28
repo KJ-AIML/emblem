@@ -30,9 +30,9 @@ use crate::platform::sys::trampoline;
 use emblem_domain::{BrowserState, IconKey, Life, Tab, site_identity};
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, Image, ImageFormat,
-    MouseButton, MouseDownEvent, ObjectFit, SharedString, WeakEntity, Window, div, img, prelude::*,
-    px,
+    AnyElement, App, AppContext as _, Background, BoxShadow, Context, Entity, FontWeight, Hsla,
+    Image, ImageFormat, MouseButton, MouseDownEvent, ObjectFit, SharedString, WeakEntity, Window,
+    div, hsla, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -453,6 +453,9 @@ pub(super) const PILL_R: f32 = 10.;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Tints {
     pub selected: Hsla,
+    /// The foot of the selected pill: `selected` again, but for a raised pill (`Finish::raised`),
+    /// which is lit from above.
+    pub selected_foot: Hsla,
     pub hover: Hsla,
     pub tile: Hsla,
     /// The hairline around the selected pill (the top strip's selected tab has none: clear).
@@ -498,19 +501,64 @@ pub(super) fn tints(look: Look, theme: Theme) -> Tints {
     match look {
         Look::Top => Tints {
             selected: theme.tab_selected.into(),
+            selected_foot: theme.tab_selected.into(),
             hover: theme.tab_hover.into(),
             tile: theme.tile.into(),
             ring: Hsla::default(),
         },
         Look::Side | Look::Pin => {
             let (ink, v) = (Hsla::from(theme.ink), veils(theme.dark));
-            Tints {
+            let flat = Tints {
                 selected: ink.opacity(v.selected),
+                selected_foot: ink.opacity(v.selected),
                 hover: ink.opacity(v.hover),
                 tile: ink.opacity(v.rest),
                 ring: ink.opacity(v.ring),
+            };
+            if theme.finish.raised() {
+                raised_pill(flat, theme)
+            } else {
+                flat
             }
         }
+    }
+}
+
+/// `flat` with the raised window's selected pill: lit from above. Dark: a veil of the ink that is
+/// stronger at the top. Light: near-white paper on the frame, with a fainter edge (its shadow draws
+/// it). The hover pill and the resting tile stay as they are.
+fn raised_pill(flat: Tints, theme: Theme) -> Tints {
+    let ink = Hsla::from(theme.ink);
+    let (from, to, ring) = if theme.dark {
+        (ink.opacity(0.20), ink.opacity(0.14), 0.13)
+    } else {
+        (hsla(0., 0., 1., 0.96), hsla(0., 0., 1., 0.86), 0.06)
+    };
+    Tints {
+        selected: from,
+        selected_foot: to,
+        ring: ink.opacity(ring),
+        ..flat
+    }
+}
+
+/// What the selected pill is filled with: one colour, or a raised pill's two.
+fn selected_ground(tint: Tints) -> Background {
+    if tint.selected == tint.selected_foot {
+        return tint.selected.into();
+    }
+    linear_gradient(
+        180.,
+        linear_color_stop(tint.selected, 0.),
+        linear_color_stop(tint.selected_foot, 1.),
+    )
+}
+
+/// The shadow of the selected pill (`theme::pill_shadows`); the strip across the top has none.
+fn selected_shadow(look: Look, theme: Theme) -> Vec<BoxShadow> {
+    match look {
+        Look::Top => Vec::new(),
+        Look::Side | Look::Pin => crate::ui::theme::pill_shadows(theme.finish, theme.dark),
     }
 }
 
@@ -828,7 +876,10 @@ pub(super) fn tab(
                 Hsla::transparent_black()
             })
         })
-        .when(selected, |d| d.bg(tint.selected))
+        .when(selected, |d| {
+            d.bg(selected_ground(tint))
+                .shadow(selected_shadow(look, theme))
+        })
         .when(!selected && pin, |d| d.bg(tint.tile))
         // The hover style, once (GPUI keeps one): the pill under the pointer on a row that is not
         // selected, and, on a sidebar row (not a pinned tile: it has no close button), the room the
@@ -1437,7 +1488,10 @@ pub(super) fn pair_tab(
                 Hsla::transparent_black()
             })
         })
-        .when(selected, |d| d.bg(tint.selected))
+        .when(selected, |d| {
+            d.bg(selected_ground(tint))
+                .shadow(selected_shadow(look, theme))
+        })
         .hover(move |s| if selected { s } else { s.bg(hover) })
         .drag_over::<DraggedTab>(move |s, d, _, _| {
             if d.id == ids.0 || d.id == ids.1 {
@@ -1557,6 +1611,7 @@ pub(super) fn pair_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::{Finish, measure::chrome};
     use emblem_primitives::{Millis, SiteUrl};
 
     /// H1: the strip's empty tail is a drag area only if it has a width. In a flex row, when the
@@ -1799,6 +1854,40 @@ mod tests {
         assert!(row.contains("Hsla::transparent_black()"), "{row}");
     }
 
+    /// Each finish with each accent.
+    fn looks() -> Vec<(Finish, u8)> {
+        crate::ui::theme::measure::finishes()
+            .into_iter()
+            .flat_map(|finish| (0..8).map(move |accent| (finish, accent)))
+            .collect()
+    }
+
+    /// The selected pill is one flat veil with no shadow in Classic; in a raised window it is lit
+    /// from above and has a shadow. The strip across the top never is, and the other pills are the
+    /// same in every style.
+    #[test]
+    fn the_selected_pill_is_raised_only_in_a_raised_window() {
+        for dark in [false, true] {
+            let flat = tints(Look::Side, Theme::new(dark));
+            assert_eq!(flat.selected, flat.selected_foot);
+            for (finish, accent) in looks() {
+                let theme = chrome(dark, finish, accent);
+                for look in [Look::Side, Look::Pin] {
+                    let tint = tints(look, theme);
+                    assert_eq!((tint.hover, tint.tile), (flat.hover, flat.tile));
+                    assert_eq!(tint.selected != tint.selected_foot, finish.raised());
+                    assert_eq!(selected_shadow(look, theme).is_empty(), !finish.raised());
+                    if !finish.raised() {
+                        assert_eq!(tint, flat);
+                    }
+                }
+                let strip = tints(Look::Top, theme);
+                assert_eq!(strip.selected, strip.selected_foot);
+                assert!(selected_shadow(Look::Top, theme).is_empty());
+            }
+        }
+    }
+
     /// The text of a row stays readable on its pill in every space's tint: the ink on the selected
     /// pill over the sidebar's top and bottom, for all eight accents in both appearances, is at
     /// least 4.5 : 1 (the veil changes the ground the ink sits on, so the contrast is checked here
@@ -1807,16 +1896,16 @@ mod tests {
     fn the_ink_is_readable_on_the_pill_over_every_accents_sidebar() {
         use crate::ui::theme::measure::{contrast, over};
         for dark in [false, true] {
-            let theme = Theme::new(dark);
-            let pill = tints(Look::Side, theme);
-            for accent in 0..8 {
-                let frame = crate::ui::theme::frame_colours(accent, dark);
+            for (finish, accent) in looks() {
+                let theme = chrome(dark, finish, accent);
+                let pill = tints(Look::Side, theme);
+                let frame = crate::ui::theme::frame_colours(accent, dark, finish);
                 for ground in [frame.sidebar_top, frame.sidebar_bottom] {
-                    for veil in [pill.selected, pill.hover, pill.tile] {
+                    for veil in [pill.selected, pill.selected_foot, pill.hover, pill.tile] {
                         let ratio = contrast(theme.ink.into(), over(veil, ground));
                         assert!(
                             ratio >= 4.5,
-                            "accent {accent}, dark {dark}: ink on its pill is {ratio:.2}:1"
+                            "{finish:?}, accent {accent}, dark {dark}: ink on its pill is {ratio:.2}:1"
                         );
                     }
                 }
@@ -1831,16 +1920,16 @@ mod tests {
     fn the_muted_ink_is_readable_on_the_hover_pill_over_every_accents_sidebar() {
         use crate::ui::theme::measure::{contrast, over};
         for dark in [false, true] {
-            let theme = Theme::new(dark);
-            let hover = tints(Look::Side, theme).hover;
-            for accent in 0..8 {
-                let frame = crate::ui::theme::frame_colours(accent, dark);
+            for (finish, accent) in looks() {
+                let theme = chrome(dark, finish, accent);
+                let hover = tints(Look::Side, theme).hover;
+                let frame = crate::ui::theme::frame_colours(accent, dark, finish);
                 for ground in [frame.sidebar_top, frame.sidebar_bottom] {
                     let ratio = contrast(theme.ink_dim.into(), over(hover, ground));
                     let least = if dark { 3. } else { 4.5 };
                     assert!(
                         ratio >= least,
-                        "accent {accent}, dark {dark}: muted ink on the hover pill is {ratio:.2}:1"
+                        "{finish:?}, accent {accent}, dark {dark}: muted ink on the hover pill is {ratio:.2}:1"
                     );
                 }
             }

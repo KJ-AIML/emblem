@@ -77,7 +77,7 @@ use crate::ui::text_input::{
     PrepaintedLine, ScrolledDecorSpec, byte_at_pointer, follow_drag, paint_scrolled_line,
     prepaint_scrolled_decor, scrolled_range_bounds,
 };
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, chrome_theme};
 
 actions!(
     emblem_field,
@@ -775,7 +775,7 @@ impl Field {
 
 impl Render for Field {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = chrome_theme(window.appearance(), self.browser.read(cx).state());
         let focused = self.focus.is_focused(window);
         let pill = self.style == FieldStyle::Pill;
         let text = || TextLine {
@@ -873,8 +873,15 @@ impl Render for Field {
 /// The pill's ground and its ring at rest: the ink at a low alpha over the card (dark: 7 % and 14 %,
 /// light: 4.5 % and 14 %), so they take the tint of the space's card (`theme.field` and `theme.rule`
 /// are neutral greys with a blue cast and look foreign on a maroon card). The Top bar keeps those.
+///
+/// In a raised window (`Finish::raised`) the pill is sunk into the card instead: a shade of black and a
+/// fainter ring.
 fn pill_veils(theme: Theme) -> (Hsla, Hsla) {
     let ink = Hsla::from(theme.ink);
+    if theme.finish.raised() {
+        let shade = if theme.dark { 0.24 } else { 0.05 };
+        return (gpui::black().opacity(shade), ink.opacity(0.07));
+    }
     let ground = if theme.dark { 0.07 } else { 0.045 };
     (ink.opacity(ground), ink.opacity(0.14))
 }
@@ -1208,6 +1215,7 @@ impl Element for TextLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::measure::{chrome, finishes};
 
     /// P6 (integration): the pill's ground and ring are veils of the ink laid over the card, so a
     /// maroon card has a warm pill and a teal one a cool pill (`theme.field` is a bluish grey that
@@ -1240,20 +1248,29 @@ mod tests {
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
         for dark in [false, true] {
-            let theme = Theme::new(dark);
-            let (ground, ring) = pill_veils(theme);
-            assert!(
-                ground.a > 0. && ground.a < 0.2 && ring.a > 0. && ring.a < 0.3,
-                "dark {dark}: veils, not solid greys ({ground:?}, {ring:?})"
-            );
-            for accent in 0..8 {
-                let card = crate::ui::theme::frame_colours(accent, dark).card;
+            for (finish, accent) in finishes()
+                .into_iter()
+                .flat_map(|finish| (0..8).map(move |accent| (finish, accent)))
+            {
+                let theme = chrome(dark, finish, accent);
+                let (ground, ring) = pill_veils(theme);
+                assert!(
+                    ground.a > 0. && ground.a < 0.25 && ring.a > 0. && ring.a < 0.3,
+                    "dark {dark}: veils, not solid greys ({ground:?}, {ring:?})"
+                );
+                let card = crate::ui::theme::frame_colours(accent, dark, finish).card;
                 let seen = over(ground, card);
                 assert_ne!(seen, gpui::Rgba::from(card), "the pill shows on the card");
                 let ink = contrast(theme.ink, seen);
                 let dim = contrast(theme.ink_dim, seen);
-                assert!(ink >= 4.5, "accent {accent} dark {dark}: ink {ink:.2}:1");
-                assert!(dim >= 3., "accent {accent} dark {dark}: dim {dim:.2}:1");
+                assert!(
+                    ink >= 4.5,
+                    "{finish:?} accent {accent} dark {dark}: ink {ink:.2}:1"
+                );
+                assert!(
+                    dim >= 3.,
+                    "{finish:?} accent {accent} dark {dark}: dim {dim:.2}:1"
+                );
             }
         }
         // The pill is drawn from the veils (the Top bar from the neutral pair).

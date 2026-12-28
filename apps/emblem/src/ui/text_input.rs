@@ -57,6 +57,8 @@ pub struct TextInput {
     width: Pixels,
     /// The large look (`large`): 17 point text that fills its row, with no box of its own.
     large: bool,
+    /// Drawn with no box of its own (`bare`).
+    bare: bool,
     layout: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
     /// A press in the line is still held: the pointer's moves select (`follow_drag`).
@@ -112,6 +114,7 @@ impl TextInput {
             placeholder,
             width: px(DEFAULT_WIDTH),
             large: false,
+            bare: false,
             layout: None,
             bounds: None,
             selecting: false,
@@ -135,6 +138,13 @@ impl TextInput {
     /// it is in, with no box, border or padding of its own (the page draws the card around it).
     pub fn large(mut self) -> TextInput {
         self.large = true;
+        self
+    }
+
+    /// The same input with no box, border or padding of its own: the page draws the box around it
+    /// (the Settings page's search, with its icon inside).
+    pub fn bare(mut self) -> TextInput {
+        self.bare = true;
         self
     }
 
@@ -441,7 +451,8 @@ impl Render for TextInput {
             .when(self.large, |d| {
                 d.flex_1().min_w_0().h(px(28.)).text_size(px(17.))
             })
-            .when(!self.large, |d| {
+            .when(self.bare, |d| d.w(self.width).h(px(24.)).text_size(px(12.)))
+            .when(!self.large && !self.bare, |d| {
                 d.w(self.width)
                     .h(px(24.))
                     .px(px(8.))
