@@ -246,6 +246,11 @@ impl Persisted<Record> {
             | Event::TabTitle { .. }
             | Event::TabRenamed { .. }
             | Event::TabMovedToSpace { .. }
+            | Event::TabMovedToWindow { .. }
+            | Event::WindowOpened { .. }
+            | Event::WindowFocused { .. }
+            | Event::WindowClosed { .. }
+            | Event::WindowFramed { .. }
             | Event::SplitMade { .. }
             | Event::SplitSeparated { .. }
             | Event::SplitSwapped { .. }
@@ -356,7 +361,9 @@ impl Persisted<Record> {
             | Event::VaultSignIn { .. }
             | Event::VaultPromptShown { .. }
             | Event::VaultPromptClosed { .. }
-            | Event::VaultOff => {
+            | Event::VaultOff
+            | Event::ClosedWindowTaken
+            | Event::WindowsKept { .. } => {
                 return None;
             }
         };

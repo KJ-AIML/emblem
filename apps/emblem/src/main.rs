@@ -434,6 +434,9 @@ fn start(
         },
     );
     let registry = Registry::build(cmds::all()).map_err(|e| e.to_string())?;
+    // Several windows (#29): drawn on the Mac; on Windows the app shows one (parity `G-18`).
+    let mut state = state;
+    state.windows.host = cfg!(target_os = "macos");
     let engine = Engine::new(registry, state, Arc::new(SystemClock))
         .with_stopwatch(Arc::new(wiring::InstantStopwatch));
     // The launch notice says these kinds are not saved: a dropped record of one is no news.
@@ -572,7 +575,7 @@ fn start(
         }
     }
 
-    ui::window::open(browser, cx)?;
+    ui::windows::open_all(&browser, cx)?;
     cx.activate(true);
     Ok(())
 }

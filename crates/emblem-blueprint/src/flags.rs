@@ -77,6 +77,10 @@ pub struct Flags {
     /// page), and saved pairs are drawn as two plain tabs and kept; the split commands answer
     /// `Unavailable`.
     pub split_view: bool,
+    /// Several windows (#29): File > New Window (⌘N), each window with its own tabs and its own
+    /// current Space. Off by default (R6): with it off there is no menu item and no key (⌘N reaches
+    /// the page), and a session with several windows opens the first and keeps the others as saved.
+    pub several_windows: bool,
 }
 
 impl<'de> Deserialize<'de> for Flags {
@@ -122,6 +126,7 @@ impl Default for Flags {
             passwords: false,
             site_permissions: true,
             split_view: false,
+            several_windows: false,
         }
     }
 }
@@ -167,6 +172,8 @@ struct Stored {
     site_permissions: bool,
     #[serde(deserialize_with = "flag")]
     split_view: bool,
+    #[serde(deserialize_with = "flag")]
+    several_windows: bool,
 }
 
 impl From<Stored> for Flags {
@@ -185,6 +192,7 @@ impl From<Stored> for Flags {
             passwords: stored.passwords,
             site_permissions: stored.site_permissions,
             split_view: stored.split_view,
+            several_windows: stored.several_windows,
         }
     }
 }
@@ -207,6 +215,9 @@ fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
 /// app's `os_copy::field_help` (D-20).
 pub const SPLIT_VIEW_HELP: &str = "Show two pages side by side: Tabs > Split Current Page (⌥⌘N). Both pages stay live while they are on screen, so a split costs one more page in memory.";
 
+/// The Mac's Settings text for `flags.several_windows`.
+pub const SEVERAL_WINDOWS_HELP: &str = "File > New Window (⌘N) opens another window with tabs of its own. The page each window shows stays live, so a window costs one more page in memory.";
+
 impl Flags {
     /// Every flag as `(name, getter)`, in field order. The name is the field name. A test below
     /// keeps this list in step with the struct.
@@ -225,6 +236,7 @@ impl Flags {
             ("passwords", |f| f.passwords),
             ("site_permissions", |f| f.site_permissions),
             ("split_view", |f| f.split_view),
+            ("several_windows", |f| f.several_windows),
         ];
         ALL
     }
@@ -327,6 +339,13 @@ impl Flags {
                 Section::Tabs,
                 "Split view",
                 SPLIT_VIEW_HELP,
+                FieldKind::Bool,
+            ),
+            FieldMeta::new(
+                "flags.several_windows",
+                Section::General,
+                "Several windows",
+                SEVERAL_WINDOWS_HELP,
                 FieldKind::Bool,
             ),
         ];
@@ -639,8 +658,7 @@ mod tests {
         // R6: split view is off until the person turns it on.
         assert!(!Flags::default().split_view);
         assert!(!crate::Settings::default().flags.split_view);
-        assert_eq!(Flags::all().last().map(|(n, _)| *n), Some("split_view"));
-        assert_eq!(Flags::all().len(), 13);
+        assert_eq!(Flags::all().len(), 14);
         for bad in [r#"{}"#, r#"{"split_view":"yes"}"#, r#"{"split_view":1}"#] {
             let flags: Flags = serde_json::from_str(bad).unwrap();
             assert!(!flags.split_view, "{bad}");
@@ -659,6 +677,25 @@ mod tests {
         assert!(field.help.contains("(⌥⌘N)"));
         assert!(!field.needs_restart);
         assert_eq!(field.warning, None);
+    }
+
+    #[test]
+    fn several_windows_defaults_false_with_its_settings_row() {
+        // R6: one window until the person asks for more.
+        assert!(!Flags::default().several_windows);
+        assert_eq!(
+            Flags::all().last().map(|(n, _)| *n),
+            Some("several_windows")
+        );
+        let on: Flags = serde_json::from_str(r#"{"several_windows":true}"#).unwrap();
+        assert!(on.several_windows);
+        let field = Flags::fields()
+            .iter()
+            .find(|f| f.key == "flags.several_windows")
+            .expect("a Settings field for several windows");
+        assert_eq!(field.section, Section::General);
+        assert!(field.help.contains("(⌘N)"));
+        assert!(!field.needs_restart);
     }
 
     #[test]

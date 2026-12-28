@@ -295,10 +295,7 @@ pub(super) fn on_commit(ctx: &mut Ctx<'_>, tab: &Tab) {
 /// The timer of `reply` fired: the sound that stopped then has not come back.
 pub(super) fn on_timer(ctx: &mut Ctx<'_>, reply: ReplyId) {
     let st = ctx.state();
-    let tab = std::iter::once(&st.strip)
-        .chain(st.parked.values())
-        .flat_map(|strip| &strip.tabs)
-        .find(|t| t.hold.quiet == Some(reply));
+    let tab = st.tabs_everywhere().find(|t| t.hold.quiet == Some(reply));
     if let Some(tab) = tab {
         let hold = Hold {
             audio: false,

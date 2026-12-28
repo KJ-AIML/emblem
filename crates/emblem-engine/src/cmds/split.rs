@@ -95,9 +95,10 @@ fn shown<'a>(ctx: &Ctx<'a>) -> Result<(TabPair, &'a Tab), CmdError> {
 /// The flag turned on (`settings.set`) with the selected tab in a pair: the partner is on screen
 /// again and wakes. The state the command reads has the flag off still.
 pub(super) fn wake_partner_on_flag(ctx: &mut Ctx<'_>) {
-    let strip = &ctx.state().strip;
-    if let Some(selected) = strip.selected {
-        wake_partner_anyway(ctx, strip, selected, None);
+    for view in ctx.state().window_views() {
+        if let Some(selected) = view.strip.selected {
+            wake_partner_anyway(ctx, view.strip, selected, None);
+        }
     }
 }
 

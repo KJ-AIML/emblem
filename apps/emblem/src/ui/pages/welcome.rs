@@ -830,7 +830,7 @@ impl WelcomePage {
         slot: FocusHandle,
         cx: &mut Context<WelcomePage>,
     ) -> WelcomePage {
-        let subscriptions = vec![cx.observe(&browser, |this, _, cx| {
+        let subscriptions = vec![crate::ui::windows::follow(&browser, cx, |this, cx| {
             if this.shown_tab(cx).is_some() {
                 cx.notify();
             }

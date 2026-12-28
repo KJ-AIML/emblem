@@ -532,7 +532,7 @@ impl HistoryPage {
             }),
             // The history changed (a page was visited, removed, cleared), or the page was
             // selected: ask again if what was asked is out of date.
-            cx.observe(&browser, |this, _, cx| this.look(cx)),
+            crate::ui::windows::follow(&browser, cx, |this, cx| this.look(cx)),
         ];
         // The page may be the selected tab from the start (a restored session): nothing notifies
         // the browser after this view exists, so it asks once, after it is built.

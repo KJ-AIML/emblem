@@ -124,6 +124,9 @@ pub struct MenuModel {
     /// The split pair currently on screen is stacked (`SplitAxis::Rows`): Tabs words the focus
     /// items "Focus Top Page" / "Focus Bottom Page" instead of Left / Right.
     pub split_rows: bool,
+    /// `several_windows` is on, where the app can show them (#29): File has New Window and Reopen
+    /// Closed Window, Tabs has Move Tab to New Window.
+    pub several_on: bool,
     /// The selected tab's page is bookmarked: ⇧⌘B opens its card, and Bookmarks says Edit
     /// Bookmark… (`BrowserState::kept_page`).
     pub page_kept: bool,
@@ -146,6 +149,7 @@ impl MenuModel {
             switching_on: false,
             split_on: false,
             split_rows: false,
+            several_on: false,
             page_kept: false,
         }
     }
@@ -170,6 +174,7 @@ impl MenuModel {
             split_rows: state
                 .shown_pair()
                 .is_some_and(|p| p.axis == emblem_domain::tabs::SplitAxis::Rows),
+            several_on: flags.several_windows && state.windows.host,
             page_kept,
             ..MenuModel::off()
         };
@@ -198,7 +203,8 @@ impl MenuModel {
 }
 
 impl MenuModel {
-    /// The flags that gate keys (`spaces`, `web_inspector`, `tab_switching`, `split_view`), as
+    /// The flags that gate keys (`spaces`, `web_inspector`, `tab_switching`, `split_view`,
+    /// `several_windows`), as
     /// the model shows them; every other flag off. `app` binds the keys for these, and again when
     /// they change.
     pub fn key_flags(&self) -> Flags {
@@ -207,6 +213,7 @@ impl MenuModel {
             web_inspector: self.inspector_on,
             tab_switching: self.switching_on,
             split_view: self.split_on,
+            several_windows: self.several_on,
             ..Flags::default()
         }
     }
@@ -387,11 +394,11 @@ pub fn install_handlers(browser: &gpui::Entity<Browser>, cx: &mut App) {
     cx.on_action(|_: &BringAllToFront, cx: &mut App| {
         trampoline::guard(|| bring_to_front(cx));
     });
-    // The red button's path: Emblem has one window, and closing it quits (`Browser::quit` writes
-    // what is pending first).
+    // The red button's path: the window goes with its tabs, and closing the last one quits
+    // (`Browser::quit` writes what is pending first).
     let closer = browser.clone();
     cx.on_action(move |_: &CloseWindow, cx: &mut App| {
-        trampoline::guard(|| Browser::quit(&closer, cx));
+        trampoline::guard(|| crate::ui::windows::close_front(&closer, cx));
     });
     // The items that need a name open a card of the sidebar foot's.
     cx.on_action(|card: &OpenSpaceCard, cx: &mut App| {
@@ -424,9 +431,7 @@ fn on_main_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window) + 'static) {
 }
 
 fn main_window(cx: &App) -> Option<WindowHandle<WindowView>> {
-    cx.windows()
-        .into_iter()
-        .find_map(|w| w.downcast::<WindowView>())
+    crate::ui::windows::front(cx)
 }
 
 /// The params of Emblem > Welcome… (`page.open`).
@@ -614,10 +619,18 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
         file.push(profile_submenu(model));
         file.push(MenuItem::separator());
     }
+    if model.several_on {
+        file.push(command("New Window", "window.new"));
+    }
     file.extend([
         command("New Tab", "tab.new"),
         command("New Private Tab", "tab.newPrivate"),
         command("Reopen Closed Tab", "tab.reopen"),
+    ]);
+    if model.several_on {
+        file.push(command("Reopen Closed Window", "window.reopen"));
+    }
+    file.extend([
         MenuItem::separator(),
         command("Open Location\u{2026}", "field.focus"),
         MenuItem::separator(),
@@ -685,6 +698,10 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
     if model.on {
         tabs.push(space_submenu(model));
         tabs.push(move_submenu(model));
+        tabs.push(MenuItem::separator());
+    }
+    if model.several_on {
+        tabs.push(command("Move Tab to New Window", "tab.moveToWindow"));
         tabs.push(MenuItem::separator());
     }
     tabs.extend([
@@ -774,6 +791,15 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
     ]
 }
 
+/// The Dock icon's own items, above the system's: New Window, with several windows on.
+pub fn dock_menu_for(model: &MenuModel) -> Vec<MenuItem> {
+    if model.several_on {
+        vec![command("New Window", "window.new")]
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,6 +869,8 @@ mod tests {
         full.settings.flags.web_inspector = true;
         full.settings.flags.tab_switching = true;
         full.settings.flags.split_view = true;
+        full.settings.flags.several_windows = true;
+        full.windows.host = true;
         bar(&full)
     }
 
@@ -909,6 +937,9 @@ mod tests {
             Box::new(OpenSpaceCard {
                 kind: CardKind::DeleteProfile,
             }),
+            // Several windows (#29): New Window alone has a key.
+            Box::new(RunCommand::new("window.reopen")),
+            Box::new(RunCommand::new("tab.moveToWindow")),
             // Split view (#28): Search has keys for Split Current Page and Focus Left/Right Page
             // only.
             Box::new(RunCommand {
@@ -1385,7 +1416,7 @@ mod tests {
         let app = include_str!("app.rs");
         let seam = &app[app.find("pub fn open_space_card(").unwrap()..];
         let seam = &seam[..seam.find("// The edit commands.").unwrap()];
-        assert!(seam.contains("downcast::<WindowView>()"), "{seam}");
+        assert!(seam.contains("ui::windows::front(cx)"), "{seam}");
         assert!(seam.contains("cx.defer("), "{seam}");
         assert!(
             seam.contains("root.open_space_card(kind, window, cx)"),
@@ -1664,6 +1695,33 @@ mod tests {
             .unwrap();
         assert_eq!(tabs[at + 1], "Search Tabs… = emblem::SearchTabs");
         assert!(!has(&st, "View", "Web Inspector"));
+    }
+
+    /// #29: with `several_windows` off, or in an app that draws one window, the bar is today's, line
+    /// for line; with it on, three items come (and one separator), the key and the Dock's item.
+    #[test]
+    fn the_window_items_show_only_with_several_windows() {
+        let was: Vec<String> = TODAYS_MENUS.iter().map(|l| (*l).to_owned()).collect();
+        let mut on = BrowserState::default();
+        on.settings.flags.several_windows = true;
+        assert_eq!(tree(&bar(&on)), was, "the app draws one window");
+        assert!(!MenuModel::of(&on).key_flags().several_windows);
+        assert!(dock_menu_for(&MenuModel::of(&on)).is_empty());
+        on.windows.host = true;
+        let file = menu_tree(&on, "File");
+        let at = |words: &str| file.iter().position(|l| l.starts_with(words)).unwrap();
+        assert_eq!(at("New Window = window.new") + 1, at("New Tab = "));
+        assert_eq!(
+            at("Reopen Closed Tab = ") + 1,
+            at("Reopen Closed Window = window.reopen")
+        );
+        assert!(
+            menu_tree(&on, "Tabs")
+                .contains(&"Move Tab to New Window = tab.moveToWindow".to_owned())
+        );
+        assert_eq!(tree(&bar(&on)).len(), was.len() + 4);
+        assert!(MenuModel::of(&on).key_flags().several_windows);
+        assert_eq!(dock_menu_for(&MenuModel::of(&on)).len(), 1);
     }
 
     /// #28: with `split_view` off the bar is today's, line for line; with it on, Tabs has the
@@ -2135,12 +2193,13 @@ mod tests {
     #[test]
     fn no_chord_is_bound_twice_across_the_menus() {
         // For each combination of the flags that gate a key.
-        for bits in 0..16_u8 {
+        for bits in 0..32_u8 {
             let flags = Flags {
                 spaces: bits & 1 != 0,
                 web_inspector: bits & 2 != 0,
                 tab_switching: bits & 4 != 0,
                 split_view: bits & 8 != 0,
+                several_windows: bits & 16 != 0,
                 ..Flags::default()
             };
             let bindings = crate::app::global_bindings_for(&Keymap::default(), &flags);
@@ -2344,6 +2403,13 @@ mod tests {
         ),
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
         ("window.setNewTab", "the new-tab page's Customize drawer"),
+        // #29.
+        ("window.focus", "clicking in a window, and the Window menu"),
+        (
+            "window.close",
+            "Close Window and the red button (`ui::windows::close`)",
+        ),
+        ("window.setFrame", "moving and resizing a window"),
         // #28: the divider between the two pages of a split (a drag; a double-click evens it).
         (
             "split.join",

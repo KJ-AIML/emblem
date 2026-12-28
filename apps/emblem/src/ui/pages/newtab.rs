@@ -1085,7 +1085,7 @@ impl NewTabPage {
         });
         let subscriptions = vec![
             // Every engine notify: the tab, the history, the settings, the icons may have changed.
-            cx.observe(&browser, |this, _, cx| {
+            crate::ui::windows::follow(&browser, cx, |this, cx| {
                 trampoline::guard(|| this.sync(cx));
             }),
             // A key or a click in the input: the text may have changed.

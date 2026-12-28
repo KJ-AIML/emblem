@@ -44,7 +44,7 @@ use crate::ui::offer_list::Frame;
 use crate::ui::page_slot::SharedHost;
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, limit_drawables};
-use emblem_primitives::{DialogId, ReplyId};
+use emblem_primitives::{DialogId, ReplyId, WindowId};
 
 /// The pill's width where there is room, and the least that still goes in the address field's place.
 pub const MAX_W: f32 = 600.;
@@ -176,6 +176,8 @@ struct Placed {
     overlay: Option<Overlay<AskBar>>,
     wanted: Option<Want>,
     applied: Option<Want>,
+    /// The browser window the overlay is a child of: another one in front needs its own.
+    of: Option<WindowId>,
     scheduled: bool,
 }
 
@@ -229,6 +231,9 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost, at: Anchor) -> impl 
     canvas(
         move |_, window, cx| {
             trampoline::guard(|| {
+                if browser.read(cx).behind() {
+                    return;
+                }
                 let trailing = if at.trailing { trailing_room() } else { 0. };
                 let bar = Bar {
                     right: at.bar.right + trailing,
@@ -267,12 +272,14 @@ fn want(
     wanted: Option<Want>,
     cx: &mut App,
 ) {
+    let of = browser.read(cx).state().windows.front();
     let go = PLACED.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else {
             return false;
         };
+        let moved = p.overlay.is_some() && p.of != Some(of);
         p.wanted = wanted;
-        if p.applied == wanted || p.scheduled {
+        if (p.applied == wanted && !moved) || p.scheduled {
             return false;
         }
         p.scheduled = true;
@@ -281,7 +288,7 @@ fn want(
     if go {
         let (browser, host) = (browser.clone(), host.clone());
         cx.spawn(async move |cx: &mut AsyncApp| {
-            trampoline::guard(|| apply(&browser, &host, main, cx));
+            trampoline::guard(|| apply(&browser, &host, (of, main), cx));
         })
         .detach();
     }
@@ -291,7 +298,7 @@ fn want(
 fn apply(
     browser: &Entity<Browser>,
     host: &SharedHost,
-    main: Option<WindowHandle<WindowView>>,
+    (of, main): (WindowId, Option<WindowHandle<WindowView>>),
     cx: &mut AsyncApp,
 ) {
     let (wanted, before, overlay) = PLACED.with(|p| match p.try_borrow_mut() {
@@ -299,10 +306,21 @@ fn apply(
             p.scheduled = false;
             let before = p.applied;
             p.applied = p.wanted;
-            (p.wanted, before, p.overlay.take())
+            let left = p.of.replace(of) != Some(of);
+            (p.wanted, before, p.overlay.take().map(|o| (o, left)))
         }
         Err(_) => (None, None, None),
     });
+    let (before, overlay) = match overlay {
+        // It hangs from the window that was in front: the ask comes up again in this one, with its
+        // click guard and its keyboard.
+        Some((overlay, true)) => {
+            cx.update(|cx| overlay.close(cx));
+            (None, None)
+        }
+        Some((overlay, false)) => (before, Some(overlay)),
+        None => (before, None),
+    };
     if before.is_some_and(|b| b.inline) != wanted.is_some_and(|w| w.inline) {
         // The address field leaves, or comes back (`covers_field`).
         browser.update(cx, |_, cx| cx.notify());

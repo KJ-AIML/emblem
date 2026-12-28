@@ -110,6 +110,7 @@ pub struct CommandSpec {
     examples: fn() -> Vec<Example<Value>>,
     pub(crate) check: CheckFn,
     pub(crate) run: RunFn,
+    tab_params: std::sync::OnceLock<Vec<String>>,
 }
 
 impl std::fmt::Debug for CommandSpec {
@@ -150,6 +151,29 @@ impl CommandSpec {
     /// The JSON schema of the command's params.
     pub fn params_schema(&self) -> schemars::Schema {
         (self.params_schema)()
+    }
+
+    /// The names of the params that are a tab (`TabId`, or none), read from their schema the first
+    /// time they are asked for: a download's or a bookmark's `id` is not one. The engine finds the
+    /// window a call is about by them (#29).
+    pub(crate) fn tab_params(&self) -> &[String] {
+        self.tab_params.get_or_init(|| {
+            let schema = self.params_schema();
+            let is_tab = |v: &Value| v.get("$ref").and_then(Value::as_str) == Some("#/$defs/TabId");
+            schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(_, v)| {
+                    is_tab(v)
+                        || v.get("anyOf")
+                            .and_then(Value::as_array)
+                            .is_some_and(|of| of.iter().any(is_tab))
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
     }
 
     /// The JSON schema of the command's output.
@@ -229,6 +253,7 @@ pub fn spec<C: Command>() -> CommandSpec {
         examples: examples_json::<C>,
         check: check_params::<C>,
         run: run_erased::<C>,
+        tab_params: std::sync::OnceLock::new(),
     }
 }
 

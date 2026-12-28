@@ -162,9 +162,7 @@ pub fn choose_save_path(
 /// The browser window (`WindowView`'s), which the save panel and the share picker belong to: not
 /// whatever window is key (an inspector's, the suggestions panel).
 fn browser_window(cx: &App) -> Option<WindowHandle<WindowView>> {
-    cx.windows()
-        .into_iter()
-        .find_map(|w| w.downcast::<WindowView>())
+    crate::ui::windows::front(cx)
 }
 
 /// The panel closed: on a path, the save runs; on a cancel nothing happens.

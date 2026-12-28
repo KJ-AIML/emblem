@@ -5,18 +5,20 @@
 
 use emblem_blueprint::{NewTabSites, Settings};
 use emblem_primitives::{
-    DialogId, DownloadId, Millis, PopupId, ProfileId, SiteUrl, SpaceId, SurfaceId, TabId,
+    DialogId, DownloadId, Millis, PopupId, ProfileId, SiteUrl, SpaceId, SurfaceId, TabId, WindowId,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::Persistence;
 use crate::bookmarks::BookmarkTree;
+use crate::browser_windows::WindowFrame;
 use crate::curtain::{HiddenRule, PendingPick};
 use crate::dialogs::{Capture, Dialog};
 use crate::downloads::{DownloadEntry, DownloadState, Held};
 use crate::icons::{IconKey, Png};
 use crate::popups::BlockedPopup;
 use crate::profiles::Profile;
+use crate::session::SessionWindow;
 use crate::spaces::Space;
 use crate::state::BrowserState;
 use crate::tabs::{Hold, Life, LoadFailure, Pressure, Tab};
@@ -463,9 +465,69 @@ pub enum Event {
         tab: TabId,
         permille: u16,
     },
+    /// A window opened in front (#29), with no tab yet, showing `space`. Written with the session, as
+    /// every window event is: the session holds all the windows.
+    WindowOpened {
+        id: WindowId,
+        space: SpaceId,
+        frame: Option<WindowFrame>,
+    },
+    /// The person went to the window `id`: it is in front now. No tab's life changes. Written with
+    /// the session (it says which window was in front).
+    WindowFocused {
+        id: WindowId,
+    },
+    /// The window `id` is gone. Its tabs closed before this (`TabClosed`). `kept` is what
+    /// `window.reopen` brings back, with no private tab in it (R4): this run only.
+    WindowClosed {
+        id: WindowId,
+        #[serde(skip)]
+        kept: Option<Box<SessionWindow>>,
+    },
+    /// The window `id` is at `frame` now.
+    WindowFramed {
+        id: WindowId,
+        frame: WindowFrame,
+    },
+    /// The tab `tab` went to the end of the strip the window `window` shows, with its page and its
+    /// view. Written with the session, unless the tab is private or a bench tab.
+    TabMovedToWindow {
+        tab: TabId,
+        window: WindowId,
+    },
+    /// The last closed window came back (`window.reopen`): it is not on the list any more. Runtime
+    /// only.
+    ClosedWindowTaken,
+    /// Saved windows that were not opened at the restore (`Windows::dormant`): written back with
+    /// every session from now on. Runtime only.
+    WindowsKept {
+        #[serde(skip)]
+        dormant: Vec<SessionWindow>,
+    },
 }
 
 impl Event {
+    /// The tab whose strip this event changes, or whose place decides what it does: with several
+    /// windows (#29) `BrowserState::apply` applies the event in that tab's window. `None` for the
+    /// others: they find their tab wherever it is, or are about no tab.
+    pub fn strip_tab(&self) -> Option<TabId> {
+        match self {
+            // Beside the page that opened it.
+            Event::TabOpened(tab) => tab.opener,
+            Event::TabClosed(id)
+            | Event::TabSelected { id, .. }
+            | Event::TabMoved { id, .. }
+            | Event::TabPinned { id, .. }
+            | Event::TabMovedToSpace { tab: id, .. }
+            | Event::SplitMade { left: id, .. }
+            | Event::SplitSeparated { tab: id }
+            | Event::SplitSwapped { tab: id }
+            | Event::SplitRotated { tab: id }
+            | Event::SplitResized { tab: id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Whether the store may write this event (R4). An event about a tab (`IconStored` and
     /// `TabMovedToSpace` too) takes the answer from that tab, wherever it is: in the current space's
     /// strip or in a parked one (`BrowserState::find_tab`); `SettingsChanged`, `ShieldPaused`,
@@ -479,7 +541,8 @@ impl Event {
     /// `TabZoomed` and `CertBypassed` are `Never` (they belong to this run); `SiteZoomForgotten` and
     /// `SiteZoomsCleared` only take rows away and are `Always`, like `HiddenRemoved`. An event
     /// about a tab the state does not know is `Never`, so a mistake can only lose a write, not leak
-    /// a private tab.
+    /// a private tab. The windows' own events (#29) are `Always` too: what they write is the session,
+    /// which leaves private and bench tabs out.
     ///
     /// The engine asks after it has applied the event, so a tab that was just closed is looked
     /// up in the closed list too (`Strip::find`), of whichever space it was in.
@@ -511,6 +574,10 @@ impl Event {
             | Event::SpaceMoved { .. }
             | Event::SpaceRemoved { .. }
             | Event::SpaceEntered { .. }
+            | Event::WindowOpened { .. }
+            | Event::WindowFocused { .. }
+            | Event::WindowClosed { .. }
+            | Event::WindowFramed { .. }
             | Event::ProfileAdded { .. }
             | Event::ProfileRenamed { .. }
             | Event::ProfileRemoved { .. }
@@ -541,7 +608,9 @@ impl Event {
             | Event::VaultSignIn { .. }
             | Event::VaultPromptShown { .. }
             | Event::VaultPromptClosed { .. }
-            | Event::VaultOff => Persistence::Never,
+            | Event::VaultOff
+            | Event::ClosedWindowTaken
+            | Event::WindowsKept { .. } => Persistence::Never,
             Event::TabClosed(id)
             | Event::TabSelected { id, .. }
             | Event::TabMoved { id, .. }
@@ -557,6 +626,7 @@ impl Event {
             | Event::HiddenAdded { tab: id, .. }
             | Event::SiteZoomed { tab: id, .. }
             | Event::TabMovedToSpace { tab: id, .. }
+            | Event::TabMovedToWindow { tab: id, .. }
             | Event::DownloadStarted { tab: id, .. }
             | Event::SplitSeparated { tab: id }
             | Event::SplitSwapped { tab: id }

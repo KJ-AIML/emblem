@@ -642,6 +642,20 @@ pub enum Effect {
         session: u64,
         ask: emblem_domain::consequence::ConfirmAsk,
     },
+    /// Open the browser window `id` (#29; the state has it already), at `frame`, or beside the window
+    /// it came from. The app's: the web engine has nothing to do.
+    OpenWindow {
+        id: emblem_primitives::WindowId,
+        frame: Option<emblem_domain::WindowFrame>,
+    },
+    /// The browser window `id` is gone from the state: close it. The app's.
+    CloseWindow {
+        id: emblem_primitives::WindowId,
+    },
+    /// Bring the browser window `id` to the front of the others. The app's.
+    FocusWindow {
+        id: emblem_primitives::WindowId,
+    },
     /// Show the share picker for `url` (`page.share`): the app does it (`emblem_sys_mac::share`),
     /// anchored near the page's top-right corner; a test world shows nothing and logs (R9). The web
     /// engine has nothing to do.

@@ -350,10 +350,25 @@ impl Command for WindowProbe {
             on_screen
                 .then_some((current, &st.strip))
                 .into_iter()
-                .chain(st.spaces.list().iter().filter_map(|space| {
-                    (space.id != current && ctx.may_use_space(space.id))
-                        .then(|| st.parked.get(&space.id).map(|strip| (space.id, strip)))
-                        .flatten()
+                .chain(st.spaces.list().iter().flat_map(|space| {
+                    let mine = ctx.may_use_space(space.id);
+                    let parked = (mine && space.id != current)
+                        .then(|| st.parked.get(&space.id))
+                        .flatten();
+                    // And in the other windows (#29).
+                    let elsewhere = st.windows.back().values().filter_map(move |window| {
+                        if !mine {
+                            None
+                        } else if window.space == Some(space.id) {
+                            Some(&window.strip)
+                        } else {
+                            window.parked.get(&space.id)
+                        }
+                    });
+                    parked
+                        .into_iter()
+                        .chain(elsewhere)
+                        .map(|strip| (space.id, strip))
                 }))
                 .collect()
         } else {

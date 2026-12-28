@@ -945,6 +945,7 @@ mod tests {
                 passwords: true,
                 site_permissions: true,
                 split_view: true,
+                several_windows: true,
             },
             graduated: BTreeSet::from(["site_permissions".to_owned()]),
         };
@@ -1429,7 +1430,7 @@ mod tests {
             .collect();
         assert_eq!(
             not_yet,
-            ["flags.search_suggest", "flags.easylist", "flags.lite_tabs"]
+            ["flags.search_suggest", "flags.easylist", "flags.lite_tabs",]
         );
         for key in [
             "shield",

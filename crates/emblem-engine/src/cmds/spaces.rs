@@ -54,7 +54,7 @@
 
 use emblem_domain::spaces::{SPACE_ACCENT_NAMES, clean_name, valid_icon};
 use emblem_domain::tabs::lifecycle::{self, Transition};
-use emblem_domain::{BrowserState, Event, Life, Space, Strip, Tab, TabOrigin};
+use emblem_domain::{BrowserState, Event, Life, Space, Strip, Tab};
 use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, StoreKey, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -247,15 +247,7 @@ fn wake_in(ctx: &mut Ctx<'_>, tab: &Tab, space: &Space) {
 /// the space it is in then: `tab::open_tab`). A script's is a bench tab (R4: nothing of it is kept).
 /// The keyboard goes to the address field for the window.
 fn open_blank_in(ctx: &mut Ctx<'_>) -> TabId {
-    let id = ctx.next_tab_id();
-    let mut tab = Tab::new(id, ctx.now());
-    if ctx.surface() == Surface::Script {
-        tab.origin = TabOrigin::Bench;
-    }
-    ctx.emit(Event::TabOpened(tab));
-    ctx.emit(Event::TabSelected { id, at: ctx.now() });
-    give_field_the_keyboard(ctx);
-    id
+    super::tab::open_blank(ctx)
 }
 
 /// What turning the `spaces` flag off does when the person is not in the first space (`settings.set`):
@@ -689,6 +681,18 @@ impl Command for SpaceDelete {
                 "the first space cannot be deleted",
             ));
         }
+        // Another window's person-chosen page is not closed from under it (#29).
+        if st
+            .windows
+            .back()
+            .values()
+            .any(|window| window.space == Some(space.id))
+        {
+            return Err(CmdError::new(
+                ErrorCode::Unavailable,
+                "Another window is in this Space. Change its Space or close it first.",
+            ));
+        }
         let was_current = space.id == st.spaces.current();
         if was_current {
             // The first space is there, always (`Spaces`); it is entered first, so the person is
@@ -697,7 +701,7 @@ impl Command for SpaceDelete {
             let first = st.spaces.get(SpaceId::FIRST).unwrap_or(space);
             arrive(ctx, first, false, Pick::Remembered);
         }
-        let doomed: Vec<&Tab> = if was_current {
+        let mut doomed: Vec<&Tab> = if was_current {
             st.strip.tabs.iter().collect()
         } else {
             st.parked
@@ -705,6 +709,14 @@ impl Command for SpaceDelete {
                 .map(|strip: &Strip| strip.tabs.iter().collect())
                 .unwrap_or_default()
         };
+        // Its tabs in the other windows too: the space is shared, and it goes everywhere.
+        doomed.extend(
+            st.windows
+                .back()
+                .values()
+                .filter_map(|window| window.parked.get(&space.id))
+                .flat_map(|strip| &strip.tabs),
+        );
         // Each tab closes as `tab.close` closes it (its dialogs answered, its views and kept pages
         // dropped), in the strip it is in. They go with the space's own reopen list, so
         // `tab.reopen` never offers them.

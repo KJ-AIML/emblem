@@ -409,7 +409,7 @@ impl PasswordsPage {
                     input.update(cx, |i, cx| i.clear(cx));
                 }
             }),
-            cx.observe(&browser, |this, _, cx| {
+            crate::ui::windows::follow(&browser, cx, |this, cx| {
                 trampoline::guard(|| this.sync(cx));
             }),
         ];

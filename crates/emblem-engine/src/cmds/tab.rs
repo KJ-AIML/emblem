@@ -207,6 +207,20 @@ fn blank_tab_takes_the_field(ctx: &mut Ctx<'_>, blank: bool, background: bool) {
     }
 }
 
+/// The blank tab a new window starts with (`window.new`), shown, with the keyboard in the address
+/// field for the person. A script's is a bench tab.
+pub(super) fn open_blank(ctx: &mut Ctx<'_>) -> TabId {
+    let id = ctx.next_tab_id();
+    let mut tab = Tab::new(id, ctx.now());
+    if ctx.surface() == Surface::Script {
+        tab.origin = TabOrigin::Bench;
+    }
+    ctx.emit(Event::TabOpened(tab));
+    ctx.emit(Event::TabSelected { id, at: ctx.now() });
+    give_field_the_keyboard(ctx);
+    id
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct NewParams {
