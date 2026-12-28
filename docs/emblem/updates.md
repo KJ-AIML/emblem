@@ -1,6 +1,6 @@
 # Updates: the owner's runbook
 
-Emblem can update itself, safely, without an Apple developer account. **In the build you have now, updates are off**: the feed address and the signing key in the blueprint are empty, so Emblem asks the network for nothing, schedules nothing, and Settings says "Updates are not set up in this build." Turning them on is a human step, and these are the steps.
+Emblem can update itself, safely, without an Apple developer account. **Updates are on since 0.1.0 on the Mac**: the feed address and the public key are filled in, and every release since then carries a signed feed. The one-time setup below is done; it stays here for the day the key has to change. Windows has no automatic updates yet (parity G-04). A build with the two constants empty has updates off: Emblem asks the network for nothing, schedules nothing, and Settings says "Updates are not set up in this build."
 
 Commands marked **not run on this machine: verify** need a tool that is not installed here (the `minisign` command line tool, and `gh` against the real repo). Everything else below was run.
 

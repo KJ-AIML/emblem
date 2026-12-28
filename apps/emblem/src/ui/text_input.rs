@@ -157,6 +157,23 @@ impl TextInput {
         self.buf.text()
     }
 
+    /// What the person typed, without a filled-in part they have not taken (`FieldText::typed`).
+    pub fn typed(&self) -> &str {
+        self.buf.typed()
+    }
+
+    /// Whether the rest of a site's name may be filled in (`FieldText::grew`).
+    pub fn grew(&self) -> bool {
+        self.buf.grew()
+    }
+
+    /// Fills in `rest` after the text, selected (`FieldText::complete`).
+    pub fn complete(&mut self, rest: &str, cx: &mut Context<TextInput>) {
+        if self.buf.complete(rest) {
+            cx.notify();
+        }
+    }
+
     /// Selects all of the text, so the next key replaces it (the find bar, on ⌘F).
     pub fn select_all_text(&mut self, cx: &mut Context<TextInput>) {
         self.buf.select_all();
@@ -246,7 +263,7 @@ impl TextInput {
     fn paste(&mut self, _: &EditPaste, _: &mut Window, cx: &mut Context<TextInput>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let line = text.replace(['\r', '\n'], " ");
-            self.buf.insert(&line);
+            self.buf.paste(&line);
             self.changed(cx);
         }
     }

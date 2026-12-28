@@ -6,7 +6,9 @@
 //! out is the page the person asked for, loaded by their own tab.
 
 use emblem_domain::tabs::find_open;
-use emblem_domain::{BookmarkTree, History, Intent, Tab, interpret, rank, strip_click_ids};
+use emblem_domain::{
+    BookmarkTree, History, Intent, Tab, interpret, rank, strip_click_ids, with_site_first,
+};
 use emblem_primitives::{ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -68,8 +70,9 @@ pub(crate) struct SuggestParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum SuggestionLine {
-    /// A page from the history. `inline` is true on the first line only, when what was typed is a
-    /// prefix of the page's host and path: the field completes it in place.
+    /// A page from the history. `inline` is true on the first line only, when what was typed is the
+    /// start of the host of a site the person has visited or bookmarked: the line is that site's
+    /// home page, the field fills in the rest of the host, and Return goes there.
     Url {
         url: String,
         title: String,
@@ -109,6 +112,9 @@ impl From<emblem_domain::Suggestion> for SuggestionLine {
 ///
 /// R4: a private tab is offered ("switch to it") to the window, which shows it anyway, and to a
 /// script only in a test world, like `window.probe`. Its page is never in the history.
+///
+/// The site whose host starts with what was typed comes first (`with_site_first`), but not while
+/// the selected tab is private: nothing is filled in from the history there.
 ///
 /// **Search Tabs** (`tabs: true`, ⌘K, P3e): only open tabs (`OpenTab` lines), those
 /// `tabs::find_open` picks (this space's tabs but the selected one and the blank ones, whose label
@@ -200,10 +206,12 @@ impl Command for FieldSuggest {
         } else {
             (&no_bookmarks, &no_history)
         };
-        let lines = rank(&p.text, history, &open, bookmarks, ctx.now())
-            .into_iter()
-            .map(SuggestionLine::from)
-            .collect();
+        let now = ctx.now();
+        let mut lines = rank(&p.text, history, &open, bookmarks, now);
+        if !st.strip.selected_tab().is_some_and(|t| t.private) {
+            lines = with_site_first(&p.text, lines, history, bookmarks, now);
+        }
+        let lines = lines.into_iter().map(SuggestionLine::from).collect();
         Ok(Outcome::Ready(lines))
     }
 }

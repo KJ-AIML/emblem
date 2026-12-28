@@ -467,6 +467,8 @@ pub struct PageModel {
     pub lines: Vec<Line>,
     pub chosen: Option<usize>,
     pub asked: String,
+    /// Whether a site's name could be filled in when `asked` was asked for (`typed`).
+    filling: bool,
 }
 
 impl PageModel {
@@ -490,6 +492,7 @@ impl PageModel {
             self.lines.clear();
             self.chosen = None;
             self.asked.clear();
+            self.filling = false;
             synced.tab_changed = true;
         }
         self.private = private;
@@ -506,19 +509,39 @@ impl PageModel {
 
     /// The text is now `text`: ask for suggestions (`ask`), unless it is the text already asked
     /// for, empty or the tab is private (R4: the page reads no history there; the suggestions are
-    /// made of it). True when something changed.
-    pub fn typed(&mut self, text: &str, ask: impl FnOnce(&str) -> Vec<Line>) -> bool {
-        if text == self.asked {
+    /// made of it). `filling` says that text was just typed, so the rest of a site's name may be
+    /// filled in: the site's line is then the chosen one (`filled_in`), and Enter goes there; the
+    /// same text left by a deletion chooses nothing, and Enter searches. True when something
+    /// changed.
+    pub fn typed(
+        &mut self,
+        text: &str,
+        filling: bool,
+        ask: impl FnOnce(&str) -> Vec<Line>,
+    ) -> bool {
+        if text == self.asked && filling == self.filling {
             return false;
         }
         self.asked = text.to_owned();
+        self.filling = filling;
         self.chosen = None;
         self.lines = if wants_suggestions(text, self.private) {
             ask(text)
         } else {
             Vec::new()
         };
+        if self.filled_in().is_some() {
+            self.chosen = Some(0);
+        }
         true
+    }
+
+    /// What the input fills in after `asked`: the rest of the name of the site on the first line
+    /// (`suggestions::completion`), when text was just typed.
+    pub fn filled_in(&self) -> Option<String> {
+        self.filling
+            .then(|| suggestions::completion(&self.lines, &self.asked))
+            .flatten()
     }
 }
 
@@ -1419,20 +1442,26 @@ impl NewTabPage {
     /// The text changed: ask for suggestions through the model, which asks none for an empty text or
     /// in a private tab (R4: the page reads no history there).
     fn typed(&mut self, cx: &mut Context<NewTabPage>) {
-        let text = self.input.read(cx).text().to_owned();
+        let (text, filling) = {
+            let input = self.input.read(cx);
+            (input.typed().to_owned(), input.grew())
+        };
         if let Some(tab) = self.model.tab
             && let Ok(mut d) = self.drafts.try_borrow_mut()
         {
             d.set(tab, &text);
         }
         let browser = self.browser.clone();
-        let changed = self.model.typed(&text, |text| {
+        let changed = self.model.typed(&text, filling, |text| {
             let answer = with_browser(&browser, cx, |b, cx| {
                 b.ui("field.suggest", json!({ "text": text }), cx)
             });
             suggestions::lines_of(answer)
         });
         if changed {
+            if let Some(rest) = self.model.filled_in() {
+                self.input.update(cx, |input, cx| input.complete(&rest, cx));
+            }
             cx.notify();
         }
     }
@@ -3401,7 +3430,7 @@ mod tests {
         let line = || Line::Search {
             query: "rust".to_owned(),
         };
-        assert!(model.typed("rust", |text| {
+        assert!(model.typed("rust", true, |text| {
             asked.push(text.to_owned());
             vec![line()]
         }));
@@ -3415,16 +3444,51 @@ mod tests {
         let mut open = PageModel::default();
         open.sync(&state_with(vec![blank(3, false)]));
         assert!(!open.private);
-        assert!(open.typed("rust", |text| {
+        assert!(open.typed("rust", true, |text| {
             asked.push(text.to_owned());
             vec![line()]
         }));
         assert_eq!(asked, ["rust"]);
         assert_eq!(open.lines.len(), 1);
-        assert!(!open.typed("rust", |_| panic!("asked twice for one text")));
+        assert!(!open.typed("rust", true, |_| panic!("asked twice for one text")));
         // Nothing typed, or only blanks: no question, and the lines go.
-        assert!(open.typed("  ", |_| panic!("asked for blanks")));
+        assert!(open.typed("  ", true, |_| panic!("asked for blanks")));
         assert!(open.lines.is_empty());
+    }
+
+    /// Return goes to the site whose name starts with what was typed; the same text left by a
+    /// deletion is a search. (Mutations: `filling` left out of the comparison or of `filled_in`.)
+    #[test]
+    fn typing_chooses_the_site_and_deleting_its_name_chooses_nothing() {
+        let mut model = PageModel::default();
+        model.sync(&state_with(vec![blank(1, false)]));
+        let lines = || {
+            vec![
+                Line::Url {
+                    url: "https://gemini.google.com/".to_owned(),
+                    title: String::new(),
+                    inline: true,
+                },
+                Line::Search {
+                    query: "gemini".to_owned(),
+                },
+            ]
+        };
+        assert!(model.typed("gemini", true, |_| lines()));
+        assert_eq!(model.chosen, Some(0));
+        assert_eq!(model.filled_in().as_deref(), Some(".google.com"));
+        assert!(
+            !model.typed("gemini", true, |_| panic!("asked again")),
+            "filling it in is not another edit"
+        );
+        assert!(model.typed("gemini", false, |_| lines()));
+        assert_eq!((model.chosen, model.filled_in()), (None, None));
+        assert_eq!(model.lines.len(), 2, "the site is still offered");
+        // No site first: nothing chosen.
+        assert!(model.typed("rust", true, |_| vec![Line::Search {
+            query: "rust".to_owned()
+        }]));
+        assert_eq!((model.chosen, model.filled_in()), (None, None));
     }
 
     /// What was typed belongs to the blank tab it was typed in: another blank tab, or none, starts
@@ -3434,7 +3498,7 @@ mod tests {
         let mut state = state_with(vec![blank(1, false), blank(2, false)]);
         let mut model = PageModel::default();
         model.sync(&state);
-        model.typed("rust", |_| {
+        model.typed("rust", true, |_| {
             vec![Line::Search {
                 query: "rust".to_owned(),
             }]
