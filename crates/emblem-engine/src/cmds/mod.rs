@@ -30,6 +30,8 @@
 //!   UI only; `download.startForTest`, test worlds), and what the web engine reports of them;
 //! - `history`: the history page (`history.search`, `remove`, `clear`, UI only; clearing is erased
 //!   and compacted on disk; `history.clearForTest`, test worlds, is `history.clear` for the bench);
+//! - `data`: cookies, site data and the cache of the profile (`data.clear`, UI only, `Pending` until
+//!   the web engine is done);
 //! - `bookmark`: the person's bookmarks (`bookmark.add`, `move`, `rename`, `remove`, `newFolder`,
 //!   `import`, `export`, UI only; the app does the file pickers; `bookmark.addForTest`, test
 //!   worlds, is `bookmark.add` for the bench);
@@ -89,6 +91,7 @@ mod agent_frame_aim;
 mod agent_marks;
 mod bookmark;
 mod curtain;
+mod data;
 mod dialog;
 mod download;
 mod field;
@@ -165,6 +168,7 @@ pub use agent_marks::{
 };
 pub use curtain::NO_SHEETS_MESSAGE;
 pub(crate) use curtain::{MAX_LABEL_BYTES, PickResult};
+pub use data::CLEAR_BACKSTOP_MS;
 pub use field::NO_SUCH_PAGE;
 pub(crate) use live_work::can_be_asked;
 pub use live_work::{LIVE_WORK_SCRIPT, LIVE_WORK_WORD_UNITS, LiveWorkAnswer};
@@ -218,6 +222,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         dialog::all(),
         download::all(),
         history::all(),
+        data::all(),
         bookmark::all(),
         settings::all(),
         zoom::all(),
@@ -460,6 +465,24 @@ pub(crate) fn store_key_in(state: &BrowserState, tab: &Tab, space: &Space) -> St
     }
 }
 
+/// Every WebKit data store of the current profile: the one its spaces share, then one for each
+/// signed-out space, whether or not a tab is open on it.
+pub(crate) fn store_keys_of_profile(state: &BrowserState) -> Vec<StoreKey> {
+    let profile = state.profiles.current();
+    let shared = if profile.is_personal() {
+        StoreKey::World
+    } else {
+        StoreKey::Profile(profile.clone())
+    };
+    let own = state
+        .spaces
+        .list()
+        .iter()
+        .filter(|space| !space.shares_sign_ins)
+        .map(|space| StoreKey::Space(profile.clone(), space.id));
+    std::iter::once(shared).chain(own).collect()
+}
+
 /// Selects `id` (stamping it and the tab it leaves with `now`, `Event::TabSelected`) and wakes it
 /// as `lifecycle::on_select` says. `next` is the tab as the state has it before the event; its
 /// life is what `on_select` reads, and selecting does not change a life without a view.
@@ -577,7 +600,7 @@ mod tests {
         // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`,
         // #28 `split`, ADR-009 `agent`, #114 `live_work`): a module whose `all()` is left out of `all()` has no
         // command.
-        assert_eq!(all().len(), 28);
+        assert_eq!(all().len(), 29);
     }
 
     #[test]

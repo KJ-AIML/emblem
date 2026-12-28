@@ -1490,6 +1490,8 @@ pub struct LaunchFacts {
     pub reader_missing: bool,
     /// The web engine lacks content-blocking rule lists (`!Capabilities::content_rules`).
     pub content_rules_missing: bool,
+    /// The web engine can clear cookies and the cache (`Capabilities::clear_data`, #8).
+    pub can_clear_site_data: bool,
     /// The extra Shield rules of a test world.
     pub shield_test_extra: Vec<Rule>,
     /// The updater's facts (`updater::plan`).
@@ -1536,6 +1538,7 @@ pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
         has_sign_in_forms: facts.has_sign_in_forms,
         reader_missing: facts.reader_missing,
         content_rules_missing: facts.content_rules_missing,
+        can_clear_site_data: facts.can_clear_site_data,
         shield_test_extra: facts.shield_test_extra,
         update: facts.update,
         profiles,

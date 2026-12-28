@@ -1882,6 +1882,7 @@ fn the_launch_state_is_the_one_a_switch_builds_and_carries_the_facts_it_is_given
             has_inspector: true,
             reader_missing: true,
             content_rules_missing: true,
+            can_clear_site_data: true,
             ..LaunchFacts::default()
         },
     );
@@ -1895,6 +1896,7 @@ fn the_launch_state_is_the_one_a_switch_builds_and_carries_the_facts_it_is_given
             && state.has_inspector
             && state.reader_missing
             && state.content_rules_missing
+            && state.can_clear_site_data
     );
     // The world's: the settings and the list of profiles, with p2 current.
     assert!(state.settings.flags.spaces);

@@ -4468,6 +4468,8 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("history.search", &[Surface::Ui]),
     ("history.remove", &[Surface::Ui]),
     ("history.clear", &[Surface::Ui]),
+    // #8.
+    ("data.clear", &[Surface::Ui]),
     // P3 Task 7.
     ("bookmark.add", &[Surface::Ui]),
     ("bookmark.move", &[Surface::Ui]),
@@ -4596,7 +4598,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 156);
+    assert_eq!(registry.len(), 157);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -7909,6 +7911,14 @@ fn example_world(id: &str) -> Res<World> {
         World::updates_world()?
     } else if id.starts_with("vault.") {
         vault_example_world()?
+    } else if id.starts_with("data.") {
+        // A web engine that can empty its stores (#8).
+        World::with_state(BrowserState {
+            world_is_test: true,
+            kill_for_test: true,
+            can_clear_site_data: true,
+            ..BrowserState::default()
+        })?
     } else {
         World::test_world()?
     };

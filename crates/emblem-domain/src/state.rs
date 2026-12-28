@@ -111,6 +111,10 @@ pub struct BrowserState {
     /// sets it before the engine starts; the Settings page reads it to dim Shield controls. False
     /// by default.
     pub content_rules_missing: bool,
+    /// True when the web engine can clear cookies, site data and the cache of a store
+    /// (`Capabilities::clear_data`, #8). The app sets it before the engine starts; `data.clear` and
+    /// the History page's **Clear…** read it. False by default.
+    pub can_clear_site_data: bool,
     /// Test worlds only (R9): rules the app adds to the shipped Shield list, from
     /// `EMBLEM_TEST_SHIELD_EXTRA`, so `cargo xtask bench demo-local` can block a fixture ad host.
     /// The app sets it only in a test world, and the Shield commands ignore it unless
@@ -216,6 +220,7 @@ impl Default for BrowserState {
             has_sign_in_forms: false,
             reader_missing: false,
             content_rules_missing: false,
+            can_clear_site_data: false,
             shield_test_extra: Vec::new(),
             icons: BTreeMap::new(),
             icon_recency: IconRecency::default(),
@@ -1739,6 +1744,7 @@ mod tests {
         assert!(!st.pip_missing);
         assert!(!st.reader_missing);
         assert!(!st.content_rules_missing);
+        assert!(!st.can_clear_site_data);
         assert!(st.shield_test_extra.is_empty());
         let mut st = st;
         assert_eq!(st.ids.next_tab(), TabId(1));

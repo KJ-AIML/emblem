@@ -226,6 +226,17 @@ pub(crate) enum Range {
     All,
 }
 
+impl Range {
+    /// When the range begins, counted back from `now`; 0 for everything.
+    pub(crate) fn since(self, now: Millis) -> Millis {
+        match self {
+            Range::Hour => Millis(now.0.saturating_sub(HOUR_MS)),
+            Range::Day => Millis(now.0.saturating_sub(DAY_MS)),
+            Range::All => Millis(0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClearParams {
@@ -261,11 +272,7 @@ impl Command for HistoryClear {
 
     fn run(ctx: &mut Ctx<'_>, p: ClearParams) -> Result<Outcome<Cleared>, CmdError> {
         let now = ctx.now();
-        let since = match p.range {
-            Range::Hour => Millis(now.0.saturating_sub(HOUR_MS)),
-            Range::Day => Millis(now.0.saturating_sub(DAY_MS)),
-            Range::All => Millis(0),
-        };
+        let since = p.range.since(now);
         let removed = ctx
             .state()
             .history

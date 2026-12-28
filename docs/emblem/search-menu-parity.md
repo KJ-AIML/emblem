@@ -111,7 +111,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Recently Visited, Recently Closed (lists) | none | added in P3e | History > Recently Visited ▸ (the last 8, title else host) and Recently Closed ▸ (up to 10, a click reopens that tab with its name), lazy submenus rather than Search's inline sections. A private or script tab never appears (R4). Row titles show only what draws (`spaces::shown_text`: no control, bidi, zero-width or line-separator character, one table with tab names). No grouped closes. |
 | Show History… | `⌘Y` | has | "Show All History". |
 | Downloads… | `⇧⌘J` | has (moved in P3e) | "Show Downloads", in History as Search. |
-| Clear Browsing Data… | `⇧⌘⌫` | added in P3e (history only) | History > Clear History… `⇧⌘⌫` opens the History page's Clear… menu (three ranges), then asks with Cancel as the default; nothing is cleared without both clicks. Cookies, sign-ins and the cache need a website-data effect per profile store (not done). |
+| Clear Browsing Data… | `⇧⌘⌫` | added in P3e (history), #8 (cookies and site data, cache) | History > Clear Browsing Data… `⇧⌘⌫` opens the History page's Clear… card: what to clear (History is on, Cookies and site data and Cache are off), what it covers (every Space of the profile), and three ranges. A range asks, with Cancel as the default; nothing is cleared without both clicks. "Browsing data cleared." is said when WebKit is done. Windows clears the history only (G-17). |
 | Clear History | none | added in P3e | The same item as above (one item, named for what it does). |
 
 ## Window and Help (standard menus)
@@ -135,7 +135,7 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 | `dialog.answer` | the banner a page's dialog puts up |
 | `download.cancel`, `clear`, `pause`, `remove`, `resume`, `reveal` | the Downloads page |
 | `field.submit`, `field.suggest`, `tab.navigate` | the address field |
-| `history.clear`, `history.remove`, `history.search` | the History page |
+| `data.clear`, `history.clear`, `history.remove`, `history.search` | the History page |
 | `popup.allowSite`, `popup.open` | the blocked-popups banner |
 | `settings.set` | the Settings page (and since P3e Bookmarks > Show Bookmarks Bar runs it, so it is no longer listed in `NOT_IN_THE_MENUS`) |
 | `shield.pause` | **nothing: no control runs it** (needs feature: a Shield pause control; Search has no menu item for it either) |
@@ -156,16 +156,15 @@ GPUI enables a menu item exactly when some listener takes its action (`App::is_a
 
 - Print, Save Page As, Export as PDF, Share and the web inspector are done (P3e). A page's own `window.print()`, Mute Tab (SPI), Edit Bookmark…, greying Reopen/Back/Forward by state, favicons in the lazy menus, land-on-release for `⌘K`, split view, the side panel, AI, dark pages and new windows are later tasks, listed above. Spaces and profiles are P5a.
 - **Per-site zoom on disk** needs a store table (format stamp) and a Settings entry to clear it.
-- **Clear Browsing Data** for cookies, sign-ins and the cache (Search's sheet) needs a website-data effect per profile store; P3e's `⇧⌘⌫` clears history only, after asking.
 
 ## Next tasks this suggests
 
 Done in P4: Passwords… `⌥⌘L` (behind the `passwords` flag, default off).
 
-Done in P3e: Copy as Markdown Link, Reload From Origin, Rename Tab, Print, Save Page As, Export as PDF, Share, the web inspector, Stop, Stop Sound, Show Bookmarks Bar, Clear History `⇧⌘⌫` (history only), menu words by state, the three lazy lists, Search Tabs `⌘K`, the recent-tab switcher, Search's menu order.
+Done in P3e: Copy as Markdown Link, Reload From Origin, Rename Tab, Print, Save Page As, Export as PDF, Share, the web inspector, Stop, Stop Sound, Show Bookmarks Bar, Clear History `⇧⌘⌫` (cookies and cache since #8), menu words by state, the three lazy lists, Search Tabs `⌘K`, the recent-tab switcher, Search's menu order.
 
 1. **P4b**: passkeys and security keys while Passwords is on (hidden today), same-origin iframe sign-ins, keyboard selection in the offer list.
-2. **Page zoom on disk** (a store table); **Clear Browsing Data** for cookies and cache (a website-data effect).
+2. **Page zoom on disk** (a store table).
 3. **Dynamic menu state, the rest**: items greyed by state through listeners (Reopen, Back, Forward), Edit Bookmark… with an edit sheet, favicons in the lazy menus, grouped closes in Recently Closed.
 4. **Mute Tab** and a page's own `window.print()` (both SPI), land-on-release for `⌘K`, pin rows and letters, tab groups.
 5. **P5**: New Window `⌘N` (several windows). Profile and Spaces `⌃1` to `⌃9` are done (P5a).
