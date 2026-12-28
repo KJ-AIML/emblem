@@ -339,6 +339,75 @@ impl BookmarkTree {
         Ok(())
     }
 
+    /// The bookmarks of the page `url` (as `bookmark_url` keeps it), the one made first at the front:
+    /// a page may be in several folders.
+    pub fn links_to<'a>(&'a self, url: &'a SiteUrl) -> impl Iterator<Item = BookmarkId> + 'a {
+        self.links()
+            .filter(move |(_, _, have)| *have == url)
+            .map(|(id, _, _)| id)
+    }
+
+    /// Would `edit` take these? Nothing is changed or copied, so a form can ask while the person
+    /// types. The errors are `edit`'s.
+    pub fn check_edit(
+        &self,
+        id: BookmarkId,
+        url: &SiteUrl,
+        parent: BookmarkId,
+    ) -> Result<(), BookmarkError> {
+        let url = bookmark_url(url)?;
+        let item = self.items.get(&id).ok_or(BookmarkError::NotFound)?;
+        let Kind::Link(old) = &item.kind else {
+            return Err(BookmarkError::NotALink);
+        };
+        let children = self.folder(parent).map_err(|e| match e {
+            BookmarkError::NotFound => BookmarkError::FolderGone,
+            other => other,
+        })?;
+        // Two bookmarks of a page that are in one folder already (an old document) may be renamed.
+        if item.parent == Some(parent) && *old == url {
+            return Ok(());
+        }
+        let twice = children.iter().any(|other| {
+            *other != id
+                && matches!(self.items.get(other).map(|i| &i.kind), Some(Kind::Link(u)) if *u == url)
+        });
+        if twice {
+            return Err(BookmarkError::Twice);
+        }
+        if self.depth(parent).is_none_or(|d| d + 1 > MAX_DEPTH) {
+            return Err(BookmarkError::TooDeep);
+        }
+        Ok(())
+    }
+
+    /// Gives the bookmark `id` a title, an address and a folder, all of them or none. A blank title
+    /// is the address. In its own folder it keeps its place; in another it goes last. Whether
+    /// anything changed. Refused for a folder (`NotALink`), an address that is no web page
+    /// (`BadUrl`), a folder that is not there (`FolderGone`) and a page that is in that folder
+    /// already (`Twice`).
+    pub fn edit(
+        &mut self,
+        id: BookmarkId,
+        title: &str,
+        url: &SiteUrl,
+        parent: BookmarkId,
+    ) -> Result<bool, BookmarkError> {
+        self.check_edit(id, url, parent)?;
+        let url = bookmark_url(url)?;
+        let title = link_title(title, &url);
+        let moves = self.items.get(&id).and_then(|i| i.parent) != Some(parent);
+        if moves {
+            self.move_to(id, parent, None)?;
+        }
+        let item = self.items.get_mut(&id).ok_or(BookmarkError::NotFound)?;
+        let kind = Kind::Link(url);
+        let changed = moves || item.title != title || item.kind != kind;
+        item.title = title;
+        item.kind = kind;
+        Ok(changed)
+    }
+
     /// Takes a node out, with everything inside it. How many nodes went. The root and the Bar are
     /// `Protected`. Ids are not handed out again.
     pub fn remove(&mut self, id: BookmarkId) -> Result<usize, BookmarkError> {
@@ -1550,6 +1619,90 @@ mod tests {
         let bytes = serde_json::to_vec(&t).unwrap();
         assert_eq!(t.encoded_len(), bytes.len());
         assert!(t.encoded_len() < crate::bookmarks::MAX_DOC_BYTES);
+    }
+
+    #[test]
+    fn edit_changes_title_address_and_folder_together() {
+        let mut t = BookmarkTree::new();
+        let reading = folder(&mut t, ROOT, "Reading");
+        let a = link(&mut t, ROOT, "A", "https://a.example/");
+        let b = link(&mut t, ROOT, "B", "https://b.example/");
+        let c = link(&mut t, reading, "C", "https://c.example/");
+
+        // In its own folder it keeps its place.
+        assert_eq!(
+            t.edit(a, " New ", &url("https://new.example/"), ROOT),
+            Ok(true)
+        );
+        let item = t.get(a).unwrap();
+        assert_eq!(item.title, "New");
+        assert_eq!(item.kind, Kind::Link(url("https://new.example/")));
+        assert_eq!(t.children(ROOT), &[BAR, reading, a, b]);
+
+        // In another folder it goes last.
+        assert_eq!(
+            t.edit(a, "New", &url("https://a.example/"), reading),
+            Ok(true)
+        );
+        assert_eq!(t.children(ROOT), &[BAR, reading, b]);
+        assert_eq!(t.children(reading), &[c, a]);
+
+        // The same again changes nothing, and a blank title is the address.
+        assert_eq!(
+            t.edit(a, "New", &url("https://a.example/"), reading),
+            Ok(false)
+        );
+        assert_eq!(
+            t.edit(a, "  ", &url("https://a.example/"), reading),
+            Ok(true)
+        );
+        assert_eq!(t.get(a).unwrap().title, "https://a.example/");
+        assert_eq!(t.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_refused_edit_changes_nothing() {
+        let mut t = BookmarkTree::new();
+        let reading = folder(&mut t, ROOT, "Reading");
+        let a = link(&mut t, ROOT, "A", "https://a.example/");
+        let kept_there = link(&mut t, reading, "A too", "https://a.example/");
+        let b = link(&mut t, ROOT, "B", "https://b.example/");
+        let gone = folder(&mut t, ROOT, "Gone");
+        t.remove(gone).unwrap();
+        let before = t.clone();
+        let page = url("https://a.example/");
+        for (id, to, parent, why) in [
+            (a, &page, reading, BookmarkError::Twice),
+            (b, &page, ROOT, BookmarkError::Twice),
+            (a, &page, gone, BookmarkError::FolderGone),
+            (a, &page, b, BookmarkError::NotAFolder),
+            (a, &url("about:blank"), ROOT, BookmarkError::BadUrl),
+            (reading, &page, ROOT, BookmarkError::NotALink),
+            (gone, &page, ROOT, BookmarkError::NotFound),
+        ] {
+            assert_eq!(t.check_edit(id, to, parent), Err(why), "{why:?}");
+            assert_eq!(t.edit(id, "X", to, parent), Err(why), "{why:?}");
+            assert_eq!(t, before, "{why:?}");
+        }
+        // One page in two folders is two bookmarks: each is edited alone.
+        assert_eq!(t.edit(a, "Mine", &page, ROOT), Ok(true));
+        assert_eq!(t.get(kept_there).unwrap().title, "A too");
+        assert_eq!(t.links_to(&page).collect::<Vec<_>>(), vec![a, kept_there]);
+    }
+
+    #[test]
+    fn edit_keeps_the_depth_limit() {
+        let mut t = BookmarkTree::new();
+        let mut deepest = ROOT;
+        for n in 0..MAX_DEPTH {
+            deepest = folder(&mut t, deepest, &format!("level {n}"));
+        }
+        let a = link(&mut t, ROOT, "A", "https://a.example/");
+        assert_eq!(
+            t.edit(a, "A", &url("https://a.example/"), deepest),
+            Err(BookmarkError::TooDeep)
+        );
+        assert_eq!(t.get(a).unwrap().parent, Some(ROOT));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use emblem_blueprint::Settings;
 use emblem_primitives::{IdGen, Millis, SpaceId, TabId};
 
 use crate::Persistence;
-use crate::bookmarks::BookmarkTree;
+use crate::bookmarks::{BookmarkId, BookmarkTree, page_to_keep};
 use crate::curtain::{Curtain, PendingPick};
 use crate::dialogs::{self, Capture, Device, Dialog};
 use crate::downloads::{DownloadEntry, DownloadState, Downloads};
@@ -545,6 +545,31 @@ impl BrowserState {
             .into_iter()
             .chain(open.flat_map(|strip| &strip.tabs))
             .find(|t| t.hold.in_use.any())
+    }
+
+    /// The folder a new bookmark goes in: the Bar while the bookmarks bar is on, else the root.
+    pub fn bookmark_folder(&self) -> BookmarkId {
+        if self.settings.flags.bookmarks_bar {
+            BookmarkTree::BAR
+        } else {
+            BookmarkTree::ROOT
+        }
+    }
+
+    /// The bookmark of the selected tab's page, if that page may be kept (`page_to_keep`: never a
+    /// private tab's, R4) and is. Of several, the one in `bookmark_folder` (where `bookmark.add`
+    /// looks), else the one made first. Costs a pass over the bookmarks: not for every frame.
+    pub fn kept_page(&self) -> Option<BookmarkId> {
+        let url = page_to_keep(self.strip.selected_tab()?).ok()?;
+        let folder = self.bookmark_folder();
+        let mut first = None;
+        for id in self.bookmarks.links_to(&url) {
+            if self.bookmarks.get(id).and_then(|i| i.parent) == Some(folder) {
+                return Some(id);
+            }
+            first = first.or(Some(id));
+        }
+        first
     }
 
     /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
@@ -3134,6 +3159,68 @@ mod tests {
         st.apply(&Event::BookmarksChanged(Box::new(tree.clone())));
         assert_eq!(st.bookmarks, tree);
         assert_ne!(st.bookmarks_rev, rev);
+    }
+
+    #[test]
+    fn the_kept_page_is_the_one_in_the_folder_a_new_bookmark_goes_in() {
+        let mut st = BrowserState::default();
+        let mut t = tab(1, Life::Record, 0);
+        t.url = Some(url("https://a.example/"));
+        st.apply(&Event::TabOpened(t));
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(1),
+        });
+        assert_eq!(st.kept_page(), None);
+
+        let page = url("https://a.example/");
+        let mut tree = BookmarkTree::new();
+        let reading = tree.new_folder(BookmarkTree::ROOT, "Reading").unwrap();
+        let in_reading = tree.add(reading, "A", &page).unwrap().id;
+        let keep = |st: &mut BrowserState, tree: &BookmarkTree| {
+            st.apply(&Event::BookmarksChanged(Box::new(tree.clone())));
+        };
+        keep(&mut st, &tree);
+        assert_eq!(st.kept_page(), Some(in_reading));
+
+        // Of several, the one ⇧⌘B would have made; which that is follows the bar's switch.
+        let in_bar = tree.add(BookmarkTree::BAR, "A", &page).unwrap().id;
+        let in_root = tree.add(BookmarkTree::ROOT, "A", &page).unwrap().id;
+        keep(&mut st, &tree);
+        st.settings.flags.bookmarks_bar = false;
+        assert_eq!(st.kept_page(), Some(in_root));
+        st.settings.flags.bookmarks_bar = true;
+        assert_eq!(st.kept_page(), Some(in_bar));
+
+        // Another page is not kept.
+        st.apply(&Event::TabNavigated {
+            id: TabId(1),
+            url: url("https://a.example/other"),
+        });
+        assert_eq!(st.kept_page(), None);
+    }
+
+    #[test]
+    fn a_private_tab_never_has_a_kept_page() {
+        // R4: the window must not even show that the person keeps the page a private tab is on.
+        let mut st = BrowserState::default();
+        let page = url("https://a.example/");
+        let mut t = tab(1, Life::Record, 0);
+        t.private = true;
+        t.url = Some(page.clone());
+        st.apply(&Event::TabOpened(t));
+        st.apply(&Event::TabSelected {
+            id: TabId(1),
+            at: Millis(1),
+        });
+        let mut tree = BookmarkTree::new();
+        tree.add(BookmarkTree::BAR, "A", &page).unwrap();
+        st.apply(&Event::BookmarksChanged(Box::new(tree)));
+        assert_eq!(st.kept_page(), None);
+        assert_eq!(
+            page_to_keep(st.strip.selected_tab().unwrap()),
+            Err("nothing from this tab is kept")
+        );
     }
 
     #[test]

@@ -16,6 +16,12 @@
 //!   (`BookmarkTree`), each refused with the code of `BookmarkError` (`NotFound`, `BadParams`;
 //!   `Unavailable` when the tree is full). A folder cannot move into itself or what it holds, and
 //!   the root and the Bar cannot be renamed, moved or removed.
+//! - `bookmark.edit {id, title, parent, url}`: the edit card's Save: a bookmark's name, folder and
+//!   address in one change, or none of them (`BookmarkTree::edit`). The address is what the person
+//!   typed, read as the address field reads it (`typed_address`: `example.com` is
+//!   `https://example.com/`); text that is no web page is `BadParams`. So is a folder's id, and a
+//!   folder that holds the page already; a folder that has gone is `NotFound`. A save that changes
+//!   nothing writes nothing.
 //! - `bookmark.import {html}`: reads a Netscape bookmarks file (`netscape::import_report`) and puts
 //!   what it holds in a new folder "Imported" in the root, so it never merges into what the person
 //!   has. Links that are not web pages (`javascript:`, `data:`, `file:`, ...) are left out and
@@ -33,9 +39,9 @@
 //! tree that fails `BookmarkTree::validate`, is refused with `Unavailable` before it is kept.
 
 use emblem_domain::bookmarks::{
-    BookmarkError, BookmarkTree, MAX_DOC_BYTES, bookmark_url, netscape,
+    BookmarkError, BookmarkTree, MAX_DOC_BYTES, netscape, page_to_keep, typed_address,
 };
-use emblem_domain::{BrowserState, Event, Life, Persistence};
+use emblem_domain::{BrowserState, Event};
 use emblem_primitives::{BookmarkId, DisabledReason, ErrorCode, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -47,6 +53,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
     vec![
         spec::<BookmarkAdd>(),
         spec::<BookmarkAddForTest>(),
+        spec::<BookmarkEdit>(),
         spec::<BookmarkMove>(),
         spec::<BookmarkRename>(),
         spec::<BookmarkRemove>(),
@@ -147,25 +154,10 @@ impl Command for BookmarkAdd {
                 .selected_tab()
                 .ok_or_else(|| CmdError::not_found("no tab is selected"))?,
         };
-        let unavailable = |why: &str| CmdError::new(ErrorCode::Unavailable, why.to_owned());
         // R4: what a private or a bench tab shows is never kept, a bookmark of it included.
-        if tab.persistence() == Persistence::Never {
-            return Err(unavailable("nothing from this tab is kept"));
-        }
-        let url = tab
-            .url
-            .as_ref()
-            .ok_or_else(|| unavailable("the tab has no page yet"))?;
-        if tab.life == Life::Internal || url.is_internal() {
-            return Err(unavailable("it is an Emblem page"));
-        }
-        let url = bookmark_url(url)
-            .map_err(|_| unavailable("only web pages (http or https) can be bookmarked"))?;
-        let parent = if st.settings.flags.bookmarks_bar {
-            BookmarkTree::BAR
-        } else {
-            BookmarkTree::ROOT
-        };
+        let url = page_to_keep(tab)
+            .map_err(|why| CmdError::new(ErrorCode::Unavailable, why.to_owned()))?;
+        let parent = st.bookmark_folder();
         let mut tree = st.bookmarks.clone();
         let added = tree.add(parent, &tab.title, &url).map_err(refused)?;
         if added.created {
@@ -391,6 +383,67 @@ impl Command for BookmarkRename {
         let mut tree = ctx.state().bookmarks.clone();
         tree.rename(p.id, &p.title).map_err(refused)?;
         keep(ctx, tree)?;
+        Ok(Outcome::Ready(()))
+    }
+}
+
+// ---- bookmark.edit ------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditParams {
+    /// The bookmark; a folder is refused (`bookmark.rename` and `bookmark.move` are for those).
+    pub id: BookmarkId,
+    /// The title. Blank: the address is the title.
+    pub title: String,
+    /// The folder it is to be in. It keeps its place there, and goes last in another one.
+    pub parent: BookmarkId,
+    /// The address as typed.
+    pub url: String,
+}
+
+/// `bookmark.edit {id, title, parent, url}`: see the module docs.
+pub(crate) struct BookmarkEdit;
+
+impl Command for BookmarkEdit {
+    const ID: &'static str = "bookmark.edit";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI;
+    type Params = EditParams;
+    type Output = ();
+
+    fn examples() -> Vec<Example<EditParams>> {
+        let edit = |parent: BookmarkId, url: &str| EditParams {
+            id: BookmarkId(3),
+            title: "Docs".to_owned(),
+            parent,
+            url: url.to_owned(),
+        };
+        vec![
+            Example::ok(
+                edit(BookmarkId(4), "example.com/docs"),
+                "a new title, folder and address in one change",
+            ),
+            Example::err(
+                edit(BookmarkId(4), "javascript:alert(1)"),
+                ErrorCode::BadParams,
+                "not the address of a web page",
+            ),
+            Example::err(
+                edit(BookmarkId(99), "https://example.com/"),
+                ErrorCode::NotFound,
+                "the folder has gone",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: EditParams) -> Result<Outcome<()>, CmdError> {
+        let url = typed_address(&p.url).map_err(refused)?;
+        let mut tree = ctx.state().bookmarks.clone();
+        if tree.edit(p.id, &p.title, &url, p.parent).map_err(refused)? {
+            keep(ctx, tree)?;
+        }
         Ok(Outcome::Ready(()))
     }
 }

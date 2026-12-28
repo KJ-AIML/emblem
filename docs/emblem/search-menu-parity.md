@@ -99,7 +99,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 
 | Search menu item | Search shortcut | Emblem status | Note |
 |---|---|---|---|
-| Add This Page / Edit Bookmark… | `⇧⌘B` | has (add) | "Add Bookmark", `bookmark.add`. The edit form when the page is already kept needs feature: a bookmark edit sheet (renaming is on the Bookmarks page). |
+| Add This Page / Edit Bookmark… | `⇧⌘B` | has (#7) | "Add This Page", `bookmark.add`; on a page that is kept the item says "Edit Bookmark…" and the key opens a card with its name, folder and address (`bookmark.edit`), Save, Cancel and Remove. The item is renamed in place, so visiting pages builds no menu bar. A private tab always says "Add This Page", and adding is refused there. The App Menu has the same row on both systems, except in a private tab. |
 | Show Bookmarks… | none | has | "Show Bookmarks", `⌥⌘B`. |
 | Show Bookmarks Bar | none | added in P3e | A checkmark item that runs `settings.set {flags.bookmarks_bar: <the opposite>}`; the check follows the flag (driven 2026-11-23). Still in Settings too. |
 | The bookmarks themselves, listed in the menu | none | added in P3e | Bookmarks > All Bookmarks ▸, a native submenu filled lazily when opened (folders as submenus, 200 rows a folder then Show All Bookmarks…), never by a bar rebuild. No favicons. |
@@ -130,6 +130,7 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 | Command | Where the person has it |
 |---|---|
 | `bookmark.export`, `bookmark.import` | the Bookmarks page (it runs the file panel) |
+| `bookmark.edit` | the edit card (Edit Bookmark…, and Edit… on the Bookmarks page) |
 | `bookmark.move`, `bookmark.newFolder`, `bookmark.remove`, `bookmark.rename` | the Bookmarks page |
 | `curtain.remove` | the Hidden page |
 | `dialog.answer` | the banner a page's dialog puts up |
@@ -154,7 +155,7 @@ GPUI enables a menu item exactly when some listener takes its action (`App::is_a
 
 ## Not done on purpose
 
-- Print, Save Page As, Export as PDF, Share and the web inspector are done (P3e). A page's own `window.print()`, Mute Tab (SPI), Edit Bookmark…, greying Reopen/Back/Forward by state, favicons in the lazy menus, land-on-release for `⌘K`, split view, the side panel, AI, dark pages and new windows are later tasks, listed above. Spaces and profiles are P5a.
+- Print, Save Page As, Export as PDF, Share and the web inspector are done (P3e). A page's own `window.print()`, Mute Tab (SPI), greying Reopen/Back/Forward by state, favicons in the lazy menus, land-on-release for `⌘K`, split view, the side panel, AI, dark pages and new windows are later tasks, listed above. Spaces and profiles are P5a.
 - **Per-site zoom on disk** needs a store table (format stamp) and a Settings entry to clear it.
 - **Clear Browsing Data** for cookies, sign-ins and the cache (Search's sheet) needs a website-data effect per profile store; P3e's `⇧⌘⌫` clears history only, after asking.
 
@@ -166,6 +167,6 @@ Done in P3e: Copy as Markdown Link, Reload From Origin, Rename Tab, Print, Save 
 
 1. **P4b**: passkeys and security keys while Passwords is on (hidden today), same-origin iframe sign-ins, keyboard selection in the offer list.
 2. **Page zoom on disk** (a store table); **Clear Browsing Data** for cookies and cache (a website-data effect).
-3. **Dynamic menu state, the rest**: items greyed by state through listeners (Reopen, Back, Forward), Edit Bookmark… with an edit sheet, favicons in the lazy menus, grouped closes in Recently Closed.
+3. **Dynamic menu state, the rest**: items greyed by state through listeners (Reopen, Back, Forward), favicons in the lazy menus, grouped closes in Recently Closed.
 4. **Mute Tab** and a page's own `window.print()` (both SPI), land-on-release for `⌘K`, pin rows and letters, tab groups.
 5. **P5**: New Window `⌘N` (several windows). Profile and Spaces `⌃1` to `⌃9` are done (P5a).

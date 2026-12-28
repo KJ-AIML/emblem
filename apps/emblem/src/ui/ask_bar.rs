@@ -1,8 +1,9 @@
 //! The asking pill: the address bar grows into the question when a site or an agent asks something.
 //!
 //! It holds one ask at a time (`current`): the oldest waiting agent ask (`agent_sheet`), else the
-//! selected tab's first dialog (`dialog_banner`). Those two views say what is asked and answer it;
-//! this module says where they are and draws the pill around them.
+//! selected tab's first dialog (`dialog_banner`), else the bookmark the person edits
+//! (`bookmark_card`). Those views say what is asked and answer it; this module says where they are
+//! and draws the pill around them.
 //!
 //! - **An overlay over the toolbar and the page's top edge** (as `save_prompt`): the page keeps its
 //!   frame, so nothing jumps when a site asks. `anchor`'s canvas asks for it on every frame, and it
@@ -18,8 +19,8 @@
 //! - **No clickjacking.** The half second in which clicks do not count (`dialog_banner::CLICK_GUARD`)
 //!   starts when an ask comes on screen, again when it comes back from behind another
 //!   (`DialogBanner::appeared`, `AgentSheet::appeared`), never when it began to wait.
-//! - **The keyboard** goes to the pill for an agent's ask (Esc denies) and for a dialog with a field;
-//!   it goes back to the page when the pill leaves.
+//! - **The keyboard** goes to the pill for an agent's ask (Esc denies), for a dialog with a field
+//!   and for the bookmark card; it goes back to the page when the pill leaves.
 //!
 //! Shared code: both systems have `Overlay` and draw the same pill.
 
@@ -35,6 +36,8 @@ use gpui::{
 use crate::app::Browser;
 use crate::platform::sys::{Overlay, trampoline};
 use crate::ui::agent_sheet::AgentSheet;
+use crate::ui::bookmark_card::BookmarkCard;
+use crate::ui::bookmark_edit::BookmarkEdit;
 use crate::ui::dialog_banner::DialogBanner;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::offer_list::Frame;
@@ -72,9 +75,12 @@ const GROW: Duration = Duration::from_millis(160);
 pub enum Ask {
     Agent(ReplyId),
     Dialog(DialogId),
+    /// The bookmark being edited, by the serial of its card (`BookmarkEdit::serial`).
+    Bookmark(u64),
 }
 
-/// The ask to show now: an agent's first (it runs out), else the selected tab's dialog.
+/// The ask to show now: an agent's first (it runs out), else the selected tab's dialog (its page
+/// waits), else the bookmark being edited, which keeps what was typed until its turn comes back.
 pub fn current(browser: &Browser) -> Option<Ask> {
     first(
         browser
@@ -82,11 +88,15 @@ pub fn current(browser: &Browser) -> Option<Ask> {
             .front()
             .map(crate::agent_session::Waiting::reply),
         browser.state().shown_dialog().map(|d| d.id),
+        browser.bookmark_edit().map(BookmarkEdit::serial),
     )
 }
 
-fn first(agent: Option<ReplyId>, dialog: Option<DialogId>) -> Option<Ask> {
-    agent.map(Ask::Agent).or(dialog.map(Ask::Dialog))
+fn first(agent: Option<ReplyId>, dialog: Option<DialogId>, bookmark: Option<u64>) -> Option<Ask> {
+    agent
+        .map(Ask::Agent)
+        .or(dialog.map(Ask::Dialog))
+        .or(bookmark.map(Ask::Bookmark))
 }
 
 /// The toolbar the pill grows from, in points of the window: its box, how much of its left end the
@@ -373,11 +383,25 @@ pub fn take_keyboard() {
     });
 }
 
+/// The address field or the find bar takes the keyboard (⌘L, ⌘F in one of the pill's fields): the
+/// main window has it again before the pill leaves, or the pill would hand it to the page.
+pub fn give_keyboard_back() {
+    PLACED.with(|p| {
+        if let Ok(p) = p.try_borrow()
+            && let Some(overlay) = p.overlay.as_ref()
+            && overlay.is_key()
+        {
+            overlay.give_key_back();
+        }
+    });
+}
+
 /// The overlay's root view: the pill, with the view of the ask in it.
 pub struct AskBar {
     browser: Entity<Browser>,
     dialog: Entity<DialogBanner>,
     agent: Entity<AgentSheet>,
+    bookmark: Entity<BookmarkCard>,
     ask: Option<Ask>,
     /// How many asks this pill has shown: each grows in once.
     asks: usize,
@@ -391,6 +415,7 @@ impl AskBar {
         AskBar {
             dialog: cx.new(|cx| DialogBanner::new(browser.clone(), cx)),
             agent: cx.new(|cx| AgentSheet::new(browser.clone(), cx)),
+            bookmark: cx.new(|cx| BookmarkCard::new(browser.clone(), cx)),
             browser,
             ask: None,
             asks: 0,
@@ -407,6 +432,7 @@ impl AskBar {
         let focus = match ask {
             Ask::Agent(_) => Some(self.agent.update(cx, |a, cx| a.appeared(cx))),
             Ask::Dialog(_) => self.dialog.update(cx, |d, cx| d.appeared(window, cx)),
+            Ask::Bookmark(_) => self.bookmark.update(cx, |b, cx| b.appeared(window, cx)),
         };
         if let Some(focus) = &focus {
             window.focus(focus, cx);
@@ -430,6 +456,10 @@ impl Render for AskBar {
             Ask::Dialog(_) => {
                 self.dialog.update(cx, |d, _| d.set_width(width));
                 self.dialog.clone().into_any_element()
+            }
+            Ask::Bookmark(_) => {
+                self.bookmark.update(cx, |b, _| b.set_width(width));
+                self.bookmark.clone().into_any_element()
             }
         };
         let browser: WeakEntity<Browser> = self.browser.downgrade();
@@ -631,11 +661,16 @@ mod tests {
     };
 
     #[test]
-    fn an_agent_asks_before_a_site() {
+    fn an_agent_asks_before_a_site_and_a_site_before_the_bookmark_card() {
         let (agent, dialog) = (ReplyId(4), DialogId(9));
-        assert_eq!(first(Some(agent), Some(dialog)), Some(Ask::Agent(agent)));
-        assert_eq!(first(None, Some(dialog)), Some(Ask::Dialog(dialog)));
-        assert_eq!(first(None, None), None);
+        let card = Some(2);
+        assert_eq!(
+            first(Some(agent), Some(dialog), card),
+            Some(Ask::Agent(agent))
+        );
+        assert_eq!(first(None, Some(dialog), card), Some(Ask::Dialog(dialog)));
+        assert_eq!(first(None, None, card), Some(Ask::Bookmark(2)));
+        assert_eq!(first(None, None, None), None);
     }
 
     /// The pill is where the address field is: centred in the toolbar, its top on the field's.
@@ -711,5 +746,6 @@ mod tests {
         let window = window.split("#[cfg(test)]\nmod ").next().unwrap();
         assert_eq!(window.matches("ask_bar::anchor(").count(), 1);
         assert!(!window.contains("DialogBanner") && !window.contains("AgentSheet"));
+        assert!(!window.contains("BookmarkCard"));
     }
 }

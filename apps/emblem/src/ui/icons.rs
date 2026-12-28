@@ -44,11 +44,13 @@ pub enum Icon {
     Microphone,
     /// A warning: a connection that is not private.
     Alert,
+    /// The card that edits a bookmark (the asking pill, issue #7).
+    Bookmark,
 }
 
 impl Icon {
     /// Every icon, in the order of the enum.
-    pub const ALL: [Icon; 21] = [
+    pub const ALL: [Icon; 22] = [
         Icon::Sidebar,
         Icon::Back,
         Icon::Forward,
@@ -70,6 +72,7 @@ impl Icon {
         Icon::Screen,
         Icon::Microphone,
         Icon::Alert,
+        Icon::Bookmark,
     ];
 
     /// The asset path GPUI loads the icon by (`Assets::load`).
@@ -96,6 +99,7 @@ impl Icon {
             Icon::Screen => "icons/screen.svg",
             Icon::Microphone => "icons/microphone.svg",
             Icon::Alert => "icons/alert.svg",
+            Icon::Bookmark => "icons/bookmark.svg",
         }
     }
 
@@ -123,6 +127,7 @@ impl Icon {
             Icon::Screen => include_bytes!("../../assets/icons/screen.svg"),
             Icon::Microphone => include_bytes!("../../assets/icons/microphone.svg"),
             Icon::Alert => include_bytes!("../../assets/icons/alert.svg"),
+            Icon::Bookmark => include_bytes!("../../assets/icons/bookmark.svg"),
         }
     }
 
@@ -172,7 +177,7 @@ mod tests {
 
     #[test]
     fn every_icon_has_an_svg_with_a_view_box_and_no_script() {
-        assert_eq!(Icon::ALL.len(), 21);
+        assert_eq!(Icon::ALL.len(), 22);
         for icon in Icon::ALL {
             let svg = text(icon);
             assert!(!svg.is_empty(), "{icon:?}: not UTF-8 or empty");
@@ -194,9 +199,9 @@ mod tests {
     #[test]
     fn each_icon_has_its_own_path_and_its_own_file() {
         let paths: BTreeSet<&str> = Icon::ALL.iter().map(|i| i.path()).collect();
-        assert_eq!(paths.len(), 21, "no path twice");
+        assert_eq!(paths.len(), 22, "no path twice");
         let sources: BTreeSet<&[u8]> = Icon::ALL.iter().map(|i| i.svg()).collect();
-        assert_eq!(sources.len(), 21, "no two icons draw the same");
+        assert_eq!(sources.len(), 22, "no two icons draw the same");
         for icon in Icon::ALL {
             assert!(icon.path().starts_with("icons/"), "{icon:?}");
             assert!(icon.path().ends_with(".svg"), "{icon:?}");
@@ -235,9 +240,9 @@ mod tests {
             }
         }
         let listed = |dir: &str| Assets.list(dir).map(|l| l.len()).unwrap_or(usize::MAX);
-        assert_eq!(listed("icons"), 21);
-        assert_eq!(listed("icons/"), 21);
-        assert_eq!(listed(""), 21);
+        assert_eq!(listed("icons"), 22);
+        assert_eq!(listed("icons/"), 22);
+        assert_eq!(listed(""), 22);
         assert_eq!(listed("icons/c"), 3, "camera, chevron-down, close");
         assert_eq!(listed("fonts"), 0);
     }
@@ -299,6 +304,7 @@ mod tests {
     fn every_icon_of_the_set_is_drawn_by_a_view() {
         let views = [
             ("agent_sheet.rs", include_str!("agent_sheet.rs")),
+            ("bookmark_card.rs", include_str!("bookmark_card.rs")),
             ("capture.rs", include_str!("capture.rs")),
             ("dialog_banner.rs", include_str!("dialog_banner.rs")),
             ("field.rs", include_str!("field.rs")),

@@ -52,7 +52,7 @@ Small example commit: `cfa05f3` (`space.setAccent`). Bigger one: `ec13e89` (Dupl
 
 ### Add a menu item
 
-`apps/emblem/src/menu.rs`: `menus_for(&MenuModel)` builds the bar; `MenuModel` holds the state the bar shows (flags, spaces, profiles), and the bar is rebuilt only when the model changes. Update `TODAYS_MENUS`. Lists built from state (Recently Visited, Recently Closed, bookmarks) are lazy native submenus: `apps/emblem/src/menu_lists.rs` and `crates/emblem-sys-mac/src/lazy_menu.rs`. An item whose action has no listener is greyed (test `every_menu_action_has_a_handler_or_gpui_would_grey_it`).
+`apps/emblem/src/menu.rs`: `menus_for(&MenuModel)` builds the bar; `MenuModel` holds the state the bar shows (flags, spaces, profiles), and the bar is rebuilt only when the model changes (one item, Add This Page / Edit Bookmark…, is renamed in place: `Change::PageWords`). Update `TODAYS_MENUS`. Lists built from state (Recently Visited, Recently Closed, bookmarks) are lazy native submenus: `apps/emblem/src/menu_lists.rs` and `crates/emblem-sys-mac/src/lazy_menu.rs`. An item whose action has no listener is greyed (test `every_menu_action_has_a_handler_or_gpui_would_grey_it`).
 
 ### Add an `Effect`
 

@@ -26,8 +26,13 @@
 pub mod netscape;
 mod tree;
 
+use emblem_blueprint::SearchEngine;
 pub use emblem_primitives::BookmarkId;
 use emblem_primitives::{ErrorCode, SiteUrl};
+
+use crate::Persistence;
+use crate::address::{Intent, interpret};
+use crate::tabs::{Life, Tab};
 pub use tree::{Added, BookmarkTree, Grafted, Item, Kind, Repairs};
 
 /// The most nodes a tree holds (the root and the Bar count).
@@ -68,6 +73,15 @@ pub enum BookmarkError {
     /// A folder cannot go into itself or into a folder inside it.
     #[error("a folder cannot be moved into itself or into a folder inside it")]
     IntoItself,
+    /// The node is a folder where a bookmark was asked for (`BookmarkTree::edit`).
+    #[error("that is a folder, not a bookmark")]
+    NotALink,
+    /// The folder a bookmark was to go in has been removed.
+    #[error("that folder is no longer there")]
+    FolderGone,
+    /// Another bookmark of the same page is in that folder.
+    #[error("this page is already in that folder")]
+    Twice,
     /// The folders would nest deeper than `MAX_DEPTH`.
     #[error("folders may nest 32 deep at most")]
     TooDeep,
@@ -87,9 +101,11 @@ impl BookmarkError {
     /// is full, `BadParams` for the rest (the caller asked for something that cannot be).
     pub fn code(self) -> ErrorCode {
         match self {
-            BookmarkError::NotFound => ErrorCode::NotFound,
+            BookmarkError::NotFound | BookmarkError::FolderGone => ErrorCode::NotFound,
             BookmarkError::Full => ErrorCode::Unavailable,
             BookmarkError::NotAFolder
+            | BookmarkError::NotALink
+            | BookmarkError::Twice
             | BookmarkError::Protected
             | BookmarkError::IntoItself
             | BookmarkError::TooDeep
@@ -144,6 +160,32 @@ pub fn bookmark_url(url: &SiteUrl) -> Result<SiteUrl, BookmarkError> {
     Ok(clean)
 }
 
+/// The address a person typed for a bookmark: read as the address field reads it (`interpret`, so
+/// `example.com` is `https://example.com/`), then held to `bookmark_url`. `BadUrl` for text the field
+/// would search for, for one of Emblem's own pages, and for anything that is not a web page.
+pub fn typed_address(text: &str) -> Result<SiteUrl, BookmarkError> {
+    // The engine is only for a search's address, which is refused here whichever it is.
+    match interpret(text, SearchEngine::DuckDuckGo) {
+        Intent::Go(url) => bookmark_url(&url),
+        Intent::Search { .. } | Intent::UnknownPage { .. } | Intent::Empty => {
+            Err(BookmarkError::BadUrl)
+        }
+    }
+}
+
+/// The page of `tab` as a bookmark would keep it, or a short reason a person can read why nothing
+/// is kept of it: a private or a bench tab (R4), a tab with no page, an Emblem page, not a web page.
+pub fn page_to_keep(tab: &Tab) -> Result<SiteUrl, &'static str> {
+    if tab.persistence() == Persistence::Never {
+        return Err("nothing from this tab is kept");
+    }
+    let url = tab.url.as_ref().ok_or("the tab has no page yet")?;
+    if tab.life == Life::Internal || url.is_internal() {
+        return Err("it is an Emblem page");
+    }
+    bookmark_url(url).map_err(|_| "only web pages (http or https) can be bookmarked")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +200,9 @@ mod tests {
             (BookmarkError::NotFound, ErrorCode::NotFound),
             (BookmarkError::Full, ErrorCode::Unavailable),
             (BookmarkError::NotAFolder, ErrorCode::BadParams),
+            (BookmarkError::NotALink, ErrorCode::BadParams),
+            (BookmarkError::FolderGone, ErrorCode::NotFound),
+            (BookmarkError::Twice, ErrorCode::BadParams),
             (BookmarkError::Protected, ErrorCode::BadParams),
             (BookmarkError::IntoItself, ErrorCode::BadParams),
             (BookmarkError::TooDeep, ErrorCode::BadParams),
@@ -207,5 +252,34 @@ mod tests {
         ] {
             assert_eq!(bookmark_url(&url(bad)), Err(BookmarkError::BadUrl), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_typed_address_is_read_as_the_address_field_reads_it() {
+        for (typed, kept) in [
+            ("https://a.example/x?y#z", "https://a.example/x?y#z"),
+            ("  example.com/a ", "https://example.com/a"),
+            ("localhost:3000", "http://localhost:3000/"),
+        ] {
+            let got = typed_address(typed).map(|u| u.as_str().to_owned());
+            assert_eq!(got.as_deref(), Ok(kept), "{typed}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "rust book",
+            "nonsense",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///etc/hosts",
+            "about:blank",
+            "emblem://history",
+            "emblem://nonsense",
+            "https://",
+        ] {
+            assert_eq!(typed_address(bad), Err(BookmarkError::BadUrl), "{bad}");
+        }
+        let long = format!("https://a.example/{}", "x".repeat(MAX_URL_BYTES));
+        assert_eq!(typed_address(&long), Err(BookmarkError::BadUrl));
     }
 }

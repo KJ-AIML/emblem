@@ -119,6 +119,10 @@ pub const PICKING: &str = "Click what you want to hide. Esc cancels.";
 /// What is said when something was hidden.
 pub const HIDDEN: &str = "Hidden. \u{21e7}\u{2318}U shows what you have hidden.";
 
+/// What is said when the bookmark card removed its bookmark: the card closes, and on a page nothing
+/// else shows it.
+pub const BOOKMARK_REMOVED: &str = "Bookmark removed";
+
 /// What is said when ⇧⌘P finds no playing video on the page.
 pub const PIP_NO_VIDEO: &str = "No playing video on this page.";
 

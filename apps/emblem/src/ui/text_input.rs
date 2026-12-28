@@ -126,6 +126,11 @@ impl TextInput {
         self
     }
 
+    /// Draws it `width` wide from the next frame on (a card whose width follows the window's).
+    pub fn set_width(&mut self, width: Pixels) {
+        self.width = width;
+    }
+
     /// The same input, drawn large (the new-tab page's search): 17 point text that fills the row
     /// it is in, with no box, border or padding of its own (the page draws the card around it).
     pub fn large(mut self) -> TextInput {

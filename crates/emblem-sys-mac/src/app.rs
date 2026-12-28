@@ -351,6 +351,26 @@ pub fn set_help_menu(title: &str) -> bool {
     true
 }
 
+/// Gives the item called `from` in the menu bar's menu `menu` the name `to`; its action, shortcut
+/// and place stay. For words that follow the page: GPUI keeps the actions of every bar it is given
+/// (`set_menus`), so a new bar per page would grow without end. `false` off the main thread, or
+/// when there is no such menu or item.
+pub fn rename_menu_item(menu: &str, from: &str, to: &str) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(item) = NSApplication::sharedApplication(mtm)
+        .mainMenu()
+        .and_then(|bar| bar.itemWithTitle(&NSString::from_str(menu)))
+        .and_then(|item| item.submenu())
+        .and_then(|menu| menu.itemWithTitle(&NSString::from_str(from)))
+    else {
+        return false;
+    };
+    item.setTitle(&NSString::from_str(to));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn the_about_panel_and_the_help_menu_are_main_thread_only() {
+    fn the_about_panel_and_the_menu_bar_are_main_thread_only() {
         // libtest runs tests on worker threads.
         let info = AboutInfo {
             name: "Emblem",
@@ -497,6 +517,7 @@ mod tests {
         };
         assert!(!show_about(&info));
         assert!(!set_help_menu("Help"));
+        assert!(!rename_menu_item("Bookmarks", "Add", "Edit"));
     }
 
     fn key(class_name: &str) -> KeyWindow<'_> {
