@@ -96,7 +96,7 @@ Legend: ✅ done and driven at least once · 🟡 done in code, not driven with 
 | "Can't reach <host>" notice | ✅ | 🟡 | |
 | Pop-ups, JavaScript dialogs, Basic Auth, certificate warnings, permissions denied | ✅ | 🟡 | |
 | Camera and microphone asked per site (`flags.site_permissions`, on by default since 0.1.5, ADR-013; #80, #83): one decision in shared code (`cmds/dialog.rs`), each engine holds the request | ✅ (run in the real app with WebKit's test devices, 2026-12-28; a real camera and Meet still to try). Screen: macOS's own picker asks | 🟡 (built and unit-tested; not run against a real camera yet; refusals WebView2 stored under 0.1.3 and earlier are forgotten when a profile opens) | #80 |
-| Find, page zoom | ✅ | 🟡 | D-11 |
+| Find, page zoom (a site's size is kept on disk and listed in Settings, #9: shared code, no difference) | ✅ | 🟡 | D-11 |
 | Downloads (list, cancel, notices) | ✅ | 🟡 | D-13 |
 | Default web browser and links from other apps | ✅ | 🟡 | D-15 |
 | Picture in picture | ✅ | 🟡 | D-11 |

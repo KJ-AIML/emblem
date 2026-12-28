@@ -2129,6 +2129,8 @@ mod tests {
         ("tab.move", "dragging a tab"),
         ("tab.navigate", "the address field"),
         ("tab.select", "clicking a tab"),
+        ("zoom.clear", "the Settings page, Zoomed sites"),
+        ("zoom.remove", "the Settings page, Zoomed sites"),
         // P4: the vault's, from the offer list, the save prompt and the Passwords page (R7: a
         // click with its gesture, never a key).
         ("vault.add", "the Passwords page's Add"),

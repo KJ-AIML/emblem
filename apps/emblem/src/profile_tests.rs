@@ -157,6 +157,11 @@ fn each_kind_of_record_has_its_file() {
             host: "a.test".to_owned(),
             rules: Vec::new(),
         },
+        Record::SiteZoom {
+            host: "a.test".to_owned(),
+            level: None,
+        },
+        Record::SiteZoomsCleared,
         Record::VisitRemoved {
             key: "k".to_owned(),
         },
@@ -174,7 +179,7 @@ fn each_kind_of_record_has_its_file() {
         assert_eq!(dest_of(record), Dest::Profile, "{record:?}");
     }
     // The kinds a failed read protects include the two new ones.
-    assert_eq!(RecordKind::of(&profile[7]), Some(RecordKind::Spaces));
+    assert_eq!(RecordKind::of(&profile[9]), Some(RecordKind::Spaces));
     assert_eq!(RecordKind::of(&world[1]), Some(RecordKind::Profiles));
 }
 
@@ -2099,5 +2104,113 @@ fn a_switch_into_a_profile_with_two_thousand_history_rows_and_a_hundred_tabs_is_
     // waits for seconds.
     assert!(whole < std::time::Duration::from_secs(5), "{whole:?}");
     run.finish();
+    Ok(())
+}
+
+// ---- the zoom of a site (#9) ---------------------------------------------------------------------
+
+/// The levels the web engine was given, in order, from the effect `from` on.
+fn levels_given(run: &Run, from: usize) -> Vec<u16> {
+    run.web.page.applied[from..]
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SetPageZoom { permille, .. } => Some(*permille),
+            _ => None,
+        })
+        .collect()
+}
+
+fn zoomed_sites(run: &Run) -> Vec<(String, u16)> {
+    run.state()
+        .zoom
+        .sites()
+        .map(|(host, level)| (host.to_owned(), level.permille))
+        .collect()
+}
+
+/// The acceptance of #9, over real files: a zoomed site is at its size after a relaunch, a private
+/// tab's zoom is in no file and in no normal tab, and a site taken off the list stays off it.
+#[test]
+fn a_zoomed_site_keeps_its_size_after_a_relaunch_and_a_private_one_is_forgotten() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let secret = run.ui(
+        "tab.new",
+        json!({ "url": "https://zoom-secret.example/", "private": true }),
+    )?;
+    run.ui("page.zoom", json!({ "step": "in", "id": secret["id"] }))?;
+    let back = run.open("https://back.example/")?;
+    run.ui("page.zoom", json!({ "step": "in", "id": back.0 }))?;
+    run.ui("page.zoom", json!({ "step": "reset", "id": back.0 }))?;
+    let a = run.open("https://a.example/")?;
+    run.visit(a, "https://a.example/page", "A")?;
+    run.ui("page.zoom", json!({ "step": "in" }))?;
+    run.ui("page.zoom", json!({ "step": "in" }))?;
+    run.finish();
+    for file in files_under(dir.path()) {
+        let bytes = std::fs::read(&file)?;
+        assert!(
+            !bytes.windows(11).any(|w| w == b"zoom-secret"),
+            "{}",
+            file.display()
+        );
+    }
+
+    // Relaunched: the one page the restore makes a view for is at its site's size at once.
+    let mut run = Run::launch(dir.path())?;
+    assert_eq!(zoomed_sites(&run), [("a.example".to_owned(), 1210)]);
+    assert_eq!(levels_given(&run, 0), [1210]);
+    // A normal tab on the site the private tab zoomed: actual size.
+    let from = run.web.page.applied.len();
+    run.open("https://zoom-secret.example/")?;
+    assert!(levels_given(&run, from).is_empty());
+    run.ui("zoom.remove", json!({ "host": "a.example" }))?;
+    assert_eq!(levels_given(&run, from), [1000]);
+    run.finish();
+
+    let run = Run::launch(dir.path())?;
+    assert!(zoomed_sites(&run).is_empty());
+    assert!(levels_given(&run, 0).is_empty());
+    run.finish();
+    Ok(())
+}
+
+/// The sizes are the profile's, like its other lists of sites: every Space of it shares them, another
+/// profile has its own, and a deleted profile's go with its folder.
+#[test]
+fn the_zoomed_sites_are_the_profiles_shared_by_its_spaces_and_deleted_with_it() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    turn_spaces_on(&mut run)?;
+    run.open("https://a.example/")?;
+    run.ui("page.zoom", json!({ "step": "in" }))?;
+    run.ui("space.new", json!({ "name": "Second" }))?;
+    let from = run.web.page.applied.len();
+    run.open("https://a.example/two")?;
+    assert_eq!(levels_given(&run, from), [1100]);
+
+    run.ui("profile.new", json!({ "name": "Work" }))?;
+    assert!(zoomed_sites(&run).is_empty());
+    let from = run.web.page.applied.len();
+    run.open("https://a.example/")?;
+    assert!(levels_given(&run, from).is_empty());
+    run.open("https://zoom-work.example/")?;
+    run.ui("page.zoom", json!({ "step": "out" }))?;
+
+    run.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert_eq!(zoomed_sites(&run), [("a.example".to_owned(), 1100)]);
+    run.ui("profile.switch", json!({ "profile": "p2" }))?;
+    assert_eq!(zoomed_sites(&run), [("zoom-work.example".to_owned(), 909)]);
+    run.ui("profile.delete", json!({ "profile": "p2" }))?;
+    assert_eq!(zoomed_sites(&run), [("a.example".to_owned(), 1100)]);
+    run.finish();
+    for file in files_under(dir.path()) {
+        let bytes = std::fs::read(&file)?;
+        assert!(
+            !bytes.windows(9).any(|w| w == b"zoom-work"),
+            "{}",
+            file.display()
+        );
+    }
     Ok(())
 }
