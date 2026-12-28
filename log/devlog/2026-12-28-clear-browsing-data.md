@@ -26,7 +26,7 @@ Clear (⇧⌘⌫, the History menu, the button of the History page) took the his
 
 ## Tests
 - Live WebKit, in throwaway stores: each kind alone, a store this run never opened, a file that just came, the range, Basic Auth.
-- Broken on purpose, and a test failed each time: the credentials left out; only the open stores cleared; one cache pass; the range ignored; the signed-out Spaces left out; scripts allowed.
+- Broken on purpose, and a test failed each time: the credentials left out; only the open stores cleared; one cache pass; the range ignored; the signed-out Spaces left out; scripts allowed; cookies that take the cache with them (that one passed until the test waited for the files to be on disk).
 
 ## Not run
 - The card and the menu in the real window.

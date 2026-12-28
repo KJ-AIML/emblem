@@ -217,6 +217,8 @@ fn one_kind(mut h: H, _: &str, _: MainThreadMarker, r: &mut Report) {
         snapshot: false,
     });
     let before = after;
+    // The files are on disk by now (`just_came`): a clear that took the cache too would show.
+    h.spin(2500);
     let done = clear(&mut h, &named, COOKIES, EVER);
     h.open_on(T2, "/clear/page", false, space);
     // Local storage as a page that was open sees it, and as it is after a reload.
