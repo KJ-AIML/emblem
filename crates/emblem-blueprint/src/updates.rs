@@ -3,10 +3,9 @@
 //! setting changes either of them), so the one address Emblem asks and the one key it trusts are
 //! the ones compiled in.
 //!
-//! **Both are empty in this build, and empty means updates are off:** no timer is scheduled, no
-//! request is made, no thread is started, and Settings says "Updates are not set up in this
-//! build." Nothing about updating runs until the owner fills both (`docs/emblem/updates.md` is the
-//! runbook).
+//! **Both are filled since 0.1.0** (`docs/emblem/updates.md` is the runbook). Empty means updates are
+//! off: no timer is scheduled, no request is made, no thread is started, and Settings says "Updates
+//! are not set up in this build."
 //!
 //! The private half of the key never enters the repo (R3): only the public line goes below.
 //!
@@ -21,7 +20,7 @@
 /// redirected to `UPDATE_ASSET_HOSTS`, ADR-008). For GitHub Releases it is
 /// `https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json`.
 ///
-/// **How the owner fills it:** replace the empty string with the address the feed is uploaded to
+/// **How the owner changes it:** put the address the feed is uploaded to here
 /// (runbook step 2), then rebuild (`cargo xtask bundle`). Empty: updates are off.
 pub const FEED_URL: &str =
     "https://github.com/KJ-AIML/emblem/releases/latest/download/appcast.json";

@@ -15,6 +15,10 @@ The live state is the pinned issue [#1 "Where we are: phase status"](https://git
 | P3e | Page tools and menu parity: print, PDF, save page, share, web inspector (flag), rename tab, `⌘K`, recent-tab switcher (flag) | `docs/plans/2026-11-23-emblem-p3e-page-tools-plan.md` | `log/devlog/2026-11-23-p3e-close-out.md` |
 | P4 | Passwords (flag `passwords`, **off by default**): save prompt, offers, Passwords page, import | `docs/plans/2026-11-23-emblem-p4-passwords-plan.md`, ADR-005 (Proposed) | `log/devlog/2026-11-23-p4-close-out.md` |
 
+## Released
+
+0.1.0 (2026-11-29) to **0.1.7** (2026-12-27) on the Mac; what each one brought is in its [release notes](https://github.com/KJ-AIML/emblem/releases) and in `log/devlog/*-release-*.md`. The last Windows build is with 0.1.5.
+
 ## 0.1.0: the Mac browser (milestone `v0.1.0`)
 
 Scope: everything above, with the `passwords` flag off by default, plus the automatic updater tracking this repo's GitHub Releases. Checklist: [#18](https://github.com/KJ-AIML/emblem/issues/18).
@@ -27,16 +31,16 @@ Scope: everything above, with the `passwords` flag off by default, plus the auto
 - [ ] Real signing identity and the "no keychain prompt after a rebuild" check with the passwords flag on (owner; the identity "Emblem Local Signing" signed 0.1.0)
 - [ ] `cargo xtask bench daily` on a quiet machine, and the comparison with other browsers: [#47](https://github.com/KJ-AIML/emblem/issues/47)
 - [ ] Licence holder line confirmed (owner)
-- [ ] The repository made public, then the updater's first-release check (owner)
+- [x] The repository made public; the updater follows its releases
 
 What is left after the release, and where findings of real use go: [#46](https://github.com/KJ-AIML/emblem/issues/46) (0.1.1) and `docs/emblem/known-issues-0.1.0.md`.
 
 Owner decisions and checks: [#16](https://github.com/KJ-AIML/emblem/issues/16).
 
-## 0.2: split view and several windows (milestone `v0.2.0`, paused until after 0.1.0)
+## 0.2: several windows (milestone `v0.2.0`)
 
 - Updater polish (menu states, release notes in Settings).
-- P5b split view: [#28](https://github.com/KJ-AIML/emblem/issues/28).
+- P5b split view: done, behind the flag `split_view` ([#28](https://github.com/KJ-AIML/emblem/issues/28)); the hand checks left on Windows are [#102](https://github.com/KJ-AIML/emblem/issues/102).
 - P5b several windows (`⌘N`): [#29](https://github.com/KJ-AIML/emblem/issues/29).
 - Plan: `docs/plans/2026-11-24-emblem-p5b-split-windows-plan.md`.
 
@@ -77,17 +81,11 @@ From `docs/emblem/search-menu-parity.md` and the P3e/P4 close-outs:
 
 | Gap | Issue |
 |---|---|
-| Welcome page | [#4](https://github.com/KJ-AIML/emblem/issues/4) |
 | Tab groups (owner decision first) | [#5](https://github.com/KJ-AIML/emblem/issues/5) |
 | Mute Tab (real audio mute) | [#6](https://github.com/KJ-AIML/emblem/issues/6) |
-| Edit Bookmark… | [#7](https://github.com/KJ-AIML/emblem/issues/7) |
-| Clear Browsing Data (cookies, sign-ins, cache) | [#8](https://github.com/KJ-AIML/emblem/issues/8) |
-| Page zoom per site on disk | [#9](https://github.com/KJ-AIML/emblem/issues/9) |
 | Per-profile vault | [#10](https://github.com/KJ-AIML/emblem/issues/10) |
 | Same-origin iframe sign-ins | [#11](https://github.com/KJ-AIML/emblem/issues/11) |
 | Keyboard selection in the offer list | [#12](https://github.com/KJ-AIML/emblem/issues/12) |
 | Vault notices must not reflow the page (V-M5 follow-up) | [#13](https://github.com/KJ-AIML/emblem/issues/13) |
-| "Not now" on the save prompt never works (bug) | [#14](https://github.com/KJ-AIML/emblem/issues/14) |
-| Wrong password later prompts "Update password?" (bug) | [#15](https://github.com/KJ-AIML/emblem/issues/15) |
 
 Smaller items still open in the close-outs (greying Back/Forward/Reopen by state, favicons in the lazy menus, land-on-release for `⌘K`, a page's own `window.print()`, the confirm-quit setting) are listed in `docs/emblem/search-menu-parity.md` and `log/devlog/2026-11-23-p3e-close-out.md`.
