@@ -294,6 +294,11 @@ pub struct FieldText {
     reversed: bool,
     /// The text an input method is composing.
     marked: Option<Range<usize>>,
+    /// The last edit typed text at the end (not a deletion, a paste or text being composed): the
+    /// field may fill in the rest of a site's name (`complete`).
+    grew: bool,
+    /// Where the text that `complete` filled in starts.
+    filled: Option<usize>,
 }
 
 impl FieldText {
@@ -302,8 +307,7 @@ impl FieldText {
         FieldText {
             selected: 0..text.len(),
             text,
-            reversed: false,
-            marked: None,
+            ..FieldText::default()
         }
     }
 
@@ -313,8 +317,7 @@ impl FieldText {
         FieldText {
             selected: end..end,
             text,
-            reversed: false,
-            marked: None,
+            ..FieldText::default()
         }
     }
 
@@ -599,12 +602,67 @@ impl FieldText {
         self.selected = at..at;
         self.reversed = false;
         self.marked = None;
+        self.grew = !new.is_empty() && at == self.text.len();
+        self.filled = None;
         true
     }
 
     /// Types `new` over the selection.
     pub fn insert(&mut self, new: &str) -> bool {
         self.replace(self.selected(), new)
+    }
+
+    /// Pastes `new` over the selection: what is pasted is meant as it is, so nothing is filled in.
+    pub fn paste(&mut self, new: &str) -> bool {
+        let changed = self.insert(new);
+        self.grew = false;
+        changed
+    }
+
+    // ---- filling in the rest of a site's name -----------------------------------------------
+
+    /// May the rest of a site's name be filled in? Only after text was typed at the end: after a
+    /// deletion the person wants what is left (so Backspace takes a filled-in part away for good),
+    /// and text being composed is not finished.
+    pub fn grew(&self) -> bool {
+        self.grew
+    }
+
+    /// Fills in `rest` after the text and selects it, so the next key types over it. Does nothing
+    /// unless `grew` and the caret is still at the end.
+    pub fn complete(&mut self, rest: &str) -> bool {
+        let at = self.text.len();
+        if !self.grew || rest.is_empty() || self.selected != (at..at) {
+            return false;
+        }
+        self.text.push_str(rest);
+        self.selected = at..self.text.len();
+        self.reversed = false;
+        self.filled = Some(at);
+        true
+    }
+
+    /// Where the filled-in part starts, while it is still selected as it was filled in: not yet the
+    /// person's own text.
+    fn filled(&self) -> Option<usize> {
+        self.filled
+            .filter(|at| self.selected == (*at..self.text.len()) && !self.reversed)
+    }
+
+    /// What the person typed: the text without a filled-in part they have not taken.
+    pub fn typed(&self) -> &str {
+        let end = self.filled().unwrap_or(self.text.len());
+        self.text.get(..end).unwrap_or(&self.text)
+    }
+
+    /// Drops a filled-in part not taken: the input method names a range in what was typed (a held
+    /// key's accent), and the rest would stay behind it.
+    fn drop_filled(&mut self) {
+        if let Some(at) = self.filled() {
+            self.text.truncate(at);
+            self.selected = at..at;
+            self.filled = None;
+        }
     }
 
     /// Deletes the selection, or the cluster before the caret. `false` when there was nothing.
@@ -690,6 +748,9 @@ impl FieldText {
 
     /// The input handler inserts committed text.
     pub fn replace_utf16(&mut self, range_utf16: Option<&Range<usize>>, new: &str) -> bool {
+        if range_utf16.is_some() {
+            self.drop_filled();
+        }
         let range = self.target(range_utf16);
         self.replace(range, new)
     }
@@ -702,10 +763,14 @@ impl FieldText {
         new: &str,
         new_selected_utf16: Option<&Range<usize>>,
     ) -> bool {
+        if range_utf16.is_some() {
+            self.drop_filled();
+        }
         let range = self.target(range_utf16);
         if !self.replace(range.clone(), new) {
             return false;
         }
+        self.grew = false;
         self.marked = (!new.is_empty()).then(|| range.start..range.start + new.len());
         if let Some(s) = new_selected_utf16 {
             let start = self.utf16_at_bytes(range.start);
@@ -725,6 +790,75 @@ mod tests {
     const THAI: &str = "สวัสดี";
     /// A thumbs-up with a skin tone: two code points, 4 bytes and 2 units each.
     const THUMB: &str = "👍🏽";
+
+    /// `typed` typed at the end of nothing, with `rest` filled in.
+    fn filled(typed: &str, rest: &str) -> FieldText {
+        let mut t = FieldText::default();
+        assert!(t.insert(typed) && t.complete(rest));
+        t
+    }
+
+    #[test]
+    fn a_filled_in_part_is_selected_and_the_next_key_types_over_it() {
+        let mut t = filled("gem", "ini.google.com");
+        assert_eq!(t.text(), "gemini.google.com");
+        assert_eq!(t.selected_text(), Some("ini.google.com"));
+        assert_eq!(t.typed(), "gem");
+        assert!(t.insert("s"));
+        assert_eq!((t.text(), t.typed(), t.grew()), ("gems", "gems", true));
+    }
+
+    #[test]
+    fn a_deletion_takes_the_filled_in_part_away_and_nothing_is_filled_in_again() {
+        for delete in [FieldText::backspace, FieldText::delete] {
+            let mut t = filled("gem", "ini.google.com");
+            assert!(delete(&mut t));
+            assert_eq!((t.text(), t.typed(), t.grew()), ("gem", "gem", false));
+            assert!(!t.complete("ini.google.com"));
+            assert_eq!(t.text(), "gem");
+        }
+    }
+
+    #[test]
+    fn moving_the_caret_takes_the_filled_in_part() {
+        for go in [FieldText::right, FieldText::end, FieldText::left] {
+            let mut t = filled("gem", "ini.google.com");
+            go(&mut t);
+            assert_eq!(t.typed(), "gemini.google.com");
+            assert_eq!(t.selected_text(), None);
+        }
+    }
+
+    #[test]
+    fn only_text_typed_at_the_end_is_filled_in() {
+        let mut t = FieldText::at_end("gem".to_owned());
+        assert!(!t.complete("ini"), "a draft put back");
+        t.home();
+        assert!(t.insert("a"));
+        assert!(!t.complete("x"), "typed at the start");
+        let mut t = FieldText::default();
+        assert!(t.paste("gem"));
+        assert!(!t.complete("ini"), "pasted");
+        assert!(t.replace_and_mark_utf16(None, "i", None));
+        assert!(!t.complete("ni"), "being composed");
+        assert!(t.replace_utf16(None, "i"));
+        assert!(t.complete("ni"), "composed and committed");
+        let mut t = filled("gem", "ini");
+        assert!(!t.complete("x"), "already filled in");
+        t.home();
+        assert!(!t.complete("x"), "the caret is not at the end");
+    }
+
+    /// macOS's held-key accents replace the letter by its range while the rest is filled in.
+    #[test]
+    fn an_edit_of_what_was_typed_by_its_range_drops_the_filled_in_part() {
+        let mut t = filled("cafe", ".example");
+        assert!(t.replace_utf16(Some(&(3..4)), "\u{e9}"));
+        assert_eq!((t.text(), t.typed()), ("caf\u{e9}", "caf\u{e9}"));
+        let mut t = filled("cafe", ".example");
+        assert!(t.replace_and_mark_utf16(Some(&(3..4)), "\u{b4}", None));
+        assert_eq!(t.text(), "caf\u{b4}");
+    }
 
     fn picked(text: &str, at: usize) -> &str {
         let mut t = FieldText::with_all_selected(text.to_owned());

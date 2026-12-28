@@ -31,6 +31,12 @@
 //! (`mode_left_behind`). Neither mode writes a history row, runs a search or loads a page. Ending
 //! the edit (`end`) puts the field back in `Address`.
 //!
+//! **A site's name (address mode).** When what is typed is the start of the name of a site the person
+//! has visited or bookmarked, the rest is filled in, selected, and the site's line is the chosen one
+//! (`fill_in`): Enter opens the site's home page. To search instead, Backspace or Delete takes the
+//! filled-in part away (and it is not filled in again until more is typed), or pick the "Search for"
+//! line. Pasted text, text being composed and a private tab fill in nothing.
+//!
 //! Keys (bound in the `EmblemField` context only, so they never fire for a focused page): text
 //! through the platform input handler (so dead keys and IME work), Backspace, Delete, Left,
 //! Right, Home/End and ⌘←/⌘→, ⌥←/⌥→ (a word), each of those with ⇧ to select, ⌘A, ⌘X/⌘C/⌘V,
@@ -291,8 +297,23 @@ pub fn suggest(
         None => None,
     };
     let (lines, chosen, rows) = lines_for(mode, suggestions::lines_of(answer));
-    field.update(cx, |field, _| field.tab_rows = rows);
-    (lines, chosen)
+    let site = field.update(cx, |field, cx| {
+        field.tab_rows = rows;
+        cx.notify();
+        fill_in(mode, &mut field.buf, &lines)
+    });
+    (lines, site.or(chosen))
+}
+
+/// Fills in the rest of the site's name in the address mode, when text was just typed and the first
+/// of `lines` is a site it starts (`suggestions::completion`): that line is then the chosen one.
+fn fill_in(mode: FieldMode, buf: &mut FieldText, lines: &[Line]) -> Option<usize> {
+    if mode != FieldMode::Address || !buf.grew() {
+        return None;
+    }
+    let rest = suggestions::completion(lines, buf.typed())?;
+    buf.complete(&rest);
+    Some(0)
 }
 
 /// What happened in the field, for the window.
@@ -591,7 +612,7 @@ impl Field {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             // One line: a pasted line break becomes a space.
             let line = text.replace(['\r', '\n'], " ");
-            let changed = self.buf.insert(&line);
+            let changed = self.buf.paste(&line);
             self.edited(changed, cx);
         }
     }
@@ -1538,6 +1559,37 @@ mod tests {
             Some(json!({ "text": "", "tabs": true }))
         );
         assert_eq!(suggest_params(FieldMode::Rename(TabId(1)), "Work"), None);
+    }
+
+    /// Typing the start of a site's name fills in the rest and chooses its line; a deletion, another
+    /// mode or no such site does neither. (Mutations: the `grew` or the mode guard dropped.)
+    #[test]
+    fn a_sites_name_is_filled_in_only_as_an_address_is_typed() {
+        let lines = [Line::Url {
+            url: "https://gemini.google.com/".to_owned(),
+            title: String::new(),
+            inline: true,
+        }];
+        let mut buf = FieldText::default();
+        buf.insert("gemi");
+        let mut typed = buf.clone();
+        assert_eq!(fill_in(FieldMode::Address, &mut typed, &lines), Some(0));
+        assert_eq!(typed.text(), "gemini.google.com");
+        assert_eq!(typed.selected_text(), Some("ni.google.com"));
+        for mode in [FieldMode::SearchTabs, FieldMode::Rename(TabId(1))] {
+            let mut other = buf.clone();
+            assert_eq!(fill_in(mode, &mut other, &lines), None);
+            assert_eq!(other.text(), "gemi");
+        }
+        assert_eq!(fill_in(FieldMode::Address, &mut buf.clone(), &[]), None);
+        typed.backspace();
+        assert_eq!(fill_in(FieldMode::Address, &mut typed, &lines), None);
+        assert_eq!(typed.text(), "gemi");
+        // The whole name typed: nothing to fill in, and its line is still the chosen one.
+        let mut whole = FieldText::default();
+        whole.insert("gemini.google.com");
+        assert_eq!(fill_in(FieldMode::Address, &mut whole, &lines), Some(0));
+        assert_eq!(whole.selected_text(), None);
     }
 
     /// Search Tabs: the first row chosen (so ⌘K then Enter is the whole gesture), only tab rows;
