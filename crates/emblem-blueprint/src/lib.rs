@@ -9,6 +9,7 @@ mod budgets;
 mod fields;
 mod flags;
 mod keymap;
+mod look;
 mod newtab;
 mod settings;
 mod updates;
@@ -17,6 +18,7 @@ pub use budgets::Budgets;
 pub use fields::{FLAG_PREFIX, FieldKind, FieldMeta, HOST_SET_MAX, Section, Status, duration_text};
 pub use flags::{FlagGetter, Flags, GRADUATED};
 pub use keymap::{KeyBinding, Keymap, SystemAction, SystemKey, WindowAction, WindowKey};
+pub use look::{TintStrength, WindowStyle};
 pub use newtab::{
     NEWTAB_MAX_HIDDEN, NEWTAB_MAX_LABEL_CHARS, NEWTAB_MAX_PINS, NEWTAB_MAX_WALLPAPER_NAME,
     NEWTAB_SCRIM_DEFAULT, NEWTAB_SCRIM_MAX, NewTabCanvas, NewTabSettings, NewTabShortcut,

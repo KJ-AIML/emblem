@@ -51,7 +51,7 @@ use crate::ui::icons::{Icon, icon};
 use crate::ui::mark::{self, MarkColours, Stops};
 use crate::ui::page_slot::SharedHost;
 use crate::ui::theme::{
-    CARD_EDGE, CHROME, FRAME, NEUTRAL_CARD, PAGE, Pair, Theme, accent_swatch, frame_colours,
+    CARD_EDGE, CHROME, FRAME, Finish, NEUTRAL_CARD, PAGE, Pair, Theme, accent_swatch, frame_colours,
 };
 
 /// One command the page runs: its id and its params.
@@ -2387,7 +2387,8 @@ fn mock_window_with(
     look: &Look,
 ) -> Div {
     let dark = look.dark;
-    let tint = frame_colours(accent, dark);
+    // The preview is of a new window: the style it opens in.
+    let tint = frame_colours(accent, dark, Finish::CLASSIC);
     let tile = look.pressed;
     let tile_on = if accent == 0 {
         tile

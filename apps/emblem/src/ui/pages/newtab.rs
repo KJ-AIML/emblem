@@ -88,7 +88,9 @@ use crate::ui::split_view;
 use crate::ui::suggestions::{self, Line};
 use crate::ui::tab_row::{Stand, is_machine_host};
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::theme::{Theme, accent_swatch, current_accent, frame_colours, neutral_card};
+use crate::ui::theme::{
+    Finish, Theme, accent_swatch, current_accent, finish_of, frame_colours, neutral_card,
+};
 use crate::wiring::SystemClock;
 
 /// The most auto-history site tiles the page shows in classic 4-column mode.
@@ -658,6 +660,9 @@ pub fn set_new_tab_command(cfg: NewTabSettings) -> (&'static str, Value) {
     ("window.setNewTab", json!({ "settings": cfg }))
 }
 
+/// What stands in place of the Space's colours while Spaces is off (the drawer, Settings).
+pub const SPACES_OFF_HINT: &str = "Turn on Spaces in Settings to tint spaces.";
+
 /// Engine command that sets the current space's accent colour (0..=7).
 pub fn set_space_accent_command(accent: u8) -> (&'static str, Value) {
     ("space.setAccent", json!({ "accent": accent }))
@@ -961,6 +966,7 @@ struct DrawerProps<'a> {
 struct LookStamp {
     new_tab: NewTabSettings,
     accent: u8,
+    finish: Finish,
     spaces_on: bool,
     icons_len: usize,
 }
@@ -970,6 +976,7 @@ impl LookStamp {
         LookStamp {
             new_tab: state.settings.new_tab.clone(),
             accent: current_accent(state),
+            finish: finish_of(state),
             spaces_on: state.settings.flags.spaces,
             icons_len: state.icons.len(),
         }
@@ -1911,7 +1918,7 @@ impl NewTabPage {
                     div()
                         .text_size(px(11.5))
                         .text_color(dim)
-                        .child("Turn on Spaces in Settings to tint spaces."),
+                        .child(SPACES_OFF_HINT),
                 )
         };
 
@@ -2389,7 +2396,7 @@ impl Render for NewTabPage {
         let cfg = state.settings.new_tab.clone();
         let accent = current_accent(state);
         let spaces_on = state.settings.flags.spaces;
-        let frame = frame_colours(accent, theme.dark);
+        let frame = frame_colours(accent, theme.dark, finish_of(state));
         let drawer_open = self.drawer_open && !self.model.private;
         // #42 follow-up: keep the classic 2x4 grid clean at rest; show the `+ Add shortcut` tile
         // only while the Customize drawer is open.
@@ -3951,7 +3958,7 @@ mod tests {
     fn the_veil_is_lighter_than_the_card_in_the_dark_and_darker_in_the_light() {
         assert_eq!(veil(true), hsla(0., 0., 1., 0.06), "white at 6 %");
         for dark in [false, true] {
-            let card = frame_colours(0, dark).card;
+            let card = frame_colours(0, dark, Finish::CLASSIC).card;
             let over = card.blend(veil(dark));
             if dark {
                 assert!(over.l > card.l, "dark: {} vs {}", over.l, card.l);

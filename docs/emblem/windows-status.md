@@ -31,6 +31,10 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 
 ## Needs Mac verify (shared code)
 
+**Built on the Mac 2026-12-28, not yet run by hand on either (Mac agent, `feat/window-style`):** the window's look can be chosen in Settings > Appearance: Classic (the default, as before), Soft, Space Light, and the strength of the Space's colour.
+- Shared code only, no OS branch: `ui/theme.rs` (`Finish`, `frame_colours`, `chrome_theme`, `card_shadows`), `ui/window.rs`, `ui/tab_row.rs`, `ui/foot.rs`, `ui/field.rs`, `ui/pages/settings.rs`, and `window_style` and `tint_strength` in `emblem-blueprint`.
+- **Please check on Windows:** Classic looks as it did. In Soft and Space Light the shadow of the page's card shows around a web page (WebView2 must not cover it), its two bottom corners show no patch of another colour, and the caption buttons are readable on every colour. In Settings, Tab, Space, Return and Esc work as before.
+
 **Done on the Mac 2026-12-28; to build on Windows (Mac agent, `feat/8-clear-browsing-data`, #8, G-17):** **Clear…** on the History page clears cookies, site data and the cache too.
 - On Windows nothing changes yet: `Capabilities::clear_data` is `false`, the page offers the history's three ranges as before, and `Effect::ClearData` is refused. **Please check** that the page looks as it did.
 - **To build it:** `ICoreWebView2Profile2::ClearBrowsingDataInTimeRange` (`ClearBrowsingData` for `since` 0) on the profile of **each** key in `stores`, also one with no view. `cache` is `COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE`; `cookies` is `ALL_SITE` (check that service workers go with it). Never the kinds for passwords, autofill or history. Send `WebEvent::DataCleared` once, after the last profile's handler, then set the capability.

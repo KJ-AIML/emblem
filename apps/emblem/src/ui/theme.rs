@@ -1,9 +1,9 @@
 //! The colours of the window: one light/dark pair per colour, chosen by the system appearance
 //! (`Window::appearance`, which follows System Settings and redraws when it changes).
 
-use emblem_blueprint::TabsPosition;
+use emblem_blueprint::{TabsPosition, TintStrength, WindowStyle};
 use emblem_domain::BrowserState;
-use gpui::{Hsla, Rgba, WindowAppearance, hsla, rgba};
+use gpui::{BoxShadow, Hsla, Rgba, WindowAppearance, hsla, px, rgba};
 
 /// One colour in a light and a dark appearance (`0xRRGGBBAA`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +96,9 @@ pub struct FrameColours {
     pub sidebar_top: Hsla,
     /// The bottom of the sidebar's vertical gradient.
     pub sidebar_bottom: Hsla,
+    /// Where the gradient has reached the bottom's colour, as a part of the window's height: 1 but
+    /// for `WindowStyle::Space`, whose light has faded before the foot (`SPACE_FADE`).
+    pub fade: f32,
     /// The page's card (what shows before a page has drawn, and behind an internal page).
     pub card: Hsla,
     /// The card's edge: a veil over the frame.
@@ -154,6 +157,125 @@ const LIGHT_TINTS: [Tint; 7] = [
     Tint::new(0xf3f0f6, 0xf7f4f9, 0xfdfcfe), // Violet
 ];
 
+/// How the window is drawn (Settings > Appearance): what `frame_colours` and the chrome's views read
+/// beside the accent. `finish_of` reads it from the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Finish {
+    pub style: WindowStyle,
+    pub strength: TintStrength,
+}
+
+impl Finish {
+    /// The look Emblem has had: flat.
+    pub const CLASSIC: Finish = Finish {
+        style: WindowStyle::Classic,
+        strength: TintStrength::Medium,
+    };
+
+    /// Are the page's card and the selected tab raised by a shadow?
+    pub fn raised(self) -> bool {
+        self.style != WindowStyle::Classic
+    }
+
+    /// Does the Space's colour light the frame? Slate (accent 0, and Spaces off) has none to give.
+    pub fn lit(self, accent: u8) -> bool {
+        self.style == WindowStyle::Space && accent != 0
+    }
+}
+
+/// The finish the window is drawn in: the person's, but only with the tabs down the side. The Top
+/// window has no card and no pills, and stays as it is.
+pub fn finish_of(state: &BrowserState) -> Finish {
+    if state.settings.tabs_position == TabsPosition::Left {
+        Finish {
+            style: state.settings.window_style,
+            strength: state.settings.tint_strength,
+        }
+    } else {
+        Finish::CLASSIC
+    }
+}
+
+/// One tone of a lit frame: its HSL saturation and its WCAG relative luminance. The hue is the
+/// accent's swatch's. The luminance is given, not the lightness, so that a Space is as readable in
+/// Olive as in Blue: at one lightness the two are far apart.
+#[derive(Debug, Clone, Copy)]
+struct Tone {
+    saturation: f32,
+    luminance: f32,
+}
+
+impl Tone {
+    const fn new(saturation: f32, luminance: f32) -> Tone {
+        Tone {
+            saturation,
+            luminance,
+        }
+    }
+
+    /// The opaque colour of this tone in `hue` (degrees).
+    fn at(self, hue: f32) -> Hsla {
+        let (mut low, mut high) = (0., 1.);
+        for _ in 0..14 {
+            let middle = (low + high) * 0.5;
+            if luminance_of(hsla(hue / 360., self.saturation, middle, 1.)) < self.luminance {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        hsla(hue / 360., self.saturation, (low + high) * 0.5, 1.)
+    }
+}
+
+/// WCAG relative luminance of an opaque colour.
+fn luminance_of(colour: Hsla) -> f32 {
+    let rgb = Rgba::from(colour);
+    let linear = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+}
+
+/// The top of a lit sidebar for each strength, dark and light. Bound by the text on it: the ink on
+/// the selected pill (4.5:1) and the muted ink under the pointer (3:1 dark, 4.5:1 light), which the
+/// tests hold for every accent.
+const fn space_top(strength: TintStrength, dark: bool) -> Tone {
+    match (strength, dark) {
+        (TintStrength::Subtle, true) => Tone::new(0.28, 0.026),
+        (TintStrength::Medium, true) => Tone::new(0.36, 0.045),
+        (TintStrength::Strong, true) => Tone::new(0.44, 0.066),
+        (TintStrength::Subtle, false) => Tone::new(0.34, 0.84),
+        (TintStrength::Medium, false) => Tone::new(0.42, 0.75),
+        (TintStrength::Strong, false) => Tone::new(0.50, 0.665),
+    }
+}
+
+/// The foot of a lit sidebar and the page's card in it: the same for every strength, about as
+/// quiet as the plain tints.
+const SPACE_BOTTOM: (Tone, Tone) = (Tone::new(0.28, 0.87), Tone::new(0.17, 0.0145));
+const SPACE_CARD: (Tone, Tone) = (Tone::new(0.40, 0.975), Tone::new(0.13, 0.0098));
+
+/// Where the light of a lit sidebar has faded out, down the window's height.
+const SPACE_FADE: f32 = 0.7;
+
+/// The muted ink on a lit frame: a step stronger than `INK_DIM`, which was chosen for a frame
+/// that is nearly grey.
+const SPACE_INK_DIM: Pair = Pair::new(0x505056ff, 0xb2b2b9ff);
+
+/// The luminance `lit_accent` keeps to: at least this in the dark, at most this in the light.
+const LIT_ACCENT_LEAST: f32 = 0.18;
+const LIT_ACCENT_MOST: f32 = 0.25;
+
+/// The hairline of a raised window, as `HAIRLINE_DARK` and `HAIRLINE_LIGHT`: the shadow already
+/// sets the card off, so the line in it is quieter.
+const SOFT_HAIRLINE_DARK: f32 = 0.075;
+const SOFT_HAIRLINE_LIGHT: f32 = 0.08;
+
 /// How far from the card towards white (dark) or black (light) the hairline of a tinted frame lies:
 /// 13 % takes the neutral dark card (`PAGE`) to about the neutral rule (`RULE`), 15 % the light one.
 const HAIRLINE_DARK: f32 = 0.13;
@@ -175,17 +297,55 @@ fn mixed(from: Rgba, to: Rgba, by: f32) -> Rgba {
 }
 
 /// The frame's colours for the space with this `accent` (0 to 7, `Space::accent`; one above 7 is 7's)
-/// in a light or a dark appearance. Accent 0 (Slate, the home space's) is exactly the neutral frame
-/// of P3c: `FRAME` on both gradient stops, `PAGE`, `CARD_EDGE`, `RULE`. The others are tinted
-/// (`DARK_TINTS`, `LIGHT_TINTS`): a sidebar whose gradient goes lighter downwards, a card, and a
-/// hairline a step off the card; the card's edge stays the neutral veil, which lies on any tint.
-pub fn frame_colours(accent: u8, dark: bool) -> FrameColours {
-    let accent = usize::from(accent.min(MAX_ACCENT));
+/// in a light or a dark appearance, for a window drawn in `finish`.
+///
+/// `Classic`: accent 0 (Slate, the home space's) is exactly the neutral frame of P3c: `FRAME` on both
+/// gradient stops, `PAGE`, `CARD_EDGE`, `RULE`. The others are tinted (`DARK_TINTS`, `LIGHT_TINTS`): a
+/// sidebar whose gradient goes lighter downwards, a card, and a hairline a step off the card; the
+/// card's edge stays the neutral veil, which lies on any tint. `Soft` is the same with a quieter
+/// hairline. `Space` lights a tinted frame from the top (`space_top`) down to `SPACE_BOTTOM`; accent 0
+/// has no colour and is as in `Soft`.
+pub fn frame_colours(accent: u8, dark: bool, finish: Finish) -> FrameColours {
+    let accent = accent.min(MAX_ACCENT);
+    let plain = classic_frame(accent, dark);
+    if !finish.raised() {
+        return plain;
+    }
+    let frame = if finish.lit(accent) {
+        let (hue, _, _) = swatch_hsl(accent);
+        let pick = |(light, dark_tone): (Tone, Tone)| if dark { dark_tone } else { light };
+        FrameColours {
+            sidebar_top: space_top(finish.strength, dark).at(hue),
+            sidebar_bottom: pick(SPACE_BOTTOM).at(hue),
+            fade: SPACE_FADE,
+            card: pick(SPACE_CARD).at(hue),
+            ..plain
+        }
+    } else {
+        plain
+    };
+    let (pole, by) = if dark {
+        (rgba(0xffffffff), SOFT_HAIRLINE_DARK)
+    } else {
+        (rgba(0x000000ff), SOFT_HAIRLINE_LIGHT)
+    };
+    FrameColours {
+        hairline: mixed(frame.card.into(), pole, by).into(),
+        ..frame
+    }
+}
+
+/// The frame of `WindowStyle::Classic` (see `frame_colours`).
+fn classic_frame(accent: u8, dark: bool) -> FrameColours {
     let tints = if dark { &DARK_TINTS } else { &LIGHT_TINTS };
-    let Some(tint) = accent.checked_sub(1).and_then(|at| tints.get(at)) else {
+    let Some(tint) = usize::from(accent)
+        .checked_sub(1)
+        .and_then(|at| tints.get(at))
+    else {
         return FrameColours {
             sidebar_top: FRAME.pick(dark).into(),
             sidebar_bottom: FRAME.pick(dark).into(),
+            fade: 1.,
             card: PAGE.pick(dark).into(),
             card_edge: CARD_EDGE.pick(dark).into(),
             hairline: RULE.pick(dark).into(),
@@ -200,10 +360,47 @@ pub fn frame_colours(accent: u8, dark: bool) -> FrameColours {
     FrameColours {
         sidebar_top: opaque(tint.top).into(),
         sidebar_bottom: opaque(tint.bottom).into(),
+        fade: 1.,
         card: card.into(),
         card_edge: CARD_EDGE.pick(dark).into(),
         hairline: mixed(card, pole, by).into(),
     }
+}
+
+/// The shadow the page's card throws on the frame: none in `Classic`. A near one that draws the
+/// edge and a wide one that lifts it. It falls outside the card's box, on the frame that GPUI
+/// paints, so the web view (which lies inside the box) cannot cover it.
+pub fn card_shadows(finish: Finish, dark: bool) -> Vec<BoxShadow> {
+    if !finish.raised() {
+        return Vec::new();
+    }
+    let (near, wide) = if dark { (0.34, 0.30) } else { (0.07, 0.10) };
+    vec![
+        BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., near)).blur_radius(px(1.5)),
+        BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., wide)).blur_radius(px(11.)),
+    ]
+}
+
+/// The frame's colour in the card's two bottom corners, which the window paints over the page
+/// (`window::card_overlay`): the foot of the gradient, under the card's shadow where it has one. At
+/// its edge a blurred shadow is half as strong as in its middle.
+pub fn corner_colour(colours: &FrameColours, finish: Finish, dark: bool) -> Hsla {
+    card_shadows(finish, dark)
+        .iter()
+        .fold(colours.sidebar_bottom, |under, shadow| {
+            let shade = Rgba::from(shadow.color);
+            mixed(under.into(), Rgba { a: 1., ..shade }, shade.a * 0.5).into()
+        })
+}
+
+/// The shadow of the selected tab's pill: none in `Classic`. GPUI paints a shadow under the whole
+/// box, and the dark pill is a veil that shows it, so the dark one is faint.
+pub fn pill_shadows(finish: Finish, dark: bool) -> Vec<BoxShadow> {
+    if !finish.raised() {
+        return Vec::new();
+    }
+    let ink = if dark { 0.16 } else { 0.10 };
+    vec![BoxShadow::new(px(0.), px(1.5), hsla(0., 0., 0., ink)).blur_radius(px(3.))]
 }
 
 /// A colour `t` (0 to 1) of the way from `from` to `to`, channel by channel in sRGB (alpha too).
@@ -229,12 +426,22 @@ fn lerp_colour(from: Hsla, to: Hsla, t: f32) -> Hsla {
 /// The frame's colours `t` (0 to 1) of the way from those of accent `from` to those of accent `to`:
 /// what the window draws while the sidebar changes Space (`space_motion`). `0` is exactly
 /// `frame_colours(from)` and `1` exactly `frame_colours(to)`.
-pub fn blend_frame_colours(from: u8, to: u8, t: f32, dark: bool) -> FrameColours {
-    let (a, b) = (frame_colours(from, dark), frame_colours(to, dark));
+pub fn blend_frame_colours(from: u8, to: u8, t: f32, dark: bool, finish: Finish) -> FrameColours {
+    let (a, b) = (
+        frame_colours(from, dark, finish),
+        frame_colours(to, dark, finish),
+    );
     let t = t.clamp(0., 1.);
     FrameColours {
         sidebar_top: lerp_colour(a.sidebar_top, b.sidebar_top, t),
         sidebar_bottom: lerp_colour(a.sidebar_bottom, b.sidebar_bottom, t),
+        fade: if t <= 0. {
+            a.fade
+        } else if t >= 1. {
+            b.fade
+        } else {
+            a.fade + (b.fade - a.fade) * t
+        },
         card: lerp_colour(a.card, b.card, t),
         card_edge: lerp_colour(a.card_edge, b.card_edge, t),
         hairline: lerp_colour(a.hairline, b.hairline, t),
@@ -252,17 +459,60 @@ pub fn current_accent(state: &BrowserState) -> u8 {
     }
 }
 
+/// The theme of the window's own chrome: the sidebar, the toolbar, the address pill, the foot and the
+/// Settings page. The appearance's, with the person's finish; on a lit frame also a stronger muted ink
+/// and the Space's colour as the accent (a switch that is on, the line of a loading page, a focus
+/// ring).
+pub fn chrome_theme(appearance: WindowAppearance, state: &BrowserState) -> Theme {
+    let dark = Theme::for_appearance(appearance).dark;
+    finished_theme(dark, finish_of(state), current_accent(state))
+}
+
+/// `chrome_theme`, from what it reads.
+fn finished_theme(dark: bool, finish: Finish, accent: u8) -> Theme {
+    let theme = Theme {
+        finish,
+        ..Theme::new(dark)
+    };
+    if !finish.lit(accent) {
+        return theme;
+    }
+    Theme {
+        ink_dim: SPACE_INK_DIM.pick(dark),
+        accent: lit_accent(accent, dark).into(),
+        ..theme
+    }
+}
+
+/// The accent of a lit window: the Space's swatch, darkened in the light and lightened in the dark
+/// where it would be fainter than 3:1 on the card.
+fn lit_accent(accent: u8, dark: bool) -> Hsla {
+    let swatch = accent_swatch(accent);
+    let (hue, saturation, _) = swatch_hsl(accent);
+    let luminance = luminance_of(swatch);
+    let held = if dark {
+        luminance.max(LIT_ACCENT_LEAST)
+    } else {
+        luminance.min(LIT_ACCENT_MOST)
+    };
+    if held == luminance {
+        swatch
+    } else {
+        Tone::new(saturation, held).at(hue)
+    }
+}
+
 /// The theme for what is drawn ON the page's card in the Left window (P6 review theme L2): the bars
 /// inside it (bookmarks, notice, blocked pop-ups) take the space's card as their ground and its
 /// hairline as their line, so the tint does not stop at the toolbar. (The internal pages paint no
 /// ground of their own: the page slot's, the card, shows.) The Top window has no card and keeps the
 /// neutral greys.
 pub fn card_theme(appearance: WindowAppearance, state: &BrowserState) -> Theme {
-    let theme = Theme::for_appearance(appearance);
+    let theme = chrome_theme(appearance, state);
     if state.settings.tabs_position != TabsPosition::Left {
         return theme;
     }
-    let frame = frame_colours(current_accent(state), theme.dark);
+    let frame = frame_colours(current_accent(state), theme.dark, theme.finish);
     Theme {
         bar: frame.card.into(),
         rule: frame.hairline.into(),
@@ -285,10 +535,20 @@ const SWATCHES: [(f32, f32, f32); 8] = [
     (268., 0.62, 0.64), // Violet
 ];
 
+/// The hue (degrees), saturation and lightness of `accent`'s swatch.
+fn swatch_hsl(accent: u8) -> (f32, f32, f32) {
+    SWATCHES[usize::from(accent).min(SWATCHES.len() - 1)]
+}
+
+/// The knob of a switch: white, on or off, in both appearances.
+pub fn switch_knob() -> Hsla {
+    hsla(0., 0., 1., 1.)
+}
+
 /// The colour a space's swatch is drawn in, for `accent` 0 to 7 (one above 7 is 7's). Opaque, and
 /// the same in a light and a dark appearance.
 pub fn accent_swatch(accent: u8) -> Hsla {
-    let (hue, saturation, lightness) = SWATCHES[usize::from(accent).min(SWATCHES.len() - 1)];
+    let (hue, saturation, lightness) = swatch_hsl(accent);
     hsla(hue / 360., saturation, lightness, 1.)
 }
 
@@ -296,6 +556,9 @@ pub fn accent_swatch(accent: u8) -> Hsla {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     pub dark: bool,
+    /// How the chrome is drawn. `Classic` but in `chrome_theme` and `card_theme`: a card, a menu or
+    /// a prompt over the window is not restyled.
+    pub finish: Finish,
     pub chrome: Rgba,
     /// The ground of a bar inside the page's card: the bookmarks bar, the notice and the pop-up
     /// bar. The neutral chrome here; `card_theme` makes it the space's card in the Left window.
@@ -329,6 +592,7 @@ impl Theme {
     pub fn new(dark: bool) -> Theme {
         Theme {
             dark,
+            finish: Finish::CLASSIC,
             chrome: CHROME.pick(dark),
             bar: CHROME.pick(dark),
             page: PAGE.pick(dark),
@@ -360,21 +624,29 @@ pub(super) mod measure {
 
     /// WCAG relative luminance of an opaque colour.
     pub fn luminance(colour: Hsla) -> f32 {
-        let rgb = Rgba::from(colour);
-        let linear = |c: f32| {
-            if c <= 0.040_45 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+        super::luminance_of(colour)
     }
 
     /// The contrast ratio of two opaque colours, 1 to 21.
     pub fn contrast(a: Hsla, b: Hsla) -> f32 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Every way to draw the window: each style at each strength.
+    pub fn finishes() -> Vec<super::Finish> {
+        let mut all = Vec::new();
+        for style in super::WindowStyle::ALL {
+            for strength in super::TintStrength::ALL {
+                all.push(super::Finish { style, strength });
+            }
+        }
+        all
+    }
+
+    /// The chrome's theme of a Space with `accent` in `finish`.
+    pub fn chrome(dark: bool, finish: super::Finish, accent: u8) -> super::Theme {
+        super::finished_theme(dark, finish, accent)
     }
 
     /// `veil` (its own alpha) laid over the opaque `base`: opaque.
@@ -448,24 +720,27 @@ mod tests {
         for dark in [false, true] {
             for (from, to) in [(0u8, 6u8), (3, 5), (7, 0)] {
                 assert_eq!(
-                    blend_frame_colours(from, to, 0., dark),
-                    frame_colours(from, dark)
+                    blend_frame_colours(from, to, 0., dark, Finish::CLASSIC),
+                    frame_colours(from, dark, Finish::CLASSIC)
                 );
                 assert_eq!(
-                    blend_frame_colours(from, to, 1., dark),
-                    frame_colours(to, dark)
+                    blend_frame_colours(from, to, 1., dark, Finish::CLASSIC),
+                    frame_colours(to, dark, Finish::CLASSIC)
                 );
                 // Out of range is held at the ends.
                 assert_eq!(
-                    blend_frame_colours(from, to, -4., dark),
-                    frame_colours(from, dark)
+                    blend_frame_colours(from, to, -4., dark, Finish::CLASSIC),
+                    frame_colours(from, dark, Finish::CLASSIC)
                 );
                 assert_eq!(
-                    blend_frame_colours(from, to, 9., dark),
-                    frame_colours(to, dark)
+                    blend_frame_colours(from, to, 9., dark, Finish::CLASSIC),
+                    frame_colours(to, dark, Finish::CLASSIC)
                 );
-                let (a, b) = (frame_colours(from, dark), frame_colours(to, dark));
-                let mid = blend_frame_colours(from, to, 0.5, dark);
+                let (a, b) = (
+                    frame_colours(from, dark, Finish::CLASSIC),
+                    frame_colours(to, dark, Finish::CLASSIC),
+                );
+                let mid = blend_frame_colours(from, to, 0.5, dark, Finish::CLASSIC);
                 let (ra, rb, rm) = (
                     Rgba::from(a.sidebar_top),
                     Rgba::from(b.sidebar_top),
@@ -495,6 +770,7 @@ mod tests {
         FrameColours {
             sidebar_top: FRAME.pick(dark).into(),
             sidebar_bottom: FRAME.pick(dark).into(),
+            fade: 1.,
             card: PAGE.pick(dark).into(),
             card_edge: CARD_EDGE.pick(dark).into(),
             hairline: RULE.pick(dark).into(),
@@ -506,18 +782,31 @@ mod tests {
     #[test]
     fn accent_zero_is_exactly_the_neutral_frame_of_today() {
         for dark in [false, true] {
-            assert_eq!(frame_colours(0, dark), neutral(dark), "dark {dark}");
+            assert_eq!(
+                frame_colours(0, dark, Finish::CLASSIC),
+                neutral(dark),
+                "dark {dark}"
+            );
         }
         // The two appearances differ (the colours are picked, not fixed).
-        assert_ne!(frame_colours(0, false), frame_colours(0, true));
+        assert_ne!(
+            frame_colours(0, false, Finish::CLASSIC),
+            frame_colours(0, true, Finish::CLASSIC)
+        );
     }
 
     /// An accent past the last is the last's, as for the swatches and as a stored space is clamped.
     #[test]
     fn an_accent_past_the_last_is_the_last() {
         for dark in [false, true] {
-            assert_eq!(frame_colours(8, dark), frame_colours(7, dark));
-            assert_eq!(frame_colours(u8::MAX, dark), frame_colours(7, dark));
+            assert_eq!(
+                frame_colours(8, dark, Finish::CLASSIC),
+                frame_colours(7, dark, Finish::CLASSIC)
+            );
+            assert_eq!(
+                frame_colours(u8::MAX, dark, Finish::CLASSIC),
+                frame_colours(7, dark, Finish::CLASSIC)
+            );
         }
     }
 
@@ -562,10 +851,10 @@ mod tests {
     #[test]
     fn each_tinted_accent_has_its_own_frame_and_a_gradient_that_lightens_downwards() {
         for dark in [false, true] {
-            let flat = frame_colours(0, dark);
+            let flat = frame_colours(0, dark, Finish::CLASSIC);
             assert_eq!(flat.sidebar_top, flat.sidebar_bottom, "Slate is flat");
             for accent in 1..=7 {
-                let colours = frame_colours(accent, dark);
+                let colours = frame_colours(accent, dark, Finish::CLASSIC);
                 for (tone, neutral) in stops(colours).into_iter().zip(stops(flat)) {
                     assert_ne!(tone, neutral, "accent {accent}, dark {dark}");
                 }
@@ -574,7 +863,7 @@ mod tests {
                     "accent {accent}, dark {dark}: the bottom is lighter than the top"
                 );
                 for other in accent + 1..=7 {
-                    let theirs = frame_colours(other, dark);
+                    let theirs = frame_colours(other, dark, Finish::CLASSIC);
                     for (mine, their) in stops(colours).into_iter().zip(stops(theirs)) {
                         assert_ne!(mine, their, "accents {accent} and {other}, dark {dark}");
                     }
@@ -598,7 +887,7 @@ mod tests {
     fn the_hairline_is_a_step_off_the_card_in_the_direction_the_neutral_one_is() {
         for dark in [false, true] {
             for accent in 0..=7 {
-                let colours = frame_colours(accent, dark);
+                let colours = frame_colours(accent, dark, Finish::CLASSIC);
                 let lighter = luminance(colours.hairline) > luminance(colours.card);
                 assert_eq!(lighter, dark, "accent {accent}, dark {dark}");
             }
@@ -620,7 +909,7 @@ mod tests {
     /// either side of both.
     #[test]
     fn maroon_and_teal_read_as_the_two_references_in_dark_mode() {
-        let maroon = frame_colours(1, true);
+        let maroon = frame_colours(1, true, Finish::CLASSIC);
         assert!(
             near(maroon.sidebar_top, [0x2b, 0x1d, 0x1d], 8.0),
             "{:?}",
@@ -636,7 +925,7 @@ mod tests {
             "{:?}",
             rgb8(maroon.card)
         );
-        let teal = frame_colours(5, true);
+        let teal = frame_colours(5, true, Finish::CLASSIC);
         assert!(
             near(teal.sidebar_top, [0x15, 0x18, 0x18], 3.0),
             "{:?}",
@@ -675,7 +964,10 @@ mod tests {
         ];
         for dark in [false, true] {
             for (accent, hue) in HUES {
-                for (at, tone) in stops(frame_colours(accent, dark)).into_iter().enumerate() {
+                for (at, tone) in stops(frame_colours(accent, dark, Finish::CLASSIC))
+                    .into_iter()
+                    .enumerate()
+                {
                     let is_card = at == 2;
                     let (h, s, l) = hsl_of(tone);
                     let rgb = rgb8(tone);
@@ -703,30 +995,207 @@ mod tests {
     #[test]
     fn text_stays_readable_on_every_accent_in_both_appearances() {
         for dark in [false, true] {
-            let theme = Theme::new(dark);
-            for accent in 0..=7 {
-                let colours = frame_colours(accent, dark);
+            for (finish, accent) in every_look() {
+                let theme = finished_theme(dark, finish, accent);
+                let colours = frame_colours(accent, dark, finish);
                 for (name, tone) in [
                     ("sidebar top", colours.sidebar_top),
                     ("sidebar bottom", colours.sidebar_bottom),
                     ("card", colours.card),
                 ] {
+                    let ctx = format!("{finish:?}, accent {accent}, dark {dark}, {name}");
                     let primary = contrast(theme.ink.into(), tone);
                     let muted = contrast(theme.ink_dim.into(), tone);
-                    assert!(
-                        primary >= 4.5,
-                        "accent {accent}, dark {dark}, {name}: primary {primary:.2}"
+                    let least = if dark { 3.0 } else { 4.5 };
+                    assert!(primary >= 4.5, "{ctx}: primary {primary:.2}");
+                    assert!(muted >= least, "{ctx}: muted {muted:.2}");
+                }
+            }
+        }
+    }
+
+    use super::measure::{contrast, finishes, luminance};
+
+    /// Each finish with each accent.
+    fn every_look() -> Vec<(Finish, u8)> {
+        finishes()
+            .into_iter()
+            .flat_map(|finish| (0..=MAX_ACCENT).map(move |accent| (finish, accent)))
+            .collect()
+    }
+
+    fn finish(style: WindowStyle, strength: TintStrength) -> Finish {
+        Finish { style, strength }
+    }
+
+    /// Classic is the window as it was, whatever the strength is set to: the flat frame's own
+    /// colours to the foot, no shadow, the corner in the foot's colour, the plain theme.
+    #[test]
+    fn classic_is_flat_at_every_strength() {
+        for dark in [false, true] {
+            for strength in TintStrength::ALL {
+                let classic = finish(WindowStyle::Classic, strength);
+                assert!(card_shadows(classic, dark).is_empty());
+                assert!(pill_shadows(classic, dark).is_empty());
+                for accent in 0..=MAX_ACCENT {
+                    let colours = frame_colours(accent, dark, classic);
+                    assert_eq!(colours, classic_frame(accent, dark));
+                    assert_eq!(colours.fade, 1.);
+                    assert_eq!(
+                        corner_colour(&colours, classic, dark),
+                        colours.sidebar_bottom
                     );
-                    assert!(
-                        muted >= 3.0,
-                        "accent {accent}, dark {dark}, {name}: muted {muted:.2}"
+                    let theme = finished_theme(dark, classic, accent);
+                    assert_eq!(
+                        Theme {
+                            finish: Finish::CLASSIC,
+                            ..theme
+                        },
+                        Theme::new(dark)
                     );
                 }
             }
         }
     }
 
-    use super::measure::{contrast, luminance};
+    /// Soft keeps Classic's tints and only softens the line and adds the shadows; a Space with no
+    /// colour is drawn as in Soft under Space Light too.
+    #[test]
+    fn soft_keeps_the_tints_and_slate_stays_neutral_under_space_light() {
+        for dark in [false, true] {
+            for strength in TintStrength::ALL {
+                let soft = finish(WindowStyle::Soft, strength);
+                let space = finish(WindowStyle::Space, strength);
+                for accent in 0..=MAX_ACCENT {
+                    let (plain, raised) = (
+                        classic_frame(accent, dark),
+                        frame_colours(accent, dark, soft),
+                    );
+                    assert_ne!(raised.hairline, plain.hairline);
+                    assert_eq!(
+                        FrameColours {
+                            hairline: plain.hairline,
+                            ..raised
+                        },
+                        plain
+                    );
+                    let line = |c: &FrameColours| contrast(c.hairline, c.card);
+                    assert!(
+                        line(&raised) < line(&plain),
+                        "accent {accent}, dark {dark}: softer"
+                    );
+                }
+                assert_eq!(frame_colours(0, dark, space), frame_colours(0, dark, soft));
+                assert_eq!(
+                    finished_theme(dark, space, 0).ink_dim,
+                    Theme::new(dark).ink_dim
+                );
+                assert_eq!(card_shadows(soft, dark).len(), 2);
+                assert_eq!(pill_shadows(space, dark).len(), 1);
+            }
+        }
+    }
+
+    /// Space Light is lit from the top: the top has more of the colour than the foot (and than the
+    /// Classic tint), a stronger strength more than a weaker one; the foot and the card do not
+    /// depend on the strength, and every accent has a frame of its own.
+    #[test]
+    fn space_light_fades_down_and_each_strength_is_a_step_stronger() {
+        for dark in [false, true] {
+            // How far the top is from the foot, in luminance.
+            let depth = |accent: u8, strength: TintStrength| {
+                let c = frame_colours(accent, dark, finish(WindowStyle::Space, strength));
+                contrast(c.sidebar_top, c.sidebar_bottom)
+            };
+            for accent in 1..=MAX_ACCENT {
+                let [subtle, medium, strong] = TintStrength::ALL.map(|s| depth(accent, s));
+                let ctx =
+                    format!("accent {accent}, dark {dark}: {subtle:.2} {medium:.2} {strong:.2}");
+                assert!(medium > subtle + 0.05 && strong > medium + 0.05, "{ctx}");
+                let of = |s| frame_colours(accent, dark, finish(WindowStyle::Space, s));
+                let (weak, full) = (of(TintStrength::Subtle), of(TintStrength::Strong));
+                assert_eq!(
+                    FrameColours {
+                        sidebar_top: full.sidebar_top,
+                        ..weak
+                    },
+                    full,
+                    "accent {accent}, dark {dark}: only the top differs"
+                );
+                assert!(full.fade < 1.);
+                for other in accent + 1..=MAX_ACCENT {
+                    let theirs = frame_colours(
+                        other,
+                        dark,
+                        finish(WindowStyle::Space, TintStrength::Medium),
+                    );
+                    assert_ne!(of(TintStrength::Medium).sidebar_top, theirs.sidebar_top);
+                }
+            }
+        }
+    }
+
+    /// The change of Space blends a lit frame as it does a flat one: from the one's own colours
+    /// exactly to the other's, also to and from a Space with no colour, whose light ends elsewhere.
+    #[test]
+    fn the_blend_of_a_lit_frame_starts_and_ends_on_the_spaces_own() {
+        for dark in [false, true] {
+            for finish in finishes() {
+                for (from, to) in [(0u8, 6u8), (3, 5), (7, 0)] {
+                    let (a, b) = (
+                        frame_colours(from, dark, finish),
+                        frame_colours(to, dark, finish),
+                    );
+                    assert_eq!(blend_frame_colours(from, to, 0., dark, finish), a);
+                    assert_eq!(blend_frame_colours(from, to, 1., dark, finish), b);
+                    let mid = blend_frame_colours(from, to, 0.5, dark, finish);
+                    assert!((mid.fade - (a.fade + b.fade) * 0.5).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    /// The accent (a switch that is on, a focus ring, the loading line) is at least 3:1 on the card.
+    #[test]
+    fn the_accent_shows_on_the_card_in_every_look() {
+        for dark in [false, true] {
+            for (finish, accent) in every_look() {
+                let theme = finished_theme(dark, finish, accent);
+                let card = frame_colours(accent, dark, finish).card;
+                let ratio = contrast(theme.accent.into(), card);
+                assert!(
+                    ratio >= 3.,
+                    "{finish:?}, accent {accent}, dark {dark}: {ratio:.2}"
+                );
+            }
+        }
+    }
+
+    /// The finish is the person's with the tabs on the left, and Classic with them on top (that
+    /// window has no card and no pills). With Spaces off nothing is lit.
+    #[test]
+    fn the_finish_is_the_persons_with_the_tabs_on_the_left_only() {
+        let mut state = state_with(true, [6, 0, 0], 1);
+        state.settings.window_style = WindowStyle::Space;
+        state.settings.tint_strength = TintStrength::Strong;
+        state.settings.tabs_position = TabsPosition::Left;
+        assert_eq!(
+            finish_of(&state),
+            finish(WindowStyle::Space, TintStrength::Strong)
+        );
+        assert!(finish_of(&state).lit(current_accent(&state)));
+        state.settings.flags.spaces = false;
+        assert!(!finish_of(&state).lit(current_accent(&state)));
+        state.settings.flags.spaces = true;
+        state.settings.tabs_position = TabsPosition::Top;
+        assert_eq!(finish_of(&state), Finish::CLASSIC);
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            assert_eq!(
+                chrome_theme(appearance, &state),
+                Theme::for_appearance(appearance)
+            );
+        }
+    }
 
     /// P6 review L1: the muted ink is small text (11 to 13 pt: tile labels, hints, the subdomain, the
     /// "…" of the bar, a menu's status lines), so in the light appearance it is held to the 4.5:1 of
@@ -764,7 +1233,7 @@ mod tests {
         let dim: Hsla = INK_DIM.pick(false).into();
         let mut grounds: Vec<(String, Hsla)> = Vec::new();
         for accent in 0..=7 {
-            let colours = frame_colours(accent, false);
+            let colours = frame_colours(accent, false, Finish::CLASSIC);
             grounds.push((format!("accent {accent} sidebar top"), colours.sidebar_top));
             grounds.push((
                 format!("accent {accent} sidebar bottom"),
@@ -843,7 +1312,7 @@ mod tests {
             assert!(ink >= 4.5, "dark {dark}: ink {ink:.2}");
             assert!(dim >= 3.0, "dark {dark}: muted {dim:.2}");
             for accent in 0..8 {
-                let page = frame_colours(accent, dark).card;
+                let page = frame_colours(accent, dark, Finish::CLASSIC).card;
                 let step = contrast(card, page);
                 assert!(step >= 1.05, "accent {accent}, dark {dark}: {step:.3}");
             }
@@ -898,7 +1367,7 @@ mod tests {
             for accent in 0..=7u8 {
                 let mut state = state_with(true, [accent, 0, 0], 1);
                 state.settings.tabs_position = emblem_blueprint::TabsPosition::Left;
-                let frame = frame_colours(accent, dark);
+                let frame = frame_colours(accent, dark, Finish::CLASSIC);
                 let theme = card_theme(appearance, &state);
                 let ctx = format!("accent {accent}, dark {dark}");
                 assert_eq!(theme.bar, Rgba::from(frame.card), "{ctx}");
@@ -912,7 +1381,7 @@ mod tests {
                 let mut off = state_with(false, [accent, accent, accent], 1);
                 off.settings.tabs_position = emblem_blueprint::TabsPosition::Left;
                 let theme = card_theme(appearance, &off);
-                let plain = frame_colours(0, dark);
+                let plain = frame_colours(0, dark, Finish::CLASSIC);
                 assert_eq!(theme.bar, Rgba::from(plain.card), "flag off, {ctx}");
                 assert_eq!(theme.rule, Rgba::from(plain.hairline), "flag off, {ctx}");
             }
