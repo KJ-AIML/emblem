@@ -25,9 +25,14 @@ The owner asked for a finished version of the look Emblem has, not a new one, an
 ## Checked by breaking it
 A top too bright for its text, Classic drawn raised, and the styles drawn with the tabs on top: each made two or more tests fail, and was put back.
 
+## In the real Mac app (a test world)
+- Pictures of Classic, Soft, Space Light and its Strong, dark and light: as designed. The page does not cover the card's shadow, and its bottom corners are clean.
+- By mouse: each style, a colour, Strong, another Space (each Space its own colour), and the choice is there after a relaunch. Strength is dim under Soft.
+- Settings in a 640-point window: the controls go under their words. With the tabs on top the window is as before and Settings says the styles need the tabs on the left.
+
 ## Not run
-- The real app. How it looks, that the page does not cover the card's shadow, the change of Space in Space Light, and the keyboard in Settings are still to be checked by hand. By the code the shadow lies outside the card's box, where no web view is.
-- Windows, but for clippy of the crates that can be checked from a Mac.
+- The app on Windows; what it must look at is in `windows-status.md`.
+- VoiceOver.
 
 ## Still open
 - Glass (the desktop through the sidebar) is a later piece of work, for the Mac only. It is not shown.
