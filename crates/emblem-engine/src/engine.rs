@@ -200,15 +200,32 @@ enum Answer {
 /// The most notes about held agent calls the engine keeps until the app takes them.
 const MAX_AGENT_NOTES: usize = 64;
 
-/// Is the selected tab the downloads page?
+/// Does a window show the downloads page?
 fn downloads_page_shown(state: &BrowserState) -> bool {
-    state.strip.selected_tab().is_some_and(|t| {
-        t.life == Life::Internal
-            && t.url
-                .as_ref()
-                .and_then(emblem_domain::InternalPage::from_url)
-                == Some(emblem_domain::InternalPage::Downloads)
-    })
+    state
+        .window_views()
+        .iter()
+        .filter_map(|window| window.strip.selected_tab())
+        .any(|t| {
+            t.life == Life::Internal
+                && t.url
+                    .as_ref()
+                    .and_then(emblem_domain::InternalPage::from_url)
+                    == Some(emblem_domain::InternalPage::Downloads)
+        })
+}
+
+/// The tab a call names: the first of the command's params whose type is a tab id (its schema says
+/// so, so a download's `id` is not taken for one), or the tab a web event is about.
+fn tab_of_call(spec: &crate::CommandSpec, id: &str, params: &Value) -> Option<TabId> {
+    let tab = |value: Option<&Value>| value.and_then(Value::as_u64).map(TabId);
+    if id == WEB_EVENT_COMMAND {
+        let event = params.get("event")?;
+        return tab(event.get("tab")).or_else(|| tab(event.get("opener")));
+    }
+    spec.tab_params()
+        .iter()
+        .find_map(|name| tab(params.get(name)))
 }
 
 /// The registry, the state and the replies still owed. See the module docs for what `execute`
@@ -347,7 +364,66 @@ impl Engine {
 
     /// `run_command`; `confirmed`: a held agent call the person allowed (ADR-010 decision 5,
     /// `confirm`), which passes the consequential gate once. Every other gate runs again.
+    ///
+    /// **Several windows (#29).** A command about a tab of a window that is not in front runs for
+    /// that window (`BrowserState::act_for`): the state's own fields are that window's while it runs
+    /// and while its events and effects are carried out. The window in front stays in front, unless
+    /// the command itself opened, closed or focused one.
     fn run_command_as(
+        &mut self,
+        id: &str,
+        params: Value,
+        call: Call,
+        confirmed: bool,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) -> Result<Outcome<Value>, EngineError> {
+        let elsewhere = self.window_of_call(id, &params, &call);
+        let here = self.state.windows.current();
+        let acting = elsewhere.is_some_and(|window| self.state.act_for(window));
+        let out = self.run_command_here(id, params, call, confirmed, web, host);
+        if acting && elsewhere == Some(self.state.windows.current()) {
+            // Back to the window this call found: the front one, or the one an outer call acts for.
+            if here == self.state.windows.front() {
+                self.state.stop_acting();
+            } else {
+                self.state.act_for(here);
+            }
+        }
+        out
+    }
+
+    /// The window a call is about when that is not the state's current one: the one that holds the
+    /// tab it names. For a new tab of an agent session, the one that has tabs of the space it opens
+    /// in, so a session's tabs stay together. `None` with one window, at the cost of one check.
+    fn window_of_call(
+        &self,
+        id: &str,
+        params: &Value,
+        call: &Call,
+    ) -> Option<emblem_primitives::WindowId> {
+        if !self.state.windows.several() {
+            return None;
+        }
+        let window = if id == "tab.new" && call.agent().is_some() {
+            let agent = self.state.spaces.agent_space()?.id;
+            let views = self.state.window_views();
+            let shows = views.iter().find(|w| w.space == agent);
+            let holds = || {
+                views
+                    .iter()
+                    .find(|w| w.parked.get(&agent).is_some_and(|s| !s.tabs.is_empty()))
+            };
+            shows.or_else(holds)?.id
+        } else {
+            let tab = tab_of_call(self.registry.get(id)?, id, params)?;
+            self.state.window_of(tab)?
+        };
+        (window != self.state.windows.current()).then_some(window)
+    }
+
+    /// `run_command_as`, for the window the state's own fields belong to.
+    fn run_command_here(
         &mut self,
         id: &str,
         params: Value,
@@ -973,21 +1049,24 @@ impl Engine {
             }
             _ => return,
         };
-        let mut due = lifecycle::due_if_nothing_floated(
-            &self.state.strip,
-            now,
-            &self.state.settings,
-            pressure,
-        );
-        // The tabs of the spaces that are not shown are slept by the same call: a floating video
-        // there is kept the same way.
-        for strip in self.state.parked.values() {
-            due.extend(lifecycle::due_parked_if_nothing_floated(
-                strip,
+        let mut due = Vec::new();
+        for window in self.state.window_views() {
+            due.extend(lifecycle::due_if_nothing_floated(
+                window.strip,
                 now,
                 &self.state.settings,
                 pressure,
             ));
+            // The tabs of the spaces that are not shown are slept by the same call: a floating video
+            // there is kept the same way.
+            for strip in window.parked.values() {
+                due.extend(lifecycle::due_parked_if_nothing_floated(
+                    strip,
+                    now,
+                    &self.state.settings,
+                    pressure,
+                ));
+            }
         }
         for tab in due {
             // A port call like any other (R5): a panic in it is no answer.
@@ -1011,14 +1090,14 @@ impl Engine {
         }
     }
 
-    /// The tabs whose pages are on screen: the selected one, and the other page of its pair.
+    /// The tabs whose pages are on screen: in each window the selected one, and the other page of its
+    /// pair.
     fn tabs_on_screen(&self) -> Vec<TabId> {
-        let strip = &self.state.strip;
-        strip
-            .tabs
+        let split_on = self.state.settings.flags.split_view;
+        self.state
+            .window_views()
             .iter()
-            .map(|t| t.id)
-            .filter(|id| self.state.on_screen(*id))
+            .flat_map(|window| window.strip.on_screen(split_on).iter())
             .collect()
     }
 
@@ -1590,8 +1669,8 @@ impl Engine {
         if let Effect::CreateReaderView { tab, .. } = effect {
             let reader = self
                 .state
-                .strip
-                .get(*tab)
+                .strip_holding(*tab)
+                .and_then(|strip| strip.get(*tab))
                 .is_some_and(|t| t.is_reader() && t.life != Life::Internal);
             return (!reader).then(|| {
                 EngineError::new(
@@ -1638,7 +1717,8 @@ impl Engine {
             | Effect::KillContentForTest { tab } => (*tab, None),
             _ => return None,
         };
-        let internal_tab = self.state.strip.get(tab).is_some_and(|t| {
+        let holding = self.state.strip_holding(tab);
+        let internal_tab = holding.and_then(|strip| strip.get(tab)).is_some_and(|t| {
             t.life == Life::Internal
                 || (t.url.as_ref().is_some_and(SiteUrl::is_internal) && !t.is_reader())
         });
@@ -1673,7 +1753,8 @@ impl Engine {
         if !self.state.on_screen(*tab) {
             return false;
         }
-        let Some(t) = self.state.strip.get(*tab) else {
+        let holding = self.state.strip_holding(*tab);
+        let Some(t) = holding.and_then(|strip| strip.get(*tab)) else {
             return false;
         };
         if t.life != Life::Sleeping {

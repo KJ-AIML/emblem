@@ -27,6 +27,10 @@
 //!   of its pages among that strip's SAVED tabs, so a private or bench tab before it does not count
 //!   and a pair with a page that is not saved is not written. Absent when there is no pair: such a
 //!   document is byte for byte what it was before. 0.1.3 ignores the field and keeps both tabs.
+//! - **Several windows (#29).** The document's own tabs and spaces are those of the window that has
+//!   been open the longest (`windows[..]` holds the others, in the order they opened, and `front`
+//!   which of them was in front), so a build that knows one window reads a real one. A document of
+//!   one window is byte for byte what it was before.
 //!
 //! Reading never crashes (Review Focus 1). `from_json` returns `SessionError::Unreadable` for
 //! bytes that are not a session and `SessionError::NewerVersion` for one a later Emblem wrote, so
@@ -41,6 +45,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::Persistence;
+use crate::browser_windows::{WindowFrame, WindowView};
 use crate::internal::InternalPage;
 use crate::spaces::Spaces;
 use crate::state::BrowserState;
@@ -107,6 +112,71 @@ pub struct SessionSpace {
     pub splits: Vec<SessionPair>,
 }
 
+/// One window (#29) as the session keeps it: the fields the document has for the first one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionWindow {
+    /// The space it shows, whose tabs are `tabs`.
+    pub current_space: SpaceId,
+    pub tabs: Vec<SessionTab>,
+    /// An index into `tabs`, as for the document's own.
+    pub selected: Option<usize>,
+    /// Its tabs in the other spaces.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SessionSpace>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SessionPair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<WindowFrame>,
+}
+
+impl Default for SessionWindow {
+    /// A window with no tab, of the first space.
+    fn default() -> SessionWindow {
+        SessionWindow {
+            current_space: SpaceId::FIRST,
+            tabs: Vec::new(),
+            selected: None,
+            spaces: Vec::new(),
+            splits: Vec::new(),
+            frame: None,
+        }
+    }
+}
+
+impl SessionWindow {
+    /// The window `view`: every tab of it that is kept (`SessionDoc::capture_all`'s rules).
+    pub fn capture(view: &WindowView<'_>, known: &Spaces) -> SessionWindow {
+        let shown = SessionDoc::capture(view.strip);
+        SessionWindow {
+            current_space: view.space,
+            tabs: shown.tabs,
+            selected: shown.selected,
+            splits: shown.splits,
+            spaces: view
+                .parked
+                .iter()
+                .filter(|(id, _)| **id != view.space && known.get(**id).is_some())
+                .map(|(id, strip)| {
+                    let one = SessionDoc::capture(strip);
+                    SessionSpace {
+                        id: *id,
+                        tabs: one.tabs,
+                        selected: one.selected,
+                        splits: one.splits,
+                    }
+                })
+                .filter(|space| !space.tabs.is_empty())
+                .collect(),
+            frame: view.frame,
+        }
+    }
+
+    /// Has it no tab at all to bring back? (A window of private tabs only, R4.)
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty() && self.spaces.is_empty()
+    }
+}
+
 /// The session: the persisted tabs in strip order (pinned first) and which one was selected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionDoc {
@@ -132,6 +202,15 @@ pub struct SessionDoc {
     /// entry; `restore` keeps the pairs that hold.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub splits: Vec<SessionPair>,
+    /// Where the window was (#29). Not written while it is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<WindowFrame>,
+    /// The other windows (#29). Not written when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SessionWindow>,
+    /// Which of `windows` was in front; `None` (and not written) for the document's own window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front: Option<usize>,
 }
 
 fn is_first_space(id: &SpaceId) -> bool {
@@ -148,6 +227,9 @@ impl Default for SessionDoc {
             current_space: SpaceId::FIRST,
             spaces: Vec::new(),
             splits: Vec::new(),
+            frame: None,
+            windows: Vec::new(),
+            front: None,
         }
     }
 }
@@ -216,9 +298,8 @@ impl SessionDoc {
             version: SESSION_VERSION,
             tabs,
             selected,
-            current_space: SpaceId::FIRST,
-            spaces: Vec::new(),
             splits,
+            ..SessionDoc::default()
         }
     }
 
@@ -227,25 +308,50 @@ impl SessionDoc {
     /// every one as `capture` makes it (private and bench tabs left out, credentials removed). A space
     /// with nothing to keep leaves no entry, and neither does a strip parked under a space the list
     /// does not have.
+    ///
+    /// Of several windows (#29) that is the one open the longest, whichever is in front; the others
+    /// are `windows`. A window with nothing to keep leaves no entry (its private tabs leave no trace,
+    /// R4), and should it be the first one, the next takes its place. The saved windows that are not
+    /// open (`Windows::dormant`) follow, unchanged.
     pub fn capture_all(state: &BrowserState) -> SessionDoc {
-        let mut doc = SessionDoc::capture(&state.strip);
-        doc.current_space = state.spaces.current();
-        doc.spaces = state
-            .parked
+        let views = state.window_views();
+        let mut windows: Vec<(bool, SessionWindow)> = views
             .iter()
-            .filter(|(id, _)| **id != doc.current_space && state.spaces.get(**id).is_some())
-            .map(|(id, strip)| {
-                let one = SessionDoc::capture(strip);
-                SessionSpace {
-                    id: *id,
-                    tabs: one.tabs,
-                    selected: one.selected,
-                    splits: one.splits,
-                }
+            .map(|view| {
+                (
+                    view.id == state.windows.front(),
+                    SessionWindow::capture(view, &state.spaces),
+                )
             })
-            .filter(|space| !space.tabs.is_empty())
             .collect();
-        doc
+        if windows.iter().any(|(_, w)| !w.is_empty()) {
+            windows.retain(|(_, w)| !w.is_empty());
+        } else {
+            windows.truncate(1);
+        }
+        let front = windows.iter().position(|(front, _)| *front);
+        let mut windows = windows.into_iter().map(|(_, w)| w);
+        let first = windows.next().unwrap_or_default();
+        SessionDoc {
+            windows: windows
+                .chain(state.windows.dormant().iter().cloned())
+                .collect(),
+            front: front.and_then(|i| i.checked_sub(1)),
+            ..SessionDoc::of_window(first)
+        }
+    }
+
+    /// The document of one window.
+    fn of_window(window: SessionWindow) -> SessionDoc {
+        SessionDoc {
+            tabs: window.tabs,
+            selected: window.selected,
+            current_space: window.current_space,
+            spaces: window.spaces,
+            splits: window.splits,
+            frame: window.frame,
+            ..SessionDoc::default()
+        }
     }
 
     /// The strip this session stands for, with fresh tab ids from `ids`.
@@ -274,6 +380,9 @@ impl SessionDoc {
     ///   first space, after its own, in the order the document has them (the saved current space's
     ///   first). The selection is the first space's own, or that of the first such group when the
     ///   first space has none.
+    ///
+    /// This is the document's own window; each of `windows` is restored the same way
+    /// (`SessionWindow::restore_spaces`).
     pub fn restore_spaces(self, ids: &mut IdGen, now: Millis, known: &Spaces) -> RestoredSpaces {
         let current = known
             .get(self.current_space)
@@ -351,6 +460,9 @@ impl SessionDoc {
     ///   an entry at a time, tabs as above: an entry with no whole-number `id` or no `tabs` list,
     ///   one that is not an object, a repeat of an id and an entry for `current_space` itself (its
     ///   tabs are the document's own) are dropped; `spaces` that is not a list is none.
+    /// - `windows` is read an entry at a time, each as the document's own fields are: one that is not
+    ///   an object, has no `tabs` list or keeps no tab is dropped, and `front` follows its window. A
+    ///   `frame` that is not four numbers of a window (`WindowFrame::sane`) is none.
     pub fn from_json(bytes: &[u8]) -> Result<SessionDoc, SessionError> {
         // `serde_json` stops at a nesting depth of 128, so hostile input is an error, not a
         // stack overflow.
@@ -367,38 +479,37 @@ impl SessionDoc {
             }
             Some(_) => {}
         }
-        let Some(Value::Array(entries)) = object.remove("tabs") else {
-            return Err(SessionError::Unreadable);
-        };
-        let selected = object.get("selected").and_then(read_index);
-        let (tabs, selected, kept_at) = read_tabs(entries, selected);
-        let splits = read_splits(object.get("splits"), &kept_at);
-        // The spaces (P5): a document from before them has neither field. A `current_space` that
-        // is not a whole number is the first space; `spaces` that is not a list is none.
-        let current_space = object
-            .get("current_space")
-            .and_then(Value::as_u64)
-            .map_or(SpaceId::FIRST, SpaceId::from_raw);
-        let mut spaces: Vec<SessionSpace> = Vec::new();
-        if let Some(Value::Array(entries)) = object.remove("spaces") {
-            for entry in entries {
-                let Some(space) = read_space(entry) else {
+        let own = read_window(&mut object).ok_or(SessionError::Unreadable)?;
+        // The other windows (#29), an entry at a time. A document from before them has none.
+        let front = object.get("front").and_then(read_index);
+        let mut windows = Vec::new();
+        let mut kept_front = None;
+        if let Some(Value::Array(entries)) = object.remove("windows") {
+            for (index, entry) in entries.into_iter().enumerate() {
+                let Value::Object(mut fields) = entry else {
                     continue;
                 };
-                // The current space's tabs are the document's own, and a space is listed once.
-                if space.id != current_space && !spaces.iter().any(|s| s.id == space.id) {
-                    spaces.push(space);
+                let Some(window) = read_window(&mut fields).filter(|w| !w.is_empty()) else {
+                    continue;
+                };
+                if front == Some(index) {
+                    kept_front = Some(windows.len());
                 }
+                windows.push(window);
             }
         }
         Ok(SessionDoc {
-            version: SESSION_VERSION,
-            tabs,
-            selected,
-            current_space,
-            spaces,
-            splits,
+            windows,
+            front: kept_front,
+            ..SessionDoc::of_window(own)
         })
+    }
+}
+
+impl SessionWindow {
+    /// `SessionDoc::restore_spaces` for this window.
+    pub fn restore_spaces(self, ids: &mut IdGen, now: Millis, known: &Spaces) -> RestoredSpaces {
+        SessionDoc::of_window(self).restore_spaces(ids, now, known)
     }
 }
 
@@ -519,6 +630,47 @@ fn serialize_without_credentials<S: Serializer>(
         Some(url) => serializer.serialize_str(&url.display_without_credentials()),
         None => serializer.serialize_none(),
     }
+}
+
+/// The fields one window has, of the document itself or of an entry of `windows`. `None` with no
+/// `tabs` list.
+fn read_window(object: &mut serde_json::Map<String, Value>) -> Option<SessionWindow> {
+    let Some(Value::Array(entries)) = object.remove("tabs") else {
+        return None;
+    };
+    let selected = object.get("selected").and_then(read_index);
+    let (tabs, selected, kept_at) = read_tabs(entries, selected);
+    let splits = read_splits(object.get("splits"), &kept_at);
+    // The spaces (P5): a document from before them has neither field. A `current_space` that
+    // is not a whole number is the first space; `spaces` that is not a list is none.
+    let current_space = object
+        .get("current_space")
+        .and_then(Value::as_u64)
+        .map_or(SpaceId::FIRST, SpaceId::from_raw);
+    let mut spaces: Vec<SessionSpace> = Vec::new();
+    if let Some(Value::Array(entries)) = object.remove("spaces") {
+        for entry in entries {
+            let Some(space) = read_space(entry) else {
+                continue;
+            };
+            // The current space's tabs are the window's own, and a space is listed once.
+            if space.id != current_space && !spaces.iter().any(|s| s.id == space.id) {
+                spaces.push(space);
+            }
+        }
+    }
+    let frame = object
+        .remove("frame")
+        .and_then(|value| serde_json::from_value::<WindowFrame>(value).ok())
+        .filter(WindowFrame::sane);
+    Some(SessionWindow {
+        current_space,
+        tabs,
+        selected,
+        spaces,
+        splits,
+        frame,
+    })
 }
 
 /// `selected` as an index: a non-negative whole number that fits a `usize`.

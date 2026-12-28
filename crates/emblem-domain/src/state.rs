@@ -4,10 +4,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use emblem_blueprint::{NewTabSettings, Settings};
-use emblem_primitives::{IdGen, Millis, SpaceId, TabId};
+use emblem_primitives::{IdGen, Millis, SpaceId, TabId, WindowId};
 
 use crate::Persistence;
 use crate::bookmarks::{BookmarkId, BookmarkTree, page_to_keep};
+use crate::browser_windows::Windows;
 use crate::curtain::{Curtain, PendingPick};
 use crate::dialogs::{self, Capture, Device, Dialog};
 use crate::downloads::{DownloadEntry, DownloadState, Downloads};
@@ -61,6 +62,9 @@ pub struct BrowserState {
     /// space. `strip_holding` finds a tab in them. Their tabs are asleep or records (R1): the
     /// leaving rules of a switch and the normal sleep timer see to it.
     pub parked: BTreeMap<SpaceId, Strip>,
+    /// The browser's windows (#29). `strip`, `parked`, `spaces.current()` and `sidebar_folded` are
+    /// the front one's; the others hold theirs here (see the module docs of `windows`).
+    pub windows: Windows,
     pub settings: Settings,
     pub ids: IdGen,
     pub pressure: Pressure,
@@ -201,13 +205,16 @@ pub struct BrowserState {
 
 impl Default for BrowserState {
     fn default() -> Self {
+        let mut ids = IdGen::new();
+        let window = ids.next_window();
         BrowserState {
             strip: Strip::default(),
             spaces: Spaces::default(),
             profiles: Profiles::default(),
             parked: BTreeMap::new(),
+            windows: Windows::new(window),
             settings: Settings::default(),
-            ids: IdGen::new(),
+            ids,
             pressure: Pressure::Normal,
             history: History::default(),
             cleared_at: Millis(0),
@@ -367,34 +374,24 @@ impl BrowserState {
         self.parked.get(&aside)?.get(tab).map(|_| aside)
     }
 
-    /// The strip that holds the tab `tab` (an open one: not a tab in a closed list): the current
-    /// strip first, then the parked ones. `None` when no strip has it. A report about a tab that
-    /// is not in a space the person is looking at (a title, a load, a sound) is about the tab in
-    /// the strip this finds, never about the current strip's selection.
+    /// The strip that holds the tab `tab` (an open one: not a tab in a closed list), of any window:
+    /// the current strip first, then the parked ones, then the other windows'. `None` when no strip
+    /// has it. A report about a tab that is not in a space the person is looking at (a title, a load,
+    /// a sound) is about the tab in the strip this finds, never about the current strip's selection.
     pub fn strip_holding(&self, tab: TabId) -> Option<&Strip> {
-        if self.strip.get(tab).is_some() {
-            return Some(&self.strip);
-        }
-        self.parked.values().find(|strip| strip.get(tab).is_some())
+        self.strips().find(|strip| strip.get(tab).is_some())
     }
 
     /// `strip_holding`, to change the tab.
     pub fn strip_holding_mut(&mut self, tab: TabId) -> Option<&mut Strip> {
-        if self.strip.get(tab).is_some() {
-            return Some(&mut self.strip);
-        }
-        self.parked
-            .values_mut()
-            .find(|strip| strip.get(tab).is_some())
+        self.strips_mut().find(|strip| strip.get(tab).is_some())
     }
 
-    /// The tab with this id in any strip, open or in a closed list (`Strip::find`): the current
-    /// strip first, then the parked ones. `Event::persistence` asks it after an event is applied, so
-    /// a tab that was just closed, in whichever space, is still found.
+    /// The tab with this id in any strip of any window, open or in a closed list (`Strip::find`): the
+    /// current strip first. `Event::persistence` asks it after an event is applied, so a tab that was
+    /// just closed, in whichever space, is still found.
     pub fn find_tab(&self, tab: TabId) -> Option<&Tab> {
-        self.strip
-            .find(tab)
-            .or_else(|| self.parked.values().find_map(|strip| strip.find(tab)))
+        self.strips().find_map(|strip| strip.find(tab))
     }
 
     /// The open tab in which the web engine can ask the person about the held file `d`
@@ -409,19 +406,26 @@ impl BrowserState {
         if self.strip.get(tab).is_some() {
             return Some(self.spaces.current());
         }
-        self.parked
-            .iter()
-            .find(|(_, strip)| strip.get(tab).is_some())
-            .map(|(space, _)| *space)
+        let parked = |parked: &BTreeMap<SpaceId, Strip>| {
+            parked
+                .iter()
+                .find(|(_, strip)| strip.get(tab).is_some())
+                .map(|(space, _)| *space)
+        };
+        parked(&self.parked).or_else(|| {
+            self.windows.back().values().find_map(|w| {
+                if w.strip.get(tab).is_some() {
+                    w.space
+                } else {
+                    parked(&w.parked)
+                }
+            })
+        })
     }
 
-    /// Every open tab of every space: the current strip's, then the parked strips' in the order of
-    /// their space ids.
+    /// Every open tab of every space of every window (`strips`).
     pub fn tabs_everywhere(&self) -> impl Iterator<Item = &Tab> {
-        self.strip
-            .tabs
-            .iter()
-            .chain(self.parked.values().flat_map(|strip| strip.tabs.iter()))
+        self.strips().flat_map(|strip| strip.tabs.iter())
     }
 
     /// The failed load the window says now: the selected tab's (`Tab::failed`), with the tab. A
@@ -488,14 +492,36 @@ impl BrowserState {
             self.enter_space(SpaceId::FIRST);
         }
         if let Some(strip) = self.parked.remove(&space) {
-            for tab in strip.tabs.iter().chain(strip.closed.iter().map(|c| &c.tab)) {
-                self.readers.drop_tab(tab.id);
-                self.curtain_tabs.remove(&tab.id);
-                self.picks.remove(&tab.id);
-                self.zoom.forget_tab(tab.id);
+            self.forget_tabs_of(&strip);
+        }
+        // Another window's tabs of it go the same way. (One that shows it: `space.delete` refuses,
+        // so none does; should one, it goes to the first space.)
+        let mut gone = Vec::new();
+        for window in self.windows.back_mut().values_mut() {
+            if window.space == Some(space) {
+                window.strip.leave();
+                gone.push(std::mem::take(&mut window.strip));
+                window.space = Some(SpaceId::FIRST);
+                window.strip = window.parked.remove(&SpaceId::FIRST).unwrap_or_default();
+                window.strip.arrive();
             }
+            gone.extend(window.parked.remove(&space));
+        }
+        for strip in &gone {
+            self.forget_tabs_of(strip);
         }
         self.spaces.remove(space);
+    }
+
+    /// What the state kept for the tabs of `strip`, open or closed (readers, hidden elements, picks,
+    /// zoom), goes with them.
+    pub(crate) fn forget_tabs_of(&mut self, strip: &Strip) {
+        for tab in strip.tabs.iter().chain(strip.closed.iter().map(|c| &c.tab)) {
+            self.readers.drop_tab(tab.id);
+            self.curtain_tabs.remove(&tab.id);
+            self.picks.remove(&tab.id);
+            self.zoom.forget_tab(tab.id);
+        }
     }
 
     /// The tab `tab` moves to the end of the strip of `space` (`Event::TabMovedToSpace`), pins to the
@@ -561,14 +587,13 @@ impl BrowserState {
     }
 
     /// The tab the window says is using the camera, the microphone or the screen (#80): the selected
-    /// one if its page does, else the first one that does, in any space of the profile, so none
+    /// one if its page does, else the first one that does, in any space of the profile and any window, so none
     /// captures unseen.
     pub fn capturing_tab(&self) -> Option<&Tab> {
-        let open = std::iter::once(&self.strip).chain(self.parked.values());
         self.strip
             .selected_tab()
             .into_iter()
-            .chain(open.flat_map(|strip| &strip.tabs))
+            .chain(self.tabs_everywhere())
             .find(|t| t.hold.in_use.any())
     }
 
@@ -603,13 +628,14 @@ impl BrowserState {
         self.strip.selected_tab()?.dialogs.first()
     }
 
-    /// Is `id` on screen (split view, #28)? The selected tab of the strip on screen, plus its
-    /// partner in a pair while `split_view` is on. With this and `Strip::on_screen`, the only
-    /// place that says which tabs are `Active` (R1).
+    /// Is `id` on screen (split view, #28)? The selected tab of the strip a window shows, plus its
+    /// partner in a pair while `split_view` is on: one tab or two per window (#29). With this and
+    /// `Strip::on_screen`, the only place that says which tabs are `Active` (R1).
     pub fn on_screen(&self, id: TabId) -> bool {
-        self.strip
-            .on_screen(self.settings.flags.split_view)
-            .contains(id)
+        let split_on = self.settings.flags.split_view;
+        std::iter::once(&self.strip)
+            .chain(self.windows.back().values().map(|w| &w.strip))
+            .any(|strip| strip.on_screen(split_on).contains(id))
     }
 
     /// The pair on screen (split view, #28): the selected tab's, with the `split_view` flag on.
@@ -618,35 +644,53 @@ impl BrowserState {
         self.strip.shown_pair(self.settings.flags.split_view)
     }
 
-    /// Does any strip, the one on screen or a parked one, hold a pair?
+    /// Does any strip, one on screen or a parked one, hold a pair?
     fn any_pair(&self) -> bool {
-        !self.strip.splits.is_empty() || self.parked.values().any(|s| !s.splits.is_empty())
+        self.strips().any(|strip| !strip.splits.is_empty())
     }
 
     /// Drops the pairs that no longer hold, in every strip, and makes the on-screen tabs with a
     /// view `Active` and every other tab with a view `Background` (split view, #28; plan decision
     /// 4): the one rule for selection, close, move, a space change and the flag turning off.
     /// `apply` runs it only while some strip has (or just had) a pair, so with no pair it costs
-    /// nothing. Written per strip, so several windows (#29) can run it for each.
+    /// nothing. Every window's strips (#29) are settled the same way.
     pub fn settle_on_screen(&mut self) {
         let split_on = self.settings.flags.split_view;
-        for strip in self.parked.values_mut() {
-            strip.pairs_hold();
-            settle_strip(strip, OnScreen::default());
+        settle_window(&mut self.strip, &mut self.parked, split_on);
+        for window in self.windows.back_mut().values_mut() {
+            settle_window(&mut window.strip, &mut window.parked, split_on);
         }
-        self.strip.pairs_hold();
-        let on = self.strip.on_screen(split_on);
-        settle_strip(&mut self.strip, on);
     }
 
     /// Changes the state as `e` says. An event about a tab that is not there changes nothing.
+    /// An event about a tab of another window is applied there (#29), and which window is in front
+    /// does not change.
     pub fn apply(&mut self, e: &Event) {
         // Split view (#28): a state with a pair before or after the event is settled after it.
         let paired = self.any_pair();
-        self.apply_event(e);
+        let elsewhere = if self.windows.several() {
+            e.strip_tab()
+                .and_then(|tab| self.window_of(tab))
+                .filter(|window| *window != self.windows.current())
+        } else {
+            None
+        };
+        match elsewhere {
+            Some(window) => self.in_window(window, |st| st.apply_event(e)),
+            None => self.apply_event(e),
+        }
         if paired || self.any_pair() {
             self.settle_on_screen();
         }
+    }
+
+    /// Runs `f` with the state's own fields the window `id`'s, and puts them back.
+    fn in_window(&mut self, id: WindowId, f: impl FnOnce(&mut BrowserState)) {
+        let here = self.windows.current();
+        self.swap_window(id);
+        f(self);
+        // `f` applied an event about one tab: it opened, closed and focused no window.
+        self.swap_window(here);
     }
 
     fn apply_event(&mut self, e: &Event) {
@@ -904,10 +948,11 @@ impl BrowserState {
                 self.history.clear_since(*since);
                 // The tabs that were closed (⇧⌘T) hold addresses of pages visited: gone with any
                 // clear, whatever the range (they carry no date to cut by).
-                self.strip.closed.clear();
-                for parked in self.parked.values_mut() {
-                    parked.closed.clear();
+                // The closed windows too.
+                for strip in self.strips_mut() {
+                    strip.closed.clear();
                 }
+                self.windows.forget_closed();
                 self.history_rev = self.history_rev.wrapping_add(1);
                 self.cleared_at = self.cleared_at.max(*at);
                 // What the person did not want kept goes with it: an icon stays only for a site a
@@ -1140,6 +1185,14 @@ impl BrowserState {
             Event::SpaceRemoved { space } => self.remove_space(*space),
             Event::SpaceEntered { space } => self.enter_space(*space),
             Event::TabMovedToSpace { tab, space } => self.move_tab_to_space(*tab, *space),
+            // The windows (#29).
+            Event::WindowOpened { id, space, frame } => self.open_window(*id, *space, *frame),
+            Event::WindowFocused { id } => self.focus_window(*id),
+            Event::WindowClosed { id, kept } => self.close_window(*id, kept.as_deref().cloned()),
+            Event::WindowFramed { id, frame } => self.frame_window(*id, *frame),
+            Event::TabMovedToWindow { tab, window } => self.move_tab_to_window(*tab, *window),
+            Event::ClosedWindowTaken => self.windows.take_closed(),
+            Event::WindowsKept { dormant } => self.windows.set_dormant(dormant.clone()),
             // The profiles are the world's list; the data of a profile is not in this state's
             // tabs, so none of these touches a tab (the app swaps the rest, `enter_profile`).
             Event::ProfileAdded { profile } => self.profiles.add(profile.clone()),
@@ -1193,6 +1246,18 @@ impl BrowserState {
             }
         }
     }
+}
+
+/// `settle_on_screen` for one window: the strip it shows, and its parked ones, whose tabs are not on
+/// screen.
+fn settle_window(strip: &mut Strip, parked: &mut BTreeMap<SpaceId, Strip>, split_on: bool) {
+    for parked in parked.values_mut() {
+        parked.pairs_hold();
+        settle_strip(parked, OnScreen::default());
+    }
+    strip.pairs_hold();
+    let on = strip.on_screen(split_on);
+    settle_strip(strip, on);
 }
 
 /// `settle_on_screen` for one strip: the tabs `on` names that have a view are `Active`, every other

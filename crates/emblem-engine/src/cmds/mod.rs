@@ -72,7 +72,9 @@
 //!   (R3: `Registry::build` refuses one on the script surface), and what the forms script reports
 //!   (`vault::on_web_event`, from `tab.webEvent`);
 //! - `split` (#28, behind the `split_view` flag): the six `split.*` commands (`split.open`,
-//!   `focus`, `swap`, `separate`, `closeBoth`, `resize`), UI and SCRIPT; two pages side by side.
+//!   `focus`, `swap`, `separate`, `closeBoth`, `resize`), UI and SCRIPT; two pages side by side;
+//! - `windows` (#29, behind the `several_windows` flag): `window.new`, `focus`, `close`, `reopen`,
+//!   `list`, `setFrame` and `tab.moveToWindow`; the windows themselves are the app's to draw.
 //!
 //! **Who holds a web view (R1).** Only the tabs on screen (the selected tab, and in split view its
 //! partner: `BrowserState::on_screen`) and `Background` tabs. A command that
@@ -118,6 +120,7 @@ mod tabs;
 mod update;
 mod vault;
 mod window;
+mod windows;
 mod zoom;
 
 pub use agent::{
@@ -188,6 +191,7 @@ pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,
 };
 pub(crate) use update::{Finished, UpdateReport};
+pub use windows::{CLOSE_OTHER_WINDOWS_FIRST, LAST_WINDOW};
 pub(crate) use zoom::level_for_new_view;
 
 use emblem_domain::tabs::lifecycle;
@@ -232,6 +236,7 @@ pub fn all() -> Vec<Vec<CommandSpec>> {
         profiles::all(),
         vault::all(),
         split::all(),
+        windows::all(),
         agent::all(),
     ]
 }
@@ -600,9 +605,9 @@ mod tests {
     #[test]
     fn every_module_of_commands_has_its_group() {
         // One group per module declared above (P5 added `spaces` and `profiles`, P4 `vault`,
-        // #28 `split`, ADR-009 `agent`, #114 `live_work`): a module whose `all()` is left out of `all()` has no
+        // #28 `split`, ADR-009 `agent`, #114 `live_work`, #29 `windows`): a module whose `all()` is left out of `all()` has no
         // command.
-        assert_eq!(all().len(), 29);
+        assert_eq!(all().len(), 30);
     }
 
     #[test]

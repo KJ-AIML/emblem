@@ -190,6 +190,13 @@ impl Command for SettingsSet {
         // as it refuses a switch. Turned on again, nothing moves.
         let back_to_personal =
             old.flags.spaces && !new.flags.spaces && !ctx.state().profiles.current().is_personal();
+        // With another window open (#29), turning Spaces off would strand it in a space it cannot
+        // leave, and turning Several windows off would leave it with no way to another.
+        if (old.flags.spaces && !new.flags.spaces)
+            || (old.flags.several_windows && !new.flags.several_windows)
+        {
+            super::windows::refuse_several(ctx.state())?;
+        }
         if back_to_personal {
             refuse_private(ctx.state())?;
         } else if old.flags.spaces && !new.flags.spaces {

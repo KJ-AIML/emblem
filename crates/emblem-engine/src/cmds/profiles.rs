@@ -104,14 +104,12 @@ fn unavailable(why: &str) -> CmdError {
 /// Is a private tab open, in the current space or any other (a private tab belongs to no space
 /// and no profile on disk, R4)?
 fn private_tab_open(s: &BrowserState) -> bool {
-    s.strip
-        .tabs
-        .iter()
-        .chain(s.parked.values().flat_map(|strip| strip.tabs.iter()))
-        .any(|t| t.private)
+    s.tabs_everywhere().any(|t| t.private)
 }
 
 pub(super) fn refuse_private(s: &BrowserState) -> Result<(), CmdError> {
+    // A switch installs a whole state, with one window's tabs in it (#29).
+    super::windows::refuse_several(s)?;
     if private_tab_open(s) {
         Err(unavailable(CLOSE_PRIVATE_FIRST))
     } else {

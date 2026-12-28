@@ -170,6 +170,9 @@ pub fn field_help(field: &'static FieldMeta, pc: bool) -> &'static str {
         "flags.split_view" => {
             "Show two pages side by side: Emblem menu > Split Current Page (Ctrl+Alt+N). Both pages stay live while they are on screen, so a split costs one more page in memory."
         }
+        "flags.several_windows" => {
+            "Emblem menu > New Window opens another window with tabs of its own. The page each window shows stays live, so a window costs one more page in memory."
+        }
         "flags.passwords" => {
             "Offer to save sign-ins and offer saved accounts under sign-in fields (kept in Windows Credential Manager). While it is on, sites cannot offer passkeys or security keys in Emblem."
         }

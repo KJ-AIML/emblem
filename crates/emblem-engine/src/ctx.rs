@@ -174,6 +174,11 @@ impl<'a> Ctx<'a> {
         self.ids.next_tab()
     }
 
+    /// A fresh id for a window the command is about to open (`Event::WindowOpened`).
+    pub fn next_window_id(&mut self) -> emblem_primitives::WindowId {
+        self.ids.next_window()
+    }
+
     /// A fresh id for a pop-up the command is about to list (`Event::PopupBlocked`).
     pub fn next_popup_id(&mut self) -> PopupId {
         self.ids.next_popup()

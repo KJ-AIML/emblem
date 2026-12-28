@@ -1430,6 +1430,9 @@ impl WebEngine for WkEngine {
             // The app's: a save panel, the share picker, the agent approval sheet.
             Effect::ChooseSavePath { .. }
             | Effect::Share { .. }
+            | Effect::OpenWindow { .. }
+            | Effect::CloseWindow { .. }
+            | Effect::FocusWindow { .. }
             | Effect::AskAgentSession { .. }
             | Effect::AskAgentOrigin { .. }
             | Effect::AskAgentConfirm { .. }

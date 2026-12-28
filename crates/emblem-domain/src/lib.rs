@@ -24,6 +24,7 @@
 pub mod address;
 pub mod agent_activity;
 pub mod bookmarks;
+pub mod browser_windows;
 pub mod clean_link;
 pub mod consequence;
 pub mod curtain;
@@ -55,6 +56,7 @@ pub use address::{
     with_site_first,
 };
 pub use bookmarks::{BookmarkError, BookmarkTree};
+pub use browser_windows::{BackWindow, WindowFrame, WindowView, Windows};
 pub use clean_link::strip_click_ids;
 pub use dialogs::{Capture, Device, Dialog, DialogAnswer, DialogKind, Secret};
 pub use downloads::{DownloadEntry, DownloadState, Downloads};
@@ -68,7 +70,7 @@ pub use popups::{BlockedPopup, ExternalUrl};
 pub use profiles::{Profile, ProfileParts, Profiles, home_spaces};
 pub use reader::{Article, Block, ReaderPage, ReaderTheme, Readers};
 pub use session::{
-    RestoredSpaces, SessionDoc, SessionError, SessionPair, SessionSpace, SessionTab,
+    RestoredSpaces, SessionDoc, SessionError, SessionPair, SessionSpace, SessionTab, SessionWindow,
 };
 pub use shield::{Rule, RuleSet};
 pub use site_identity::Identity;

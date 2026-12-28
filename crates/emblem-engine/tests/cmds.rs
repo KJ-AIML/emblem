@@ -4574,6 +4574,14 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("split.separate", &[Surface::Ui, Surface::Script]),
     ("split.closeBoth", &[Surface::Ui, Surface::Script]),
     ("split.resize", &[Surface::Ui, Surface::Script]),
+    // #29: several windows, behind the `several_windows` flag.
+    ("window.new", &[Surface::Ui, Surface::Script]),
+    ("window.focus", &[Surface::Ui, Surface::Script]),
+    ("window.close", &[Surface::Ui, Surface::Script]),
+    ("window.reopen", &[Surface::Ui]),
+    ("window.list", &[Surface::Script]),
+    ("window.setFrame", &[Surface::Ui]),
+    ("tab.moveToWindow", &[Surface::Ui, Surface::Script]),
     // ADR-009 (emblem-mcp v2): `agent.*` commands are SCRIPT-only.
     ("agent.capabilities", &[Surface::Script]),
     ("agent.requestSession", &[Surface::Script]),
@@ -4605,7 +4613,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 160);
+    assert_eq!(registry.len(), 167);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())

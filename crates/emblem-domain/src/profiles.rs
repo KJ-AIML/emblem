@@ -284,7 +284,8 @@ impl BrowserState {
     ///   index, Never sites and last import; P4).
     /// - **Replaced by `parts`:** the spaces, the history, the icons and their order, the
     ///   downloads, the bookmarks, the Curtain's rules and the zoom of each site.
-    /// - **Emptied:** the tabs and the parked strips (the session restore fills them), what only
+    /// - **Emptied:** the tabs and the parked strips (the session restore fills them), the other
+    ///   windows (`Windows::emptied`: the one window stays where it is), what only
     ///   the tabs had (readers, picks, a private or bench tab's hidden rules, a tab's own zoom) and the
     ///   run's choices about sites (certificate bypasses, downloads allowed without a gesture).
     ///   `history_rev` and `bookmarks_rev` move on, so a view that shows them asks again.
@@ -297,6 +298,7 @@ impl BrowserState {
             spaces: _,
             profiles,
             parked: _,
+            windows,
             settings,
             ids,
             pressure,
@@ -348,6 +350,7 @@ impl BrowserState {
         BrowserState {
             spaces,
             profiles,
+            windows: windows.emptied(),
             settings,
             ids,
             pressure,

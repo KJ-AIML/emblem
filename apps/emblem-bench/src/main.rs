@@ -85,6 +85,10 @@ profile.delete
 tabs.pressureForTest
 window.probe
 window.resizeForTest
+window.new
+window.focus
+window.close
+window.list
 field.suggest
 field.submit
 page.text
@@ -102,6 +106,7 @@ space.enterIndex
 space.next
 space.prev
 tab.moveToSpace
+tab.moveToWindow
 split.open
 split.join
 split.focus

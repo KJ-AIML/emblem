@@ -1691,6 +1691,9 @@ impl WebEngine for WvEngine {
             | Effect::DeleteProfile { .. }
             | Effect::ChooseSavePath { .. }
             | Effect::Share { .. }
+            | Effect::OpenWindow { .. }
+            | Effect::CloseWindow { .. }
+            | Effect::FocusWindow { .. }
             | Effect::AskAgentSession { .. }
             | Effect::AskAgentOrigin { .. }
             | Effect::AskAgentConfirm { .. }

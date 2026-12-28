@@ -2344,6 +2344,13 @@ mod tests {
         ),
         ("window.setSidebarWidth", "dragging the sidebar's edge"),
         ("window.setNewTab", "the new-tab page's Customize drawer"),
+        // #29: the app has one window until its own half lands; they get menu items or a gesture then.
+        ("window.new", "nothing yet: the app draws one window"),
+        ("window.focus", "nothing yet: the app draws one window"),
+        ("window.close", "nothing yet: the app draws one window"),
+        ("window.reopen", "nothing yet: the app draws one window"),
+        ("window.setFrame", "nothing yet: the app draws one window"),
+        ("tab.moveToWindow", "nothing yet: the app draws one window"),
         // #28: the divider between the two pages of a split (a drag; a double-click evens it).
         (
             "split.join",

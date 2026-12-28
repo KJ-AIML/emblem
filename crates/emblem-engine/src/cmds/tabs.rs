@@ -5,6 +5,8 @@
 //! The tick is computed from the state as it is when the command runs, so a tab the person
 //! selected since the last tick is never put to sleep (the selected tab never sleeps).
 //!
+//! It does so for every window (#29): what each has on screen stays awake.
+//!
 //! It walks the spaces that are not shown too (P5, `BrowserState::parked`): their tabs sleep by the
 //! same rule and the same exemptions, and the tab a parked space remembers as selected is just a
 //! tab there (`lifecycle::tick_parked`). Their pins already went to sleep when the space was left.
@@ -38,9 +40,12 @@ pub(crate) struct Slept {
 fn sleep_due(ctx: &mut Ctx<'_>, pressure: Pressure) -> Slept {
     let st = ctx.state();
     let now = ctx.now();
-    let mut due = lifecycle::tick(&st.strip, now, &st.settings, pressure);
-    for strip in st.parked.values() {
-        due.extend(lifecycle::tick_parked(strip, now, &st.settings, pressure));
+    let mut due = Vec::new();
+    for window in st.window_views() {
+        due.extend(lifecycle::tick(window.strip, now, &st.settings, pressure));
+        for strip in window.parked.values() {
+            due.extend(lifecycle::tick_parked(strip, now, &st.settings, pressure));
+        }
     }
     let mut slept = Vec::new();
     for t in due {
