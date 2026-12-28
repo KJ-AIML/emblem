@@ -1663,6 +1663,7 @@ mod tests {
             shares_sign_ins: !agent,
             agent,
             accent: 0,
+            new_tab: None,
         };
         let state = BrowserState {
             spaces: Spaces::from_parts(

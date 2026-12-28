@@ -932,6 +932,7 @@ mod tests {
             shares_sign_ins: !agent,
             accent: 0,
             agent,
+            new_tab: None,
         };
         let no_agent = Spaces::from_parts(
             vec![

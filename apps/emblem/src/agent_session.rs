@@ -1001,6 +1001,7 @@ mod tests {
             shares_sign_ins: !agent,
             accent: 0,
             agent,
+            new_tab: None,
         };
         let agent = space(3, "Agent", "\u{1F916}", true);
         let personal = space(1, "Personal", "\u{1F3E0}", false);

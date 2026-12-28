@@ -8,6 +8,7 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
+use emblem_blueprint::{NewTabShortcut, NewTabSites};
 use emblem_domain::{
     BrowserState, Event, Persistence, Profile, Profiles, SessionDoc, Space, Spaces,
 };
@@ -51,6 +52,7 @@ fn space(id: u64, name: &str, icon: &str) -> Space {
         agent: false,
         // A different accent for each, so a round trip that drops it shows.
         accent: u8::try_from(id % 8).unwrap_or(0),
+        new_tab: None,
     }
 }
 
@@ -171,8 +173,8 @@ fn an_old_profile_with_no_spaces_or_profiles_table_opens_with_the_defaults_and_i
     Ok(())
 }
 
-/// The twelve events of spaces and profiles.
-fn the_twelve_events() -> Vec<Event> {
+/// The thirteen events of spaces and profiles.
+fn the_thirteen_events() -> Vec<Event> {
     let two = SpaceId::from_raw(2);
     let p2 = ProfileId::parse("p2").unwrap_or_else(|_| ProfileId::personal());
     vec![
@@ -190,6 +192,10 @@ fn the_twelve_events() -> Vec<Event> {
         Event::SpaceAccentSet {
             space: two,
             accent: 6,
+        },
+        Event::SpaceNewTabSet {
+            space: two,
+            sites: NewTabSites::default(),
         },
         Event::SpaceMoved { space: two, to: 0 },
         Event::SpaceRemoved { space: two },
@@ -213,9 +219,10 @@ fn the_twelve_events() -> Vec<Event> {
 }
 
 #[test]
-fn each_of_the_twelve_events_leaves_the_whole_list_of_its_kind_as_the_state_holds_it() -> Res<()> {
-    let events = the_twelve_events();
-    assert_eq!(events.len(), 12);
+fn each_of_the_thirteen_events_leaves_the_whole_list_of_its_kind_as_the_state_holds_it() -> Res<()>
+{
+    let events = the_thirteen_events();
+    assert_eq!(events.len(), 13);
     for event in events {
         // The event is applied first (S1 gave the space events their `apply`), so the lists are
         // the ones it left. The tab that moves is a user tab of the first space.
@@ -234,6 +241,7 @@ fn each_of_the_twelve_events_leaves_the_whole_list_of_its_kind_as_the_state_hold
                 | Event::SpaceRenamed { .. }
                 | Event::SpaceIconSet { .. }
                 | Event::SpaceAccentSet { .. }
+                | Event::SpaceNewTabSet { .. }
                 | Event::SpaceMoved { .. }
                 | Event::SpaceRemoved { .. }
                 | Event::SpaceEntered { .. }
@@ -747,5 +755,44 @@ fn setting_an_accent_writes_the_whole_list_and_the_colour_survives_a_reopen() ->
     )?;
     assert_eq!(st.spaces, before);
     assert!(matches!(p.get(), Record::Spaces(doc) if doc.list == before.list()));
+    Ok(())
+}
+
+/// A space's own New Tab sites are written with the list and come back after a reopen: one with
+/// sites, one emptied (still its own), one with none.
+#[test]
+fn a_spaces_own_new_tab_sites_survive_a_reopen_and_so_does_an_emptied_set() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let clock = FakeClock::new(1);
+    let mut st = state();
+    let own = NewTabSites {
+        pinned_shortcuts: vec![NewTabShortcut {
+            label: "Work".to_owned(),
+            url: "https://work.example/".to_owned(),
+        }],
+        hidden_hosts: std::collections::BTreeSet::from(["gone.example".to_owned()]),
+    };
+    for (space, sites) in [(2, own.clone()), (5, NewTabSites::default())] {
+        let p = record(
+            &Event::SpaceNewTabSet {
+                space: SpaceId::from_raw(space),
+                sites,
+            },
+            &mut st,
+        )?;
+        store.write(|tx| tx.put(&p))?;
+    }
+    drop(store);
+    let loaded = Store::open(dir.path())?.load_spaces(&clock)?;
+    assert_eq!(loaded, st.spaces);
+    let of = |id| {
+        loaded
+            .get(SpaceId::from_raw(id))
+            .and_then(|s| s.new_tab.clone())
+    };
+    assert_eq!(of(1), None);
+    assert_eq!(of(2), Some(own));
+    assert_eq!(of(5), Some(NewTabSites::default()));
     Ok(())
 }

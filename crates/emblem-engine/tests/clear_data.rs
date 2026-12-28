@@ -33,6 +33,7 @@ fn space(id: u64, shares_sign_ins: bool, agent: bool) -> Space {
         shares_sign_ins,
         accent: 0,
         agent,
+        new_tab: None,
     }
 }
 

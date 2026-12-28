@@ -8,6 +8,7 @@
 //! current space in it. It also keeps a high-water mark of ids (`next_space_id`), so a deleted space's
 //! id is not given to a new one.
 
+use emblem_blueprint::NewTabSites;
 use emblem_primitives::SpaceId;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -100,6 +101,17 @@ pub struct Space {
     /// Space is written as before 3d-ii.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent: bool,
+    /// The New Tab page's sites that are this space's own: what is pinned and what was dismissed.
+    /// `None` until the person first changes them here, and then the space shows the shared ones
+    /// (`Settings::new_tab`; `BrowserState::new_tab` decides). An own set that was emptied is
+    /// `Some` of nothing and stays empty. A stored space with no such field has none, and one that
+    /// has none is written without it. Read leniently (`lenient_sites`), as `accent` is.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_sites"
+    )]
+    pub new_tab: Option<NewTabSites>,
 }
 
 fn yes() -> bool {
@@ -129,6 +141,16 @@ fn accent_of(value: &serde_json::Value) -> u8 {
         (None, None) => 0,
     };
     u8::try_from(clamped).unwrap_or(0)
+}
+
+/// Reads a stored `new_tab` so that no value of it can fail the document (see `lenient_accent`): an
+/// object is the space's own sites, cleaned and capped; anything else is no own set, so the space
+/// shows the shared one.
+fn lenient_sites<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NewTabSites>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// Characters that draw nothing or change how the text around them is laid out: the one table,
@@ -338,6 +360,7 @@ fn home() -> Space {
         shares_sign_ins: true,
         accent: 0,
         agent: false,
+        new_tab: None,
     }
 }
 
@@ -350,6 +373,7 @@ impl Spaces {
     ///   characters; "Personal" for the first space and "Space" for another when nothing is left);
     /// - an icon that is none (`valid_icon`) is replaced by the first palette icon no space has;
     /// - an accent above 7 becomes 7;
+    /// - the New Tab sites of its own are cleaned and capped (`NewTabSites::sanitized`);
     /// - the Agent Space (`Space::agent`) never shares sign-ins, the home space is never one, and
     ///   only the first space that says it is one is (a later one keeps its own store and loses
     ///   the mark);
@@ -371,6 +395,7 @@ impl Spaces {
             };
             space.name = repair_name(&space.name, fallback);
             space.accent = space.accent.min(MAX_ACCENT);
+            space.new_tab = space.new_tab.map(NewTabSites::sanitized);
             if space.agent && (space.id == SpaceId::FIRST || kept.iter().any(|s| s.agent)) {
                 space.agent = false;
             }
@@ -469,6 +494,7 @@ impl Spaces {
             shares_sign_ins: false,
             accent: self.next_accent(),
             agent: true,
+            new_tab: None,
         }
     }
 
@@ -568,6 +594,18 @@ impl Spaces {
         }
     }
 
+    /// Gives the space New Tab sites of its own (cleaned and capped); an empty set is one too. False
+    /// when there is no such space.
+    pub(crate) fn set_new_tab(&mut self, id: SpaceId, sites: NewTabSites) -> bool {
+        match self.list.iter_mut().find(|s| s.id == id) {
+            Some(space) => {
+                space.new_tab = Some(sites.sanitized());
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Moves the space so it ends at index `to` of the list (past the end is the end). The first
     /// space may move: it is the home space by its id, not by its place. False when there is no
     /// such space.
@@ -617,6 +655,7 @@ mod tests {
             shares_sign_ins: true,
             accent: 0,
             agent: false,
+            new_tab: None,
         }
     }
 
@@ -1331,5 +1370,65 @@ mod tests {
         assert!(plain.remove(made.id));
         assert!(plain.agent_space().is_none());
         assert_eq!(plain.new_agent_space().id.get(), 5);
+    }
+
+    fn sites(host: &str) -> NewTabSites {
+        NewTabSites {
+            pinned_shortcuts: vec![emblem_blueprint::NewTabShortcut {
+                label: host.to_owned(),
+                url: format!("https://{host}/"),
+            }],
+            ..NewTabSites::default()
+        }
+    }
+
+    /// A space with no New Tab sites of its own is written as before they existed, an own set comes
+    /// back as it was, and an emptied one is still an own set.
+    #[test]
+    fn a_spaces_own_new_tab_sites_are_stored_and_an_emptied_set_is_not_lost() {
+        let plain = serde_json::to_string(&home()).unwrap();
+        assert!(!plain.contains("new_tab"), "{plain}");
+        assert_eq!(serde_json::from_str::<Space>(&plain).unwrap().new_tab, None);
+        for own in [sites("own.example"), NewTabSites::default()] {
+            let mut space = home();
+            space.new_tab = Some(own);
+            let json = serde_json::to_string(&space).unwrap();
+            assert_eq!(serde_json::from_str::<Space>(&json).unwrap(), space);
+        }
+    }
+
+    /// The list of spaces is one document: no value of the field may fail it.
+    #[test]
+    fn a_stored_new_tab_that_is_none_costs_nothing_else() {
+        for bad in ["null", "3", "[]", r#""x""#, "true"] {
+            let json = format!(r#"{{"id":4,"name":"Work","icon":"💼","new_tab":{bad}}}"#);
+            assert_eq!(
+                serde_json::from_str::<Space>(&json).unwrap(),
+                space(4, "Work", "💼"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_parts_and_set_new_tab_clean_the_sites() {
+        let mut dirty = sites("ok.example");
+        dirty
+            .pinned_shortcuts
+            .push(emblem_blueprint::NewTabShortcut {
+                label: "bad".to_owned(),
+                url: "javascript:alert(1)".to_owned(),
+            });
+        let mut stored = home();
+        stored.new_tab = Some(dirty.clone());
+        let mut spaces = Spaces::from_parts(vec![stored], SpaceId::FIRST);
+        assert_eq!(spaces.current_space().new_tab, Some(sites("ok.example")));
+        assert!(spaces.add(space(2, "Work", "💼")));
+        assert!(spaces.set_new_tab(SpaceId::from_raw(2), dirty.clone()));
+        let two = spaces.get(SpaceId::from_raw(2)).unwrap();
+        assert_eq!(two.new_tab, Some(sites("ok.example")));
+        let before = spaces.clone();
+        assert!(!spaces.set_new_tab(SpaceId::from_raw(9), dirty));
+        assert_eq!(spaces, before);
     }
 }

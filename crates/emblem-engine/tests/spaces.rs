@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::Arc;
 
-use emblem_blueprint::{Flags, Settings};
+use emblem_blueprint::{Flags, NewTabSettings, NewTabShortcut, Settings};
 use emblem_domain::{BrowserState, Life, Space, Spaces, Tab};
 use emblem_engine::{Call, Effect, Engine, EngineError, Outcome, Registry, WebEvent, cmds};
 use emblem_primitives::{DownloadId, ErrorCode, ProfileId, SpaceId, StoreKey, TabId};
@@ -35,6 +35,7 @@ fn space(id: u64, name: &str, shares: bool) -> Space {
         shares_sign_ins: shares,
         agent: false,
         accent: 0,
+        new_tab: None,
     }
 }
 
@@ -2578,5 +2579,162 @@ fn with_spaces_off_an_aside_tab_closes_in_its_own_space() -> Res<()> {
     assert_eq!(w.current(), SpaceId::FIRST);
     assert_eq!(w.here(), ["blank"]);
     assert_eq!(w.parked(3), ["ag1.test"]);
+    Ok(())
+}
+
+// ---- the New Tab page's sites (window.setNewTab) ---------------------------------------------------
+
+fn pin(host: &str) -> NewTabShortcut {
+    NewTabShortcut {
+        label: host.to_owned(),
+        url: format!("https://{host}/"),
+    }
+}
+
+/// The pinned sites the current space shows.
+fn pins(w: &W) -> Vec<String> {
+    w.state()
+        .new_tab()
+        .pinned_shortcuts
+        .iter()
+        .map(|s| s.label.clone())
+        .collect()
+}
+
+/// What the page does: the settings as shown, changed by `f`, saved.
+fn change(w: &mut W, f: impl FnOnce(&mut NewTabSettings)) -> Res<()> {
+    let mut next = w.state().new_tab().into_owned();
+    f(&mut next);
+    let kept = w.ui("window.setNewTab", json!({ "settings": next }))?;
+    assert_eq!(kept, serde_json::to_value(w.state().new_tab().as_ref())?);
+    Ok(())
+}
+
+/// `W::standard`'s spaces with one shared pin and one shared dismissed site.
+fn with_shared_sites(on: bool) -> Res<W> {
+    let mut w = W::new(false)?;
+    w.restore(session(1, &[("a.test", false)], Some(0), vec![]))?;
+    change(&mut w, |n| {
+        n.pinned_shortcuts.push(pin("shared.example"));
+        n.hidden_hosts.insert("gone.example".to_owned());
+    })?;
+    if on {
+        w.ui(
+            "settings.set",
+            json!({ "key": "flags.spaces", "value": true }),
+        )?;
+    }
+    Ok(w)
+}
+
+#[test]
+fn the_first_change_in_a_space_copies_the_shared_sites_and_no_other_space_moves() -> Res<()> {
+    let mut w = with_shared_sites(true)?;
+    let shared = w.state().settings.new_tab.clone();
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    assert_eq!(
+        pins(&w),
+        ["shared.example"],
+        "nothing is gone after the update"
+    );
+    change(&mut w, |n| n.pinned_shortcuts.push(pin("work.example")))?;
+    assert_eq!(pins(&w), ["shared.example", "work.example"]);
+    assert!(w.state().new_tab().hidden_hosts.contains("gone.example"));
+    let doc = w.last_spaces()?;
+    assert_eq!(doc.list, w.state().spaces.list(), "and it is written");
+    assert_eq!(
+        w.state().settings.new_tab,
+        shared,
+        "the shared ones are as they were"
+    );
+    for other in [1, 3] {
+        w.ui("space.enter", json!({ "space": other }))?;
+        assert_eq!(pins(&w), ["shared.example"], "space {other}");
+        assert!(w.state().spaces.current_space().new_tab.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_emptied_set_stays_empty_and_a_deleted_space_takes_its_set_with_it() -> Res<()> {
+    let mut w = with_shared_sites(true)?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    change(&mut w, |n| {
+        n.pinned_shortcuts.clear();
+        n.hidden_hosts.clear();
+    })?;
+    assert!(pins(&w).is_empty());
+    w.ui("space.enter", json!({ "space": 1 }))?;
+    assert_eq!(pins(&w), ["shared.example"]);
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    assert!(
+        pins(&w).is_empty(),
+        "it does not fall back to the shared ones"
+    );
+    w.ui("space.delete", json!({ "space": 2 }))?;
+    assert!(w.last_spaces()?.list.iter().all(|s| s.new_tab.is_none()));
+    // The next space is a new one: it starts from the shared ones.
+    w.ui("space.new", json!({}))?;
+    assert_eq!(pins(&w), ["shared.example"]);
+    Ok(())
+}
+
+/// The look of the page is one for all spaces: changing it gives a space no set of its own, and
+/// changing both in one call sends each where it belongs. What changes nothing writes nothing.
+#[test]
+fn the_look_of_the_page_stays_shared() -> Res<()> {
+    let mut w = with_shared_sites(true)?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    change(&mut w, |n| n.compact_tiles = true)?;
+    assert!(w.state().spaces.current_space().new_tab.is_none());
+    assert!(w.state().settings.new_tab.compact_tiles);
+    change(&mut w, |n| {
+        n.show_titles = false;
+        n.pinned_shortcuts.push(pin("work.example"));
+    })?;
+    let written = w.host.persisted.len();
+    change(&mut w, |_| ())?;
+    assert_eq!(w.host.persisted.len(), written);
+    w.ui("space.enter", json!({ "space": 1 }))?;
+    assert_eq!(pins(&w), ["shared.example"]);
+    assert!(!w.state().new_tab().show_titles);
+    Ok(())
+}
+
+#[test]
+fn with_spaces_off_the_sites_are_the_shared_ones_as_before() -> Res<()> {
+    let mut w = with_shared_sites(false)?;
+    change(&mut w, |n| n.pinned_shortcuts.push(pin("more.example")))?;
+    assert_eq!(
+        w.state().settings.new_tab.pinned_shortcuts,
+        [pin("shared.example"), pin("more.example")]
+    );
+    assert!(w.state().spaces.list().iter().all(|s| s.new_tab.is_none()));
+    Ok(())
+}
+
+/// A script may change space, but it can neither read a space's sites nor change them.
+#[test]
+fn a_script_can_neither_read_nor_change_a_spaces_sites() -> Res<()> {
+    let mut w = with_shared_sites(true)?;
+    w.ui("space.enter", json!({ "space": 2 }))?;
+    change(&mut w, |n| {
+        n.pinned_shortcuts.push(pin("own-secret.example"))
+    })?;
+    let before = w.state().spaces.clone();
+    let settings = json!({ "settings": NewTabSettings::default() });
+    assert_eq!(
+        code(w.script("window.setNewTab", settings))?,
+        ErrorCode::SurfaceDenied
+    );
+    assert_eq!(w.state().spaces, before);
+    for (id, params) in [
+        ("window.probe", json!({})),
+        ("space.enter", json!({ "space": 1 })),
+        ("space.enter", json!({ "space": 2 })),
+    ] {
+        let said = w.script(id, params)?.to_string();
+        assert!(!said.contains("own-secret"), "{id}: {said}");
+    }
     Ok(())
 }

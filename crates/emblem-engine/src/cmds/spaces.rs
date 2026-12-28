@@ -410,6 +410,7 @@ impl Command for SpaceNew {
             shares_sign_ins: p.shares_sign_ins.unwrap_or(true),
             agent: false,
             accent,
+            new_tab: None,
         };
         ctx.emit(Event::SpaceAdded {
             space: space.clone(),

@@ -141,7 +141,11 @@ pub(crate) struct NewTabParams {
 
 /// `window.setNewTab {settings}`, UI only: saves the new-tab page's Atelier Drawer preferences
 /// (`Settings::new_tab`) via `SettingsChanged`, after clamping and sanitising (`NewTabSettings::sanitized`).
-/// A no-op writes nothing. Answers the sanitised `NewTabSettings` kept.
+/// With Spaces on, the sites in them (pinned and dismissed) are the current space's: when they are
+/// not the ones it shows (`BrowserState::new_tab`), they become its own (`SpaceNewTabSet`) and the
+/// shared ones are left as they are. The caller sends the settings as shown with its change made, so
+/// the first change in a space starts from the shared sites. A no-op writes nothing. Answers the
+/// sanitised `NewTabSettings` kept.
 pub(crate) struct WindowSetNewTab;
 
 impl Command for WindowSetNewTab {
@@ -176,9 +180,21 @@ impl Command for WindowSetNewTab {
 
     fn run(ctx: &mut Ctx<'_>, p: NewTabParams) -> Result<Outcome<NewTabSettings>, CmdError> {
         let clean = p.settings.sanitized();
-        let mut settings = ctx.state().settings.clone();
-        if settings.new_tab != clean {
-            settings.new_tab = clean.clone();
+        let st = ctx.state();
+        let mut settings = st.settings.clone();
+        let mut shared = clean.clone();
+        if settings.flags.spaces {
+            let sites = clean.sites();
+            if st.new_tab().sites() != sites {
+                ctx.emit(Event::SpaceNewTabSet {
+                    space: st.spaces.current(),
+                    sites,
+                });
+            }
+            shared = shared.with_sites(settings.new_tab.sites());
+        }
+        if settings.new_tab != shared {
+            settings.new_tab = shared;
             ctx.emit(Event::SettingsChanged(settings));
         }
         Ok(Outcome::Ready(clean))

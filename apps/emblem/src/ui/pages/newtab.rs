@@ -63,7 +63,7 @@ use emblem_blueprint::{
 };
 use emblem_domain::spaces::SPACE_ACCENT_NAMES;
 use emblem_domain::{BrowserState, History, IconKey, Strip, Tab};
-use emblem_primitives::{Clock as _, Millis, SiteUrl, SurfaceId, TabId};
+use emblem_primitives::{Clock as _, Millis, SiteUrl, SpaceId, SurfaceId, TabId};
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, ClickEvent, Context, CursorStyle, Empty, Entity,
     FocusHandle, FontWeight, Hsla, Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton,
@@ -446,6 +446,9 @@ pub struct Synced {
     pub tab_changed: bool,
     /// The tiles are not what they were.
     pub tiles_changed: bool,
+    /// The shortcuts are another space's (or Spaces was turned on or off): what was removed from
+    /// the old one's is no longer offered back, so Undo never lands in another space.
+    pub space_changed: bool,
 }
 
 /// The page's state and every decision it makes, as plain data over `BrowserState` (no GPUI): which
@@ -457,6 +460,8 @@ pub struct PageModel {
     /// The blank tab shown (its id), and whether it is private: from the state, by `sync`.
     pub tab: Option<TabId>,
     pub private: bool,
+    /// The space whose shortcuts are shown; `None` with Spaces off.
+    space: Option<SpaceId>,
     tiles: TileCache,
     /// `field.suggest`'s lines for `asked`, and the one chosen.
     pub lines: Vec<Line>,
@@ -488,10 +493,13 @@ impl PageModel {
             synced.tab_changed = true;
         }
         self.private = private;
+        let space = state.settings.flags.spaces.then(|| state.spaces.current());
+        synced.space_changed = space != self.space;
+        self.space = space;
         if tab.is_some() {
             synced.tiles_changed =
                 self.tiles
-                    .refresh_with(&state.history, private, rev, &state.settings.new_tab);
+                    .refresh_with(&state.history, private, rev, &state.new_tab());
         }
         synced
     }
@@ -666,6 +674,23 @@ pub const SPACES_OFF_HINT: &str = "Turn on Spaces in Settings to tint spaces.";
 /// Engine command that sets the current space's accent colour (0..=7).
 pub fn set_space_accent_command(accent: u8) -> (&'static str, Value) {
     ("space.setAccent", json!({ "accent": accent }))
+}
+
+/// Whose shortcuts the drawer shows, said in it while Spaces is on: the shared ones, or the current
+/// space's own (`BrowserState::new_tab`). `None` with Spaces off, when there is one set.
+pub fn shortcuts_line(state: &BrowserState) -> Option<String> {
+    if !state.settings.flags.spaces {
+        return None;
+    }
+    let space = state.spaces.current_space();
+    Some(if space.new_tab.is_some() {
+        format!("These shortcuts are only in {}.", space.name)
+    } else {
+        format!(
+            "Shared shortcuts. Change one and {} gets its own.",
+            space.name
+        )
+    })
 }
 
 /// Pins `tile` into `cfg.pinned_shortcuts` (preserving order and removing its host from
@@ -955,6 +980,7 @@ struct DrawerProps<'a> {
     cfg: &'a NewTabSettings,
     accent: u8,
     spaces_on: bool,
+    shortcuts_line: Option<String>,
     theme: Theme,
     frame_card: Hsla,
     hairline: Hsla,
@@ -965,6 +991,7 @@ struct DrawerProps<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LookStamp {
     new_tab: NewTabSettings,
+    shortcuts_line: Option<String>,
     accent: u8,
     finish: Finish,
     spaces_on: bool,
@@ -974,7 +1001,8 @@ struct LookStamp {
 impl LookStamp {
     fn of(state: &BrowserState) -> Self {
         LookStamp {
-            new_tab: state.settings.new_tab.clone(),
+            new_tab: state.new_tab().into_owned(),
+            shortcuts_line: shortcuts_line(state),
             accent: current_accent(state),
             finish: finish_of(state),
             spaces_on: state.settings.flags.spaces,
@@ -1118,6 +1146,9 @@ impl NewTabPage {
             }
             self.last_removed = None;
         }
+        if synced.space_changed {
+            self.last_removed = None;
+        }
         if private {
             self.drawer_open = false;
             self.adding = false;
@@ -1170,7 +1201,7 @@ impl NewTabPage {
         cx: &mut Context<NewTabPage>,
         f: impl FnOnce(&NewTabSettings) -> NewTabSettings,
     ) {
-        let next = f(&self.browser.read(cx).state().settings.new_tab);
+        let next = f(&self.browser.read(cx).state().new_tab());
         self.save_new_tab(next, cx);
     }
 
@@ -1210,7 +1241,7 @@ impl NewTabPage {
     fn submit_add_shortcut(&mut self, window: &mut Window, cx: &mut Context<NewTabPage>) {
         let label = self.add_label.read(cx).text().to_owned();
         let raw_url = self.add_url.read(cx).text().to_owned();
-        let current = self.browser.read(cx).state().settings.new_tab.clone();
+        let current = self.browser.read(cx).state().new_tab().into_owned();
         match add_shortcut(&current, &label, &raw_url) {
             Ok(next) => {
                 self.adding = false;
@@ -1231,7 +1262,7 @@ impl NewTabPage {
         let Some(tile) = self.model.tiles().get(index).cloned() else {
             return;
         };
-        let current = self.browser.read(cx).state().settings.new_tab.clone();
+        let current = self.browser.read(cx).state().new_tab().into_owned();
         let next = if tile.pinned {
             unpin_tile(&current, &tile)
         } else {
@@ -1244,7 +1275,7 @@ impl NewTabPage {
         let Some(tile) = self.model.tiles().get(index).cloned() else {
             return;
         };
-        let current = self.browser.read(cx).state().settings.new_tab.clone();
+        let current = self.browser.read(cx).state().new_tab().into_owned();
         let (next, undo) = remove_tile(&current, &tile);
         self.last_removed = Some(undo);
         self.save_new_tab(next, cx);
@@ -1254,7 +1285,7 @@ impl NewTabPage {
         let Some(undo) = self.last_removed.take() else {
             return;
         };
-        let current = self.browser.read(cx).state().settings.new_tab.clone();
+        let current = self.browser.read(cx).state().new_tab().into_owned();
         let next = undo_remove(&current, &undo);
         self.save_new_tab(next, cx);
     }
@@ -1543,6 +1574,7 @@ impl NewTabPage {
             cfg,
             accent,
             spaces_on,
+            shortcuts_line,
             theme,
             frame_card,
             hairline,
@@ -2275,6 +2307,11 @@ impl NewTabPage {
                                     });
                                 },
                             ))
+                            .children(
+                                shortcuts_line.map(|line| {
+                                    div().text_size(px(11.5)).text_color(dim).child(line)
+                                }),
+                            )
                             .children(hidden_row)
                             .child(add_area),
                     )
@@ -2393,7 +2430,8 @@ impl Render for NewTabPage {
             self.cached_wallpaper(cx)
         };
         let state = self.browser.read(cx).state();
-        let cfg = state.settings.new_tab.clone();
+        let cfg = state.new_tab().into_owned();
+        let shortcuts_line = shortcuts_line(state);
         let accent = current_accent(state);
         let spaces_on = state.settings.flags.spaces;
         let frame = frame_colours(accent, theme.dark, finish_of(state));
@@ -2996,6 +3034,7 @@ impl Render for NewTabPage {
                     cfg: &cfg,
                     accent,
                     spaces_on,
+                    shortcuts_line,
                     theme,
                     frame_card: frame.card,
                     hairline: frame.hairline,
@@ -4178,6 +4217,109 @@ mod tests {
         // Title-only history updates still do not rebuild tiles.
         state.apply(&titled(2, "https://a.example/", "New Title"));
         assert!(!model.sync(&state).tiles_changed);
+    }
+
+    /// A state with Spaces on, a blank tab in each of two spaces (2 private when `private`), one shared
+    /// pin and one of Work's own; and a page visited.
+    fn two_spaces(private: bool) -> BrowserState {
+        let pin = |host: &str| NewTabShortcut {
+            label: host.to_owned(),
+            url: format!("https://{host}/"),
+        };
+        let mut state = state_with(vec![blank(1, false), loaded(3, "https://seen.example/")]);
+        state.settings.flags.spaces = true;
+        state.settings.new_tab.pinned_shortcuts = vec![pin("shared.example")];
+        state.apply(&visited(3, "https://seen.example/", 10));
+        let work = SpaceId::from_raw(2);
+        state.apply(&emblem_domain::Event::SpaceAdded {
+            space: emblem_domain::Space {
+                id: work,
+                name: "Work".to_owned(),
+                icon: "💼".to_owned(),
+                shares_sign_ins: true,
+                agent: false,
+                accent: 0,
+                new_tab: Some(emblem_blueprint::NewTabSites {
+                    pinned_shortcuts: vec![pin("work.example")],
+                    ..emblem_blueprint::NewTabSites::default()
+                }),
+            },
+        });
+        state.parked.insert(
+            work,
+            Strip {
+                tabs: vec![blank(2, private)],
+                selected: Some(TabId(2)),
+                ..Strip::default()
+            },
+        );
+        state
+    }
+
+    fn enter(state: &mut BrowserState, space: u64) {
+        state.apply(&emblem_domain::Event::SpaceEntered {
+            space: SpaceId::from_raw(space),
+        });
+    }
+
+    /// The tiles are the current space's as soon as the space changes; the most visited sites after
+    /// the pins are the profile's in each.
+    #[test]
+    fn the_tiles_follow_the_space_at_once() {
+        let mut state = two_spaces(false);
+        let mut model = PageModel::default();
+        model.sync(&state);
+        assert_eq!(labels(model.tiles()), ["shared.example", "seen.example"]);
+        enter(&mut state, 2);
+        let synced = model.sync(&state);
+        assert!(synced.tiles_changed && synced.space_changed);
+        assert_eq!(labels(model.tiles()), ["work.example", "seen.example"]);
+        assert!(!model.sync(&state).space_changed);
+        // Spaces off: the shared set, on the same tab, and Undo is not offered over the change.
+        state.settings.flags.spaces = false;
+        let synced = model.sync(&state);
+        assert!(synced.tiles_changed && synced.space_changed && !synced.tab_changed);
+        assert_eq!(labels(model.tiles()), ["shared.example", "seen.example"]);
+    }
+
+    /// R4: a private tab shows none, whatever the space has of its own.
+    #[test]
+    fn a_private_tab_shows_no_shortcut_of_its_space() {
+        let mut state = two_spaces(true);
+        enter(&mut state, 2);
+        let mut model = PageModel::default();
+        model.sync(&state);
+        assert!(model.private && model.tiles().is_empty());
+    }
+
+    /// The drawer is drawn again when the words or the sites change (`LookStamp`).
+    #[test]
+    fn the_drawer_says_whose_shortcuts_these_are() {
+        let mut state = two_spaces(false);
+        assert_eq!(
+            shortcuts_line(&state).as_deref(),
+            Some("Shared shortcuts. Change one and Personal gets its own.")
+        );
+        let shared = LookStamp::of(&state);
+        enter(&mut state, 2);
+        assert_eq!(
+            shortcuts_line(&state).as_deref(),
+            Some("These shortcuts are only in Work.")
+        );
+        assert_ne!(LookStamp::of(&state), shared);
+        state.settings.flags.spaces = false;
+        assert_eq!(shortcuts_line(&state), None);
+    }
+
+    /// The page reads and changes the sites the current space shows. The shared settings are read by
+    /// themselves only for the wallpaper, which every space has in common.
+    #[test]
+    fn the_page_never_reads_the_shared_sites_past_the_space() {
+        let source = include_str!("newtab.rs");
+        let code = &source[..source.find("#[cfg(test)]").unwrap()];
+        let bare: String = code.split_whitespace().collect();
+        assert_eq!(bare.matches(".settings.new_tab").count(), 1);
+        assert!(bare.contains(".settings.new_tab.wallpaper_file"));
     }
 
     /// #42 follow-up: keep the default New Tab grid classic 2x4 at rest by showing the

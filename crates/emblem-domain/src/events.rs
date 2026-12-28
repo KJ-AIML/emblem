@@ -3,7 +3,7 @@
 //! Commands do no I/O: they return events (and effects). The engine applies the events with
 //! `BrowserState::apply` and then asks `Event::persistence` whether the store may write them.
 
-use emblem_blueprint::Settings;
+use emblem_blueprint::{NewTabSites, Settings};
 use emblem_primitives::{
     DialogId, DownloadId, Millis, PopupId, ProfileId, SiteUrl, SpaceId, SurfaceId, TabId,
 };
@@ -353,6 +353,13 @@ pub enum Event {
         space: SpaceId,
         accent: u8,
     },
+    /// The space `space` has New Tab sites of its own now: `sites`, pinned and dismissed (cleaned
+    /// and capped as they are applied; an empty set is one too). Written with the whole list of
+    /// spaces.
+    SpaceNewTabSet {
+        space: SpaceId,
+        sites: NewTabSites,
+    },
     /// The space `space` moved to index `to` of the list. Written with the whole list of spaces.
     SpaceMoved {
         space: SpaceId,
@@ -500,6 +507,7 @@ impl Event {
             | Event::SpaceRenamed { .. }
             | Event::SpaceIconSet { .. }
             | Event::SpaceAccentSet { .. }
+            | Event::SpaceNewTabSet { .. }
             | Event::SpaceMoved { .. }
             | Event::SpaceRemoved { .. }
             | Event::SpaceEntered { .. }
@@ -1098,7 +1106,7 @@ mod tests {
         assert_eq!(closed_bench.persistence(&st), Persistence::Never);
     }
 
-    /// The twelve events of spaces and profiles, with values that mean something.
+    /// The thirteen events of spaces and profiles, with values that mean something.
     fn space_and_profile_events() -> Vec<Event> {
         use crate::{Profile, Space};
         use emblem_primitives::{ProfileId, SpaceId};
@@ -1112,6 +1120,7 @@ mod tests {
                     shares_sign_ins: false,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
             },
             Event::SpaceRenamed {
@@ -1123,6 +1132,10 @@ mod tests {
                 icon: "🚀".to_owned(),
             },
             Event::SpaceAccentSet { space, accent: 3 },
+            Event::SpaceNewTabSet {
+                space,
+                sites: NewTabSites::default(),
+            },
             Event::SpaceMoved { space, to: 0 },
             Event::SpaceRemoved { space },
             Event::SpaceEntered { space },
@@ -1161,7 +1174,7 @@ mod tests {
                 assert_eq!(e.persistence(&st), Persistence::Always, "{e:?}");
             }
         }
-        assert_eq!(space_and_profile_events().len(), 12);
+        assert_eq!(space_and_profile_events().len(), 13);
     }
 
     #[test]
@@ -1180,6 +1193,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
                 crate::Space {
                     id: space,
@@ -1188,6 +1202,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
             ],
             emblem_primitives::SpaceId::FIRST,

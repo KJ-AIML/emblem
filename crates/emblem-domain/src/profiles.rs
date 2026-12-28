@@ -263,6 +263,7 @@ pub fn home_spaces(profile: &Profile) -> Spaces {
             shares_sign_ins: true,
             agent: false,
             accent: 0,
+            new_tab: None,
         }],
         SpaceId::FIRST,
     )

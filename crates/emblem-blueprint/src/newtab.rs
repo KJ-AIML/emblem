@@ -348,6 +348,63 @@ impl NewTabSettings {
     }
 }
 
+/// The sites of the new-tab page that a Space can have of its own: what the person pinned and what
+/// they dismissed. The rest of `NewTabSettings` (the canvas, which tiles, titles, density) is the
+/// same in every Space.
+///
+/// Read as `NewTabSettings` reads the same two fields: a missing or wrong-typed one is empty, and
+/// both are cleaned and capped (`NewTabSettings::sanitized`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NewTabSites {
+    /// `NewTabSettings::pinned_shortcuts`.
+    pub pinned_shortcuts: Vec<NewTabShortcut>,
+    /// `NewTabSettings::hidden_hosts`.
+    pub hidden_hosts: BTreeSet<String>,
+}
+
+impl NewTabSites {
+    /// A clean, bounded copy, by the rules of `NewTabSettings::sanitized`.
+    pub fn sanitized(self) -> NewTabSites {
+        NewTabSettings::default()
+            .with_sites(self)
+            .sanitized()
+            .into_sites()
+    }
+}
+
+impl NewTabSettings {
+    /// The sites in these settings.
+    pub fn sites(&self) -> NewTabSites {
+        NewTabSites {
+            pinned_shortcuts: self.pinned_shortcuts.clone(),
+            hidden_hosts: self.hidden_hosts.clone(),
+        }
+    }
+
+    /// The sites, taken out.
+    fn into_sites(self) -> NewTabSites {
+        NewTabSites {
+            pinned_shortcuts: self.pinned_shortcuts,
+            hidden_hosts: self.hidden_hosts,
+        }
+    }
+
+    /// These settings with `sites` in place of their own.
+    pub fn with_sites(self, sites: NewTabSites) -> NewTabSettings {
+        NewTabSettings {
+            pinned_shortcuts: sites.pinned_shortcuts,
+            hidden_hosts: sites.hidden_hosts,
+            ..self
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NewTabSites {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        NewTabSettings::deserialize(deserializer).map(NewTabSettings::into_sites)
+    }
+}
+
 impl<'de> Deserialize<'de> for NewTabSettings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct NewTabVisitor;
@@ -595,5 +652,58 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let back: NewTabSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn the_sites_can_be_taken_out_and_put_back_and_the_rest_stays() {
+        let pin = |host: &str| NewTabShortcut {
+            label: host.to_owned(),
+            url: format!("https://{host}/"),
+        };
+        let shared = NewTabSettings {
+            canvas: NewTabCanvas::Dots,
+            compact_tiles: true,
+            pinned_shortcuts: vec![pin("shared.example")],
+            ..NewTabSettings::default()
+        };
+        let own = NewTabSites {
+            pinned_shortcuts: vec![pin("own.example")],
+            hidden_hosts: BTreeSet::from(["gone.example".to_owned()]),
+        };
+        let shown = shared.clone().with_sites(own.clone());
+        assert_eq!(shown.sites(), own);
+        assert_eq!(shown.with_sites(shared.sites()), shared);
+    }
+
+    #[test]
+    fn stored_sites_are_read_cleaned_and_capped_as_the_settings_are() {
+        let read = |json: &str| serde_json::from_str::<NewTabSites>(json);
+        assert_eq!(read("{}").unwrap(), NewTabSites::default());
+        let half = read(r#"{"pinned_shortcuts":7,"hidden_hosts":["WWW.A.example."]}"#).unwrap();
+        assert!(half.pinned_shortcuts.is_empty());
+        assert_eq!(half.hidden_hosts, BTreeSet::from(["a.example".to_owned()]));
+        for none in ["null", "3", "[]", r#""x""#] {
+            assert!(read(none).is_err(), "{none}");
+        }
+        let many = NewTabSites {
+            pinned_shortcuts: (0..NEWTAB_MAX_PINS + 5)
+                .map(|n| NewTabShortcut {
+                    label: "x".repeat(NEWTAB_MAX_LABEL_CHARS + 5),
+                    url: format!("https://user:pw@s{n}.example/"),
+                })
+                .collect(),
+            hidden_hosts: (0..NEWTAB_MAX_HIDDEN + 5)
+                .map(|n| format!("h{n}.example"))
+                .collect(),
+        };
+        let stored = read(&serde_json::to_string(&many).unwrap()).unwrap();
+        assert_eq!(stored, many.sanitized());
+        assert_eq!(stored.pinned_shortcuts.len(), NEWTAB_MAX_PINS);
+        assert_eq!(stored.hidden_hosts.len(), NEWTAB_MAX_HIDDEN);
+        assert_eq!(stored.pinned_shortcuts[0].url, "https://s0.example/");
+        assert_eq!(
+            stored.pinned_shortcuts[0].label.chars().count(),
+            NEWTAB_MAX_LABEL_CHARS
+        );
     }
 }
