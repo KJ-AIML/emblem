@@ -28,8 +28,15 @@ Clear (⇧⌘⌫, the History menu, the button of the History page) took the his
 - Live WebKit, in throwaway stores: each kind alone, a store this run never opened, a file that just came, the range, Basic Auth.
 - Broken on purpose, and a test failed each time: the credentials left out; only the open stores cleared; one cache pass; the range ignored; the signed-out Spaces left out; scripts allowed; cookies that take the cache with them (that one passed until the test waited for the files to be on disk).
 
+## Run in the real app (Mac, a test world, real clicks)
+Signed in to a page in the shared Space, in a signed-out Space and in a second profile, then:
+- **Cache, all time:** both Spaces fetched the file again and stayed signed in.
+- **Cookies, then Return on the question:** that is Cancel; nothing went.
+- **Cookies, then Clear:** both Spaces were signed out and their local storage was gone; the cached file and the history stayed.
+- The second profile kept everything each time. With all three switches off the ranges are dimmed and do nothing.
+
 ## Not run
-- The card and the menu in the real window.
+- The light and tinted looks, and a narrow window.
 - Windows: only the lint for its target.
 
 ## Still open

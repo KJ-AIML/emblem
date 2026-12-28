@@ -470,7 +470,7 @@ pub fn signed_out_text(Clearing { range, kinds }: Clearing) -> Option<&'static s
 /// What a clear covers: every space of the profile the person is in, and nothing else.
 pub fn covers_text(profile: &str, spaces: usize, profiles: usize) -> String {
     let mut text = if spaces > 1 {
-        format!("Covers all {spaces} Spaces of the profile {profile}, also those signed out.")
+        format!("Covers the {spaces} Spaces of the profile {profile}, signed-out ones too.")
     } else {
         format!("Covers the profile {profile}.")
     };
@@ -1138,7 +1138,7 @@ mod tests {
     fn the_card_says_what_is_covered() {
         assert_eq!(
             covers_text("Work", 3, 2),
-            "Covers all 3 Spaces of the profile Work, also those signed out. \
+            "Covers the 3 Spaces of the profile Work, signed-out ones too. \
              Other profiles and open private tabs keep their data."
         );
         assert_eq!(
