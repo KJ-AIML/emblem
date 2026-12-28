@@ -8,7 +8,7 @@
 A web browser for the Mac with tabs down the side, one field for everything, and ads stopped before they load. An 18 MB app that opens in about 354 ms.
 
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-2647D8?style=flat-square&logo=apple&logoColor=white)](#install)
-[![Windows in progress](https://img.shields.io/badge/Windows-in%20progress-6B7280?style=flat-square&logo=windows11&logoColor=white)](#roadmap)
+[![Windows: early](https://img.shields.io/badge/Windows-early-6B7280?style=flat-square&logo=windows11&logoColor=white)](#roadmap)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-CE422B?style=flat-square&logo=rust&logoColor=white)](#build-from-source)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10B981?style=flat-square)](LICENSE)
 
@@ -36,9 +36,11 @@ A web browser for the Mac with tabs down the side, one field for everything, and
 
 ## Install
 
-macOS 14 or later, Apple Silicon. [Download `Emblem-0.1.0.zip`](https://github.com/KJ-AIML/emblem/releases/latest), unzip it and move `Emblem.app` to `/Applications`.
+macOS 14 or later, Apple Silicon. [Download the latest `Emblem-….zip`](https://github.com/KJ-AIML/emblem/releases/latest), unzip it and move `Emblem.app` to `/Applications`.
 
-Emblem is not notarised, so macOS blocks a downloaded copy the first time. Open System Settings > Privacy & Security, find the message about Emblem, click **Open Anyway** and confirm. After that it updates itself from this repository's Releases (a signed feed, applied at the next launch, never mid-session). Windows and Linux are not released yet.
+Emblem is not notarised, so macOS blocks a downloaded copy the first time. Open System Settings > Privacy & Security, find the message about Emblem, click **Open Anyway** and confirm. After that it updates itself from this repository's Releases (a signed feed, applied at the next launch, never mid-session). 
+
+**Windows** (x64) has an early version: `Emblem-0.1.5-win-x64.zip` in [release 0.1.5](https://github.com/KJ-AIML/emblem/releases/tag/v0.1.5). It has no ad and tracker blocking, no saved passwords and no automatic updates yet. Linux is not released.
 
 To open the links you click in other apps in Emblem, make it your default browser: System Settings > Desktop & Dock > Default web browser. Links and local HTML files then open as a new tab.
 
@@ -83,11 +85,11 @@ To open the links you click in other apps in Emblem, make it your default browse
   </tr>
 </table>
 
-Also in it: `⌘K` to search your open tabs; find, picture in picture, print, export as PDF, save page, share, zoom and downloads; bookmarks with HTML import; history with clear by range; spaces and profiles (a flag, off by default); passwords in the system keychain with Touch ID (a flag, off by default; known defects are listed in the issues).
+Also in it: `⌘K` to search your open tabs; find, picture in picture, print, export as PDF, save page, share, zoom and downloads; bookmarks with HTML import; history with clear by range; spaces and profiles (a flag, off by default); two pages side by side (split view, a flag, off by default); passwords in the system keychain with Touch ID (a flag, off by default; known defects are listed in the issues).
 
 ## Performance
 
-Measured with `cargo xtask bench daily` on an Apple Silicon Mac (release bundle, a quiet machine); the P3e and P4 close-outs in [`log/devlog/`](log/devlog/) have the runs. Page memory lives in WebKit's own processes and is counted separately.
+Measured just before 0.1.0, not again since, with `cargo xtask bench daily` on an Apple Silicon Mac (release bundle, a quiet machine); the P3e and P4 close-outs in [`log/devlog/`](log/devlog/) have the runs. Page memory lives in WebKit's own processes and is counted separately.
 
 | | Measured | Budget |
 | :--- | :--- | :--- |
@@ -141,9 +143,9 @@ Every run from `target/`, and every run with `--world NAME`, uses a **test world
 </details>
 
 <details>
-<summary><strong>Windows</strong>: the port is under way and open for contributors</summary>
+<summary><strong>Windows</strong>: early, and open for contributors</summary>
 
-[CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) lists the tools, the branch flow and the checks. The two macOS crates and `xtask` do not build on Windows yet; there, `cargo test --workspace` needs `--exclude xtask --exclude emblem-sys-mac --exclude emblem-web-wk`.
+[CONTRIBUTING-WINDOWS.md](CONTRIBUTING-WINDOWS.md) lists the tools, the branch flow and the checks. The two macOS crates do not build on Windows; there, `cargo test --workspace` needs `--exclude emblem-sys-mac --exclude emblem-web-wk`. `cargo xtask verify` leaves them out by itself.
 
 </details>
 
@@ -151,10 +153,10 @@ Every run from `target/`, and every run with `--world NAME`, uses a **test world
 
 | Version or track | Scope | State |
 | :--- | :--- | :--- |
-| **0.1.0** | The Mac browser, with passwords behind a flag | This release |
-| **0.2** | Split view and several windows | Planned |
+| **0.1** | The Mac browser, with passwords, spaces and split view behind flags | Released; [the latest](https://github.com/KJ-AIML/emblem/releases/latest) |
+| **0.2** | Several windows | Planned |
 | **0.3** | Extensions | Planned |
-| **Windows** (WebView2) | A Windows window with live pages is merged; the rest of the browser is still to come | Under way, not released |
+| **Windows** (WebView2) | The browser without ad blocking, saved passwords and automatic updates; [what is missing](docs/emblem/parity-mac-windows.md) | Early, last released with 0.1.5 |
 | **Linux** (WPE WebKit) | Epic [#27](https://github.com/KJ-AIML/emblem/issues/27) | Planned |
 | **Passkeys** | Needs an Apple developer account | Later |
 
