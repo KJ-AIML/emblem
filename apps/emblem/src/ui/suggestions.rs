@@ -2,7 +2,8 @@
 //! it covers the page). It shows what `field.suggest` answered; a click picks a line, which the
 //! main window turns into a command (`WindowView::pick`).
 
-use emblem_primitives::TabId;
+use emblem_domain::site_completion;
+use emblem_primitives::{SiteUrl, TabId};
 use gpui::{
     Context, FontWeight, MouseButton, Pixels, SharedString, Window, WindowHandle, div, prelude::*,
     px,
@@ -24,7 +25,8 @@ pub const SEARCH_ROW_CHARS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Line {
-    /// A page from the history.
+    /// A page from the history; `inline` when it is the site whose name the field fills in
+    /// (`completion`).
     Url {
         url: String,
         title: String,
@@ -102,6 +104,19 @@ pub fn lines_of(answer: Option<Value>) -> Vec<Line> {
     answer
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
+}
+
+/// What the field fills in after `typed` for `lines`, its suggestions: the rest of the name of the
+/// site on the first line, which is then the chosen one, so Return goes there. Empty when the name
+/// is typed in full; `None` when no site's name starts with `typed`.
+pub fn completion(lines: &[Line], typed: &str) -> Option<String> {
+    let Some(Line::Url {
+        url, inline: true, ..
+    }) = lines.first()
+    else {
+        return None;
+    };
+    site_completion(typed, &SiteUrl::parse(url).ok()?)
 }
 
 /// The height of one line, and the panel's padding.

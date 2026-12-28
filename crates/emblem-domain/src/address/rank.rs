@@ -24,13 +24,19 @@
 //! same way every time (tabs first, then the more recent visit, then the URL), so the list does not
 //! flicker. Bookmarks are the person's own: a private tab makes no difference to them.
 //!
-//! Inline completion: the first suggestion carries `inline: true` only when it is a history page (a
-//! bookmark has no such flag: the field completes from the history) and what
-//! was typed is a prefix of its host and path, ignoring ASCII case and the page's leading `www.`
-//! (typing `git` completes `github.com/`, and `www.git` completes `www.github.com/` for a page that
-//! has the `www.`). The URL's query string and the scheme are not part of it: typing `hub`, a
-//! fuzzy match in the middle of the host, never completes. `inline_completion` gives the text the
-//! field should append.
+//! **Return goes to the site** (`with_site_first`): when what is typed is the start of the host of a
+//! site the person has visited or bookmarked (`gemini` for `gemini.google.com`), that site's home
+//! page is put first with `inline: true`, and the field fills in the rest of the host
+//! (`site_completion`) and chooses the line. The rules:
+//!
+//! - The host only, ignoring ASCII case and its leading `www.` (typing `www.git` completes
+//!   `www.github.com`; `www.` alone completes nothing). A match in the middle (`hub`), in the title
+//!   or in the path never completes, and neither does text with a blank or a `/` in it.
+//! - The home page, never a deeper page that was visited.
+//! - Of several sites, a host typed in full first, then the one visited the most and the latest
+//!   (the sum of its pages' `Entry::frecency`; a bookmark counts `BOOKMARK_WEIGHT` once).
+//! - Digits alone do not complete an IP address, and a host in Punycode is completed only for one
+//!   who types `xn--`.
 //!
 //! `search` is the history page's use of the same scorer: every page that matches (a blank query
 //! matches all), the best `cap` of them by the same score, listed newest visit first.
@@ -39,7 +45,7 @@ use std::cmp::Ordering;
 
 use emblem_primitives::{Millis, SiteUrl, TabId};
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use super::fuzzy;
 use crate::bookmarks::BookmarkTree;
@@ -62,8 +68,8 @@ const TITLE_WEIGHT_DEN: u32 = 4;
 /// One line under the address field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Suggestion {
-    /// A page from the history. `inline` is true on the first suggestion only, and only when the
-    /// typed text is a prefix of the page's host and path (see the module docs).
+    /// A page from the history. `inline` is true only on the site `with_site_first` puts first:
+    /// the field fills in the rest of its host (see the module docs).
     Url {
         url: SiteUrl,
         title: String,
@@ -90,7 +96,6 @@ pub fn rank(
     bookmarks: &BookmarkTree,
     now: Millis,
 ) -> Vec<Suggestion> {
-    let typed = query;
     let query = query.trim();
     if query.is_empty() {
         return Vec::new();
@@ -129,7 +134,7 @@ pub fn rank(
     };
 
     let mut out = Vec::with_capacity(best.len() + 1);
-    for (place, hit) in best.iter().enumerate() {
+    for hit in &best {
         out.push(match hit.what {
             What::Tab(index) => match open.get(index) {
                 Some((id, title, _)) => Suggestion::OpenTab {
@@ -142,12 +147,10 @@ pub fn rank(
                 url: (*url).clone(),
                 title: (*title).to_owned(),
             },
-            What::Page(key, entry) => Suggestion::Url {
+            What::Page(_, entry) => Suggestion::Url {
                 url: entry.url.clone(),
                 title: entry.title.clone(),
-                // Only the first suggestion can complete, and it is compared with the text as
-                // typed, blanks included.
-                inline: place == 0 && completion_in(typed, host_and_path(key)).is_some(),
+                inline: false,
             },
         });
     }
@@ -392,33 +395,154 @@ fn bare(key: &str) -> &str {
     without_www(after_scheme(key))
 }
 
-/// The host and path of a key: after the scheme, before the query string.
-fn host_and_path(key: &str) -> &str {
-    let rest = after_scheme(key);
-    rest.split('?').next().unwrap_or(rest)
+/// The host of a web page's key, with its port when it has one of its own; `None` for a page that
+/// is not on the web (`about:`, `emblem:`).
+fn host_of(key: &str) -> Option<&str> {
+    let web = key.starts_with("https://") || key.starts_with("http://");
+    let host = after_scheme(key).split(['/', '?', '#']).next()?;
+    (web && !host.is_empty()).then_some(host)
 }
 
-/// The part of `host_and_path` that follows `typed`, when `typed` is a prefix of it, with or
-/// without the page's leading `www.`. The `www.`-less form is tried first.
-fn completion_in<'a>(typed: &str, host_and_path: &'a str) -> Option<&'a str> {
-    if typed.is_empty() {
+/// The part of `host` that follows `typed` when `typed` is the start of it, with or without the
+/// host's leading `www.` (empty when the host is typed in full): the rules in the module docs.
+fn rest_of_host<'a>(typed: &str, host: &'a str) -> Option<&'a str> {
+    let bare = without_www(host);
+    // `w`, `ww` and `www.` are the start of every such host, so of none.
+    let with_www = (typed.len() > 4).then_some(host);
+    let rest = [Some(bare), with_www]
+        .into_iter()
+        .flatten()
+        .find_map(|name| {
+            let head = name.get(..typed.len())?;
+            let rest = name.get(typed.len()..)?;
+            head.eq_ignore_ascii_case(typed).then_some(rest)
+        })?;
+    let digits = typed.bytes().all(|b| b.is_ascii_digit());
+    let is_ip = bare.starts_with(|c: char| c.is_ascii_digit())
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b':'));
+    let punycode = bare.starts_with("xn--") && without_www(typed).len() < 4;
+    (!typed.is_empty() && !(digits && is_ip) && !punycode).then_some(rest)
+}
+
+/// The text to append to `typed`, the field's text as it is, so that it reads as the host of `site`
+/// (empty when it does already); `None` when `typed` is not the start of it. A typed `https://` or
+/// `http://` must be the site's own.
+pub fn site_completion(typed: &str, site: &SiteUrl) -> Option<String> {
+    let key = History::key(site);
+    completion_in(typed, &key).map(str::to_owned)
+}
+
+/// `site_completion` over a page's key.
+fn completion_in<'a>(typed: &str, key: &'a str) -> Option<&'a str> {
+    let name = without_scheme(typed);
+    let scheme = typed.get(..typed.len() - name.len())?;
+    let same = key
+        .get(..scheme.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(scheme));
+    if !same {
         return None;
     }
-    [without_www(host_and_path), host_and_path]
-        .into_iter()
-        .find_map(|candidate| {
-            let head = candidate.get(..typed.len())?;
-            let rest = candidate.get(typed.len()..)?;
-            (head.eq_ignore_ascii_case(typed) && !rest.is_empty()).then_some(rest)
-        })
+    rest_of_host(name, host_of(key)?)
 }
 
-/// The text to append to `typed` so the field reads as `url`'s host and path, when `typed` is a
-/// prefix of them (the rule in the module docs); `None` when it is not, or when there is nothing
-/// left to append. `typed` is the field's text as it is, untrimmed.
-pub fn inline_completion(typed: &str, url: &SiteUrl) -> Option<String> {
-    let key = History::key(url);
-    completion_in(typed, host_and_path(&key)).map(str::to_owned)
+/// `lines` (what `rank` answered for `typed`) with the site whose host starts with `typed` put
+/// first, as its home page with `inline: true`, when the person has visited or bookmarked one (the
+/// module docs have the rules). The home page's own line further down goes, and there are still at
+/// most `MAX_SUGGESTIONS`, the search line last. The caller leaves this out for a private tab.
+pub fn with_site_first(
+    typed: &str,
+    lines: Vec<Suggestion>,
+    history: &History,
+    bookmarks: &BookmarkTree,
+    now: Millis,
+) -> Vec<Suggestion> {
+    let Some(home) = best_site(typed, history, bookmarks, now) else {
+        return lines;
+    };
+    let key = History::key(&home);
+    let is_home = |url: &SiteUrl| History::key(url) == key;
+    let title = bookmarks
+        .links()
+        .find(|(_, _, url)| is_home(url))
+        .map(|(_, title, _)| title.to_owned())
+        .or_else(|| history.entries.get(&key).map(|entry| entry.title.clone()))
+        .unwrap_or_default();
+    let mut out = vec![Suggestion::Url {
+        url: home.clone(),
+        title,
+        inline: true,
+    }];
+    let (search, pages): (Vec<_>, Vec<_>) = lines
+        .into_iter()
+        .partition(|line| matches!(line, Suggestion::Search { .. }));
+    out.extend(
+        pages
+            .into_iter()
+            .filter(|line| match line {
+                Suggestion::Url { url, .. } | Suggestion::Bookmark { url, .. } => !is_home(url),
+                Suggestion::OpenTab { .. } | Suggestion::Search { .. } => true,
+            })
+            .take(MAX_SUGGESTIONS - 2),
+    );
+    out.extend(search);
+    out
+}
+
+/// The home page of the best site whose host starts with `typed`.
+fn best_site(
+    typed: &str,
+    history: &History,
+    bookmarks: &BookmarkTree,
+    now: Millis,
+) -> Option<SiteUrl> {
+    struct Site {
+        whole: bool,
+        score: f64,
+        marked: bool,
+    }
+    // By the home page's key, so the order (and a tie) is the same every time.
+    let mut sites: BTreeMap<String, (SiteUrl, Site)> = BTreeMap::new();
+    let mut add = |url: &SiteUrl, rest: &str, visits: Option<f64>| {
+        let home = url.origin();
+        let (_, site) = sites.entry(History::key(&home)).or_insert((
+            home,
+            Site {
+                whole: rest.is_empty(),
+                score: 0.0,
+                marked: false,
+            },
+        ));
+        match visits {
+            Some(score) => site.score += score,
+            None if !site.marked => {
+                site.marked = true;
+                site.score += BOOKMARK_WEIGHT;
+            }
+            None => {}
+        }
+    };
+    for (key, entry) in &history.entries {
+        if let Some(rest) = completion_in(typed, key) {
+            add(&entry.url, rest, Some(entry.frecency(now)));
+        }
+    }
+    for (_, _, url) in bookmarks.links() {
+        if let Some(rest) = completion_in(typed, &History::key(url)) {
+            add(url, rest, None);
+        }
+    }
+    let mut best: Option<(SiteUrl, Site)> = None;
+    for (home, site) in sites.into_values() {
+        let better = best.as_ref().is_none_or(|(_, b)| {
+            (site.whole, site.score).partial_cmp(&(b.whole, b.score)) == Some(Ordering::Greater)
+        });
+        if better {
+            best = Some((home, site));
+        }
+    }
+    best.map(|(home, _)| home)
 }
 
 #[cfg(test)]
@@ -464,10 +588,6 @@ mod tests {
                 Suggestion::Search { query } => query.as_str(),
             })
             .collect()
-    }
-
-    fn first_is_inline(s: &[Suggestion]) -> bool {
-        matches!(s.first(), Some(Suggestion::Url { inline: true, .. }))
     }
 
     #[test]
@@ -669,119 +789,166 @@ mod tests {
         }
     }
 
+    /// What the field shows first for `typed`: `with_site_first` over `rank`.
+    fn site(typed: &str, h: &History, marks: &BookmarkTree) -> Vec<Suggestion> {
+        let lines = super::rank(typed, h, &[], marks, NOW);
+        with_site_first(typed, lines, h, marks, NOW)
+    }
+
+    /// The home page `typed` goes to, if any.
+    fn goes_to(typed: &str, h: &History) -> Option<String> {
+        match site(typed, h, &BookmarkTree::new()).first() {
+            Some(Suggestion::Url {
+                url, inline: true, ..
+            }) => Some(url.as_str().to_owned()),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn inline_only_on_prefix() {
+    fn the_start_of_a_visited_host_goes_to_its_home_page() {
         let mut h = History::default();
         visit(
             &mut h,
-            "https://www.github.com/rust-lang/rust",
-            "Rust",
-            3,
+            "https://gemini.google.com/app/1?x=1",
+            "Chat",
+            1,
             NOW,
         );
-        // `www.` is skipped: `git` completes github.com.
-        assert!(first_is_inline(&rank("git", &h, &[], NOW)));
-        assert!(first_is_inline(&rank("GIT", &h, &[], NOW)));
-        assert!(first_is_inline(&rank("github.com/ru", &h, &[], NOW)));
-        // A page with the `www.` also completes from a query that starts with it.
-        assert!(first_is_inline(&rank("www.git", &h, &[], NOW)));
-        // A match in the middle, a typo, a scheme, the title, the query string: not a prefix.
-        for q in [
-            "hub",
-            "gtihub",
-            "ithub",
-            "https://git",
-            "rust-lang",
-            "gihub",
-            "github.com/rust-lang/rustx",
-        ] {
-            let got = rank(q, &h, &[], NOW);
-            assert!(
-                matches!(got.first(), Some(Suggestion::Url { inline: false, .. })),
-                "{q}: {got:?}"
-            );
+        let home = Some("https://gemini.google.com/".to_owned());
+        for typed in ["gemini", "GEM", "g", "gemini.google.com", "https://gem"] {
+            assert_eq!(goes_to(typed, &h), home, "{typed}");
         }
-        // Everything typed already: nothing to append.
-        assert!(!first_is_inline(&rank(
-            "github.com/rust-lang/rust",
-            &h,
-            &[],
-            NOW
-        )));
-    }
-
-    #[test]
-    fn inline_ignores_the_query_string_and_the_title() {
-        let mut h = History::default();
-        visit(&mut h, "https://a.test/search?q=zebra", "zebra", 3, NOW);
-        assert!(first_is_inline(&rank("a.te", &h, &[], NOW)));
-        assert!(!first_is_inline(&rank("a.test/search?q", &h, &[], NOW)));
-        assert!(!first_is_inline(&rank("zeb", &h, &[], NOW)));
-    }
-
-    #[test]
-    fn only_the_first_suggestion_is_inline() {
-        let mut h = History::default();
-        visit(&mut h, "https://github.com/", "", 9, NOW);
-        visit(&mut h, "https://gitlab.com/", "", 3, NOW);
-        let got = rank("git", &h, &[], NOW);
+        let got = site("gemini", &h, &BookmarkTree::new());
         assert_eq!(
             urls(&got),
-            ["https://github.com/", "https://gitlab.com/", "git"]
+            [
+                "https://gemini.google.com/",
+                "https://gemini.google.com/app/1?x=1",
+                "gemini"
+            ],
+            "the page itself is still offered, and the search line is last"
         );
-        let inline: Vec<bool> = got
-            .iter()
-            .filter_map(|s| match s {
-                Suggestion::Url { inline, .. } => Some(*inline),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(inline, [true, false]);
+        // More typed than a host is a search, or an address of its own.
+        for typed in [
+            "gemini \u{e23}\u{e32}\u{e04}\u{e32}",
+            "gemini ",
+            " gemini",
+            "google",
+            "chat",
+            "gemnii",
+            "gemini.google.com/",
+            "gemini.google.com/app",
+            "http://gem",
+            "https://",
+            "",
+        ] {
+            assert_eq!(goes_to(typed, &h), None, "{typed:?}");
+        }
     }
 
     #[test]
-    fn an_open_tab_first_is_never_inline() {
+    fn www_is_not_needed_and_alone_completes_nothing() {
         let mut h = History::default();
-        visit(&mut h, "https://github.com/", "", 1, NOW);
-        let open = [(TabId(1), "GitHub", "https://github.com/pulls")];
-        let got = rank("git", &h, &open, NOW);
-        assert!(matches!(got.first(), Some(Suggestion::OpenTab { .. })));
-        assert!(!first_is_inline(&got));
+        visit(&mut h, "https://www.github.com/rust-lang", "Rust", 3, NOW);
+        let home = Some("https://www.github.com/".to_owned());
+        for typed in ["git", "www.git", "WWW.github.com", "github.com"] {
+            assert_eq!(goes_to(typed, &h), home, "{typed}");
+        }
+        for typed in ["w", "www", "www.", "hub"] {
+            assert_eq!(goes_to(typed, &h), None, "{typed}");
+        }
     }
 
     #[test]
-    fn inline_completion_text() {
-        let u = url("https://www.github.com/rust-lang?tab=1");
+    fn of_several_sites_the_most_used_wins_unless_one_is_typed_in_full() {
+        let mut h = History::default();
+        visit(&mut h, "https://github.com/", "", 3, NOW);
+        visit(&mut h, "https://gitlab.com/a", "", 3, NOW);
+        visit(&mut h, "https://gitlab.com/b", "", 3, NOW);
+        assert_eq!(goes_to("git", &h).as_deref(), Some("https://gitlab.com/"));
+        // A bookmark is worth some visits, once however many of its pages are kept.
+        let one = marks(&[("GitHub", "https://github.com/x")]);
         assert_eq!(
-            inline_completion("git", &u).as_deref(),
-            Some("hub.com/rust-lang")
+            urls(&site("git", &h, &one)).first(),
+            Some(&"https://github.com/")
         );
+        visit(&mut h, "https://a.co.example/", "", 90, NOW);
+        visit(&mut h, "https://a.co/", "", 1, NOW);
+        assert_eq!(goes_to("a.c", &h).as_deref(), Some("https://a.co.example/"));
+        assert_eq!(goes_to("a.co", &h).as_deref(), Some("https://a.co/"));
+    }
+
+    #[test]
+    fn a_bookmarked_site_is_enough_and_its_home_page_is_offered_once() {
+        let deep = marks(&[("Doc", "https://docs.example/a/b")]);
+        let got = site("doc", &History::default(), &deep);
         assert_eq!(
-            inline_completion("Git", &u).as_deref(),
-            Some("hub.com/rust-lang")
+            urls(&got),
+            ["https://docs.example/", "https://docs.example/a/b", "doc"]
         );
+        let mut h = History::default();
+        visit(&mut h, "https://docs.example/", "Home", 1, NOW);
+        let home = marks(&[("My docs", "https://docs.example/")]);
+        let got = site("doc", &h, &home);
+        assert_eq!(urls(&got), ["https://docs.example/", "doc"]);
+        assert!(
+            matches!(got.first(), Some(Suggestion::Url { title, inline: true, .. }) if title == "My docs")
+        );
+    }
+
+    #[test]
+    fn the_site_first_keeps_the_cap_and_the_search_line_and_the_tab() {
+        let mut h = History::default();
+        for n in 0..20 {
+            visit(&mut h, &format!("https://site.test/{n}"), "", 2, NOW);
+        }
+        let got = site("site", &h, &BookmarkTree::new());
+        assert_eq!(got.len(), MAX_SUGGESTIONS);
+        assert_eq!(urls(&got).first(), Some(&"https://site.test/"));
+        assert!(matches!(got.last(), Some(Suggestion::Search { query }) if query == "site"));
+        let inline = |s: &Suggestion| matches!(s, Suggestion::Url { inline: true, .. });
+        assert_eq!(got.iter().filter(|s| inline(s)).count(), 1);
+        // The home page open in a tab: Return still goes there, the tab is the next line.
+        let open = [(TabId(1), "Site", "https://site.test/")];
+        let none = BookmarkTree::new();
+        let lines = super::rank("site", &h, &open, &none, NOW);
+        let got = with_site_first("site", lines, &h, &none, NOW);
+        assert!(got.first().is_some_and(inline));
+        assert!(matches!(got.get(1), Some(Suggestion::OpenTab { .. })));
+    }
+
+    #[test]
+    fn site_completion_text() {
+        let rest = |typed: &str, site: &str| site_completion(typed, &url(site));
+        let u = "https://www.github.com/rust-lang?tab=1";
+        assert_eq!(rest("git", u).as_deref(), Some("hub.com"));
+        assert_eq!(rest("Git", u).as_deref(), Some("hub.com"));
+        assert_eq!(rest("www.gi", u).as_deref(), Some("thub.com"));
+        assert_eq!(rest("github.com", u).as_deref(), Some(""));
+        assert_eq!(rest("github.com/rust", u), None);
         assert_eq!(
-            inline_completion("www.gi", &u).as_deref(),
-            Some("thub.com/rust-lang")
+            rest("local", "http://localhost:3000/x").as_deref(),
+            Some("host:3000")
         );
-        assert_eq!(inline_completion("github.com/rust-lang", &u), None);
-        assert_eq!(inline_completion("", &u), None);
-        assert_eq!(inline_completion(" git", &u), None);
-        assert_eq!(inline_completion("git ", &u), None);
-        assert_eq!(inline_completion("hub", &u), None);
-        // A URL is ASCII (punycode, percent escapes); typed text that is not never splits it.
-        let idn = url("https://bücher.de/");
+        // Punycode is completed only for one who types it, and other text never splits it.
+        let idn = "https://b\u{fc}cher.de/";
+        assert_eq!(rest("xn--b", idn).as_deref(), Some("cher-kva.de"));
+        for typed in ["x", "xn", "b\u{fc}cher", "xn--b\u{fc}"] {
+            assert_eq!(rest(typed, idn), None, "{typed}");
+        }
+        // A number is not the start of an IP address, but may be of a name.
+        assert_eq!(rest("192", "http://192.168.1.1/"), None);
         assert_eq!(
-            inline_completion("xn--b", &idn).as_deref(),
-            Some("cher-kva.de/")
+            rest("192.", "http://192.168.1.1/").as_deref(),
+            Some("168.1.1")
         );
-        assert_eq!(inline_completion("xn--bcher-kva.de/x", &idn), None);
-        assert_eq!(inline_completion("bücher", &idn), None);
-        assert_eq!(inline_completion("xn--bü", &idn), None);
-        // Credentials are never part of it.
-        let c = url("https://user:pw@example.com/");
-        assert_eq!(inline_completion("us", &c), None);
-        assert_eq!(inline_completion("exa", &c).as_deref(), Some("mple.com/"));
+        assert_eq!(rest("9", "https://9gag.com/").as_deref(), Some("gag.com"));
+        // Credentials are never part of it, nor is a page that is not on the web.
+        let c = "https://user:pw@example.com/";
+        assert_eq!(rest("us", c), None);
+        assert_eq!(rest("exa", c).as_deref(), Some("mple.com"));
+        assert_eq!(rest("set", "emblem://settings"), None);
     }
 
     #[test]
@@ -1159,14 +1326,5 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), n);
-    }
-
-    #[test]
-    fn a_bookmark_is_never_the_inline_completion() {
-        // The inline text is for pages of the history, which the field completes in place.
-        let t = marks(&[("GitHub", "https://github.com/")]);
-        let got = super::rank("git", &History::default(), &[], &t, NOW);
-        assert_eq!(kinds(&got), ["bookmark", "search"]);
-        assert!(!first_is_inline(&got));
     }
 }

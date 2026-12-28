@@ -2413,11 +2413,15 @@ fn suggest_has_no_effects() -> Res<()> {
 
     for call in [Call::ui(), Call::script()] {
         let out = w.exec("field.suggest", json!({ "text": "exam" }), call)?;
-        // A page from the history, the open tab, and the search line, last.
-        assert_eq!(kinds(&out)?, ["openTab", "url", "search"], "{out}");
-        assert_eq!(out[1]["url"], json!("https://example.com/docs"));
-        assert_eq!(out[1]["title"], json!("Example docs"));
-        assert_eq!(out[2]["query"], json!("exam"));
+        // The site whose name it starts, the open tab, a page from the history, and the search
+        // line, last.
+        assert_eq!(kinds(&out)?, ["url", "openTab", "url", "search"], "{out}");
+        assert_eq!(out[0]["url"], json!("https://example.com/"));
+        assert_eq!(out[0]["inline"], json!(true));
+        assert_eq!(out[2]["url"], json!("https://example.com/docs"));
+        assert_eq!(out[2]["title"], json!("Example docs"));
+        assert_eq!(out[2]["inline"], json!(false));
+        assert_eq!(out[3]["query"], json!("exam"));
     }
     // R2: nothing was sent, nothing was written, nothing changed.
     assert_eq!(w.web.applied.len(), applied);
@@ -11976,14 +11980,14 @@ fn suggest_hides_history_from_a_script_outside_a_test_world() -> Res<()> {
         let mut w = World::with_state(state)?;
         // The window sees it, whatever the world.
         let ui = w.ui("field.suggest", json!({ "text": "history-marker" }))?;
-        assert_eq!(kinds(&ui)?, ["url", "search"], "{ui}");
+        assert_eq!(kinds(&ui)?, ["url", "url", "search"], "{ui}");
         // A script is told nothing of the person's history, except in a test world (R9): the
         // `history.*` commands are UI only and this is the one other door into the same list.
         let script = w.script("field.suggest", json!({ "text": "history-marker" }))?;
         if script_sees_it {
-            assert_eq!(kinds(&script)?, ["url", "search"], "{script}");
+            assert_eq!(kinds(&script)?, ["url", "url", "search"], "{script}");
             assert_eq!(
-                script[0]["url"],
+                script[1]["url"],
                 json!("https://history-marker.example/page")
             );
         } else {
@@ -11992,6 +11996,29 @@ fn suggest_hides_history_from_a_script_outside_a_test_world() -> Res<()> {
             assert!(!script.to_string().contains("Marker visit"));
         }
     }
+    Ok(())
+}
+
+/// Return goes to the site whose name starts with what is typed, but a private tab fills in nothing
+/// from the history: the page is only offered, as before.
+#[test]
+fn suggest_puts_the_site_first_but_not_over_a_private_tab() -> Res<()> {
+    let mut w = World::with_state(visited(&[("https://gemini.google.com/app", "Chat")])?)?;
+    w.open(json!({ "url": "https://example.org/" }))?;
+    let out = w.ui("field.suggest", json!({ "text": "gemini" }))?;
+    assert_eq!(kinds(&out)?, ["url", "url", "search"], "{out}");
+    assert_eq!(out[0]["url"], json!("https://gemini.google.com/"));
+    assert_eq!(out[0]["inline"], json!(true));
+
+    w.ui(
+        "tab.new",
+        json!({ "url": "https://secret.example/", "private": true }),
+    )?;
+    assert!(w.state().strip.selected_tab().is_some_and(|t| t.private));
+    let out = w.ui("field.suggest", json!({ "text": "gemini" }))?;
+    assert_eq!(kinds(&out)?, ["url", "search"], "{out}");
+    assert_eq!(out[0]["url"], json!("https://gemini.google.com/app"));
+    assert_eq!(out[0]["inline"], json!(false));
     Ok(())
 }
 
@@ -12008,11 +12035,12 @@ fn suggest_hides_bookmarks_from_a_script_outside_a_test_world() -> Res<()> {
         )?;
         // The window sees it, whatever the world.
         let ui = w.ui("field.suggest", json!({ "text": "bookmark-marker" }))?;
-        assert_eq!(kinds(&ui)?, ["bookmark", "search"], "{ui}");
+        assert_eq!(kinds(&ui)?, ["url", "search"], "{ui}");
+        assert_eq!(ui[0]["title"], json!("Marker page"));
         // A script is told nothing of the person's bookmarks, except in a test world (R9).
         let script = w.script("field.suggest", json!({ "text": "bookmark-marker" }))?;
         if script_sees_it {
-            assert_eq!(kinds(&script)?, ["bookmark", "search"], "{script}");
+            assert_eq!(kinds(&script)?, ["url", "search"], "{script}");
         } else {
             assert_eq!(kinds(&script)?, ["search"], "{script}");
             assert!(!script.to_string().contains("bookmark-marker.example"));

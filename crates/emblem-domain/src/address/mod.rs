@@ -10,4 +10,6 @@ mod interpret;
 mod rank;
 
 pub use interpret::{Intent, MAX_PAGE_NAME_CHARS, interpret};
-pub use rank::{MAX_SUGGESTIONS, Search, Suggestion, inline_completion, rank, search};
+pub use rank::{
+    MAX_SUGGESTIONS, Search, Suggestion, rank, search, site_completion, with_site_first,
+};
