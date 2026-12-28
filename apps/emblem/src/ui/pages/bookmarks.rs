@@ -3,9 +3,11 @@
 //! - Folders expand and collapse (a click on the row); a click on a link opens it, in the selected
 //!   tab or in a new tab when the selected tab is an internal page (this one: `tab.navigate` would
 //!   turn the tab into the page and lose the list).
-//! - Each row, on hover, has **Rename** (the title becomes a field), **Move to…** (a list of the
-//!   folders the row may go into: not itself or anything inside it) and **Remove** (a folder with
-//!   things in it asks first). The Bar is listed too and cannot be changed.
+//! - A bookmark's row, on hover, has **Edit…** (its name, folder and address: the card that ⇧⌘B
+//!   opens on a bookmarked page, `ui::bookmark_card`) and **Remove**. A folder's has **Rename** (the
+//!   title becomes a field), **Move to…** (a list of the folders the row may go into: not itself or
+//!   anything inside it) and **Remove** (a folder with things in it asks first). The Bar is listed
+//!   too and cannot be changed.
 //! - **New folder** asks for a name and makes it in the root. **Import…** and **Export…** show the
 //!   open and save panels of macOS (`emblem_sys_mac::panels`: at most 4 MiB is read, and the file is
 //!   written where the person says); the text goes to `bookmark.import` and comes from
@@ -674,36 +676,48 @@ impl BookmarksPage {
             let hide = |d: gpui::Stateful<gpui::Div>| {
                 d.invisible().group_hover(group.clone(), |s| s.visible())
             };
-            buttons = buttons
-                .child(hide(self.button(
-                    ("bookmark-rename", n),
-                    "Rename",
-                    theme,
-                    cx,
-                    move |this, window, cx| {
-                        this.start_rename(id, window, cx);
-                    },
-                )))
-                .child(hide(self.button(
-                    ("bookmark-move", n),
-                    "Move to\u{2026}",
+            buttons = match &row.kind {
+                RowKind::Link { .. } => buttons.child(hide(self.button(
+                    ("bookmark-edit", n),
+                    "Edit\u{2026}",
                     theme,
                     cx,
                     move |this, _, cx| {
                         this.stop_asking();
-                        this.moving = Some(id);
-                        cx.notify();
+                        with_browser(&this.browser, cx, |b, cx| b.edit_bookmark(id, cx));
                     },
-                )))
-                .child(hide(self.button(
-                    ("bookmark-remove", n),
-                    "Remove",
-                    theme,
-                    cx,
-                    move |this, _, cx| {
-                        this.remove(id, cx);
-                    },
-                )));
+                ))),
+                RowKind::Folder { .. } => buttons
+                    .child(hide(self.button(
+                        ("bookmark-rename", n),
+                        "Rename",
+                        theme,
+                        cx,
+                        move |this, window, cx| {
+                            this.start_rename(id, window, cx);
+                        },
+                    )))
+                    .child(hide(self.button(
+                        ("bookmark-move", n),
+                        "Move to\u{2026}",
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            this.stop_asking();
+                            this.moving = Some(id);
+                            cx.notify();
+                        },
+                    ))),
+            };
+            buttons = buttons.child(hide(self.button(
+                ("bookmark-remove", n),
+                "Remove",
+                theme,
+                cx,
+                move |this, _, cx| {
+                    this.remove(id, cx);
+                },
+            )));
         }
 
         let url = match &row.kind {

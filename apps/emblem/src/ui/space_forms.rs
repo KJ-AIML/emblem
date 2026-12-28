@@ -1252,7 +1252,12 @@ impl CardView {
     /// `child` with the keyboard's ring around it when `on`: two points of the accent a point off
     /// the control, so it shows on a filled button too. It takes no room (negative margin), so the
     /// card does not move when the keyboard does.
-    fn ringed(on: bool, theme: Theme, radius: f32, child: gpui::AnyElement) -> gpui::AnyElement {
+    pub(super) fn ringed(
+        on: bool,
+        theme: Theme,
+        radius: f32,
+        child: gpui::AnyElement,
+    ) -> gpui::AnyElement {
         let ring: gpui::Hsla = if on {
             theme.accent.into()
         } else {

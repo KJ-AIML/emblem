@@ -13,7 +13,8 @@
 //!   Search's order (P3e decision 12): Open Location… is File's, Back and Forward are Tabs', Show
 //!   Downloads is History's, and Share…, Save Page As…, Export as PDF…, Print… end File. Some words
 //!   and checks follow the state (`MenuModel`, decision 9): Hide Sidebar / Show Sidebar, Move Tabs
-//!   to the Top / to the Sidebar, the Show Bookmarks Bar check. Recently Visited and Recently
+//!   to the Top / to the Sidebar, the Show Bookmarks Bar check, Add This Page / Edit Bookmark…
+//!   (issue #7: renamed in place, `Change::PageWords`, so visiting pages builds no menu). Recently Visited and Recently
 //!   Closed (History) and All Bookmarks (Bookmarks) are submenus built empty and filled when they
 //!   open (`menu_lists`, decision 10). The Web Inspector's three items show only with `web_inspector`
 //!   on, Search Tabs… only with `tab_switching` on, and the seven split-view items (#28) only with
@@ -38,7 +39,8 @@
 use crate::platform::sys::{AboutInfo, trampoline};
 use emblem_blueprint::{Flags, Keymap, SystemAction, TabsPosition};
 use emblem_domain::BrowserState;
-use emblem_primitives::{ProfileId, SpaceId};
+use emblem_domain::bookmarks::page_to_keep;
+use emblem_primitives::{ProfileId, SiteUrl, SpaceId};
 use gpui::{App, Menu, MenuItem, OsAction, SharedString, SystemMenuType, WindowHandle, actions};
 use serde_json::{Value, json};
 
@@ -122,6 +124,9 @@ pub struct MenuModel {
     /// The split pair currently on screen is stacked (`SplitAxis::Rows`): Tabs words the focus
     /// items "Focus Top Page" / "Focus Bottom Page" instead of Left / Right.
     pub split_rows: bool,
+    /// The selected tab's page is bookmarked: ⇧⌘B opens its card, and Bookmarks says Edit
+    /// Bookmark… (`BrowserState::kept_page`).
+    pub page_kept: bool,
 }
 
 impl MenuModel {
@@ -141,12 +146,19 @@ impl MenuModel {
             switching_on: false,
             split_on: false,
             split_rows: false,
+            page_kept: false,
         }
     }
 
-    /// The model of `state`. With the spaces flag off the spaces and profiles are `off()`'s, so a
-    /// change of spaces or profiles that nobody sees does not rebuild the bar.
+    /// The model of `state`. Looks the page up in the bookmarks each time: what asks on every
+    /// change of the browser uses `with` and a `KeptPage`.
     pub fn of(state: &BrowserState) -> MenuModel {
+        MenuModel::with(state, state.kept_page().is_some())
+    }
+
+    /// The model of `state`, whose selected page is bookmarked or not (`page_kept`). With the spaces flag off the spaces and profiles are `off()`'s, so a
+    /// change of spaces or profiles that nobody sees does not rebuild the bar.
+    pub fn with(state: &BrowserState, page_kept: bool) -> MenuModel {
         let flags = &state.settings.flags;
         let shown = MenuModel {
             sidebar_folded: state.sidebar_folded,
@@ -158,6 +170,7 @@ impl MenuModel {
             split_rows: state
                 .shown_pair()
                 .is_some_and(|p| p.axis == emblem_domain::tabs::SplitAxis::Rows),
+            page_kept,
             ..MenuModel::off()
         };
         if !flags.spaces {
@@ -218,6 +231,11 @@ impl MenuModel {
         }
     }
 
+    /// Bookmarks' first item: what ⇧⌘B does now.
+    pub fn page_words(&self) -> &'static str {
+        page_words(self.page_kept)
+    }
+
     /// `settings.set`'s params for Show Bookmarks Bar: the opposite of what is on.
     pub fn bookmarks_bar_params(&self) -> Value {
         json!({ "key": "flags.bookmarks_bar", "value": !self.bookmarks_bar })
@@ -230,15 +248,74 @@ impl Default for MenuModel {
     }
 }
 
-/// Puts `now` on show and says whether the bar must be rebuilt: only when `now` is not what is
-/// already shown.
-pub fn refresh(shown: &mut MenuModel, now: MenuModel) -> bool {
+fn page_words(kept: bool) -> &'static str {
+    if kept {
+        "Edit Bookmark\u{2026}"
+    } else {
+        "Add This Page"
+    }
+}
+
+/// What a new model asks of the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// It shows the same.
+    Nothing,
+    /// Only Bookmarks' first item reads otherwise: `from` becomes `to` on the item itself. GPUI
+    /// keeps the actions of every bar it was ever given, so a bar for each bookmarked page the
+    /// person visits would grow for as long as the browser runs.
+    PageWords {
+        from: &'static str,
+        to: &'static str,
+    },
+    /// Build it again.
+    Bar,
+}
+
+/// Puts `now` on show and says what the bar needs for it.
+pub fn refresh(shown: &mut MenuModel, now: MenuModel) -> Change {
     if *shown == now {
-        return false;
+        return Change::Nothing;
+    }
+    let (from, to) = (shown.page_words(), now.page_words());
+    shown.page_kept = now.page_kept;
+    if *shown == now {
+        return Change::PageWords { from, to };
     }
     *shown = now;
-    true
+    Change::Bar
 }
+
+/// Whether the selected page is bookmarked, remembered: the bookmarks (up to 20,000) are searched
+/// when the page or the bookmarks change, not at each of the browser's changes.
+#[derive(Debug, Default)]
+pub struct KeptPage {
+    /// The bookmarks' revision and the page (`None`: nothing that may be kept) it was looked up for.
+    at: Option<(u64, Option<SiteUrl>)>,
+    kept: bool,
+}
+
+impl KeptPage {
+    pub fn of(&mut self, state: &BrowserState) -> bool {
+        self.look(state, |state| state.kept_page().is_some())
+    }
+
+    fn look(&mut self, state: &BrowserState, search: impl FnOnce(&BrowserState) -> bool) -> bool {
+        let page = state
+            .strip
+            .selected_tab()
+            .and_then(|tab| page_to_keep(tab).ok());
+        let now = Some((state.bookmarks_rev, page));
+        if self.at != now {
+            self.kept = matches!(&now, Some((_, Some(_)))) && search(state);
+            self.at = now;
+        }
+        self.kept
+    }
+}
+
+/// The name of the menu with the item that `Change::PageWords` renames.
+pub const BOOKMARKS_MENU: &str = "Bookmarks";
 
 /// The name of the menu GPUI hands to AppKit as `NSApp.windowsMenu` (it looks for this exact name).
 pub const WINDOW_MENU: &str = "Window";
@@ -665,8 +742,8 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
         ]),
         Menu::new("View").items(view),
         Menu::new("Tabs").items(tabs),
-        Menu::new("Bookmarks").items([
-            bound("Add Bookmark", "bookmark.add", "cmd-shift-b"),
+        Menu::new(BOOKMARKS_MENU).items([
+            bound(model.page_words(), "bookmark.add", "cmd-shift-b"),
             bound("Show Bookmarks", "page.open", "cmd-alt-b"),
             run_with(
                 "Show Bookmarks Bar",
@@ -936,7 +1013,7 @@ mod tests {
         "Close Other Tabs = tab.closeOthers",
         "Stop Sound in Tab = tab.stopSound",
         "# Bookmarks",
-        "Add Bookmark = bookmark.add",
+        "Add This Page = bookmark.add",
         "Show Bookmarks = page.open {\"page\":\"bookmarks\"}",
         "Show Bookmarks Bar = settings.set {\"key\":\"flags.bookmarks_bar\",\"value\":true}",
         "-",
@@ -1368,12 +1445,123 @@ mod tests {
     fn a_refresh_says_to_rebuild_once_per_change() {
         let mut shown = MenuModel::of(&state(true, &["Personal"], 0, &["Personal"], 0));
         let same = MenuModel::of(&state(true, &["Personal"], 0, &["Personal"], 0));
-        assert!(!refresh(&mut shown, same));
+        assert_eq!(refresh(&mut shown, same), Change::Nothing);
         let two = MenuModel::of(&state(true, &["Personal", "Work"], 0, &["Personal"], 0));
-        assert!(refresh(&mut shown, two.clone()));
+        assert_eq!(refresh(&mut shown, two.clone()), Change::Bar);
         assert_eq!(shown, two);
         // The same again: no second rebuild.
-        assert!(!refresh(&mut shown, two));
+        assert_eq!(refresh(&mut shown, two), Change::Nothing);
+    }
+
+    /// A state whose selected tab is on `page`, with `kept` bookmarked.
+    fn on_page(page: &str, kept: &str) -> BrowserState {
+        let mut st = BrowserState::default();
+        let mut tab = Tab::new(TabId(1), Millis(0));
+        tab.url = Some(SiteUrl::parse(page).unwrap());
+        st.strip.tabs.push(tab);
+        st.strip.selected = Some(TabId(1));
+        st.bookmarks
+            .add(
+                emblem_domain::BookmarkTree::ROOT,
+                "Kept",
+                &SiteUrl::parse(kept).unwrap(),
+            )
+            .unwrap();
+        st
+    }
+
+    /// Issue #7: the same item, key and command; the words say what it does on this page.
+    #[test]
+    fn the_bookmarks_menu_says_what_its_key_does_on_this_page() {
+        let first = |st: &BrowserState| menu_tree(st, BOOKMARKS_MENU)[0].clone();
+        let kept = on_page("https://a.example/", "https://a.example/");
+        assert_eq!(first(&kept), "Edit Bookmark\u{2026} = bookmark.add");
+        let other = on_page("https://a.example/x", "https://a.example/");
+        assert_eq!(first(&other), "Add This Page = bookmark.add");
+        // R4: a private tab on a bookmarked page does not say so.
+        let mut private = kept.clone();
+        private.strip.tabs[0].private = true;
+        assert_eq!(first(&private), "Add This Page = bookmark.add");
+    }
+
+    /// Issue #7: a person who goes to a bookmarked page and away from it gets one item renamed each
+    /// time, never a new bar, and pages that are alike in this change nothing at all.
+    #[test]
+    fn visiting_pages_renames_one_item_and_builds_no_bar() {
+        let model = |page: &str| MenuModel::of(&on_page(page, "https://a.example/"));
+        let mut shown = model("https://b.example/");
+        for n in 0..50 {
+            let now = model(&format!("https://b.example/{n}"));
+            assert_eq!(refresh(&mut shown, now), Change::Nothing);
+        }
+        let (add, edit) = ("Add This Page", "Edit Bookmark\u{2026}");
+        let kept = model("https://a.example/");
+        assert_eq!(
+            refresh(&mut shown, kept.clone()),
+            Change::PageWords {
+                from: add,
+                to: edit
+            }
+        );
+        assert_eq!(shown, kept);
+        assert_eq!(refresh(&mut shown, kept.clone()), Change::Nothing);
+        assert_eq!(
+            refresh(&mut shown, model("https://b.example/")),
+            Change::PageWords {
+                from: edit,
+                to: add
+            }
+        );
+        // With anything else that shows, it is a new bar (which has the new words).
+        let mut both = kept;
+        both.bookmarks_bar = true;
+        assert_eq!(refresh(&mut shown, both.clone()), Change::Bar);
+        assert_eq!(shown, both);
+        // The keys do not follow the page.
+        assert_eq!(MenuModel::off().key_flags(), shown.key_flags());
+    }
+
+    /// The bookmarks are searched once for a page, not for every change of the browser.
+    #[test]
+    fn the_kept_page_is_looked_up_only_when_the_page_or_the_bookmarks_change() {
+        let mut st = on_page("https://a.example/", "https://a.example/");
+        let mut kept = KeptPage::default();
+        let searches = std::cell::Cell::new(0);
+        let mut ask = |st: &BrowserState| {
+            kept.look(st, |st| {
+                searches.set(searches.get() + 1);
+                st.kept_page().is_some()
+            })
+        };
+        for title in ["a", "b", "c"] {
+            st.strip.tabs[0].title = title.to_owned();
+            st.history_rev += 1;
+            assert!(ask(&st));
+        }
+        assert_eq!(searches.get(), 1);
+        st.strip.tabs[0].url = Some(SiteUrl::parse("https://b.example/").unwrap());
+        assert!(!ask(&st));
+        assert_eq!(searches.get(), 2);
+        // The page is bookmarked now.
+        st.apply(&emblem_domain::Event::BookmarksChanged(Box::new({
+            let mut tree = st.bookmarks.clone();
+            tree.add(
+                emblem_domain::BookmarkTree::ROOT,
+                "B",
+                &SiteUrl::parse("https://b.example/").unwrap(),
+            )
+            .unwrap();
+            tree
+        })));
+        assert!(ask(&st));
+        assert_eq!(searches.get(), 3);
+        // Nothing to search for in a private tab or on a blank one.
+        st.strip.tabs[0].private = true;
+        assert!(!ask(&st));
+        st.strip.tabs[0].private = false;
+        st.strip.tabs[0].url = None;
+        assert!(!ask(&st));
+        assert_eq!(searches.get(), 3);
     }
 
     /// The tree of the View menu (or another) of the bar for `state`.
@@ -2093,7 +2281,11 @@ mod tests {
             "bookmark.import",
             "the Bookmarks page (it runs the file panel)",
         ),
-        ("bookmark.move", "dragging on the Bookmarks page"),
+        (
+            "bookmark.edit",
+            "the edit card (Edit Bookmark\u{2026}, and Edit\u{2026} on the Bookmarks page)",
+        ),
+        ("bookmark.move", "the Bookmarks page"),
         ("bookmark.newFolder", "the Bookmarks page"),
         ("bookmark.remove", "the Bookmarks page"),
         ("bookmark.rename", "the Bookmarks page"),

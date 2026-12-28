@@ -13,6 +13,10 @@
 //! - `dialog_banner`: the selected tab's waiting dialog (a page's `alert`, a sign-in, a
 //!   certificate warning, "open this app?"), over the top of the page slot; `text_input` its
 //!   fields;
+//! - `ask_bar`: the asking pill, an overlay the address bar grows into: an agent's ask, a page's
+//!   dialog or the bookmark card, one at a time;
+//! - `bookmark_card`: the card that edits a bookmark (⇧⌘B on a bookmarked page, **Edit…** on the
+//!   Bookmarks page); `bookmark_edit` its model, which is pure and which `Browser` holds;
 //! - `layout`: where the sidebar, the page's card and the traffic-light room go (pure);
 //! - `window`: the root view; the sidebar or the strip, the fold, the peek, the width handle, the page
 //!   slot, the focus moves;
@@ -81,6 +85,8 @@ fn guard_listener<V, E: ?Sized, W: ?Sized, C: ?Sized>(
 pub mod agent_sheet;
 pub mod ask_bar;
 pub mod blocked_popups;
+pub mod bookmark_card;
+pub mod bookmark_edit;
 pub mod bookmarks_bar;
 pub mod capture;
 pub mod dialog_banner;

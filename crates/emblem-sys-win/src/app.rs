@@ -162,6 +162,11 @@ pub fn set_help_menu(_title: &str) -> bool {
     true
 }
 
+/// No native menu bar on Windows: there is no item to rename, and nothing to build instead.
+pub fn rename_menu_item(_menu: &str, _from: &str, _to: &str) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

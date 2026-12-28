@@ -4474,6 +4474,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("data.clear", &[Surface::Ui]),
     // P3 Task 7.
     ("bookmark.add", &[Surface::Ui]),
+    ("bookmark.edit", &[Surface::Ui]),
     ("bookmark.move", &[Surface::Ui]),
     ("bookmark.rename", &[Surface::Ui]),
     ("bookmark.remove", &[Surface::Ui]),
@@ -4600,7 +4601,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 159);
+    assert_eq!(registry.len(), 160);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -11419,6 +11420,89 @@ fn bookmark_from_bench_tab_refused() -> Res<()> {
         ErrorCode::Unavailable
     );
     assert!(w.state().bookmarks.is_empty());
+    assert_eq!(w.host.persisted.len(), written);
+    Ok(())
+}
+
+#[test]
+fn a_bookmark_is_edited_in_one_change() -> Res<()> {
+    let mut w = World::new()?;
+    page_tab(&mut w, "https://rust-lang.org/", "Rust")?;
+    let id = answered_id(&w.ui("bookmark.add", json!({}))?)?;
+    let folder = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "Reading" }))?)?;
+    let written = bookmark_records(&w).len();
+    let edit = json!({
+        "id": id, "title": "ภาษา Rust", "parent": folder, "url": "doc.rust-lang.org/book/",
+    });
+    w.ui("bookmark.edit", edit.clone())?;
+    let after = [(
+        "ภาษา Rust".to_owned(),
+        "https://doc.rust-lang.org/book/".to_owned(),
+    )];
+    assert_eq!(links_in(&w, folder), after);
+    assert!(links_in(&w, ROOT).is_empty());
+    // One change on disk for the three, and none for a save that changes nothing.
+    assert_eq!(bookmark_records(&w).len(), written + 1);
+    w.ui("bookmark.edit", edit)?;
+    assert_eq!(bookmark_records(&w).len(), written + 1);
+    // The bookmark is the person's: no script reaches it.
+    assert!(
+        w.script(
+            "bookmark.edit",
+            json!({ "id": id, "title": "x", "parent": ROOT, "url": "https://x.example/" })
+        )
+        .is_err()
+    );
+    assert_eq!(links_in(&w, folder), after);
+    Ok(())
+}
+
+#[test]
+fn a_refused_bookmark_edit_saves_nothing_and_says_why() -> Res<()> {
+    let mut w = World::new()?;
+    page_tab(&mut w, "https://rust-lang.org/", "Rust")?;
+    let id = answered_id(&w.ui("bookmark.add", json!({}))?)?;
+    page_tab(&mut w, "https://other.example/", "Other")?;
+    w.ui("bookmark.add", json!({}))?;
+    let folder = answered_id(&w.ui("bookmark.newFolder", json!({ "title": "Gone" }))?)?;
+    w.ui("bookmark.remove", json!({ "id": folder }))?;
+    let before = w.state().bookmarks.clone();
+    let written = w.host.persisted.len();
+    for (parent, typed, why, words) in [
+        (
+            ROOT,
+            "javascript:alert(1)",
+            ErrorCode::BadParams,
+            "only a web page (http or https) can be bookmarked",
+        ),
+        (
+            ROOT,
+            "two words",
+            ErrorCode::BadParams,
+            "only a web page (http or https) can be bookmarked",
+        ),
+        (
+            folder,
+            "https://rust-lang.org/",
+            ErrorCode::NotFound,
+            "that folder is no longer there",
+        ),
+        (
+            ROOT,
+            "https://other.example/",
+            ErrorCode::BadParams,
+            "this page is already in that folder",
+        ),
+    ] {
+        let e = w
+            .ui(
+                "bookmark.edit",
+                json!({ "id": id, "title": "New", "parent": parent, "url": typed }),
+            )
+            .unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (why, words), "{typed}");
+        assert_eq!(w.state().bookmarks, before, "{typed}");
+    }
     assert_eq!(w.host.persisted.len(), written);
     Ok(())
 }
