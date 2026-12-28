@@ -183,7 +183,8 @@ pub struct BrowserState {
     /// `sidebar_hides` flag on starts folded (`BrowserState::with_settings`). Only
     /// `Event::SidebarFolded` changes it.
     pub sidebar_folded: bool,
-    /// How big each page is shown (`page.zoom`): per tab and per site. Runtime only: never written.
+    /// How big each page is shown (`page.zoom`): per tab (this run only) and per site (written, one
+    /// row per site of the profile, #9).
     pub zoom: Zoom,
     /// Passwords (P4): the saved sign-ins' index, the offer list, the save prompt, the sign-in
     /// tracker and the Never sites. Only `never` is written (the world file, `Record::VaultNever`).
@@ -1052,7 +1053,17 @@ impl BrowserState {
                     self.zoom.set_tab(*id, *permille);
                 }
             }
-            Event::SiteZoomed { host, permille } => self.zoom.set_site(host, *permille),
+            // Only a normal tab's: a private or bench tab leaves no site behind, whoever sent the
+            // event (R4), so a normal tab never reads a level from one.
+            Event::SiteZoomed {
+                host, permille, at, ..
+            } => {
+                if e.persistence(self) == Persistence::Always {
+                    self.zoom.set_site(host, *permille, *at);
+                }
+            }
+            Event::SiteZoomForgotten { host } => self.zoom.forget_site(host),
+            Event::SiteZoomsCleared => self.zoom.forget_sites(),
             Event::TabCrashReloaded(id) => {
                 if let Some(tab) = self.tab_mut(*id) {
                     tab.reload_spent = true;
@@ -3309,8 +3320,10 @@ mod tests {
             permille: 1210,
         });
         st.apply(&Event::SiteZoomed {
+            tab: TabId(1),
             host: "a.example".to_owned(),
             permille: 1210,
+            at: Millis(1),
         });
         assert_eq!(st.zoom.of_tab(TabId(1)), 1210);
         assert_eq!(st.zoom.of_site("a.example"), 1210);
@@ -3324,10 +3337,25 @@ mod tests {
         st.apply(&Event::TabClosed(TabId(1)));
         assert_eq!(st.zoom.tab_count(), 0);
         assert_eq!(st.zoom.of_site("a.example"), 1210);
-        st.apply(&Event::SiteZoomed {
-            host: "a.example".to_owned(),
-            permille: 1000,
+        // Actual size, off the list, and the whole list: each forgets.
+        open(&mut st, 2, Life::Record);
+        let zoomed = |host: &str, permille: u16| Event::SiteZoomed {
+            tab: TabId(2),
+            host: host.to_owned(),
+            permille,
+            at: Millis(2),
+        };
+        st.apply(&zoomed("a.example", 1000));
+        assert_eq!(st.zoom.site_count(), 0);
+        for host in ["a.example", "b.example", "c.example"] {
+            st.apply(&zoomed(host, 1100));
+        }
+        st.apply(&Event::SiteZoomForgotten {
+            host: "b.example".to_owned(),
         });
+        assert_eq!(st.zoom.of_site("b.example"), 1000);
+        assert_eq!(st.zoom.site_count(), 2);
+        st.apply(&Event::SiteZoomsCleared);
         assert_eq!(st.zoom.site_count(), 0);
     }
 

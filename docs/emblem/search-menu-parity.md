@@ -68,7 +68,7 @@ Keys that differ: Search has `⌘1` to `⌘9` for tabs too (`Shortcuts.swift` re
 | Summarize Page, Ask About This Page… | none | needs feature: AI | R6: a flag off by default, and R2 for the network. |
 | Hide Elements… | `⇧⌘H` | has | "Hide Part of the Page…", `curtain.pick`. |
 | Hidden on This Site… | `⇧⌘U` | has | "Show What I Hid", `curtain.list`. |
-| Zoom In, Zoom Out, Actual Size | `⌘+`, `⌘-`, `⌘0` | added in round 2 | `page.zoom {step}`: a tenth a press (×1.1, as Search), 30 % to 500 % (Search: 40 % to 300 %), `WKWebView.pageZoom`. Remembered **per site in memory** for normal tabs (a private tab remembers no site: its level is the tab's own and goes with it); every view a tab gets (a new tab, a copy, a woken or reopened tab) is given its site's level; a zoom is forgotten at quit: keeping it is needs feature: a store table for per-site zoom. `⌘=` also zooms in. |
+| Zoom In, Zoom Out, Actual Size | `⌘+`, `⌘-`, `⌘0` | added in round 2 | `page.zoom {step}`: a tenth a press (×1.1, as Search), 30 % to 500 % (Search: 40 % to 300 %), `WKWebView.pageZoom`. Remembered **per site, on disk** (#9: the profile's `zoom` table, one row per site, none at 100 %, at most 500, the site zoomed longest ago goes first) for normal tabs; a private tab remembers no site: its level is the tab's own and goes with it. Every view a tab gets (a new tab, a copy, a woken or reopened tab, the page of a relaunch) is given its site's level. Settings > Privacy > Zoomed sites lists them. `⌘=` also zooms in. |
 | Web Inspector, JavaScript Console, Inspect Element | `⌥⌘I`, `⌥⌘J`, `⌥⌘C` | added in P3e (flag) | `page.inspect {panel}`, shown and bound only with the `web_inspector` flag on (Settings > Advanced, default off, R6). The same private WebKit calls as Search, each asked with `respondsToSelector:`; developer extras set lazily on the one view inspected; `isInspectable` never set; a private tab or a reading view is refused. Opens as a detached window (seen 2026-11-23, twice: the integration drive and the final drive of the bench bundle). Closing the inspected tab closes it; turning the flag off closes every inspector and turns developer extras off on every view (`Effect::InspectorOff`, P3e fix F1); developer extras also go off when an inspector closes. |
 | (AppKit) Enter Full Screen | none | AppKit adds it | Seen in the View menu of the running app. |
 
@@ -138,6 +138,7 @@ The test `every_window_command_is_in_a_menu_or_listed_with_where_it_is` (`apps/e
 | `history.clear`, `history.remove`, `history.search` | the History page |
 | `popup.allowSite`, `popup.open` | the blocked-popups banner |
 | `settings.set` | the Settings page (and since P3e Bookmarks > Show Bookmarks Bar runs it, so it is no longer listed in `NOT_IN_THE_MENUS`) |
+| `zoom.remove`, `zoom.clear` (#9) | the Settings page, Privacy > Zoomed sites: a site's × and Clear all… |
 | `shield.pause` | **nothing: no control runs it** (needs feature: a Shield pause control; Search has no menu item for it either) |
 | `tab.move`, `tab.select`, `window.setSidebarWidth` | dragging and clicking |
 | `space.delete`, `space.move`, `space.rename`, `space.setIcon` (P5a) | the bottom bar's space menu (the chevron, a right click on a dot) and its cards (the test checks these lines only when the space commands exist) |
@@ -155,7 +156,6 @@ GPUI enables a menu item exactly when some listener takes its action (`App::is_a
 ## Not done on purpose
 
 - Print, Save Page As, Export as PDF, Share and the web inspector are done (P3e). A page's own `window.print()`, Mute Tab (SPI), Edit Bookmark…, greying Reopen/Back/Forward by state, favicons in the lazy menus, land-on-release for `⌘K`, split view, the side panel, AI, dark pages and new windows are later tasks, listed above. Spaces and profiles are P5a.
-- **Per-site zoom on disk** needs a store table (format stamp) and a Settings entry to clear it.
 - **Clear Browsing Data** for cookies, sign-ins and the cache (Search's sheet) needs a website-data effect per profile store; P3e's `⇧⌘⌫` clears history only, after asking.
 
 ## Next tasks this suggests
@@ -165,7 +165,7 @@ Done in P4: Passwords… `⌥⌘L` (behind the `passwords` flag, default off).
 Done in P3e: Copy as Markdown Link, Reload From Origin, Rename Tab, Print, Save Page As, Export as PDF, Share, the web inspector, Stop, Stop Sound, Show Bookmarks Bar, Clear History `⇧⌘⌫` (history only), menu words by state, the three lazy lists, Search Tabs `⌘K`, the recent-tab switcher, Search's menu order.
 
 1. **P4b**: passkeys and security keys while Passwords is on (hidden today), same-origin iframe sign-ins, keyboard selection in the offer list.
-2. **Page zoom on disk** (a store table); **Clear Browsing Data** for cookies and cache (a website-data effect).
+2. **Clear Browsing Data** for cookies and cache (a website-data effect).
 3. **Dynamic menu state, the rest**: items greyed by state through listeners (Reopen, Back, Forward), Edit Bookmark… with an edit sheet, favicons in the lazy menus, grouped closes in Recently Closed.
 4. **Mute Tab** and a page's own `window.print()` (both SPI), land-on-release for `⌘K`, pin rows and letters, tab groups.
 5. **P5**: New Window `⌘N` (several windows). Profile and Spaces `⌃1` to `⌃9` are done (P5a).

@@ -14,7 +14,9 @@ use emblem_domain::History;
 use emblem_primitives::{Millis, SiteUrl};
 use emblem_store::{PROFILE_FORMAT, Store, StoreError};
 use emblem_testkit::FakeClock;
-use redb::{Database, ReadableDatabase, ReadableTableMetadata, TableDefinition, TableHandle};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
+};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 type Table = TableDefinition<'static, &'static str, &'static [u8]>;
@@ -142,12 +144,13 @@ fn a_p2_file_opens_loads_and_gets_the_stamp() -> Res<()> {
     let history = store.load_history(&clock)?;
     assert_eq!(history.len(), 1);
     assert!(store.load_icons(&clock, &history)?.is_empty());
+    assert_eq!(store.load_zoom()?.site_count(), 0);
     drop(store);
 
     // The stamp was written, the tables P3 added exist, and the old rows are still there.
     assert_eq!(stamp(dir.path())?.as_deref(), Some("1"));
     let names = table_names(dir.path())?;
-    for expected in ["bookmarks", "curtain", "downloads", "icons", "meta"] {
+    for expected in ["bookmarks", "curtain", "downloads", "icons", "meta", "zoom"] {
         assert!(
             names.iter().any(|n| n == expected),
             "{expected} missing from {names:?}"
@@ -247,5 +250,99 @@ fn a_stamp_of_this_build_is_kept() -> Res<()> {
     assert_eq!(session.tabs.len(), 1);
     drop(store);
     assert_eq!(stamp(dir.path())?.as_deref(), Some("1"));
+    Ok(())
+}
+
+/// The tables Emblem 0.1.7 knows (its `tables::ALL`).
+const TABLES_OF_0_1_7: [&str; 12] = [
+    "session",
+    "visits",
+    "settings",
+    "icons",
+    "downloads",
+    "bookmarks",
+    "curtain",
+    "spaces",
+    "profiles",
+    "vault_never",
+    "quarantine",
+    "meta",
+];
+
+const ZOOM: Table = TableDefinition::new("zoom");
+
+fn table(name: &'static str) -> Table {
+    TableDefinition::new(name)
+}
+
+/// What 0.1.7 does to a file: it refuses a stamp above 1, opens each of its twelve tables, writes,
+/// clears the history and compacts.
+fn use_with_0_1_7(dir: &Path) -> Res<()> {
+    let mut db = Database::create(file(dir))?;
+    let txn = db.begin_write()?;
+    {
+        let meta = txn.open_table(META)?;
+        let stamp = meta.get("profile_format")?.map(|v| v.value().to_vec());
+        assert!(
+            stamp.is_none() || stamp.as_deref() == Some(b"1"),
+            "0.1.7 refuses this file: {stamp:?}"
+        );
+    }
+    for name in TABLES_OF_0_1_7 {
+        txn.open_table(table(name))?;
+    }
+    txn.open_table(META)?
+        .insert("profile_format", b"1".as_slice())?;
+    let doc = br#"{"version":1,"selected":null,"tabs":[{"url":"https://old.test/","title":"from 0.1.7","pinned":false}]}"#;
+    txn.open_table(SESSION)?.insert("current", doc.as_slice())?;
+    txn.open_table(VISITS)?.retain(|_, _| false)?;
+    txn.commit()?;
+    while db.compact()? {}
+    Ok(())
+}
+
+/// #9: the zoom of each site is a table of its own under format 1. 0.1.7 opens a file this build
+/// wrote, and what this build kept is still there afterwards; the other way, a file 0.1.7 made opens
+/// here with what it held.
+#[test]
+fn the_zoom_table_keeps_no_older_emblem_out_and_outlives_its_use() -> Res<()> {
+    use emblem_domain::{BrowserState, Event, Tab};
+    use emblem_primitives::TabId;
+    use emblem_store::Persisted;
+    let clock = FakeClock::new(10_000);
+    let dir = tempfile::tempdir()?;
+
+    // Made by 0.1.7, opened here: nothing is lost, and there is no zoom yet.
+    use_with_0_1_7(dir.path())?;
+    assert!(!table_names(dir.path())?.iter().any(|n| n == "zoom"));
+    let store = Store::open(dir.path())?;
+    let session = store.load_session(&clock)?.ok_or("no session")?;
+    assert_eq!(session.tabs[0].title, "from 0.1.7");
+    assert_eq!(store.load_zoom()?.site_count(), 0);
+
+    // A site is zoomed here.
+    let mut state = BrowserState::default();
+    state.apply(&Event::TabOpened(Tab::new(TabId(1), Millis(0))));
+    let event = Event::SiteZoomed {
+        tab: TabId(1),
+        host: "a.test".to_owned(),
+        permille: 1210,
+        at: Millis(5),
+    };
+    state.apply(&event);
+    let record = Persisted::from_event(&event, &state).ok_or("no record")?;
+    store.write(|tx| tx.put(&record))?;
+    drop(store);
+    assert_eq!(stamp(dir.path())?.as_deref(), Some("1"));
+
+    // Back to 0.1.7: it opens the file, uses it, clears its history and compacts it...
+    use_with_0_1_7(dir.path())?;
+    let db = Database::open(file(dir.path()))?;
+    assert_eq!(db.begin_read()?.open_table(ZOOM)?.len()?, 1);
+    drop(db);
+    // ... and here the site is still at its size, next to what 0.1.7 wrote.
+    let store = Store::open(dir.path())?;
+    assert_eq!(store.load_zoom()?, state.zoom);
+    assert!(store.load_session(&clock)?.is_some());
     Ok(())
 }

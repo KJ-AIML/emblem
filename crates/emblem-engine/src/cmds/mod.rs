@@ -10,8 +10,10 @@
 //! - `tab_menu`: the Tabs and Edit menus' own commands, for the window only (`tab.duplicate`,
 //!   `tab.copyAddress`, `tab.copyCleanLink`, `tab.closeOthers`); the two copies ask the app to write
 //!   the clipboard (`Effect::CopyText`);
-//! - `zoom`: page zoom (`page.zoom {step, id?}`, UI only, `⌘+` `⌘-` `⌘0`), per tab and per site in
-//!   memory (`emblem_domain::zoom`); the web engine shows the level (`Effect::SetPageZoom`);
+//! - `zoom`: page zoom (`page.zoom {step, id?}`, UI only, `⌘+` `⌘-` `⌘0`), per tab and per site
+//!   (`emblem_domain::zoom`; a site's level is written, a private tab's never, #9); the web engine
+//!   shows the level (`Effect::SetPageZoom`); `zoom.remove {host}` and `zoom.clear`, UI only, are
+//!   the list in Settings;
 //! - `tabs`: the lifecycle of all of them (`tabs.tick`, `tabs.memoryPressure`, R1);
 //! - `window`: the window (`window.toggleTabsPosition`, `window.toggleSidebar`,
 //!   `window.setSidebarWidth`, `window.probe`);

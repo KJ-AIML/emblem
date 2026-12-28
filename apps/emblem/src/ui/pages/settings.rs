@@ -30,6 +30,11 @@
 //!   gives the keyboard back to the page. A control focused from the keyboard has a ring in the
 //!   accent colour (`focus_visible`, so a click draws none); a dimmed control is not a stop.
 //!
+//! - **Zoomed sites** (#9) closes Privacy: the sites the person zoomed, by name, each with its level
+//!   and a × (`zoom.remove`), and **Clear all…**, which asks first (`zoom.clear`). It is drawn as the
+//!   other lists of sites are; it is not a setting, so it has no field in the schema, and nothing can
+//!   be typed into it: a site gets on it by being zoomed.
+//!
 //! - **Agent activity** (ADR-010 decision 8, MCP 3f) closes the page, after Advanced: what agent
 //!   sessions did with Agent access (the current profile's `agent-activity.jsonl`), newest first,
 //!   at most the newest 500 lines, grouped by session (a heading per run of one session's lines),
@@ -98,6 +103,56 @@ pub fn visible_for(query: &str, pc: bool) -> Vec<(Section, Vec<&'static FieldMet
                 .filter(|f| f.section == section && matches_for(f, query, pc))
                 .collect();
             (!fields.is_empty()).then_some((section, fields))
+        })
+        .collect()
+}
+
+/// The heading of the list of zoomed sites.
+pub const ZOOM_TITLE: &str = "Zoomed sites";
+
+/// What the list says of itself.
+pub const ZOOM_HELP: &str = "Each of these sites opens at the size you last gave it. Remove a site and it is at 100% again. Sizes from private tabs are not kept.";
+
+/// The button that asks to clear it.
+pub const ZOOM_CLEAR: &str = "Clear all\u{2026}";
+
+/// The question before it is cleared.
+pub const ZOOM_CONFIRM: &str = "Show every site at 100% again?";
+
+/// Does a search for `query` keep the list of zoomed sites? As `matches_for`: every word in its
+/// label or help.
+pub fn zoom_shown(query: &str) -> bool {
+    let words = format!("{ZOOM_TITLE} {ZOOM_HELP}").to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| words.contains(word))
+}
+
+/// The headings the page draws for `query`: `visible_for`'s, and Privacy also when only its list of
+/// zoomed sites matches.
+pub fn headings_for(query: &str, pc: bool) -> Vec<(Section, Vec<&'static FieldMeta>)> {
+    let mut found = visible_for(query, pc);
+    Section::ALL
+        .into_iter()
+        .filter_map(
+            |section| match found.iter().position(|(s, _)| *s == section) {
+                Some(at) => Some(found.remove(at)),
+                None => (section == Section::Privacy && zoom_shown(query))
+                    .then(|| (section, Vec::new())),
+            },
+        )
+        .collect()
+}
+
+/// The zoomed sites as the page lists them: the name and the level.
+pub fn zoomed_sites(zoom: &emblem_domain::Zoom) -> Vec<(String, String)> {
+    zoom.sites()
+        .map(|(host, level)| {
+            (
+                host.to_owned(),
+                emblem_domain::zoom::percent_text(level.permille),
+            )
         })
         .collect()
 }
@@ -541,6 +596,8 @@ pub struct SettingsPage {
     stops: RefCell<BTreeMap<(&'static str, usize), FocusHandle>>,
     /// **Clear activity…** was pressed: the section asks before anything is deleted.
     confirming_clear: bool,
+    /// **Clear all…** of the zoomed sites was pressed: the row asks first.
+    confirming_zoom_clear: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -627,6 +684,7 @@ impl SettingsPage {
             slot_focus,
             stops: RefCell::new(BTreeMap::new()),
             confirming_clear: false,
+            confirming_zoom_clear: false,
             _subscriptions: subscriptions,
         }
     }
@@ -913,6 +971,130 @@ impl SettingsPage {
             .border_color(theme.rule)
             .child(words)
             .child(buttons)
+            .into_any_element()
+    }
+
+    /// The list of zoomed sites (see the module docs), as a list of sites (`Control::Hosts`) looks:
+    /// what it is, with **Clear all…** (or its question) on the right, and the sites under it.
+    fn zoom_block(&self, theme: Theme, cx: &mut Context<SettingsPage>) -> AnyElement {
+        let sites = zoomed_sites(&self.browser.read(cx).state().zoom);
+        let asking = self.confirming_zoom_clear && !sites.is_empty();
+        let mut buttons = div().flex().flex_none().items_center().gap(px(8.));
+        if asking {
+            buttons = buttons
+                .child(self.button(
+                    ("settings-zoom-cancel", 0),
+                    "Cancel",
+                    theme,
+                    Look::Plain,
+                    cx,
+                    |this, cx| {
+                        this.confirming_zoom_clear = false;
+                        cx.notify();
+                    },
+                ))
+                .child(self.button(
+                    ("settings-zoom-clear", 0),
+                    "Clear",
+                    theme,
+                    Look::Chosen,
+                    cx,
+                    |this, cx| {
+                        this.confirming_zoom_clear = false;
+                        with_browser(&this.browser, cx, |b, cx| b.ui("zoom.clear", json!({}), cx));
+                        cx.notify();
+                    },
+                ));
+        } else if !sites.is_empty() {
+            buttons = buttons.child(self.button(
+                ("settings-zoom-ask", 0),
+                ZOOM_CLEAR,
+                theme,
+                Look::Plain,
+                cx,
+                |this, cx| {
+                    this.confirming_zoom_clear = true;
+                    cx.notify();
+                },
+            ));
+        }
+        let words = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.ink)
+                    .child(ZOOM_TITLE),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(if asking { theme.warn } else { theme.ink_dim })
+                    .child(if asking { ZOOM_CONFIRM } else { ZOOM_HELP }),
+            );
+        let mut list = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .pt(px(8.));
+        if sites.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.ink_dim)
+                    .child("No sites"),
+            );
+        }
+        for (at, (host, level)) in sites.into_iter().enumerate() {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pl(px(8.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(theme.rule)
+                    .text_size(px(12.))
+                    .text_color(theme.ink)
+                    .child(host.clone())
+                    .child(div().text_color(theme.ink_dim).child(level))
+                    .child(self.button(
+                        ("settings-zoom-remove", at),
+                        "\u{00d7}",
+                        theme,
+                        Look::Plain,
+                        cx,
+                        move |this, cx| {
+                            let params = json!({ "host": host });
+                            with_browser(&this.browser, cx, |b, cx| {
+                                b.ui("zoom.remove", params, cx)
+                            });
+                        },
+                    )),
+            );
+        }
+        div()
+            .id("settings-zoom")
+            .flex()
+            .flex_col()
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme.rule)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(12.))
+                    .child(words)
+                    .child(buttons),
+            )
+            .child(list)
             .into_any_element()
     }
 
@@ -1322,7 +1504,7 @@ impl Render for SettingsPage {
         let settings = self.settings(cx);
         let avail = Availability::of(self.browser.read(cx).state());
         let query = self.search.read(cx).text().to_owned();
-        let sections = visible_for(&query, avail.pc);
+        let sections = headings_for(&query, avail.pc);
         let activity = self.browser.read(cx).agent_activity();
         let show_activity = activity_shown(
             self.browser.read(cx).state().settings.agent_access,
@@ -1360,6 +1542,9 @@ impl Render for SettingsPage {
                     theme,
                     cx,
                 ));
+            }
+            if section == Section::Privacy && zoom_shown(&query) {
+                list = list.child(self.zoom_block(theme, cx));
             }
         }
         if show_activity {
@@ -1586,6 +1771,28 @@ mod tests {
         assert_eq!(found[0].0, Section::Search);
         // Nothing matches: no heading, no field.
         assert!(visible("zzzzzz").is_empty());
+    }
+
+    /// The zoomed sites (#9) are listed under Privacy, found by their own words, and a search that
+    /// finds nothing else still has the heading, in its place.
+    #[test]
+    fn the_zoomed_sites_are_under_privacy_and_a_search_finds_them() {
+        let headings = |query: &str| -> Vec<(Section, usize)> {
+            headings_for(query, false)
+                .into_iter()
+                .map(|(section, fields)| (section, fields.len()))
+                .collect()
+        };
+        let plain: Vec<(Section, usize)> = visible("")
+            .into_iter()
+            .map(|(section, fields)| (section, fields.len()))
+            .collect();
+        assert_eq!(headings(""), plain);
+        assert!(zoom_shown("") && zoom_shown("ZOOM") && zoom_shown("zoomed private"));
+        assert_eq!(headings("zoomed"), [(Section::Privacy, 0)]);
+        assert!(!zoom_shown("engine") && !zoom_shown("zoomed engine"));
+        assert_eq!(headings("engine"), [(Section::Search, 1)]);
+        assert!(headings("zzzzzz").is_empty());
     }
 
     #[test]

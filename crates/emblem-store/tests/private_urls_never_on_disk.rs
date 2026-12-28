@@ -61,6 +61,8 @@ fn on_disk_text(record: &Persisted<Record>) -> Res<String> {
         }
         Record::Bookmarks(tree) => serde_json::to_string(tree)?,
         Record::CurtainHost { host, rules } => format!("{host} {}", serde_json::to_string(rules)?),
+        Record::SiteZoom { host, level } => format!("{host} {}", serde_json::to_string(level)?),
+        Record::SiteZoomsCleared => String::new(),
         Record::VisitRemoved { key } => key.clone(),
         Record::HistoryCleared { since } => since.0.to_string(),
         Record::Spaces(doc) => serde_json::to_string(doc)?,
@@ -352,6 +354,30 @@ fn private_urls_never_on_disk() -> Res<()> {
         })?;
         engine.tick()?;
     }
+    // Each of the three zooms its site: only the normal one's level is remembered, in memory and on
+    // disk (R4), and actual size in the private tab does not take a row away either.
+    for (tab, page) in [(1, &normal_url), (2, &private_url), (4, &bench_url)] {
+        for permille in [1100, 1210] {
+            engine.emit(Event::TabZoomed {
+                id: TabId(tab),
+                permille,
+            })?;
+            engine.emit(Event::SiteZoomed {
+                tab: TabId(tab),
+                host: url(page)?.host_str().ok_or("no host")?.to_owned(),
+                permille,
+                at: Millis(148),
+            })?;
+        }
+        engine.tick()?;
+    }
+    engine.emit(Event::SiteZoomed {
+        tab: TabId(2),
+        host: format!("normal-marker-{id}.test"),
+        permille: 1000,
+        at: Millis(149),
+    })?;
+    assert_eq!(engine.state.zoom.site_count(), 1);
     assert_eq!(engine.state.curtain.host_count(), 1);
     assert_eq!(engine.state.curtain_tabs.len(), 2);
     // The private download left the list when it finished; the bench one stays in memory.
@@ -408,6 +434,9 @@ fn private_urls_never_on_disk() -> Res<()> {
         .flat_map(|(_, rules)| rules.iter().map(|r| r.selector.as_str()))
         .collect();
     assert_eq!(selectors, [format!("#normal-marker-{id}")]);
+    let zoom = store.load_zoom()?;
+    let zoomed: Vec<(&str, u16)> = zoom.sites().map(|(h, l)| (h, l.permille)).collect();
+    assert_eq!(zoomed, [(&*format!("normal-marker-{id}.test"), 1210)]);
     drop(store);
 
     // ...and the files hold no byte of the private ones. Every file, the redb file included.

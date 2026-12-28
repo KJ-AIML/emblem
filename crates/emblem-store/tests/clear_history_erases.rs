@@ -445,7 +445,7 @@ fn clear_history_keeps_bookmarks() -> Res<()> {
 }
 
 #[test]
-fn clear_history_keeps_what_the_person_hid() -> Res<()> {
+fn clear_history_keeps_what_the_person_hid_and_zoomed() -> Res<()> {
     // The Curtain is not history: clearing everything erases the pages visited, and what the person
     // hid (even on a site they also visited) is on disk afterwards and loads back whole.
     let dir = tempfile::tempdir()?;
@@ -470,6 +470,13 @@ fn clear_history_keeps_what_the_person_hid() -> Res<()> {
             at: Millis(11),
         },
     });
+    // Nor is the size the person gave a site (#9): it has its own list, and its own Clear.
+    e.emit(Event::SiteZoomed {
+        tab: TabId(1),
+        host: host.clone(),
+        permille: 1210,
+        at: Millis(12),
+    });
     e.settle()?;
     e.emit(Event::HistoryCleared {
         since: Millis(0),
@@ -482,5 +489,6 @@ fn clear_history_keeps_what_the_person_hid() -> Res<()> {
     let hidden = store.load_curtain(&FakeClock::new(0))?;
     assert_eq!(hidden.curtain.rules(&host).len(), 1);
     assert_eq!(hidden.curtain.rules(&host)[0].selector, "#newsletter");
+    assert_eq!(store.load_zoom()?.of_site(&host), 1210);
     Ok(())
 }
