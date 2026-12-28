@@ -22,7 +22,7 @@ pub use look::{TintStrength, WindowStyle};
 pub use newtab::{
     NEWTAB_MAX_HIDDEN, NEWTAB_MAX_LABEL_CHARS, NEWTAB_MAX_PINS, NEWTAB_MAX_WALLPAPER_NAME,
     NEWTAB_SCRIM_DEFAULT, NEWTAB_SCRIM_MAX, NewTabCanvas, NewTabSettings, NewTabShortcut,
-    TileSource, WallpaperPreset, clamp_newtab_scrim, is_safe_wallpaper_filename,
+    NewTabSites, TileSource, WallpaperPreset, clamp_newtab_scrim, is_safe_wallpaper_filename,
     normalize_site_key, sanitize_shortcut, site_key_from_url,
 };
 pub use settings::{

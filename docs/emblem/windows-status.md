@@ -348,6 +348,10 @@ Add `windows::Win32::...` and `webview2_com::...` assertions to `forbidden_crate
 
 *(Mac controller adds rows when a Mac phase adds a call; P4 is already merged on `main` at `9d55f74`, so the W1 facade commit b7 will match the current `apps/emblem` surface including P4 vault hooks.)*
 
+**Built and run on the Mac 2026-12-28, not yet on Windows (Mac agent, `feat/space-shortcuts`):** with Spaces on, the New Tab page's pinned shortcuts and the sites dismissed with × are the current Space's.
+- Shared code only, no OS branch: `Space::new_tab` and `BrowserState::new_tab` in `emblem-domain`, `window.setNewTab` in `emblem-engine`, `ui/pages/newtab.rs`. The stored list of spaces has a new optional field; an old one loads as before.
+- **Please check on Windows:** after the update every Space shows the shortcuts you had. Pin one in a second Space, change Space with a blank tab on screen, and restart: each Space keeps its own.
+
 ## Incoming changes
 
 *(The Mac controller writes here.)*

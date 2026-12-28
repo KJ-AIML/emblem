@@ -3339,6 +3339,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
                 emblem_domain::Space {
                     id: s2,
@@ -3347,6 +3348,7 @@ mod tests {
                     shares_sign_ins: false,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
             ],
             s2,

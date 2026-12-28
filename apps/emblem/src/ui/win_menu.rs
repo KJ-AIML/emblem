@@ -1156,6 +1156,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
                 Space {
                     id: SpaceId::from_raw(2),
@@ -1164,6 +1165,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 2,
+                    new_tab: None,
                 },
             ],
             SpaceId::FIRST,

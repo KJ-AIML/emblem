@@ -217,8 +217,8 @@ impl Persisted<Record> {
     ///   `Record::SiteZoomsCleared`. `TabZoomed` gives `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
-    /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceAccentSet`, `SpaceMoved`, `SpaceRemoved`
-    ///   and `SpaceEntered`
+    /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceAccentSet`, `SpaceNewTabSet`,
+    ///   `SpaceMoved`, `SpaceRemoved` and `SpaceEntered`
     ///   give `Record::Spaces`, the list as the state holds it now (the last two also have a
     ///   session, `companion`); `ProfileAdded`, `ProfileRenamed`, `ProfileRemoved` and
     ///   `ProfileSwitched` give `Record::Profiles`, likewise. None names a tab that the record holds.
@@ -305,6 +305,7 @@ impl Persisted<Record> {
             | Event::SpaceRenamed { .. }
             | Event::SpaceIconSet { .. }
             | Event::SpaceAccentSet { .. }
+            | Event::SpaceNewTabSet { .. }
             | Event::SpaceMoved { .. }
             | Event::SpaceRemoved { .. }
             | Event::SpaceEntered { .. } => Record::Spaces(SpacesDoc {
@@ -1147,6 +1148,7 @@ mod tests {
             shares_sign_ins: true,
             agent: false,
             accent: 0,
+            new_tab: None,
         }
     }
 

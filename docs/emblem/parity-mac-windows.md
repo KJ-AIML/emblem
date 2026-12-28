@@ -113,6 +113,7 @@ Legend: ✅ done and driven at least once · 🟡 done in code, not driven with 
 | Split view (flag, off by default; #28, plan `docs/plans/2026-12-11-emblem-split-view-plan.md`) | ✅ (hand-tested by the owner; a split survives a relaunch) | 🟡 (same shared code; Ctrl+Alt+N, App Menu rows; clicks and element full screen with two pages work, #102; the keys are not yet checked by hand) | D-06 |
 | The window's look: Classic, Soft, Space Light, with a strength (Settings > Appearance) | ✅ (driven 2026-12-28) | 🟡 (same shared code, not run) | Shared code, no difference |
 | New Tab customisation (drawer, backgrounds, local wallpaper, pinned and hidden shortcuts) | ✅ (driven on the Mac 2026-12-02) | 🟡 (follow-ups from #42 resolved: classic 2×4 at rest, legible dark pill over photos, 8192×8192 header check) | Shared code, PR #60 |
+| New Tab shortcuts of each Space (with Spaces on; the look stays shared) | ✅ (driven 2026-12-28) | 🟡 (same shared code, not run) | Shared code, no difference |
 | Return goes to the site whose name you began to type (address field, New Tab) | ✅ (driven 2026-12-28) | 🟡 (to be run on Windows: `windows-status.md`) | Shared code, no OS branch |
 
 **What is shared is written once; Mac has had five full manual passes, while Windows has now completed its first scripted & visual desktop QA pass plus live WebView2 suite (`docs/emblem/windows-qa-2026-12-03.md`), with physical keyboard/mouse/IME desktop checks still waiting on an unlocked user session (issue #55).**

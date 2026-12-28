@@ -3615,6 +3615,7 @@ mod tests {
                 shares_sign_ins: true,
                 agent: false,
                 accent: 0,
+                new_tab: None,
             })
             .collect();
         state.spaces = Spaces::from_parts(spaces, SpaceId::from_raw(2));

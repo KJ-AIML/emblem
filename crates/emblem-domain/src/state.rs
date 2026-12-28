@@ -1,8 +1,9 @@
 //! `BrowserState`: everything the domain knows right now, and how an `Event` changes it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use emblem_blueprint::Settings;
+use emblem_blueprint::{NewTabSettings, Settings};
 use emblem_primitives::{IdGen, Millis, SpaceId, TabId};
 
 use crate::Persistence;
@@ -428,6 +429,24 @@ impl BrowserState {
     pub fn selected_load_failure(&self) -> Option<(TabId, &LoadFailed)> {
         let tab = self.strip.selected_tab()?;
         tab.failed.as_ref().map(|f| (tab.id, f))
+    }
+
+    /// The New Tab page's settings as the current space shows them: the shared ones
+    /// (`Settings::new_tab`), with the space's own sites in place of the shared ones when Spaces is
+    /// on and it has some (`Space::new_tab`; an emptied set is one). What the page draws and what a
+    /// change to it starts from.
+    pub fn new_tab(&self) -> Cow<'_, NewTabSettings> {
+        let shared = &self.settings.new_tab;
+        let own = self
+            .settings
+            .flags
+            .spaces
+            .then(|| self.spaces.current_space().new_tab.as_ref())
+            .flatten();
+        match own {
+            Some(own) => Cow::Owned(shared.clone().with_sites(own.clone())),
+            None => Cow::Borrowed(shared),
+        }
     }
 
     /// The open tab `tab`, to change it, wherever it is (`strip_holding_mut`).
@@ -1112,6 +1131,9 @@ impl BrowserState {
             Event::SpaceAccentSet { space, accent } => {
                 self.spaces.set_accent(*space, *accent);
             }
+            Event::SpaceNewTabSet { space, sites } => {
+                self.spaces.set_new_tab(*space, sites.clone());
+            }
             Event::SpaceMoved { space, to } => {
                 self.spaces.move_to(*space, *to);
             }
@@ -1296,6 +1318,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
                 crate::Space {
                     id: SpaceId::from_raw(2),
@@ -1304,6 +1327,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
             ],
             SpaceId::FIRST,
@@ -1355,6 +1379,7 @@ mod tests {
             shares_sign_ins: !agent,
             agent,
             accent: 0,
+            new_tab: None,
         };
         let mut st = BrowserState {
             spaces: crate::Spaces::from_parts(
@@ -1436,6 +1461,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
                 crate::Space {
                     id: SpaceId::from_raw(2),
@@ -1444,6 +1470,7 @@ mod tests {
                     shares_sign_ins: true,
                     agent: false,
                     accent: 0,
+                    new_tab: None,
                 },
             ],
             SpaceId::FIRST,
@@ -3583,6 +3610,7 @@ mod tests {
             shares_sign_ins: true,
             agent: false,
             accent: 0,
+            new_tab: None,
         }
     }
 
@@ -3739,6 +3767,58 @@ mod tests {
             to: 0,
         });
         assert_eq!(st.spaces, before);
+    }
+
+    /// The New Tab sites of a space: the shared ones until it has its own, its own then (an emptied
+    /// set too), and the shared ones again only with Spaces off. The rest is shared always.
+    #[test]
+    fn new_tab_shows_the_spaces_own_sites_or_the_shared_ones() {
+        use emblem_blueprint::{NewTabCanvas, NewTabShortcut, NewTabSites};
+        let sites = |host: &str| NewTabSites {
+            pinned_shortcuts: vec![NewTabShortcut {
+                label: host.to_owned(),
+                url: format!("https://{host}/"),
+            }],
+            hidden_hosts: BTreeSet::from([format!("not-{host}")]),
+        };
+        let mut st = three_spaces();
+        st.settings.flags.spaces = true;
+        st.settings.new_tab.canvas = NewTabCanvas::Dots;
+        st.settings.new_tab = st
+            .settings
+            .new_tab
+            .clone()
+            .with_sites(sites("shared.example"));
+        let set = |st: &mut BrowserState, id: u64, sites: NewTabSites| {
+            st.apply(&Event::SpaceNewTabSet {
+                space: sid(id),
+                sites,
+            });
+        };
+        enter(&mut st, 2);
+        assert_eq!(*st.new_tab(), st.settings.new_tab, "none of its own");
+        set(&mut st, 2, sites("two.example"));
+        assert_eq!(st.new_tab().sites(), sites("two.example"));
+        assert_eq!(st.new_tab().canvas, NewTabCanvas::Dots);
+        // Another space still shows the shared ones, and its own when it has them.
+        enter(&mut st, 3);
+        assert_eq!(st.new_tab().sites(), sites("shared.example"));
+        set(&mut st, 3, NewTabSites::default());
+        assert_eq!(
+            st.new_tab().sites(),
+            NewTabSites::default(),
+            "an emptied set stays empty"
+        );
+        // Off: one set, the shared one, and nothing of the spaces' is lost.
+        st.settings.flags.spaces = false;
+        assert_eq!(st.new_tab().sites(), sites("shared.example"));
+        st.settings.flags.spaces = true;
+        assert_eq!(st.new_tab().sites(), NewTabSites::default());
+        // A deleted space's set goes with it.
+        enter(&mut st, 1);
+        st.apply(&Event::SpaceRemoved { space: sid(2) });
+        assert!(st.spaces.list().iter().all(|s| s.id != sid(2)));
+        assert_eq!(st.new_tab().sites(), sites("shared.example"));
     }
 
     fn accent_of(st: &BrowserState, id: u64) -> Option<u8> {

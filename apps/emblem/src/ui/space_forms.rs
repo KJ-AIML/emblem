@@ -1829,6 +1829,7 @@ mod tests {
             shares_sign_ins: shares,
             agent: false,
             accent: 0,
+            new_tab: None,
         }
     }
 

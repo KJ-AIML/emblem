@@ -140,6 +140,7 @@ fn profile_with_a_space(world: &Path, id: &str, name: &str) -> Res<()> {
                 shares_sign_ins: true,
                 agent: false,
                 accent: 0,
+                new_tab: None,
             }],
             SpaceId::FIRST,
         ),

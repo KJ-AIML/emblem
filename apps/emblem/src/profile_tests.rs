@@ -1199,6 +1199,7 @@ fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its
                         shares_sign_ins: true,
                         agent: false,
                         accent: 0,
+                        new_tab: None,
                     },
                     Space {
                         id: SpaceId::from_raw(2),
@@ -1207,6 +1208,7 @@ fn deleting_the_current_profile_enters_personal_removes_its_folder_and_names_its
                         shares_sign_ins: false,
                         agent: false,
                         accent: 0,
+                        new_tab: None,
                     },
                 ],
                 SpaceId::FIRST,
@@ -1563,6 +1565,7 @@ fn two_spaces_state() -> BrowserState {
             shares_sign_ins: true,
             agent: false,
             accent: 0,
+            new_tab: None,
         },
     });
     st.apply(&Event::SpaceEntered {
@@ -2212,5 +2215,45 @@ fn the_zoomed_sites_are_the_profiles_shared_by_its_spaces_and_deleted_with_it() 
             file.display()
         );
     }
+    Ok(())
+}
+
+/// The New Tab sites are a space's, and the spaces a profile's: another profile's space of the same
+/// number shows the shared ones, and each finds its own after a relaunch.
+#[test]
+fn a_spaces_new_tab_sites_belong_to_its_profile_and_survive_a_relaunch() -> Res<()> {
+    let dir = tempfile::tempdir()?;
+    let mut run = Run::launch(dir.path())?;
+    let pinned = |run: &Run| -> Vec<String> {
+        let shown = run.state().new_tab().into_owned();
+        shown
+            .pinned_shortcuts
+            .into_iter()
+            .map(|s| s.label)
+            .collect()
+    };
+    let pin = |run: &mut Run, host: &str| -> Res<()> {
+        let mut next = run.state().new_tab().into_owned();
+        next.pinned_shortcuts
+            .push(emblem_blueprint::NewTabShortcut {
+                label: host.to_owned(),
+                url: format!("https://{host}/"),
+            });
+        run.ui("window.setNewTab", json!({ "settings": next }))?;
+        Ok(())
+    };
+    pin(&mut run, "shared.example")?;
+    turn_spaces_on(&mut run)?;
+    pin(&mut run, "mine.example")?;
+    run.ui("profile.new", json!({ "name": "Work" }))?;
+    assert_eq!(pinned(&run), ["shared.example"]);
+    pin(&mut run, "job.example")?;
+    run.finish();
+
+    let mut run = Run::launch(dir.path())?;
+    assert_eq!(pinned(&run), ["shared.example", "job.example"]);
+    run.ui("profile.switch", json!({ "profile": "personal" }))?;
+    assert_eq!(pinned(&run), ["shared.example", "mine.example"]);
+    run.finish();
     Ok(())
 }

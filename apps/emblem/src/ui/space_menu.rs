@@ -195,6 +195,7 @@ mod tests {
             shares_sign_ins: true,
             agent: false,
             accent,
+            new_tab: None,
         }
     }
 
