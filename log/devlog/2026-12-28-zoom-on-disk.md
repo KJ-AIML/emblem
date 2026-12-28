@@ -24,5 +24,10 @@ What stays true: 0.1.7 does not use or show the levels, and its Clear History le
 - The cap was 1,000 in memory; 500 is what Settings can list on one page.
 - A bench tab is treated as a private one: it used to set and read the sites' levels.
 
+## Run in the real app (Mac, a test world)
+- Two sites zoomed from the View menu, to 121 % and 91 %. After a quit and a relaunch both opened at the same size, measured by the page's own width.
+- Settings > Privacy > Zoomed sites listed both with those levels.
+- A tab that a script opens is a bench tab: its zoom is not kept, as decided above.
+
 ## Not run
-- The app's window, by hand, on either platform.
+- Windows.
