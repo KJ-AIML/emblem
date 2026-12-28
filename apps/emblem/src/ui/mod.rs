@@ -230,12 +230,12 @@ mod tests {
     /// the window or made by `card_theme`: never `theme.chrome` and never a `Theme` of its own.
     #[test]
     fn no_page_and_no_bar_in_the_card_hard_codes_the_neutral_ground() {
-        // The six pages (the settings page's one `theme.page` is the knob of its switch, a knob and
-        // not a ground).
+        // The six pages (the one `theme.page` of the settings page and of the history page's Clear
+        // card is the knob of a switch, a knob and not a ground).
         let mut found = Vec::new();
         for (name, source, knobs) in [
             ("pages/mod.rs", include_str!("pages/mod.rs"), 0),
-            ("pages/history.rs", include_str!("pages/history.rs"), 0),
+            ("pages/history.rs", include_str!("pages/history.rs"), 1),
             ("pages/bookmarks.rs", include_str!("pages/bookmarks.rs"), 0),
             ("pages/downloads.rs", include_str!("pages/downloads.rs"), 0),
             ("pages/hidden.rs", include_str!("pages/hidden.rs"), 0),
@@ -250,14 +250,27 @@ mod tests {
                 }
             }
         }
-        // The knob is the switch's, and nothing else of the settings page.
-        let settings = production(include_str!("pages/settings.rs"));
-        let switch = &settings[settings.find("fn switch(").expect("the switch")..];
-        let switch = &switch[..switch.find("\n    }\n").expect("the switch's end")];
-        assert!(
-            switch.contains(".bg(theme.page)"),
-            "the one `theme.page` of the settings page is no longer the switch's knob"
-        );
+        // The knob is the switch's, and nothing else of those two pages.
+        for (name, source, start) in [
+            (
+                "settings.rs",
+                include_str!("pages/settings.rs"),
+                "fn switch(",
+            ),
+            (
+                "history.rs",
+                include_str!("pages/history.rs"),
+                "fn kind_row(",
+            ),
+        ] {
+            let page = production(source);
+            let switch = &page[page.find(start).expect("the switch")..];
+            let switch = &switch[..switch.find("\n    }\n").expect("the switch's end")];
+            assert!(
+                switch.contains(".bg(theme.page)"),
+                "{name}: its one `theme.page` is no longer the switch's knob"
+            );
+        }
         // The slot under every page is painted from the card: `page_slot` paints its `background`,
         // and the window hands it `colours.card` in the Left window.
         let slot = production(include_str!("page_slot.rs"));

@@ -110,6 +110,17 @@ pub enum Record {
         host: String,
         rules: Vec<emblem_domain::curtain::HiddenRule>,
     },
+    /// The zoom of the site `host` as the state holds it now (#9); `None` deletes the row (the site is
+    /// at 100 % again, was taken off the list, or made room for another). A later record for the
+    /// same `host` replaces an earlier one. Never made for a private or bench tab's zoom (R4).
+    SiteZoom {
+        host: String,
+        level: Option<emblem_domain::zoom::SiteLevel>,
+    },
+    /// Every site's zoom was cleared (`zoom.clear`): all the rows go. Like `HistoryCleared`, the
+    /// writer does it in order with the records around it, and compacts the file
+    /// (`Store::clear_zoom`): the names of the sites do not stay in it.
+    SiteZoomsCleared,
     /// The page `key` (`History::key`) left the history (`history.remove`): its row is deleted. It
     /// replaces any earlier record of the page and is replaced by a later one (the page was
     /// visited again).
@@ -200,6 +211,10 @@ impl Persisted<Record> {
     ///   state holds them now (none for a removal of the last one); `HiddenAdded` only for a tab
     ///   that may persist (R4: a private or bench tab's rule is none). `PickBegan`, `PickEnded` and
     ///   `PipChanged` (a tab floats a video) give `None`.
+    /// - `SiteZoomed` and `SiteZoomForgotten` give `Record::SiteZoom` with the site's level as the
+    ///   state holds it now (none: the row goes); `SiteZoomed` only for a tab that may persist (R4),
+    ///   and only for a host the list keeps (`zoom::valid_host`). `SiteZoomsCleared` gives
+    ///   `Record::SiteZoomsCleared`. `TabZoomed` gives `None`.
     /// - `HistoryRemoved` gives `Record::VisitRemoved`; `HistoryCleared` gives
     ///   `Record::HistoryCleared {since}` (neither names a tab: the history is the person's).
     /// - `SpaceAdded`, `SpaceRenamed`, `SpaceIconSet`, `SpaceAccentSet`, `SpaceMoved`, `SpaceRemoved`
@@ -276,6 +291,16 @@ impl Persisted<Record> {
                     rules: state.curtain.rules(host).to_vec(),
                 }
             }
+            Event::SiteZoomed { host, .. } | Event::SiteZoomForgotten { host } => {
+                if !emblem_domain::zoom::valid_host(host) {
+                    return None;
+                }
+                Record::SiteZoom {
+                    host: host.clone(),
+                    level: state.zoom.site(host),
+                }
+            }
+            Event::SiteZoomsCleared => Record::SiteZoomsCleared,
             Event::SpaceAdded { .. }
             | Event::SpaceRenamed { .. }
             | Event::SpaceIconSet { .. }
@@ -322,7 +347,6 @@ impl Persisted<Record> {
             | Event::UpdateChanged { .. }
             | Event::SidebarFolded(_)
             | Event::TabZoomed { .. }
-            | Event::SiteZoomed { .. }
             | Event::TabLoadBegan { .. }
             | Event::TabLoadFailed { .. }
             | Event::VaultIndexLoaded { .. }

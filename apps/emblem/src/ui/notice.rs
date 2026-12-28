@@ -353,6 +353,12 @@ const PROFILE_CAP_MESSAGE: &str = "there are at most 16 profiles";
 /// The commands that run on every keystroke and say nothing, whatever they return.
 const QUIET: [&str; 2] = ["field.suggest", "history.search"];
 
+/// What is said while `data.clear` runs, when all of it is gone, and when it may not be (a store that
+/// could not be had, or no answer in time).
+pub const CLEARING: &str = "Clearing browsing data\u{2026}";
+pub const CLEARED: &str = "Browsing data cleared.";
+pub const NOT_CLEARED: &str = "Some browsing data may still be there. Try clearing it again.";
+
 /// What a command that failed says, from its `ErrorCode` alone: no word of the engine's message,
 /// which is for developers.
 pub fn generic(code: ErrorCode) -> &'static str {
@@ -422,6 +428,9 @@ pub fn error_text_for(command: &str, code: ErrorCode, message: &str, pc: bool) -
         } else {
             generic(code).to_owned()
         });
+    }
+    if command == "data.clear" && matches!(code, ErrorCode::WebEngine | ErrorCode::Timeout) {
+        return Some(NOT_CLEARED.to_owned());
     }
     if command == "reader.toggle" {
         return match code {
@@ -590,6 +599,7 @@ pub fn for_result_for(
         ("tab.copyAddress", Ok(_)) => Some(Notice::info("Address copied")),
         ("tab.copyCleanLink", Ok(_)) => Some(Notice::info("Clean link copied")),
         ("tab.copyMarkdownLink", Ok(_)) => Some(Notice::info("Link copied")),
+        ("data.clear", Ok(_)) => Some(Notice::info(CLEARED)),
         ("tab.stopSound", Ok(_)) => Some(Notice::info("Paused")),
         ("update.checkNow" | "update.install", Ok(report)) => update_notice_for(report, pc),
         ("pip.toggle", Ok(answer)) => match answer.get("outcome").and_then(Value::as_str) {
@@ -1663,6 +1673,19 @@ mod tests {
         assert_eq!(said.kind, NoticeKind::Problem);
         // A success has nothing to add: the control shows it.
         assert_eq!(for_result("settings.set", &Ok(json!(null))), None);
+    }
+
+    #[test]
+    fn a_clear_says_cleared_only_when_it_is() {
+        let said = for_result("data.clear", &Ok(json!(null))).unwrap();
+        assert_eq!((said.text.as_str(), said.kind), (CLEARED, NoticeKind::Info));
+        for code in [ErrorCode::WebEngine, ErrorCode::Timeout] {
+            let said = for_result("data.clear", &err(code, "WKWebsiteDataStore: no")).unwrap();
+            assert_eq!(
+                (said.text.as_str(), said.kind),
+                (NOT_CLEARED, NoticeKind::Problem)
+            );
+        }
     }
 
     // ---- the board ------------------------------------------------------------------------

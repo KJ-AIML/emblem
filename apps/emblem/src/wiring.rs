@@ -15,7 +15,7 @@ use emblem_domain::reader::Budget;
 use emblem_domain::shield::Rule;
 use emblem_domain::{
     BookmarkTree, BrowserState, DownloadEntry, Event, ExternalUrl, History, IconKey, Png,
-    ProfileParts, Profiles, SessionDoc, Spaces, home_spaces,
+    ProfileParts, Profiles, SessionDoc, Spaces, Zoom, home_spaces,
 };
 use emblem_engine::{
     Call, Capabilities, Effect, Engine, EngineError, Host, Outcome, Stopwatch, WebEngine, WebError,
@@ -123,8 +123,8 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    /// The kind of `record`, if it is one a failed read makes read-only (the history, icon and
-    /// download records are not).
+    /// The kind of `record`, if it is one a failed read makes read-only (the history, icon,
+    /// download and zoom records are not).
     pub fn of(record: &Record) -> Option<RecordKind> {
         match record {
             Record::Session(_) => Some(RecordKind::Session),
@@ -135,7 +135,9 @@ impl RecordKind {
             | Record::VisitRemoved { .. }
             | Record::HistoryCleared { .. }
             | Record::Icon { .. }
-            | Record::Download { .. } => None,
+            | Record::Download { .. }
+            | Record::SiteZoom { .. }
+            | Record::SiteZoomsCleared => None,
             Record::Spaces(_) => Some(RecordKind::Spaces),
             Record::Profiles(_) => Some(RecordKind::Profiles),
             Record::VaultNever(_) => Some(RecordKind::VaultNever),
@@ -186,6 +188,8 @@ pub fn dest_of(record: &Record) -> Dest {
         | Record::Download { .. }
         | Record::Bookmarks(_)
         | Record::CurtainHost { .. }
+        | Record::SiteZoom { .. }
+        | Record::SiteZoomsCleared
         | Record::VisitRemoved { .. }
         | Record::HistoryCleared { .. }
         | Record::Spaces(_) => Dest::Profile,
@@ -1034,6 +1038,11 @@ pub trait ProfileReads {
     ) -> Result<BTreeMap<DownloadId, DownloadEntry>, StoreError>;
     fn load_bookmarks(&self, clock: &dyn Clock) -> Result<BookmarksLoad, StoreError>;
     fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError>;
+    /// The zoom of each site (`Store::load_zoom`). The default is none, for a reader that does not
+    /// know it.
+    fn load_zoom(&self) -> Result<Zoom, StoreError> {
+        Ok(Zoom::default())
+    }
     /// The profile's spaces, or `None` when its file has no usable spaces row (`Store::load_spaces_stored`).
     /// The default is none, for a reader that does not know spaces.
     fn load_spaces(&self, _clock: &dyn Clock) -> Result<Option<Spaces>, StoreError> {
@@ -1080,6 +1089,9 @@ impl ProfileReads for Store {
     fn load_curtain(&self, clock: &dyn Clock) -> Result<CurtainLoad, StoreError> {
         Store::load_curtain(self, clock)
     }
+    fn load_zoom(&self) -> Result<Zoom, StoreError> {
+        Store::load_zoom(self)
+    }
     fn load_spaces(&self, clock: &dyn Clock) -> Result<Option<Spaces>, StoreError> {
         Store::load_spaces_stored(self, clock)
     }
@@ -1110,6 +1122,8 @@ pub struct ProfilePart {
     /// What the person hid on sites (`Store::load_curtain`), and how many rows were mended or set
     /// aside.
     pub curtain: CurtainLoad,
+    /// The zoom of each site (`Store::load_zoom`).
+    pub zoom: Zoom,
     /// The profile's spaces, or `None` when its file has none yet (a new profile, or one written before
     /// spaces): the state then starts with `home_spaces`.
     pub spaces: Option<Spaces>,
@@ -1129,6 +1143,7 @@ impl ProfilePart {
             bookmarks: BookmarkTree::new(),
             bookmarks_outcome: BookmarksOutcome::Clean,
             curtain: CurtainLoad::default(),
+            zoom: Zoom::default(),
             spaces: None,
             read_only: BTreeSet::new(),
         }
@@ -1149,6 +1164,7 @@ impl ProfilePart {
             bookmarks,
             bookmarks_outcome: _,
             curtain,
+            zoom,
             spaces,
             read_only: _,
         } = self;
@@ -1160,6 +1176,7 @@ impl ProfilePart {
             downloads,
             bookmarks,
             curtain: curtain.curtain,
+            zoom,
         };
         (parts, session)
     }
@@ -1233,7 +1250,8 @@ pub fn load_world_part(store: &impl ProfileReads, clock: &dyn Clock) -> WorldPar
 /// read at all, so the session, the bookmarks, the spaces or the Curtain become read-only for the
 /// run (I2): the empty tree the app starts with must never overwrite the person's bookmarks.
 /// History, icons and downloads are written per row, never as a whole document, so they stay
-/// writable. The Curtain's rows are written per row too, but a store *error* reading the table means
+/// writable, and so do the zoomed sites: a row written after a failed read holds the level the person
+/// just gave that site, whatever was there. The Curtain's rows are written per row too, but a store *error* reading the table means
 /// the hidden items on disk were not seen: it is read-only as well (a new rule for a host would
 /// replace that host's real row with a list that is missing what was there).
 pub fn load_profile_part(store: &impl ProfileReads, clock: &dyn Clock) -> ProfilePart {
@@ -1274,6 +1292,10 @@ pub fn load_profile_part(store: &impl ProfileReads, clock: &dyn Clock) -> Profil
         read_only.insert(RecordKind::Curtain);
         CurtainLoad::default()
     });
+    let zoom = store.load_zoom().unwrap_or_else(|e| {
+        log(&format!("zoomed sites: {e}; starting with none"));
+        Zoom::default()
+    });
     let spaces = store.load_spaces(clock).unwrap_or_else(|e| {
         log(&format!("spaces: {e}; starting with the default"));
         read_only.insert(RecordKind::Spaces);
@@ -1288,6 +1310,7 @@ pub fn load_profile_part(store: &impl ProfileReads, clock: &dyn Clock) -> Profil
         bookmarks,
         bookmarks_outcome,
         curtain,
+        zoom,
         spaces,
         read_only,
     }
@@ -1312,6 +1335,7 @@ pub fn load_parts(store: &impl ProfileReads, clock: &dyn Clock) -> Loaded {
         bookmarks,
         bookmarks_outcome,
         curtain,
+        zoom: _,
         spaces,
         read_only: profile_read_only,
     } = load_profile_part(store, clock);
@@ -1490,6 +1514,8 @@ pub struct LaunchFacts {
     pub reader_missing: bool,
     /// The web engine lacks content-blocking rule lists (`!Capabilities::content_rules`).
     pub content_rules_missing: bool,
+    /// The web engine can clear cookies and the cache (`Capabilities::clear_data`, #8).
+    pub can_clear_site_data: bool,
     /// The extra Shield rules of a test world.
     pub shield_test_extra: Vec<Rule>,
     /// The updater's facts (`updater::plan`).
@@ -1536,6 +1562,7 @@ pub fn launch(profile: Profile, facts: LaunchFacts) -> Launch {
         has_sign_in_forms: facts.has_sign_in_forms,
         reader_missing: facts.reader_missing,
         content_rules_missing: facts.content_rules_missing,
+        can_clear_site_data: facts.can_clear_site_data,
         shield_test_extra: facts.shield_test_extra,
         update: facts.update,
         profiles,

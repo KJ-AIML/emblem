@@ -67,6 +67,17 @@ impl ProfileTx {
                     .map_err(redb_err)?;
                 return Ok(());
             }
+            Record::SiteZoom { host, level } => {
+                let Some(level) = level else {
+                    let mut table = self.txn.open_table(tables::ZOOM).map_err(redb_err)?;
+                    table.remove(host.as_str()).map_err(redb_err)?;
+                    return Ok(());
+                };
+                let bytes = emblem_domain::zoom::encode_row(*level)
+                    .map_err(|e| StoreError::Io(format!("encode: {e}")))?;
+                (tables::ZOOM, host.as_str(), bytes)
+            }
+            Record::SiteZoomsCleared => return self.clear_zoom(),
             Record::VisitRemoved { key } => {
                 let mut table = self.txn.open_table(tables::VISITS).map_err(redb_err)?;
                 table.remove(key.as_str()).map_err(redb_err)?;

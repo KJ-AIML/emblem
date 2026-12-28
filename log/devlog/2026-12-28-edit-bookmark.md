@@ -27,6 +27,12 @@ Until now `⇧⌘B` on a page that was kept said "Already bookmarked", or made a
 - The bookmarks bar has no menu of its own, so nothing was added there.
 - The list of folders stops at 500 and says how many are left out.
 
+## Run in the real app (Mac, a test world)
+- The menu says Add This Page, then Edit Bookmark… once the page is kept, and Add This Page again after Remove.
+- The card by keyboard: a Thai name saved with Return and there when the card came back; the folder chosen from the list; `two words` as the address says why and Return saves nothing; Remove.
+- `⌘L`'s menu item while typing: the card leaves, the address field has the keyboard, and Escape brings the card back with what was typed.
+- Once, on a busy Mac, a picture taken half a second after a folder was chosen shows the card stretched, in the middle of growing. Three pictures of a second run show it right.
+
 ## Not run
-- The window itself: the card, its keys, Thai text in its fields and the renamed item are for the hand test.
+- Thai through an input method (the test posts finished characters), Edit… on the Bookmarks page, a private tab and the smallest window, by hand.
 - Windows: compiled for the domain, engine and web crates only. The app's own shared code was not compiled for it here.

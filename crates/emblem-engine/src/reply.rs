@@ -85,6 +85,9 @@ pub enum Wait {
     /// `WebEvent::UpdateStaged` or `UpdateFailed` carrying the reply's id, or by the timeout.
     /// `silent`: `auto_update` did it, so nobody is told but the state.
     UpdateStage { build: u32, silent: bool },
+    /// `data.clear` (#8): `WebEvent::DataCleared` carrying the reply's id, or the timer. It belongs
+    /// to no tab, and it goes on when the person changes profile.
+    DataCleared,
     /// `WebEvent::TimerFired` carrying the reply's id, after the `Effect::Timer` delay.
     Timer,
     /// `agent.requestSession` on the real profile (ADR-010 decision 3): the person's answer,

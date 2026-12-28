@@ -423,6 +423,7 @@ fn start(
             has_sign_in_forms: caps.sign_in_forms,
             reader_missing: !caps.isolated_world,
             content_rules_missing: !caps.content_rules,
+            can_clear_site_data: caps.clear_data,
             shield_test_extra: test_shield_extra(world),
             update: emblem_domain::update::UpdateRuntime {
                 running: setup.running,

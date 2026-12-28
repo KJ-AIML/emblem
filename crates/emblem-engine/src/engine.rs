@@ -1778,6 +1778,7 @@ impl Engine {
         | Effect::AgentElementFacts { reply, .. }
         | Effect::Screenshot { reply, .. }
         | Effect::SavePage { reply, .. }
+        | Effect::ClearData { reply, .. }
         | Effect::Find { reply, .. }
         | Effect::StartPick { token: reply, .. }
         | Effect::PictureInPicture { reply, .. }
@@ -2653,6 +2654,15 @@ impl Engine {
                     self.deliver(host, *reply, answer);
                 }
             }
+            WebEvent::DataCleared { reply, value } => {
+                if self.take_wait(*reply, |w| w == Wait::DataCleared).is_some() {
+                    let answer = match value {
+                        Ok(()) => Ok(Value::Null),
+                        Err(why) => Err(EngineError::new(ErrorCode::WebEngine, why.clone())),
+                    };
+                    self.deliver(host, *reply, answer);
+                }
+            }
             WebEvent::AgentSessionDecided {
                 reply,
                 approved,
@@ -2807,6 +2817,7 @@ impl Engine {
                         }
                         Wait::Loaded(_)
                         | Wait::Eval(_)
+                        | Wait::DataCleared
                         | Wait::AgentSnapshot { .. }
                         | Wait::AgentAct { .. }
                         | Wait::AgentFillForm { .. }

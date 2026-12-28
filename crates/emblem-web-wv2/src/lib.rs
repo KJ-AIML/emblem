@@ -422,6 +422,8 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         // #114: sound from WebView2 itself, a capture from its permission request, text and floating
         // videos by asking the page (`live_work`).
         live_work: true,
+        // #8: not built here yet (parity G-17).
+        clear_data: false,
     }
 }
 
@@ -1722,6 +1724,7 @@ impl WebEngine for WvEngine {
                 Err(WebError::new("unsupported on Windows: CreateReaderView"))
             }
             Effect::StartPick { .. } => Err(WebError::new("unsupported on Windows: StartPick")),
+            Effect::ClearData { .. } => Err(WebError::new("unsupported on Windows: ClearData")),
             Effect::AskLiveWork { tab, ask } => {
                 self.run_on_view(*tab, PendingOp::AskLiveWork { ask: *ask })?;
                 Ok(None)
@@ -1772,6 +1775,7 @@ mod tests {
         assert!(!real.kill_for_test);
         assert!(real.pip);
         assert!(!real.content_rules);
+        assert!(!real.clear_data);
         assert!(!real.inspector);
         assert!(!real.sign_in_forms);
         assert!(real.agent_snapshot);

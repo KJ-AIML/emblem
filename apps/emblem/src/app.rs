@@ -109,6 +109,10 @@ pub(crate) const CURTAIN_PICK: &str = "curtain.pick";
 /// The command ⇧⌘P runs: pending while the page floats its video (`Browser::reap_pip`).
 pub(crate) const PIP_TOGGLE: &str = "pip.toggle";
 
+/// The command that clears cookies, site data and the cache: pending until the web engine is done
+/// (`Browser::reap_clears`).
+const DATA_CLEAR: &str = "data.clear";
+
 /// The command "Check for Updates…" and the Settings button run: pending while the feed is fetched
 /// (`Browser::reap_update`).
 pub const UPDATE_CHECK_NOW: &str = "update.checkNow";
@@ -183,6 +187,9 @@ pub struct Browser {
     pick_wait: Option<ReplyId>,
     /// The reply of the `pip.toggle` that is out, until its answer is taken (`reap_pip`).
     pip_wait: Option<ReplyId>,
+    /// The replies of the `data.clear`s that are out, until each answer is taken (`reap_clears`): a
+    /// second one is never dropped, or what it was to clear would stay.
+    clear_waits: Vec<ReplyId>,
     /// Paste and Go, while the page is asked whether it is being typed in: the question's reply, the
     /// tab that was asked, and the `field.submit` params it waits to run (the clipboard's text: never
     /// logged).
@@ -262,6 +269,7 @@ impl Browser {
             reader_wait: None,
             pick_wait: None,
             pip_wait: None,
+            clear_waits: Vec::new(),
             paste_wait: None,
             update_wait: None,
             announced_update: None,
@@ -798,6 +806,11 @@ impl Browser {
                     self.pip_wait = Some(reply);
                     self.reap_pip(cx);
                 }
+                if id == DATA_CLEAR {
+                    self.clear_waits.push(reply);
+                    self.show_notice(Notice::info(notice::CLEARING), cx);
+                    self.reap_clears(cx);
+                }
                 if id == UPDATE_CHECK_NOW || id == UPDATE_INSTALL {
                     self.update_wait = Some((
                         reply,
@@ -928,6 +941,23 @@ impl Browser {
             &self.engine.snapshot().update.state
         {
             self.announced_update = Some(offer.build);
+        }
+    }
+
+    /// The answers of the `data.clear`s that are out, those that have come: "cleared" is said only
+    /// here, when the web engine is done.
+    fn reap_clears(&mut self, cx: &mut Context<Browser>) {
+        for reply in std::mem::take(&mut self.clear_waits) {
+            let Some(answer) = self.host.take_reply(reply) else {
+                self.clear_waits.push(reply);
+                continue;
+            };
+            if let Err(e) = &answer {
+                log(&format!("{DATA_CLEAR}: {e}"));
+            }
+            if let Some(notice) = notice::for_result(DATA_CLEAR, &answer) {
+                self.show_notice(notice, cx);
+            }
         }
     }
 
@@ -1162,6 +1192,7 @@ impl Browser {
         self.reap_paste(cx);
         self.reap_update(cx);
         self.reap_saves(cx);
+        self.reap_clears(cx);
         self.announce_update(cx);
         cx.notify();
     }
@@ -3013,7 +3044,7 @@ mod tests {
         }
         assert!(
             off.iter().any(|a| a == clear),
-            "Clear History… is always bound"
+            "Clear Browsing Data… is always bound"
         );
         let on = Flags {
             web_inspector: true,
