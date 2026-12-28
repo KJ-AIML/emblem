@@ -54,20 +54,28 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use emblem_blueprint::{
-    FLAG_PREFIX, FieldKind, FieldMeta, Section, Settings, Status, duration_text,
+    FLAG_PREFIX, FieldKind, FieldMeta, Section, Settings, Status, TabsPosition, TintStrength,
+    WindowStyle, duration_text,
 };
 use emblem_domain::InternalPage;
+use emblem_domain::spaces::SPACE_ACCENT_NAMES;
 use emblem_domain::update::{UpdateRuntime, UpdateState, UpdateStep};
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    Modifiers, MouseButton, MouseUpEvent, Render, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, BoxShadow, Context, Div, Entity, FocusHandle, FontWeight, Hsla, IntoElement,
+    KeyDownEvent, Modifiers, MouseButton, MouseUpEvent, Render, Subscription, Window, div, hsla,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
 use crate::ui::guarded;
+use crate::ui::icons::{Icon, icon};
+use crate::ui::pages::newtab::{SPACES_OFF_HINT, set_space_accent_command};
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{
+    Finish, Theme, accent_swatch, card_shadows, chrome_theme, current_accent, finish_of,
+    frame_colours, switch_knob,
+};
 
 /// What the page says when a search keeps no field.
 pub const EMPTY: &str = "No settings match.";
@@ -129,8 +137,42 @@ pub fn zoom_shown(query: &str) -> bool {
         .all(|word| words.contains(word))
 }
 
-/// The headings the page draws for `query`: `visible_for`'s, and Privacy also when only its list of
-/// zoomed sites matches.
+/// The label of the row of the Space's colours.
+pub const COLOUR_TITLE: &str = "Colour";
+
+/// What the row says of itself.
+pub const COLOUR_HELP: &str =
+    "The colour of this Space. Each Space keeps its own, and Slate is neutral.";
+
+/// Does a search for `query` keep the row of the Space's colours? As `matches_for`.
+pub fn colour_shown(query: &str) -> bool {
+    let words = format!("{COLOUR_TITLE} {COLOUR_HELP}").to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| words.contains(word))
+}
+
+/// What the styles say while the tabs are on top: that window has no card and no pills to draw.
+pub const STYLE_LEFT_ONLY: &str = "The styles show with the tabs on the left.";
+
+/// Does Strength change anything now? Only a window lit by a Space that has a colour reads it; it
+/// is drawn dim, with no working button, for any other.
+pub fn strength_works(state: &emblem_domain::BrowserState) -> bool {
+    finish_of(state).lit(current_accent(state))
+}
+
+/// The most choices drawn side by side (`segmented`).
+const SEGMENTS_MAX: usize = 4;
+
+/// Is a picker of these options drawn as its options side by side (one press chooses), or as one
+/// button that opens them? Side by side while they are few.
+pub fn segmented(options: &[(&str, &str)]) -> bool {
+    options.len() <= SEGMENTS_MAX
+}
+
+/// The headings the page draws for `query`: `visible_for`'s, and a heading also when only a row that
+/// is not a setting's matches: Privacy's list of zoomed sites, Appearance's colours.
 pub fn headings_for(query: &str, pc: bool) -> Vec<(Section, Vec<&'static FieldMeta>)> {
     let mut found = visible_for(query, pc);
     Section::ALL
@@ -138,8 +180,9 @@ pub fn headings_for(query: &str, pc: bool) -> Vec<(Section, Vec<&'static FieldMe
         .filter_map(
             |section| match found.iter().position(|(s, _)| *s == section) {
                 Some(at) => Some(found.remove(at)),
-                None => (section == Section::Privacy && zoom_shown(query))
-                    .then(|| (section, Vec::new())),
+                None => ((section == Section::Privacy && zoom_shown(query))
+                    || (section == Section::Appearance && colour_shown(query)))
+                .then(|| (section, Vec::new())),
             },
         )
         .collect()
@@ -572,6 +615,173 @@ pub fn key_act_of(event: &KeyDownEvent) -> KeyAct {
 /// What a control does when it is pressed, by a click or by Space or Return: one handler for both.
 type OnPress = Rc<dyn Fn(&mut SettingsPage, &mut Context<SettingsPage>)>;
 
+/// The width of the search field's text, in points.
+const SEARCH_W: f32 = 190.;
+
+/// The least room a row's words keep: narrower, and its control goes under them.
+const WORDS_MIN_W: f32 = 230.;
+
+/// The height of a style's picture.
+const THUMB_H: f32 = 84.;
+
+/// The grounds of the page: veils of the ink over the card, so they follow a Space's tint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Grounds {
+    /// The box a section's rows are in, its edge, and the line between two rows.
+    group: Hsla,
+    edge: Hsla,
+    line: Hsla,
+    /// What segments and steppers lie in, and the segment that is chosen.
+    well: Hsla,
+    chosen: Hsla,
+}
+
+fn grounds(theme: Theme) -> Grounds {
+    let ink = Hsla::from(theme.ink);
+    if theme.dark {
+        Grounds {
+            group: ink.opacity(0.04),
+            edge: ink.opacity(0.07),
+            line: ink.opacity(0.08),
+            well: ink.opacity(0.07),
+            chosen: ink.opacity(0.16),
+        }
+    } else {
+        Grounds {
+            group: ink.opacity(0.03),
+            edge: ink.opacity(0.06),
+            line: ink.opacity(0.08),
+            well: ink.opacity(0.05),
+            chosen: hsla(0., 0., 1., 1.),
+        }
+    }
+}
+
+/// A section's rows in one box, a line between each two.
+fn group(rows: Vec<AnyElement>, theme: Theme) -> Div {
+    let ground = grounds(theme);
+    let mut group = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .px(px(16.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(ground.edge)
+        .bg(ground.group);
+    for (at, row) in rows.into_iter().enumerate() {
+        group = group.child(
+            div()
+                .w_full()
+                .when(at > 0, |d| d.border_t_1().border_color(ground.line))
+                .child(row),
+        );
+    }
+    group
+}
+
+/// The words of a row: its name and, under it, what it does.
+fn row_words(label: &'static str, help: &'static str, theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(WORDS_MIN_W))
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.ink)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(theme.ink_dim)
+                .child(help),
+        )
+}
+
+/// The well that segments and a stepper's parts lie in, side by side.
+fn well(theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(grounds(theme).well)
+}
+
+/// A small picture of the window in `style`, painted from the window's own colours
+/// (`frame_colours`), so it cannot show another look than the one it chooses. A Space with no colour
+/// (Slate, or Spaces off) shows Space Light in Blue: what a colour does.
+fn style_thumb(style: WindowStyle, strength: TintStrength, accent: u8, dark: bool) -> Div {
+    const BLUE: u8 = 6;
+    let finish = Finish { style, strength };
+    let accent = if style == WindowStyle::Space && accent == 0 {
+        BLUE
+    } else {
+        accent
+    };
+    let frame = frame_colours(accent, dark, finish);
+    let ink = Hsla::from(Theme::new(dark).ink);
+    let page = if dark {
+        hsla(40. / 360., 0.30, 0.95, 1.)
+    } else {
+        hsla(0., 0., 1., 1.)
+    };
+    let row = |veil: f32| {
+        div()
+            .w(px(34.))
+            .h(px(8.))
+            .rounded(px(3.))
+            .bg(ink.opacity(veil))
+    };
+    let selected = if finish.raised() && !dark {
+        row(0.).bg(page)
+    } else {
+        row(if finish.raised() { 0.26 } else { 0.18 })
+    };
+    div()
+        .relative()
+        .w_full()
+        .h(px(THUMB_H))
+        .rounded(px(6.))
+        .overflow_hidden()
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(frame.sidebar_top, 0.),
+            linear_color_stop(frame.sidebar_bottom, frame.fade),
+        ))
+        .child(
+            div()
+                .absolute()
+                .top(px(10.))
+                .left(px(7.))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(selected)
+                .child(row(0.09))
+                .child(row(0.09)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(5.))
+                .bottom(px(5.))
+                .left(px(48.))
+                .right(px(5.))
+                .rounded(px(4.))
+                .bg(page)
+                .border_1()
+                .border_color(frame.card_edge)
+                .shadow(card_shadows(finish, dark)),
+        )
+}
+
 /// The width of the focus ring around a control, in points.
 const RING: f32 = 2.;
 
@@ -623,8 +833,11 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<SettingsPage>,
     ) -> SettingsPage {
-        let search = cx
-            .new(|cx| TextInput::new(String::new(), false, "Search settings", cx).width(px(360.)));
+        let search = cx.new(|cx| {
+            TextInput::new(String::new(), false, "Search settings", cx)
+                .width(px(SEARCH_W))
+                .bare()
+        });
         let mut subscriptions = vec![
             // A key in the search, or a click in it: the rows it keeps may have changed.
             cx.observe(&search, |_, _, cx| cx.notify()),
@@ -713,12 +926,25 @@ impl SettingsPage {
         inner: impl IntoElement,
         on: OnPress,
     ) -> AnyElement {
+        self.control_in((div().flex_none(), radius), id, theme, cx, inner, on)
+    }
+
+    /// `control`, with how it sits in its row (`flex_none`, or a share of the room) beside its
+    /// corner radius.
+    fn control_in(
+        &self,
+        (place, radius): (Div, f32),
+        id: (&'static str, usize),
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+        inner: impl IntoElement,
+        on: OnPress,
+    ) -> AnyElement {
         let stop = self.stop(id, cx).tab_stop(true);
         let click = on.clone();
-        div()
+        place
             .id(id)
             .track_focus(&stop)
-            .flex_none()
             .m(px(-RING))
             .border(px(RING))
             .rounded(px(radius + RING))
@@ -858,6 +1084,243 @@ impl SettingsPage {
         }
     }
 
+    /// One part of a `well`: a choice, or a stepper's button. As `button`, with no border: the chosen one
+    /// is raised, one that is `Look::Off` is dim. One with nothing to do (`on` is `None`) is not a tab
+    /// stop.
+    fn segment(
+        &self,
+        id: (&'static str, usize),
+        label: &'static str,
+        theme: Theme,
+        look: Look,
+        cx: &mut Context<SettingsPage>,
+        on: Option<OnPress>,
+    ) -> AnyElement {
+        let ground = grounds(theme);
+        let part = div()
+            .flex_none()
+            .px(px(10.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .text_color(if look == Look::Chosen {
+                theme.ink
+            } else {
+                theme.ink_dim
+            })
+            .when(look == Look::Chosen, |d| {
+                d.bg(ground.chosen).shadow(vec![
+                    BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.12)).blur_radius(px(1.)),
+                ])
+            })
+            .when(look == Look::Off, |d| d.opacity(0.4))
+            .child(label);
+        let Some(on) = on else {
+            // The handle stays, so the keyboard on a stepper that reached its end is not lost.
+            let kept = self.stop(id, cx).tab_stop(false);
+            return part.id(id).track_focus(&kept).into_any_element();
+        };
+        let hover = theme.ink;
+        self.control(
+            id,
+            6.,
+            theme,
+            cx,
+            part.hover(move |d| d.text_color(hover)),
+            on,
+        )
+    }
+
+    /// The options of the picker `key` side by side: a press chooses one. `works` false draws them
+    /// with no button that does anything.
+    fn segments(
+        &self,
+        next: &mut impl FnMut() -> usize,
+        (key, value): (&'static str, &str),
+        options: &'static [(&'static str, &'static str)],
+        works: bool,
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+    ) -> Div {
+        let mut parts = well(theme);
+        for (option, label) in options.iter().copied() {
+            let look = if option == value {
+                Look::Chosen
+            } else {
+                Look::Plain
+            };
+            let on: OnPress = Rc::new(
+                move |this: &mut SettingsPage, cx: &mut Context<SettingsPage>| {
+                    this.set(key, json!(option), cx);
+                },
+            );
+            parts = parts.child(self.segment(
+                ("settings-option", next()),
+                label,
+                theme,
+                look,
+                cx,
+                works.then_some(on),
+            ));
+        }
+        parts
+    }
+
+    /// The search field in its box, with its icon; the ring is the accent's while it has the keyboard.
+    fn search_box(&self, theme: Theme, window: &Window, cx: &App) -> Div {
+        let focused = self.search.read(cx).focus_handle().is_focused(window);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(7.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(9.))
+            .bg(grounds(theme).well)
+            .border_1()
+            .border_color(if focused {
+                theme.accent.into()
+            } else {
+                grounds(theme).edge
+            })
+            .child(icon(Icon::Search, px(13.), theme.ink_dim.into()))
+            .child(self.search.clone())
+    }
+
+    /// Appearance's first row: a picture of the window in each style. A press draws the window in it.
+    fn style_row(
+        &self,
+        next: &mut impl FnMut() -> usize,
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+    ) -> AnyElement {
+        let state = self.browser.read(cx).state();
+        let (now, strength, accent, on_top) = (
+            state.settings.window_style,
+            state.settings.tint_strength,
+            current_accent(state),
+            state.settings.tabs_position == TabsPosition::Top,
+        );
+        let ground = grounds(theme);
+        let mut row = div().flex().gap(px(12.)).py(px(14.));
+        for style in WindowStyle::ALL {
+            let chosen = style == now;
+            let picture = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(if chosen {
+                    theme.accent.into()
+                } else {
+                    ground.edge
+                })
+                .child(style_thumb(style, strength, accent, theme.dark))
+                .child(
+                    div()
+                        .px(px(3.))
+                        .pb(px(1.))
+                        .text_size(px(12.))
+                        .font_weight(if chosen {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if chosen { theme.ink } else { theme.ink_dim })
+                        .child(style.label()),
+                )
+                .hover(move |d| d.bg(ground.well));
+            row = row.child(self.control_in(
+                (div().flex_1().min_w_0(), 10.),
+                ("settings-style", next()),
+                theme,
+                cx,
+                picture,
+                Rc::new(
+                    move |this: &mut SettingsPage, cx: &mut Context<SettingsPage>| {
+                        this.set("window_style", json!(style.value()), cx);
+                    },
+                ),
+            ));
+        }
+        div()
+            .child(row)
+            .when(on_top, |d| {
+                d.child(
+                    div()
+                        .pb(px(12.))
+                        .text_size(px(12.))
+                        .text_color(theme.ink_dim)
+                        .child(STYLE_LEFT_ONLY),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The Space's colours, as the new-tab page's drawer has them and by the same command; with Spaces
+    /// off, the same hint.
+    fn colour_row(
+        &self,
+        next: &mut impl FnMut() -> usize,
+        theme: Theme,
+        cx: &mut Context<SettingsPage>,
+    ) -> AnyElement {
+        let state = self.browser.read(cx).state();
+        let (spaces_on, accent) = (state.settings.flags.spaces, current_accent(state));
+        let row = |words: Div| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .py(px(12.))
+                .child(words)
+        };
+        if !spaces_on {
+            // The numbers the swatches would have: the ids of the controls after them stay the same
+            // when Spaces is turned on or off, and so does the control the keyboard is on.
+            for _ in SPACE_ACCENT_NAMES {
+                next();
+            }
+            return row(row_words(COLOUR_TITLE, SPACES_OFF_HINT, theme)).into_any_element();
+        }
+        let mut dots = div().flex().flex_none().items_center().gap(px(6.));
+        for at in 0..SPACE_ACCENT_NAMES.len() {
+            let code = u8::try_from(at).unwrap_or(0);
+            let ring: Hsla = if code == accent {
+                theme.ink.into()
+            } else {
+                gpui::transparent_black()
+            };
+            let dot = div()
+                .size(px(22.))
+                .p(px(2.))
+                .rounded(px(11.))
+                .border_2()
+                .border_color(ring)
+                .child(div().size_full().rounded(px(7.)).bg(accent_swatch(code)));
+            dots = dots.child(self.control(
+                ("settings-accent", next()),
+                11.,
+                theme,
+                cx,
+                dot,
+                Rc::new(
+                    move |this: &mut SettingsPage, cx: &mut Context<SettingsPage>| {
+                        let (id, params) = set_space_accent_command(code);
+                        with_browser(&this.browser, cx, |b, cx| b.ui(id, params, cx));
+                    },
+                ),
+            ));
+        }
+        row(row_words(COLOUR_TITLE, COLOUR_HELP, theme))
+            .child(dots)
+            .into_any_element()
+    }
+
     /// The on/off switch of a bool field.
     fn switch(
         &self,
@@ -881,7 +1344,7 @@ impl SettingsPage {
                     .left(px(if on { 18. } else { 2. }))
                     .size(px(16.))
                     .rounded(px(8.))
-                    .bg(theme.page),
+                    .bg(switch_knob()),
             );
         let (key, to) = switch_change(key, on);
         self.control(
@@ -967,8 +1430,6 @@ impl SettingsPage {
             .items_start()
             .gap(px(12.))
             .py(px(10.))
-            .border_b_1()
-            .border_color(theme.rule)
             .child(words)
             .child(buttons)
             .into_any_element()
@@ -1084,8 +1545,6 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .py(px(10.))
-            .border_b_1()
-            .border_color(theme.rule)
             .child(
                 div()
                     .flex()
@@ -1155,17 +1614,20 @@ impl SettingsPage {
                 .text_color(theme.ink_dim)
                 .child(ACTIVITY_HELP)
         };
-        let mut block = div().id("settings-activity").flex().flex_col().child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .py(px(10.))
-                .border_b_1()
-                .border_color(theme.rule)
-                .child(div().flex_1().min_w_0().child(words))
-                .child(buttons),
-        );
+        let mut block = div()
+            .id("settings-activity")
+            .flex()
+            .flex_col()
+            .pb(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(10.))
+                    .child(div().flex_1().min_w_0().child(words))
+                    .child(buttons),
+            );
         if groups.is_empty() {
             return block
                 .child(
@@ -1221,8 +1683,8 @@ impl SettingsPage {
                         .items_baseline()
                         .gap(px(10.))
                         .py(px(3.))
-                        .border_b_1()
-                        .border_color(theme.rule)
+                        .border_t_1()
+                        .border_color(grounds(theme).line)
                         .child(
                             div()
                                 .flex_none()
@@ -1274,24 +1736,7 @@ impl SettingsPage {
             *id
         };
         let key = row.key;
-        let mut words = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(2.))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(theme.ink)
-                    .child(row.label),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme.ink_dim)
-                    .child(row.help),
-            );
+        let mut words = row_words(row.label, row.help, theme);
         for note in &row.notes {
             words = words.child(
                 div()
@@ -1303,8 +1748,16 @@ impl SettingsPage {
                     .child(note.text()),
             );
         }
-        let mut top = div().flex().items_start().gap(px(12.)).child(words);
+        // The control goes under the words where the page is too narrow for both.
+        let mut top = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .child(words);
         let mut below: Option<AnyElement> = None;
+        // Drawn faint: a feature that is not built, or a setting that changes nothing now.
+        let mut faint = row.dimmed;
         match &row.control {
             Control::NotYet => {
                 top = top.child(
@@ -1326,6 +1779,12 @@ impl SettingsPage {
             }
             Control::Switch { on } => {
                 top = top.child(self.switch(next(), key, *on, theme, cx));
+            }
+            Control::Picker { value, options, .. } if segmented(options) => {
+                let works =
+                    key != "tint_strength" || { strength_works(self.browser.read(cx).state()) };
+                faint = !works;
+                top = top.child(self.segments(&mut next, (key, value), options, works, theme, cx));
             }
             Control::Picker {
                 current,
@@ -1387,47 +1846,42 @@ impl SettingsPage {
                 }
             }
             Control::Stepper { text, down, up } => {
-                let go = |to: Option<u64>| {
-                    move |this: &mut SettingsPage, cx: &mut Context<SettingsPage>| {
-                        if let Some(to) = to {
+                let go = |to: u64| -> OnPress {
+                    Rc::new(
+                        move |this: &mut SettingsPage, cx: &mut Context<SettingsPage>| {
                             this.set(key, json!(to), cx);
-                        }
-                    }
+                        },
+                    )
+                };
+                let look = |to: &Option<u64>| {
+                    if to.is_some() { Look::Plain } else { Look::Off }
                 };
                 top = top.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(self.button(
+                    well(theme)
+                        .child(self.segment(
                             ("settings-down", next()),
                             "\u{2212}",
                             theme,
-                            if down.is_some() {
-                                Look::Plain
-                            } else {
-                                Look::Off
-                            },
+                            look(down),
                             cx,
-                            go(*down),
+                            down.map(go),
                         ))
                         .child(
                             div()
-                                .min_w(px(110.))
+                                .min_w(px(92.))
                                 .flex()
                                 .justify_center()
                                 .text_size(px(12.))
                                 .text_color(theme.ink)
                                 .child(text.clone()),
                         )
-                        .child(self.button(
+                        .child(self.segment(
                             ("settings-up", next()),
                             "+",
                             theme,
-                            if up.is_some() { Look::Plain } else { Look::Off },
+                            look(up),
                             cx,
-                            go(*up),
+                            up.map(go),
                         )),
                 );
             }
@@ -1482,12 +1936,10 @@ impl SettingsPage {
             .id(("settings-row", next()))
             .flex()
             .flex_col()
-            .py(px(10.))
-            .border_b_1()
-            .border_color(theme.rule)
+            .py(px(12.))
             .child(top)
             .children(below);
-        if row.dimmed {
+        if faint {
             row_div = row_div.opacity(0.5);
         }
         row_div.into_any_element()
@@ -1496,7 +1948,7 @@ impl SettingsPage {
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = chrome_theme(window.appearance(), self.browser.read(cx).state());
         // A picker opened by a click: its options take the keyboard, so Esc reaches them.
         if std::mem::take(&mut self.focus_picker) && self.open_picker.is_some() {
             window.focus(&self.picker_focus, cx);
@@ -1522,43 +1974,56 @@ impl Render for SettingsPage {
             );
         }
         let mut id = 0;
+        let heading = |title: &'static str| {
+            div()
+                .pt(px(24.))
+                .pb(px(9.))
+                .pl(px(2.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.ink)
+                .child(title)
+        };
         for (section, fields) in sections {
-            list = list.child(
-                div()
-                    .pt(px(20.))
-                    .pb(px(2.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.ink_dim)
-                    .child(section.title()),
-            );
+            let mut rows: Vec<AnyElement> = Vec::new();
             if section == Section::Updates {
-                list = list.child(self.updates_block(theme, avail.pc, cx));
+                rows.push(self.updates_block(theme, avail.pc, cx));
             }
+            // The Space's colours are the page's own row: after the styles, before the strength.
+            let mut colours = section == Section::Appearance && colour_shown(&query);
             for field in fields {
-                list = list.child(self.row_view(
-                    &mut id,
-                    &row_with(field, &settings, avail),
-                    theme,
-                    cx,
-                ));
+                let mut next = || {
+                    id += 1;
+                    id
+                };
+                if field.key == "window_style" {
+                    rows.push(self.style_row(&mut next, theme, cx));
+                    continue;
+                }
+                if std::mem::take(&mut colours) {
+                    rows.push(self.colour_row(&mut next, theme, cx));
+                }
+                rows.push(self.row_view(&mut id, &row_with(field, &settings, avail), theme, cx));
+            }
+            if colours {
+                let mut next = || {
+                    id += 1;
+                    id
+                };
+                rows.push(self.colour_row(&mut next, theme, cx));
             }
             if section == Section::Privacy && zoom_shown(&query) {
-                list = list.child(self.zoom_block(theme, cx));
+                rows.push(self.zoom_block(theme, cx));
             }
+            list = list
+                .child(heading(section.title()))
+                .child(group(rows, theme));
         }
         if show_activity {
+            let block = self.activity_block(&activity, theme, cx);
             list = list
-                .child(
-                    div()
-                        .pt(px(20.))
-                        .pb(px(2.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_dim)
-                        .child(ACTIVITY_TITLE),
-                )
-                .child(self.activity_block(&activity, theme, cx));
+                .child(heading(ACTIVITY_TITLE))
+                .child(group(vec![block], theme));
         }
         div()
             .id("settings-page")
@@ -1599,13 +2064,20 @@ impl Render for SettingsPage {
                     .py(px(28.))
                     .child(
                         div()
-                            .pb(px(12.))
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.ink)
-                            .child("Settings"),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .text_size(px(28.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.ink)
+                                    .child("Settings"),
+                            )
+                            .child(self.search_box(theme, window, cx)),
                     )
-                    .child(div().pb(px(4.)).child(self.search.clone()))
                     .child(list),
             )
     }
@@ -1642,6 +2114,91 @@ mod tests {
         )
     }
     use std::collections::BTreeSet;
+
+    /// A short choice is its options side by side; a long one is a button that opens them. The
+    /// search engine is the long one the page has.
+    #[test]
+    fn short_choices_are_segments_and_long_ones_open() {
+        let mut long = Vec::new();
+        for (_, fields) in visible("") {
+            for f in fields {
+                if let Control::Picker { options, .. } = row(f, &default_json()).control
+                    && !segmented(options)
+                {
+                    long.push(f.key);
+                }
+            }
+        }
+        assert_eq!(long, ["search_engine"]);
+        assert!(segmented(&[("a", "A"); 4]) && !segmented(&[("a", "A"); 5]));
+    }
+
+    /// Appearance is the first section, with the styles before the strength, and a search for the
+    /// colour finds it though the colour is no setting of the schema's.
+    #[test]
+    fn appearance_is_first_and_a_search_finds_the_colour() {
+        let all = headings_for("", false);
+        let (section, fields) = all.first().unwrap();
+        assert_eq!(*section, Section::Appearance);
+        let keys: Vec<_> = fields.iter().map(|f| f.key).collect();
+        assert_eq!(keys, ["window_style", "tint_strength"]);
+        assert!(colour_shown("") && colour_shown("COLOUR slate") && !colour_shown("proxy"));
+        let found = headings_for("each keeps its own", false);
+        assert_eq!(found, vec![(Section::Appearance, Vec::new())]);
+    }
+
+    /// Strength works only where it changes the window: Space Light, a Space with a colour, the
+    /// tabs on the left.
+    #[test]
+    fn strength_works_only_with_space_light_and_a_colour() {
+        let mut state = emblem_domain::BrowserState::default();
+        state.settings.tabs_position = TabsPosition::Left;
+        state.settings.window_style = WindowStyle::Space;
+        state.settings.flags.spaces = true;
+        assert!(!strength_works(&state), "Slate has no colour");
+        let blue = emblem_domain::Space {
+            accent: 6,
+            ..state.spaces.current_space().clone()
+        };
+        let id = blue.id;
+        state.spaces = emblem_domain::Spaces::from_parts(vec![blue], id);
+        assert!(strength_works(&state));
+        state.settings.window_style = WindowStyle::Soft;
+        assert!(!strength_works(&state));
+        state.settings.window_style = WindowStyle::Space;
+        state.settings.tabs_position = TabsPosition::Top;
+        assert!(!strength_works(&state));
+    }
+
+    /// The words of the page are readable on its boxes, wells and chosen segments, over the card of
+    /// every look; and the chosen segment shows in its well.
+    #[test]
+    fn the_words_are_readable_on_the_pages_grounds() {
+        use crate::ui::theme::measure::{chrome, contrast, finishes, over};
+        for dark in [false, true] {
+            for finish in finishes() {
+                for accent in 0..8 {
+                    let theme = chrome(dark, finish, accent);
+                    let ground = grounds(theme);
+                    let card = frame_colours(accent, dark, finish).card;
+                    let group = over(ground.group, card);
+                    let well = over(ground.well, group);
+                    let chosen = over(ground.chosen, well);
+                    let ctx = format!("{finish:?}, accent {accent}, dark {dark}");
+                    let least = if dark { 3. } else { 4.5 };
+                    for on in [group, well] {
+                        let dim = contrast(theme.ink_dim.into(), on);
+                        assert!(dim >= least, "{ctx}: muted {dim:.2}");
+                    }
+                    for on in [group, well, chosen] {
+                        let ink = contrast(theme.ink.into(), on);
+                        assert!(ink >= 4.5, "{ctx}: ink {ink:.2}");
+                    }
+                    assert_ne!(chosen, well, "{ctx}");
+                }
+            }
+        }
+    }
 
     /// QA: the tab-position list (any picker's options) did not close with Esc.
     #[test]

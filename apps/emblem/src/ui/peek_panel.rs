@@ -30,7 +30,7 @@ use crate::app::Browser;
 use crate::ui::foot;
 use crate::ui::sidebar::{self, Frame, ScrollKey};
 use crate::ui::tab_row::IconImages;
-use crate::ui::theme::{self, Theme};
+use crate::ui::theme;
 use crate::ui::window::{WindowView, frame_gradient};
 
 /// The overlay that holds the panel.
@@ -58,7 +58,7 @@ pub struct SidebarPanel {
 
 impl Render for SidebarPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = theme::chrome_theme(window.appearance(), self.browser.read(cx).state());
         let width = f32::from(window.viewport_size().width) - EDGE_W;
         // The foot (P5): this window's own view of it (a popover open here is the panel's), made
         // before the frame reads the state.
@@ -86,7 +86,7 @@ impl Render for SidebarPanel {
             self.scroll
                 .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
         }
-        let colours = theme::frame_colours(theme::current_accent(state), theme.dark);
+        let colours = theme::frame_colours(theme::current_accent(state), theme.dark, theme.finish);
         let mut parts = sidebar::parts(
             state,
             theme,

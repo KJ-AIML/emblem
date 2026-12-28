@@ -230,27 +230,25 @@ mod tests {
     /// the window or made by `card_theme`: never `theme.chrome` and never a `Theme` of its own.
     #[test]
     fn no_page_and_no_bar_in_the_card_hard_codes_the_neutral_ground() {
-        // The six pages (the one `theme.page` of the settings page and of the history page's Clear
-        // card is the knob of a switch, a knob and not a ground).
+        // The six pages.
         let mut found = Vec::new();
-        for (name, source, knobs) in [
-            ("pages/mod.rs", include_str!("pages/mod.rs"), 0),
-            ("pages/history.rs", include_str!("pages/history.rs"), 1),
-            ("pages/bookmarks.rs", include_str!("pages/bookmarks.rs"), 0),
-            ("pages/downloads.rs", include_str!("pages/downloads.rs"), 0),
-            ("pages/hidden.rs", include_str!("pages/hidden.rs"), 0),
-            ("pages/settings.rs", include_str!("pages/settings.rs"), 1),
+        for (name, source) in [
+            ("pages/mod.rs", include_str!("pages/mod.rs")),
+            ("pages/history.rs", include_str!("pages/history.rs")),
+            ("pages/bookmarks.rs", include_str!("pages/bookmarks.rs")),
+            ("pages/downloads.rs", include_str!("pages/downloads.rs")),
+            ("pages/hidden.rs", include_str!("pages/hidden.rs")),
+            ("pages/settings.rs", include_str!("pages/settings.rs")),
         ] {
             let source = production(source);
             for token in ["theme.page", "theme.chrome", "theme.bar"] {
                 let count = source.matches(token).count();
-                let allowed = if token == "theme.page" { knobs } else { 0 };
-                if count != allowed {
-                    found.push(format!("{name}: {count} x `{token}` (allowed {allowed})"));
+                if count > 0 {
+                    found.push(format!("{name}: {count} x `{token}`"));
                 }
             }
         }
-        // The knob is the switch's, and nothing else of those two pages.
+        // The knob of a switch is `switch_knob`'s, not the page's ground.
         for (name, source, start) in [
             (
                 "settings.rs",
@@ -267,8 +265,8 @@ mod tests {
             let switch = &page[page.find(start).expect("the switch")..];
             let switch = &switch[..switch.find("\n    }\n").expect("the switch's end")];
             assert!(
-                switch.contains(".bg(theme.page)"),
-                "{name}: its one `theme.page` is no longer the switch's knob"
+                switch.contains("switch_knob()"),
+                "{name}: the switch's knob is `theme::switch_knob`"
             );
         }
         // The slot under every page is painted from the card: `page_slot` paints its `background`,

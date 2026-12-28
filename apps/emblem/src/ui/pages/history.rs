@@ -813,7 +813,7 @@ impl HistoryPage {
                     .left(px(if on { 18. } else { 2. }))
                     .size(px(16.))
                     .rounded(px(8.))
-                    .bg(theme.page),
+                    .bg(crate::ui::theme::switch_knob()),
             );
         // The ring of the row that has the keyboard.
         let ring: gpui::Hsla = if focused {

@@ -68,7 +68,7 @@ use crate::ui::space_forms::{
 };
 use crate::ui::space_menu;
 use crate::ui::tab_row::{Look, tints};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Finish, Theme, chrome_theme};
 use crate::ui::window::WindowView;
 
 // ---- the maths: sizes and what fits -------------------------------------------------------------------
@@ -439,9 +439,21 @@ pub fn chip_route(
 /// a dark sidebar, 52 % of the dark ink on a light one (`the_dim_dots_are_at_least_3_to_1...`).
 pub const DOT_HOVER: f32 = 0.75;
 
-/// How much of the ink a dim dot is, in the dark or the light appearance.
-pub const fn dot_dim(dark: bool) -> f32 {
-    if dark { 0.42 } else { 0.52 }
+/// How much of the ink a dim dot is, in the dark or the light appearance. On a raised window's
+/// frame, which the Space's colour may light, a step more.
+pub fn dot_dim(dark: bool, finish: Finish) -> f32 {
+    match (dark, finish.raised()) {
+        (true, false) => 0.42,
+        (false, false) => 0.52,
+        (true, true) => 0.50,
+        (false, true) => 0.58,
+    }
+}
+
+/// How wide the current space's dot is: a dot like the others, or, in a raised window, a short bar.
+/// It stays inside its slot, so no dot moves and the click targets are the same.
+pub fn current_dot_w(finish: Finish) -> f32 {
+    if finish.raised() { 10. } else { DOT }
 }
 
 /// The colours of the dots: the current space's (bright), the others' (dim) and the one under the
@@ -450,7 +462,7 @@ pub fn dot_colours(theme: Theme) -> (Hsla, Hsla, Hsla) {
     let ink = Hsla::from(theme.ink);
     (
         ink,
-        ink.opacity(dot_dim(theme.dark)),
+        ink.opacity(dot_dim(theme.dark, theme.finish)),
         ink.opacity(DOT_HOVER),
     )
 }
@@ -1211,7 +1223,12 @@ impl Foot {
         match slot {
             Slot::Dot { index, current } => {
                 let dot = div()
-                    .size(px(DOT))
+                    .h(px(DOT))
+                    .w(px(if current {
+                        current_dot_w(theme.finish)
+                    } else {
+                        DOT
+                    }))
                     .rounded_full()
                     .bg(if current { bright } else { dim })
                     .when(!current, |d| d.group_hover(group, move |s| s.bg(hover)));
@@ -1377,7 +1394,7 @@ fn some_window_is_active(cx: &mut App) -> bool {
 
 impl Render for Foot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = chrome_theme(window.appearance(), self.browser.read(cx).state());
         let model = self.model(cx);
         let width = self.sidebar_w();
         let bar = model.bar_layout(width);
@@ -1690,7 +1707,7 @@ mod tests {
     /// slot is one pitch wide (its click target); the bar is 36 points high (the sidebar's seam,
     /// `sidebar::bottom`). P6 tuning ruling: the reference's five dots are all about 5.8 pt.
     #[test]
-    fn a_dot_is_6_points_the_current_one_is_only_brighter_and_their_centres_are_12_apart() {
+    fn a_dot_is_6_points_and_their_centres_are_12_apart_whichever_is_current() {
         assert_eq!((DOT, DOT_PITCH, BTN), (6., 12., 26.));
         let other = Slot::Dot {
             index: 0,
@@ -1709,9 +1726,20 @@ mod tests {
         assert_eq!(dots_width(&[]), 0.);
         // The dot fits its slot.
         const { assert!(DOT < DOT_PITCH) };
-        // The view draws every dot at that one size: there is no second size for the current one.
+        // Classic draws the current one at that size too, only brighter. In a raised window it is a
+        // short bar, which still fits the slot with a gap on each side: nothing moves.
+        for finish in crate::ui::theme::measure::finishes() {
+            let bar = current_dot_w(finish);
+            assert_eq!(bar > DOT, finish.raised(), "{finish:?}");
+            assert!(bar + 2. <= DOT_PITCH, "{finish:?}");
+        }
+        // The view takes the current one's width from there and draws the others at the one size.
         let cell = squashed("    fn dot_cell(", "    /// The popover over the row");
-        assert!(cell.contains(".size(px(DOT))"), "{cell}");
+        assert!(cell.contains(".h(px(DOT))"), "{cell}");
+        assert!(
+            cell.contains("current_dot_w(theme.finish)}else{DOT}"),
+            "{cell}"
+        );
         assert!(!cell.contains("DOT_CURRENT"), "{cell}");
         assert!(!cell.contains("ifcurrent{DOT"), "{cell}");
         // The centres: a pitch apart, in a row of five whichever is current.
@@ -1981,12 +2009,15 @@ mod tests {
                 bright.a > hover.a && hover.a > dim.a && dim.a > 0.,
                 "dark {dark}"
             );
-            assert_eq!((dim.a, hover.a), (dot_dim(dark), DOT_HOVER));
+            assert_eq!(
+                (dim.a, hover.a),
+                (dot_dim(dark, Finish::CLASSIC), DOT_HOVER)
+            );
             // Dim, yet at most 60 % of the ink: the current one is still plainly the one.
             assert!(dim.a <= 0.6, "dark {dark}: {}", dim.a);
         }
         assert!(
-            dot_dim(false) > dot_dim(true),
+            dot_dim(false, Finish::CLASSIC) > dot_dim(true, Finish::CLASSIC),
             "a light sidebar needs more ink"
         );
     }
@@ -1999,17 +2030,20 @@ mod tests {
     fn the_dim_dots_are_at_least_3_to_1_on_every_accents_sidebar() {
         use crate::ui::theme::{
             frame_colours,
-            measure::{contrast, over},
+            measure::{chrome, contrast, finishes, over},
         };
         for dark in [false, true] {
-            let (bright, dim, hover) = dot_colours(Theme::new(dark));
-            for accent in 0..=7 {
-                let frame = frame_colours(accent, dark);
+            for (finish, accent) in finishes()
+                .into_iter()
+                .flat_map(|finish| (0..=7).map(move |accent| (finish, accent)))
+            {
+                let (bright, dim, hover) = dot_colours(chrome(dark, finish, accent));
+                let frame = frame_colours(accent, dark, finish);
                 for ground in [frame.sidebar_top, frame.sidebar_bottom] {
                     let on = |dot: Hsla| contrast(over(dot, ground), ground);
                     assert!(
                         on(dim) >= 3.,
-                        "accent {accent}, dark {dark}: a dim dot is {:.2}:1",
+                        "{finish:?}, accent {accent}, dark {dark}: a dim dot is {:.2}:1",
                         on(dim)
                     );
                     assert!(on(hover) > on(dim), "accent {accent}, dark {dark}");

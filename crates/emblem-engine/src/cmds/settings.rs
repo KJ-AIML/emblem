@@ -102,6 +102,10 @@ impl Command for SettingsSet {
                 "the sidebar follows two fingers when going to another Space",
             ),
             Example::ok(
+                p("window_style", json!("space")),
+                "the window lit by the Space's colour",
+            ),
+            Example::ok(
                 p("sleep_after_ms", json!(1_800_000)),
                 "unused tabs sleep after 30 minutes",
             ),
@@ -120,6 +124,11 @@ impl Command for SettingsSet {
             ),
             Example::err(
                 p("space_motion", json!("spin")),
+                ErrorCode::BadParams,
+                "not one of the picker's values",
+            ),
+            Example::err(
+                p("window_style", json!("glass")),
                 ErrorCode::BadParams,
                 "not one of the picker's values",
             ),

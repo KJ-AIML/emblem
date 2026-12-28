@@ -15,6 +15,8 @@ pub const FLAG_PREFIX: &str = "flags.";
 /// The headings of the Settings page, in the order it lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
+    /// How the window looks: the style, the Space's colour (the page's own row), its strength.
+    Appearance,
     General,
     Tabs,
     Privacy,
@@ -27,7 +29,8 @@ pub enum Section {
 
 impl Section {
     /// Every section, in the page's order.
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
+        Section::Appearance,
         Section::General,
         Section::Tabs,
         Section::Privacy,
@@ -39,6 +42,7 @@ impl Section {
     /// The heading.
     pub fn title(self) -> &'static str {
         match self {
+            Section::Appearance => "Appearance",
             Section::General => "General",
             Section::Tabs => "Tabs",
             Section::Privacy => "Privacy",

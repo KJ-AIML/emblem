@@ -3,6 +3,7 @@
 
 use crate::Flags;
 use crate::fields::{FieldKind, FieldMeta, Section};
+use crate::look::{TintStrength, WindowStyle};
 use crate::newtab::NewTabSettings;
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
@@ -146,6 +147,11 @@ impl SearchEngine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct Settings {
+    /// How the window is drawn: flat (`Classic`, the default), raised (`Soft`), or lit by the
+    /// Space's colour (`Space`).
+    pub window_style: WindowStyle,
+    /// How much of the Space's colour `WindowStyle::Space` shows.
+    pub tint_strength: TintStrength,
     /// Where the tab strip sits: `Left` (the sidebar, the default) or `Top`.
     pub tabs_position: TabsPosition,
     /// A background tab sleeps after this long unused.
@@ -211,6 +217,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            window_style: WindowStyle::default(),
+            tint_strength: TintStrength::default(),
             tabs_position: TabsPosition::Left,
             sleep_after_ms: 900_000,
             pressure_warning_ms: 300_000,
@@ -245,6 +253,28 @@ impl Settings {
         const ONE_MINUTE: u64 = 60_000;
         const ONE_HOUR: u64 = 60 * ONE_MINUTE;
         const FIELDS: &[FieldMeta] = &[
+            FieldMeta::new(
+                "window_style",
+                Section::Appearance,
+                "Window style",
+                "How the window is drawn: flat, raised by soft light and shadow, or lit from the top by the Space's colour.",
+                FieldKind::Choice(&[
+                    ("classic", "Classic"),
+                    ("soft", "Soft"),
+                    ("space", "Space Light"),
+                ]),
+            ),
+            FieldMeta::new(
+                "tint_strength",
+                Section::Appearance,
+                "Strength",
+                "How much of the colour shows in the sidebar with Space Light.",
+                FieldKind::Choice(&[
+                    ("subtle", "Subtle"),
+                    ("medium", "Medium"),
+                    ("strong", "Strong"),
+                ]),
+            ),
             FieldMeta::new(
                 "tabs_position",
                 Section::Tabs,
@@ -419,6 +449,10 @@ impl<'de> Deserialize<'de> for Settings {
 #[serde(default)]
 struct Stored {
     #[serde(deserialize_with = "tolerant")]
+    window_style: Option<WindowStyle>,
+    #[serde(deserialize_with = "tolerant")]
+    tint_strength: Option<TintStrength>,
+    #[serde(deserialize_with = "tolerant")]
     tabs_position: Option<TabsPosition>,
     #[serde(deserialize_with = "tolerant")]
     sleep_after_ms: Option<u64>,
@@ -464,6 +498,8 @@ impl From<Stored> for Settings {
     fn from(stored: Stored) -> Self {
         let default = Settings::default();
         Settings {
+            window_style: stored.window_style.unwrap_or(default.window_style),
+            tint_strength: stored.tint_strength.unwrap_or(default.tint_strength),
             tabs_position: stored.tabs_position.unwrap_or(default.tabs_position),
             sleep_after_ms: stored.sleep_after_ms.unwrap_or(default.sleep_after_ms),
             pressure_warning_ms: stored
@@ -862,6 +898,8 @@ mod tests {
     fn settings_round_trip_through_serde() {
         // Every field differs from its default, so a field `Stored` forgets to read fails here.
         let s = Settings {
+            window_style: WindowStyle::Space,
+            tint_strength: TintStrength::Strong,
             tabs_position: TabsPosition::Top,
             sleep_after_ms: 1,
             pressure_warning_ms: 2,
@@ -1258,6 +1296,71 @@ mod tests {
             let back: TabsPosition = serde_json::from_value(position_value(p).into()).unwrap();
             assert_eq!(back, p);
         }
+    }
+
+    /// Settings > Appearance: the pickers list the enums, by the serde names and the enums' labels.
+    #[test]
+    fn the_looks_pickers_are_the_enums() {
+        let options = |key: &str| match Settings::field(key).map(|f| (f.kind, f.section)) {
+            Some((FieldKind::Choice(options), Section::Appearance)) => options.to_vec(),
+            other => panic!("{key} is not a picker of Appearance: {other:?}"),
+        };
+        assert_eq!(
+            options("window_style"),
+            WindowStyle::ALL.map(|s| (s.value(), s.label())).to_vec()
+        );
+        assert_eq!(
+            options("tint_strength"),
+            TintStrength::ALL.map(|s| (s.value(), s.label())).to_vec()
+        );
+        for s in WindowStyle::ALL {
+            let back: WindowStyle = serde_json::from_value(s.value().into()).unwrap();
+            assert_eq!(back, s);
+        }
+        for s in TintStrength::ALL {
+            let back: TintStrength = serde_json::from_value(s.value().into()).unwrap();
+            assert_eq!(back, s);
+        }
+        assert_eq!(Section::ALL[0], Section::Appearance, "the page's first");
+    }
+
+    /// The window looks as it did until the person picks a style, and an unknown or a wrong-typed
+    /// value (a newer version's style) is the default without losing the rest of the file.
+    #[test]
+    fn the_look_is_classic_unless_told_otherwise_and_is_read_tolerantly() {
+        let d = Settings::default();
+        assert_eq!(
+            (d.window_style, d.tint_strength),
+            (WindowStyle::Classic, TintStrength::Medium)
+        );
+        for (text, style, strength) in [
+            ("{}", WindowStyle::Classic, TintStrength::Medium),
+            (
+                r#"{"window_style":"space","tint_strength":"strong"}"#,
+                WindowStyle::Space,
+                TintStrength::Strong,
+            ),
+            (
+                r#"{"window_style":"glass","tint_strength":"subtle"}"#,
+                WindowStyle::Classic,
+                TintStrength::Subtle,
+            ),
+            (
+                r#"{"window_style":"soft","tint_strength":7}"#,
+                WindowStyle::Soft,
+                TintStrength::Medium,
+            ),
+        ] {
+            let s: Settings = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                (s.window_style, s.tint_strength),
+                (style, strength),
+                "{text}"
+            );
+        }
+        let s: Settings =
+            serde_json::from_str(r#"{"window_style":"glass","shield":false}"#).unwrap();
+        assert!(!s.shield);
     }
 
     #[test]
