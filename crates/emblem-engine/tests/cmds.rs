@@ -4505,6 +4505,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("pip.leave", &[Surface::Internal]),
     // #114: the engine asks a page that left the screen what it holds.
     ("tab.askLiveWork", &[Surface::Internal]),
+    ("tab.stopCapture", &[Surface::Ui]),
     // P3 Task 15: the signed updater. `update.start`, `update.check` and `update.finish` are the
     // engine's own; the two ForTest presses are the bench's way to the buttons, in test worlds only.
     ("update.start", &[Surface::Internal]),
@@ -4595,7 +4596,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 155);
+    assert_eq!(registry.len(), 156);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())

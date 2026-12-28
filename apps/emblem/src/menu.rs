@@ -2082,6 +2082,10 @@ mod tests {
     /// command on the window's surface is either a menu item or one more line here.
     const NOT_IN_THE_MENUS: &[(&str, &str)] = &[
         (
+            "tab.stopCapture",
+            "Stop beside what uses the camera, the microphone or the screen, in the toolbar",
+        ),
+        (
             "bookmark.export",
             "the Bookmarks page (it runs the file panel)",
         ),

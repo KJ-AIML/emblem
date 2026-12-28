@@ -71,6 +71,7 @@ use crate::ui::agent_sheet;
 use crate::ui::ask_bar;
 use crate::ui::blocked_popups;
 use crate::ui::bookmarks_bar::{self, BookmarksBar};
+use crate::ui::capture;
 use crate::ui::field::{Field, FieldEvent, FieldMode, FieldStyle};
 use crate::ui::find_bar::{FindBar, FindEvent};
 use crate::ui::foot;
@@ -2437,12 +2438,23 @@ impl Render for WindowView {
         let agent_banner =
             agent_sheet::banner(state.strip.selected, card_theme, &self.browser, agents);
         let agent_indicator = agent_sheet::indicator(theme, &self.browser, agents);
+        // What captures now (#80), before the agents' indicator: both have a **Stop**.
+        let capturing = capture::indicator(state, theme, &self.browser);
+        let trailing = (capturing.is_some() || agent_indicator.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .children(capturing)
+                .children(agent_indicator)
+                .into_any_element()
+        });
         let asks = ask_bar::anchor(
             &self.browser,
             &self.host,
             ask_bar::Anchor {
                 bar: ask_bar_at,
-                trailing: agent_indicator.is_some(),
+                trailing: trailing.is_some(),
                 editing,
             },
         );
@@ -2550,7 +2562,7 @@ impl Render for WindowView {
                         leading: folded_menu,
                         field: (pill.shown && !ask_bar::covers_field())
                             .then(|| field.into_any_element()),
-                        trailing: agent_indicator,
+                        trailing,
                     },
                 )
             });
@@ -2838,7 +2850,7 @@ impl Render for WindowView {
                 .border_color(if loading { theme.accent } else { theme.rule })
                 .children(nav_buttons(&self.browser, theme, theme.tab_hover))
                 .child(field)
-                .children(agent_indicator.map(|i| {
+                .children(trailing.map(|i| {
                     div()
                         .relative()
                         .flex_none()

@@ -535,6 +535,18 @@ impl BrowserState {
         })
     }
 
+    /// The tab the window says is using the camera, the microphone or the screen (#80): the selected
+    /// one if its page does, else the first one that does, in any space of the profile, so none
+    /// captures unseen.
+    pub fn capturing_tab(&self) -> Option<&Tab> {
+        let open = std::iter::once(&self.strip).chain(self.parked.values());
+        self.strip
+            .selected_tab()
+            .into_iter()
+            .chain(open.flat_map(|strip| &strip.tabs))
+            .find(|t| t.hold.in_use.any())
+    }
+
     /// The dialog the window shows now: the selected tab's first one (`dialogs`). A dialog of a
     /// tab that is not selected waits until it is.
     pub fn shown_dialog(&self) -> Option<&Dialog> {

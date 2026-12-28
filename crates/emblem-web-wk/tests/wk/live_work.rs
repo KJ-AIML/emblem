@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use emblem_blueprint::{Flags, Settings};
-use emblem_domain::{BrowserState, Life, Tab};
+use emblem_domain::{BrowserState, InUse, Life, Tab};
 use emblem_engine::cmds::{AgentAction, SnapshotMode};
 use emblem_engine::{Call, Capabilities, Engine, Outcome, Registry, WebError, cmds};
 use emblem_testkit::{FakeClock, FakeHost};
@@ -28,6 +28,7 @@ const SOON: u64 = 12_000;
 pub(super) const TESTS: &[&str] = &[
     "live_work_sound_holds_a_tab_until_it_ends",
     "live_work_a_camera_or_microphone_holds_a_tab_until_the_page_lets_go",
+    "live_work_stop_ends_every_capture_of_a_page",
     "live_work_a_page_that_takes_the_camera_again_after_a_reload_is_held",
     "live_work_typed_text_holds_a_tab_until_it_is_gone",
     "live_work_text_is_found_in_every_kind_of_field_and_frame",
@@ -51,6 +52,9 @@ pub(super) fn page(path: &str, port: u16) -> Option<String> {
         "/live/capture" => "<script>\
              window.ask = (what) => { window.got = 'asked'; \
              navigator.mediaDevices.getUserMedia(what).then(\
+             (s) => { window.stream = s; window.got = 'yes'; }, (e) => { window.got = e.name; }); };\
+             window.askScreen = () => { window.got = 'asked'; \
+             navigator.mediaDevices.getDisplayMedia({video:true}).then(\
              (s) => { window.stream = s; window.got = 'yes'; }, (e) => { window.got = e.name; }); };\
              if (location.search) { window.ask({video:true}); }</script>"
             .to_owned(),
@@ -396,6 +400,7 @@ pub(super) fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) 
     let test = match name {
         "live_work_sound_holds_a_tab_until_it_ends" => sound,
         "live_work_a_camera_or_microphone_holds_a_tab_until_the_page_lets_go" => capture,
+        "live_work_stop_ends_every_capture_of_a_page" => stopped,
         "live_work_a_page_that_takes_the_camera_again_after_a_reload_is_held" => captured_again,
         "live_work_typed_text_holds_a_tab_until_it_is_gone" => typed,
         "live_work_text_is_found_in_every_kind_of_field_and_frame" => fields,
@@ -661,12 +666,23 @@ fn capture(b: &mut Browser, r: &mut Report) -> Res<()> {
     b.open("/live/plain")?;
     b.answered(a)?;
     check(r, !b.awake_after_an_hour(a)?, "a refusal holds nothing");
-    for what in ["{audio:true}", "{video:true}", "{audio:true,video:true}"] {
+    for (what, microphone, camera) in [
+        ("{audio:true}", true, false),
+        ("{video:true}", false, true),
+        ("{audio:true,video:true}", true, true),
+    ] {
         let a = b.open("/live/capture")?;
         b.click(a, &format!("window.ask({what})"));
         let got = b.devices(a, "accept")?;
         check(r, got == "yes", &format!("{what}: the page got it: {got}"));
-        b.until("the capture is told", |b| b.holds(a, |t| t.hold.capture))?;
+        let devices = InUse {
+            camera,
+            microphone,
+            screen: false,
+        };
+        b.until("each device is told", |b| {
+            b.holds(a, |t| t.hold.in_use == devices)
+        })?;
         b.open("/live/plain")?;
         b.answered(a)?;
         check(r, b.awake_after_an_hour(a)?, &format!("{what}: awake"));
@@ -678,6 +694,38 @@ fn capture(b: &mut Browser, r: &mut Report) -> Res<()> {
             !b.awake_after_an_hour(a)?,
             &format!("{what}: asleep once the page let go"),
         );
+    }
+    Ok(())
+}
+
+/// **Stop** (`tab.stopCapture`, #80) ends the camera, the microphone and the screen: the page sees
+/// its tracks end, and may ask again.
+fn stopped(b: &mut Browser, r: &mut Report) -> Res<()> {
+    let tracks = "window.stream.getTracks().map((t) => t.readyState).join()";
+    for (ask, live, over) in [
+        (
+            "window.ask({audio:true,video:true})",
+            "live,live",
+            "ended,ended",
+        ),
+        ("window.askScreen()", "live", "ended"),
+        ("window.ask({video:true})", "live", "ended"),
+    ] {
+        let a = b.open("/live/capture")?;
+        b.click(a, ask);
+        let got = b.devices(a, "accept")?;
+        check(r, got == "yes", &format!("{ask}: the page got it: {got}"));
+        b.until("the capture is told", |b| {
+            b.holds(a, |t| t.hold.in_use.any())
+        })?;
+        let screen = b.tab(a)?.hold.in_use.screen;
+        check(r, screen == ask.contains("Screen"), "a screen or a device");
+        check(r, b.eval(a, tracks)? == live, "it runs");
+        b.open("/live/plain")?;
+        b.ui("tab.stopCapture", json!({ "id": a }))?;
+        b.until("its end is told", |b| b.holds(a, |t| !t.hold.in_use.any()))?;
+        let now = b.eval(a, tracks)?;
+        check(r, now == over, &format!("the page's tracks: {now}"));
     }
     Ok(())
 }

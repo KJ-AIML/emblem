@@ -1278,7 +1278,7 @@ pub(crate) struct WebEventParams {
 ///   tab with a view can float: a late report for one without is ignored). The web engine sends
 ///   `active: false` when the video leaves picture in picture; that is how a tab stops being kept
 ///   awake by the sleeper.
-/// - `Sound`, `Capturing`, `LiveWork`: what the tab's page is in the middle of
+/// - `Sound`, `Capturing`, `InUse`, `LiveWork`: what the tab's page is in the middle of
 ///   (`live_work::on_web_event`).
 /// - `EvalResult`, `ScreenshotDone`, `FindResult`, `TimerFired`, `Picked`, `PickEnded`,
 ///   `PipResult`, `UpdateFeed`, `UpdateStaged`, `UpdateFailed`: nothing (the engine has already
@@ -1533,6 +1533,7 @@ impl Command for TabWebEvent {
             ref ev @ (WebEvent::PipChanged { tab, .. }
             | WebEvent::Sound { tab, .. }
             | WebEvent::Capturing { tab, .. }
+            | WebEvent::InUse { tab, .. }
             | WebEvent::LiveWork { tab, .. }) => {
                 if let Some(t) = find(tab) {
                     super::live_work::on_web_event(ctx, t, ev);
@@ -1632,6 +1633,7 @@ fn event_tab(e: &WebEvent) -> Option<TabId> {
         | WebEvent::PipChanged { tab, .. }
         | WebEvent::Sound { tab, .. }
         | WebEvent::Capturing { tab, .. }
+        | WebEvent::InUse { tab, .. }
         | WebEvent::LiveWork { tab, .. }
         | WebEvent::CloseRequested { tab }
         | WebEvent::SignInField { tab, .. }

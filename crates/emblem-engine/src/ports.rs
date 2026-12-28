@@ -8,7 +8,9 @@
 
 use emblem_domain::update::UpdateFailure;
 use emblem_domain::vault::{FieldKind, PageRect, Site};
-use emblem_domain::{DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, LoadFailure, Png};
+use emblem_domain::{
+    DialogKind, ExternalUrl, FindStatus, IconKey, IconLink, InUse, LoadFailure, Png,
+};
 use emblem_primitives::{
     DialogId, DownloadId, ErrorCode, HoldId, ReplyId, Secret, SiteUrl, SurfaceId, TabId, Username,
 };
@@ -547,6 +549,10 @@ pub enum WebEvent {
     /// see a capture sends `on` when it lets the page use either one, and nothing after it: the
     /// page's next document ends it.
     Capturing { tab: TabId, on: bool },
+    /// The same from a web engine that sees every capture start and stop: what `tab`'s page uses
+    /// now, nothing when the last one ended (#80). It is held as `Capturing` says, and the window
+    /// shows it.
+    InUse { tab: TabId, what: InUse },
     /// The answer to the `Effect::AskLiveWork` that carried `ask`: has the page text typed and not
     /// sent, does it float a video. Yes or no only; nothing of the text. `text` is also true when
     /// the web engine could not find out.

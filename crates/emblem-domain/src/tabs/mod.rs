@@ -91,6 +91,9 @@ pub struct Hold {
     /// The page uses the camera or the microphone, or may (a web engine that cannot say when a
     /// capture ends holds a page that was let use them until it loads another).
     pub capture: bool,
+    /// What the page captures at this moment, as the web engine itself says (`WebEvent::InUse`):
+    /// what the window shows. All `false` with `capture` on: the web engine cannot say (Windows).
+    pub in_use: InUse,
     /// The page has form text that was not sent.
     pub form_dirty: bool,
     /// The page left the screen and was asked what it holds (`Effect::AskLiveWork`), and this
@@ -98,6 +101,24 @@ pub struct Hold {
     pub asking: Option<ReplyId>,
     /// The person asked to keep this tab awake.
     pub keep_awake: bool,
+}
+
+/// What a page captures now (#80).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(default)]
+pub struct InUse {
+    pub camera: bool,
+    pub microphone: bool,
+    /// The screen or a window, which the person picked in the system's own picker.
+    pub screen: bool,
+}
+
+impl InUse {
+    pub fn any(self) -> bool {
+        self.camera || self.microphone || self.screen
+    }
 }
 
 impl Hold {

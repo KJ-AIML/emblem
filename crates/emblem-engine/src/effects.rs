@@ -661,6 +661,12 @@ pub enum Effect {
     PauseMedia {
         tab: TabId,
     },
+    /// End what `tab`'s page captures now: the camera, the microphone and a shared screen
+    /// (`tab.stopCapture`, #80). The page sees its tracks end; `WebEvent::InUse` follows. A tab with
+    /// no view does nothing.
+    StopCapture {
+        tab: TabId,
+    },
     /// The flag `web_inspector` went off (P3e F1, PT-4): the web engine closes every inspector it
     /// opened and turns developer extras off for every view, so no page's menu keeps "Inspect
     /// Element" (R6). Sent by the engine itself, after the call that turned the flag off.

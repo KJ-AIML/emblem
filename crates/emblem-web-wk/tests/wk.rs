@@ -11721,8 +11721,8 @@ fn commits(h: &H, tab: TabId) -> usize {
 /// methods (`webView:requestMediaCapturePermissionForOrigin:...`, whose absence means WebKit's own
 /// prompt; `webView:requestGeolocationPermissionForOrigin:...`, explicit: WebKit's macOS default is
 /// already deny). It does not answer the three private selectors that ask the same (screen capture
-/// and the two older location ones): on this macOS WebKit denies those without the delegate, and a
-/// private selector is risk for no change. Each public method is called here as WebKit calls it (the
+/// and the two older location ones): without the delegate macOS's own picker asks for a screen and
+/// WebKit denies a location, and a private selector is risk for no change. Each public method is called here as WebKit calls it (the
 /// handlers read neither the origin nor the frame, so a plain object stands in). Not run live:
 /// `getUserMedia` (in the bundle macOS asks its own camera question before WebKit asks the delegate,
 /// see the module docs of `delegates`), `getDisplayMedia` (needs a gesture), `getCurrentPosition`
@@ -11788,7 +11788,8 @@ fn media_and_location_are_denied_by_the_delegate(mtm: MainThreadMarker, port: u1
         got.as_deref() == Some(&[deny][..]),
         format!("{got:?}"),
     );
-    // The private selectors are left to WebKit's own macOS default (deny).
+    // The private selectors are left to WebKit's own macOS default: the system's picker for a
+    // screen, deny for a location.
     let private = [
         sel!(_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:),
         sel!(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:),

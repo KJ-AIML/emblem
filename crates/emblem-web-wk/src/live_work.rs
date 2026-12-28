@@ -19,6 +19,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use emblem_domain::InUse;
 use emblem_engine::WebEvent;
 use emblem_engine::cmds::{LIVE_WORK_SCRIPT, LIVE_WORK_WORD_UNITS, LiveWorkAnswer};
 use emblem_primitives::{ReplyId, TabId};
@@ -56,13 +57,25 @@ pub(crate) fn is_capture(key: &str) -> bool {
     CAPTURES.contains(&key)
 }
 
-/// Does `web`'s page use the camera, the microphone or the screen now?
-pub(crate) fn captures(web: &WKWebView) -> bool {
+/// What `web`'s page captures now.
+pub(crate) fn in_use(web: &WKWebView) -> InUse {
     // SAFETY: property reads of a live view on the main thread.
     let (camera, microphone) = unsafe { (web.cameraCaptureState(), web.microphoneCaptureState()) };
-    camera != WKMediaCaptureState::None
-        || microphone != WKMediaCaptureState::None
-        || spi::captures_display(web)
+    InUse {
+        camera: camera != WKMediaCaptureState::None,
+        microphone: microphone != WKMediaCaptureState::None,
+        screen: spi::captures_display(web),
+    }
+}
+
+/// `Effect::StopCapture`: ends every capture of `web`'s page, which sees its tracks end.
+pub(crate) fn stop_capture(web: &WKWebView) {
+    // SAFETY: calls on a live view on the main thread; a nil handler is allowed.
+    unsafe {
+        web.setCameraCaptureState_completionHandler(WKMediaCaptureState::None, None);
+        web.setMicrophoneCaptureState_completionHandler(WKMediaCaptureState::None, None);
+    }
+    spi::stop_display_capture(web);
 }
 
 type Done = Box<dyn FnOnce(Option<LiveWorkAnswer>)>;

@@ -129,6 +129,8 @@ pub struct FakeWeb {
     pub reloaded_from_origin: Vec<TabId>,
     /// The tabs of the `PauseMedia` effects, in order (P3e).
     pub paused: Vec<TabId>,
+    /// The tabs of the `StopCapture` effects, in order (#80).
+    pub capture_stopped: Vec<TabId>,
     /// When `Some(bytes)`, each `SavePage` puts `WebEvent::PageSaved { Ok(bytes) }` for its reply in
     /// `answers` (`answering_saves`); `None`, a save is never answered (the timeout's test).
     pub save_bytes: Option<u64>,
@@ -199,6 +201,7 @@ impl FakeWeb {
             stopped: Vec::new(),
             reloaded_from_origin: Vec::new(),
             paused: Vec::new(),
+            capture_stopped: Vec::new(),
             save_bytes: None,
             answers: Vec::new(),
             holds: BTreeMap::new(),
@@ -549,6 +552,10 @@ impl WebEngine for FakeWeb {
             }
             Effect::PauseMedia { tab } => {
                 self.paused.push(*tab);
+                None
+            }
+            Effect::StopCapture { tab } => {
+                self.capture_stopped.push(*tab);
                 None
             }
             // Nothing to close here: `applied` keeps it for the tests.
