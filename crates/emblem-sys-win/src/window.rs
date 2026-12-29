@@ -100,6 +100,46 @@ pub fn pointer(window: &gpui::Window) -> Option<Pointer> {
     trampoline::guard(|| native_of(window).ok().map(pointer_in))
 }
 
+// Tabs dragged from one window to another (parity `G-18`): there is one window here, so nothing of
+// this is called; the names are the Mac's.
+
+/// A window of any app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowNumber(isize);
+
+/// The number of a GPUI window; `None` when it has no `HWND`.
+pub fn number(window: &gpui::Window) -> Option<WindowNumber> {
+    trampoline::guard(|| {
+        native_of(window)
+            .ok()
+            .map(|hwnd| WindowNumber(hwnd.0.addr().cast_signed()))
+    })
+}
+
+/// Not asked on Windows yet.
+pub fn under_pointer() -> Option<WindowNumber> {
+    None
+}
+
+/// A place on the screens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenPoint;
+
+pub fn mouse() -> ScreenPoint {
+    ScreenPoint
+}
+
+/// A window that is to be moved.
+pub struct Placed;
+
+impl Placed {
+    pub fn of(_window: &gpui::Window) -> Option<Placed> {
+        None
+    }
+
+    pub fn hold_at(&self, _at: ScreenPoint, _grab: (f32, f32)) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

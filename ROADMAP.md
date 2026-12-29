@@ -17,7 +17,7 @@ The live state is the pinned issue [#1 "Where we are: phase status"](https://git
 
 ## Released
 
-0.1.0 (2026-11-29) to **0.1.8** (2026-12-28) on the Mac; what each one brought is in its [release notes](https://github.com/KJ-AIML/emblem/releases) and in `log/devlog/*-release-*.md`. The last Windows build is the [preview of 0.1.6](https://github.com/KJ-AIML/emblem/releases/tag/v0.1.6-win-preview.1); Windows goes on with 0.1.8.
+0.1.0 (2026-11-29) to **0.1.9** (2026-12-29) on the Mac; what each one brought is in its [release notes](https://github.com/KJ-AIML/emblem/releases) and in `log/devlog/*-release-*.md`. The last Windows build is the [preview of 0.1.6](https://github.com/KJ-AIML/emblem/releases/tag/v0.1.6-win-preview.1); Windows goes on with 0.1.9.
 
 ## 0.1.0: the Mac browser (milestone `v0.1.0`)
 
@@ -41,7 +41,7 @@ Owner decisions and checks: [#16](https://github.com/KJ-AIML/emblem/issues/16).
 
 - Updater polish (menu states, release notes in Settings).
 - P5b split view: done, behind the flag `split_view` ([#28](https://github.com/KJ-AIML/emblem/issues/28)); the hand checks left on Windows are [#102](https://github.com/KJ-AIML/emblem/issues/102).
-- P5b several windows (`⌘N`): done on macOS, behind the flag `several_windows` ([#29](https://github.com/KJ-AIML/emblem/issues/29)); Windows still draws one window (`G-18`).
+- P5b several windows (`⌘N`, a tab dragged from one to another): done on macOS, behind the flag `several_windows` ([#29](https://github.com/KJ-AIML/emblem/issues/29)); Windows still draws one window (`G-18`).
 - Plan: `docs/plans/2026-11-24-emblem-p5b-split-windows-plan.md`.
 
 ## 0.3: extensions (milestone `v0.3.0`, paused)

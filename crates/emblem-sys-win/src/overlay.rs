@@ -202,6 +202,15 @@ impl<V: 'static + Render> Overlay<V> {
     /// borderless window (the Mac's turns it off).
     pub fn draws_own_shadow(&self) {}
 
+    /// `show_at`: only a tab dragged out of its window asks, and there is one window here.
+    pub fn show_over_all(&self, rect: Bounds<Pixels>) {
+        self.show_at(rect);
+    }
+
+    /// Nothing on Windows yet: only a tab dragged out of its window asks, and there is one window
+    /// (parity `G-18`).
+    pub fn lets_the_mouse_through(&self) {}
+
     /// Hides the overlay. [`Overlay::show_at`] shows it again.
     pub fn hide(&self) {
         *self.track.rect.borrow_mut() = None;

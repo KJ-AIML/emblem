@@ -216,7 +216,7 @@ fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
 pub const SPLIT_VIEW_HELP: &str = "Show two pages side by side: Tabs > Split Current Page (⌥⌘N). Both pages stay live while they are on screen, so a split costs one more page in memory.";
 
 /// The Mac's Settings text for `flags.several_windows`.
-pub const SEVERAL_WINDOWS_HELP: &str = "File > New Window (⌘N) opens another window with tabs of its own. The page each window shows stays live, so a window costs one more page in memory.";
+pub const SEVERAL_WINDOWS_HELP: &str = "File > New Window (⌘N) opens another window with tabs of its own. Drag a tab out of its window to move it. The page each window shows stays live, so a window costs one more page in memory.";
 
 impl Flags {
     /// Every flag as `(name, getter)`, in field order. The name is the field name. A test below

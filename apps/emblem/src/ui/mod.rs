@@ -115,6 +115,7 @@ pub mod space_motion;
 pub mod split_view;
 pub mod suggestions;
 pub mod switcher;
+pub mod tab_drag;
 pub mod tab_row;
 pub mod text_input;
 pub mod theme;
