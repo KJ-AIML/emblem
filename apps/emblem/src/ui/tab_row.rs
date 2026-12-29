@@ -30,15 +30,16 @@ use crate::platform::sys::trampoline;
 use emblem_domain::{BrowserState, IconKey, Life, Tab, site_identity};
 use emblem_primitives::TabId;
 use gpui::{
-    AnyElement, App, AppContext as _, Background, BoxShadow, Context, Entity, FontWeight, Hsla,
-    Image, ImageFormat, MouseButton, MouseDownEvent, ObjectFit, SharedString, WeakEntity, Window,
-    div, hsla, img, linear_color_stop, linear_gradient, prelude::*, px,
+    AnyElement, App, Background, BoxShadow, Context, Div, Entity, FontWeight, Hsla, Image,
+    ImageFormat, MouseButton, MouseDownEvent, ObjectFit, SharedString, WeakEntity, Window, div,
+    hsla, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use serde_json::{Value, json};
 
 use crate::app::{Browser, with_browser};
 use crate::ui::blocked_popups;
 use crate::ui::icons::{Icon, icon};
+use crate::ui::tab_drag;
 use crate::ui::theme::Theme;
 use crate::ui::window::{WindowView, drag_area};
 
@@ -192,14 +193,15 @@ impl IconImages {
 pub struct DraggedTab {
     pub id: TabId,
     pub title: SharedString,
-    theme: Theme,
+    pub(super) theme: Theme,
     /// True when dragging a whole pair row (`pair_tab`), false for a plain row or a single half
     /// (`pair_half`): a whole pair row reorders and never breaks its pair to join another tab.
-    whole_pair: bool,
+    pub(super) whole_pair: bool,
 }
 
-impl Render for DraggedTab {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+impl DraggedTab {
+    /// What follows the pointer.
+    pub(super) fn pill(&self) -> Div {
         div()
             .px(px(10.))
             .py(px(4.))
@@ -209,7 +211,14 @@ impl Render for DraggedTab {
             .border_color(self.theme.rule)
             .text_size(px(12.))
             .text_color(self.theme.ink)
-            .child(self.title.clone())
+            .child(div().truncate().child(self.title.clone()))
+    }
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Outside its window the tab has a picture of its own (`tab_drag`).
+        div().when(!tab_drag::floats(), |d| d.child(self.pill()))
     }
 }
 
@@ -940,9 +949,12 @@ pub(super) fn tab(
             }),
         )
         .when(!aside, |d| {
-            // The drag's closure only builds the drag's view from a clone: no body to guard.
-            d.on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
-                .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
+            // The drag's closure is `tab_drag::begin`, which only notes the drag and builds its view.
+            d.on_drag(dragged, tab_drag::begin).on_drop(guard_hook(
+                move |d: &DraggedTab, window, cx| {
+                    if tab_drag::landed(&drop.0, &drop.1, d, index, window, cx) {
+                        return;
+                    }
                     let asked = crate::ui::split_view::drop_command(
                         &drop.0.read(cx).state().strip,
                         d.id,
@@ -951,7 +963,8 @@ pub(super) fn tab(
                     if let Some((cmd, params)) = asked {
                         run(&drop.0, &drop.1, cmd, params, window, cx);
                     }
-                }))
+                },
+            ))
         });
     if t.pinned {
         if pin {
@@ -1098,6 +1111,11 @@ fn split_drop_zones(
             .id((key, target.0))
             .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
                 cx.stop_propagation();
+                // A tab of another window only takes a place: it is not joined on the way.
+                let place = index + usize::from(zone == RowDropZone::ReorderBelow);
+                if tab_drag::landed(&browser, &root, d, place, window, cx) {
+                    return;
+                }
                 let asked = {
                     let state = browser.read(cx).state();
                     crate::ui::split_view::tab_row_drop_command(
@@ -1357,10 +1375,13 @@ fn pair_half(
                 );
             }),
         )
-        // The drag's closure only builds the drag's view from a clone: no body to guard.
-        .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
+        // The drag's closure is `tab_drag::begin`, which only notes the drag and builds its view.
+        .on_drag(dragged, tab_drag::begin)
         .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
             cx.stop_propagation();
+            if tab_drag::landed(&drop.0, &drop.1, d, row.first(), window, cx) {
+                return;
+            }
             let asked = crate::ui::split_view::pair_half_drop_command(
                 &drop.0.read(cx).state().strip,
                 d.id,
@@ -1522,9 +1543,12 @@ pub(super) fn pair_tab(
                 close_pair(&middle.0, &middle.1, ids, window, cx);
             }),
         )
-        // The drag's closure only builds the drag's view from a clone: no body to guard.
-        .on_drag(dragged, |d: &DraggedTab, _, _, cx| cx.new(|_| d.clone()))
+        // The drag's closure is `tab_drag::begin`, which only notes the drag and builds its view.
+        .on_drag(dragged, tab_drag::begin)
         .on_drop(guard_hook(move |d: &DraggedTab, window, cx| {
+            if tab_drag::landed(&drop.0, &drop.1, d, row.first(), window, cx) {
+                return;
+            }
             let asked =
                 crate::ui::split_view::drop_command(&drop.0.read(cx).state().strip, d.id, row);
             if let Some((id, params)) = asked {

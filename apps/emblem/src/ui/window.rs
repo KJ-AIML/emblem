@@ -1482,6 +1482,11 @@ impl WindowView {
         }
     }
 
+    /// Where the window's pages are, and what its panels hang on.
+    pub(super) fn host(&self) -> SharedHost {
+        self.host.clone()
+    }
+
     /// The person moved or resized the window: once it has been still for a moment its place is
     /// kept, for the next launch. Only with several windows on: without it the window opens in the
     /// middle of the screen, as it always did.

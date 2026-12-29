@@ -28,12 +28,13 @@ use emblem_domain::browser_windows::WindowFrame;
 use emblem_engine::Call;
 use emblem_primitives::WindowId;
 use gpui::{
-    AnyElement, App, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Pixels, Subscription, Window,
-    WindowHandle, point, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Subscription, Window, WindowHandle, point, px, size,
 };
 use serde_json::json;
 
+use super::tab_drag;
 use super::window::WindowView;
 use crate::app::{Browser, with_browser};
 use crate::wiring::log;
@@ -75,6 +76,33 @@ pub fn front(cx: &App) -> Option<WindowHandle<WindowView>> {
     })
 }
 
+/// The windows on screen but `id`. By the handle that does not take the window's view along: what
+/// `tab_drag` hands a window reaches rows that update that view, which GPUI allows once at a time.
+pub(super) fn others(id: WindowId) -> Vec<(WindowId, AnyWindowHandle)> {
+    shown(|s| {
+        s.by_id
+            .iter()
+            .filter(|(other, _)| **other != id)
+            .map(|(id, handle)| (*id, (*handle).into()))
+            .collect()
+    })
+}
+
+/// The window `id`, once it is on screen.
+pub(super) fn handle(id: WindowId) -> Option<WindowHandle<WindowView>> {
+    shown(|s| s.by_id.get(&id).copied())
+}
+
+/// Which of the browser's windows `handle` is.
+pub(super) fn id_of(handle: AnyWindowHandle) -> Option<WindowId> {
+    shown(|s| {
+        s.by_id
+            .iter()
+            .find(|(_, h)| h.window_id() == handle.window_id())
+            .map(|(id, _)| *id)
+    })
+}
+
 /// Opens the windows of the state, at launch: the front one last, so it is on top with the keyboard.
 /// An error when that one does not open.
 pub fn open_all(browser: &Entity<Browser>, cx: &mut App) -> Result<(), String> {
@@ -98,12 +126,17 @@ pub fn open_all(browser: &Entity<Browser>, cx: &mut App) -> Result<(), String> {
             };
             if differs {
                 cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-                    cx.update(|cx| {
+                    let torn = cx.update(|cx| {
                         trampoline::guard(|| {
                             shown(|s| s.due = false);
                             let _said = sync(&browser, cx);
-                        });
+                            tab_drag::settles(cx)
+                        })
                     });
+                    // The window of a tab dropped on the desktop goes where it was dropped.
+                    if let Some((window, at, grab)) = torn {
+                        window.hold_at(at, grab);
+                    }
                 })
                 .detach();
             }
@@ -449,6 +482,26 @@ impl Element for InWindow {
                         // A right click does not make a window the active one by itself.
                         window.activate_window();
                     });
+                }
+            });
+        }
+        if tab_drag::on(self.browser.read(cx).state()) {
+            // A tab dragged out of this window: this one alone hears where it goes.
+            let (browser, id) = (self.browser.clone(), self.id);
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() {
+                    trampoline::guard(|| tab_drag::moved(&browser, id, event, window, cx));
+                }
+            });
+            let (browser, id) = (self.browser.clone(), self.id);
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase.capture() {
+                    trampoline::guard(|| tab_drag::dropped(&browser, id, event, window, cx));
+                }
+            });
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                if phase.capture() {
+                    trampoline::guard(|| tab_drag::pressed(window));
                 }
             });
         }
