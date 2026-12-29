@@ -94,6 +94,7 @@ use crate::timers;
 use crate::ui::bookmark_edit::{self, BookmarkEdit};
 use crate::ui::find_bar::{self, Anchor, FindEdit, FindModel, Search};
 use crate::ui::notice::{self, Board, Down, FailureNotice, Notice};
+use crate::ui::update_bar;
 use crate::ui::window::WindowView;
 use crate::wiring::{self, AppHost, ProfileOp, RecordKind, SystemClock, Web, log};
 
@@ -203,6 +204,10 @@ pub struct Browser {
     /// The build of the newer version the person was last told of by a check nobody asked for (the daily
     /// timer's), so each build is announced once (`notice::update_found`).
     announced_update: Option<u32>,
+    /// What the person answered the update bar (`ui::update_bar`).
+    update_answers: update_bar::Answers,
+    /// How this copy of Emblem opens itself again (`with_restart`); `None` where it cannot.
+    restart: Option<crate::updater::Restart>,
     /// The saves of Export as PDF… and Save Page As… that are out (the reply, the kind, the file's
     /// name), until each answer is taken (`reap_saves`): two saves at once both answer.
     save_waits: Vec<(ReplyId, SaveKind, String)>,
@@ -276,6 +281,8 @@ impl Browser {
             paste_wait: None,
             update_wait: None,
             announced_update: None,
+            update_answers: update_bar::Answers::default(),
+            restart: None,
             save_waits: Vec::new(),
             vault: None,
             agents: AgentBoard::default(),
@@ -289,6 +296,47 @@ impl Browser {
     pub fn with_vault(mut self, vault: crate::vault::effects::VaultCtx) -> Browser {
         self.vault = Some(vault);
         self
+    }
+
+    /// The browser that can open itself again after a quit (`updater::Restart::of`).
+    pub fn with_restart(mut self, restart: Option<crate::updater::Restart>) -> Browser {
+        self.restart = restart;
+        self
+    }
+
+    /// Can `restart` finish an update?
+    pub fn can_restart(&self) -> bool {
+        self.restart.is_some()
+    }
+
+    /// What the update bar shows (`ui::update_bar`); like the notice, in the front window only.
+    pub fn update_bar(&self) -> Option<update_bar::Shown> {
+        if self.behind() {
+            return None;
+        }
+        let state = self.state();
+        update_bar::shown(
+            &state.update,
+            &self.update_answers,
+            update_bar::Facts {
+                auto_update: state.settings.flags.auto_update,
+                asked: self.update_wait.is_some(),
+                can_restart: self.can_restart(),
+                losses: self.restart_losses(),
+                now: std::time::Instant::now(),
+            },
+        )
+    }
+
+    fn restart_losses(&self) -> update_bar::Losses {
+        update_bar::Losses::of(self.state(), self.agents.live().count())
+    }
+
+    /// **Later**, or **Cancel** of the bar's question.
+    pub fn update_later(&mut self, cx: &mut Context<Browser>) {
+        self.update_answers
+            .later(&self.engine.snapshot().update, std::time::Instant::now());
+        cx.notify();
     }
 
     /// The state as the window `id` has it, until `look_back` (`ui::windows`).
@@ -960,7 +1008,11 @@ impl Browser {
         if let Err(e) = &answer {
             log(&format!("{id}: {e}"));
         }
-        if let Some(notice) = notice::for_result(id, &answer) {
+        // They asked, so what they put off is shown again, and the bar says it better than a line that
+        // goes away.
+        self.update_answers.again();
+        let bar_says = answer.is_ok() && self.update_bar().is_some();
+        if !bar_says && let Some(notice) = notice::for_result(id, &answer) {
             self.show_notice(notice, cx);
         }
         // The person was just told of an offer by their own check: the timer need not say it again.
@@ -1244,9 +1296,10 @@ impl Browser {
     }
 
     /// A check the timer ran found a newer build: one notice, once per build. While a check or install
-    /// that the person asked for is out (`update_wait`) its own answer speaks (`reap_update`).
+    /// that the person asked for is out (`update_wait`) its own answer speaks (`reap_update`), and where
+    /// the update bar is up it says it.
     fn announce_update(&mut self, cx: &mut Context<Browser>) {
-        if self.update_wait.is_some() {
+        if self.update_wait.is_some() || self.update_bar().is_some() {
             return;
         }
         let snapshot = self.engine.snapshot();
@@ -1742,6 +1795,39 @@ impl Browser {
         with_browser(browser, cx, |b, _| b.shutdown());
         if !quitting {
             cx.quit();
+        }
+    }
+
+    /// **Restart now** (the update bar, Settings): the quit path, and Emblem opens again once this
+    /// process has gone, which installs the update that is ready (`updater::apply_at_launch`). Nothing
+    /// without one. When something would be lost the bar asks first. When the app cannot be opened
+    /// again nothing is quit, and the notice bar says what to do.
+    pub fn restart(browser: &Entity<Browser>, cx: &mut App) {
+        let go = with_browser(browser, cx, |b, cx| {
+            let staged = matches!(
+                b.state().update.state,
+                emblem_domain::update::UpdateState::Staged { .. }
+            );
+            if !staged || b.quitting.get() {
+                return false;
+            }
+            let losses = b.restart_losses();
+            cx.notify();
+            if !b.update_answers.restart(losses) {
+                return false;
+            }
+            let started = b.restart.as_ref().map(crate::updater::Restart::start);
+            match started {
+                Some(Ok(())) => true,
+                other => {
+                    log(&format!("restart: {other:?}"));
+                    b.show_notice(Notice::problem(update_bar::RESTART_FAILED), cx);
+                    false
+                }
+            }
+        });
+        if go {
+            Browser::quit(browser, cx);
         }
     }
 }

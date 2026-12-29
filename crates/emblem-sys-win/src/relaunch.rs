@@ -84,6 +84,13 @@ pub fn apply_staged(_install: &Install<'_>, _ops: &dyn Ops) -> Applied {
     Applied::Nothing
 }
 
+pub fn reopen_after_exit(_target: &Path, _args: &[OsString]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows updater lands in W6",
+    ))
+}
+
 pub fn relaunch(_target: &Path, _args: &[OsString]) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

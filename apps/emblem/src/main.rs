@@ -475,7 +475,12 @@ fn start(
     // flag off).
     let vault = vault::effects::VaultCtx::new(vault::backend::for_world(world, &profile_dir));
     let browser = cx.new(|cx| {
-        Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx).with_vault(vault)
+        Browser::new(engine, AppWeb::new(wk), host, net, events_out, cx)
+            .with_vault(vault)
+            .with_restart(updater::Restart::of(
+                exe.as_deref(),
+                std::env::args_os().skip(1).collect(),
+            ))
     });
     // Links and HTML files other apps open in Emblem become new tabs as they arrive.
     if let Some(links) = links {

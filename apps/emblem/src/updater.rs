@@ -327,6 +327,32 @@ pub fn relaunch_into(target: &Path, args: &[OsString]) -> std::io::Result<()> {
     relaunch::relaunch(target, args)
 }
 
+/// How this copy of Emblem opens itself again (**Restart now**, `Browser::restart`): the bundle it runs
+/// from and the arguments it was started with. The new process is the ordinary launch, so in the real
+/// world it is the one that installs a staged update (`apply_at_launch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restart {
+    bundle: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl Restart {
+    /// `None` for anything but an installed app: a build in `target/`, an unbundled binary, and
+    /// Windows, which has no updater yet (#26).
+    pub fn of(exe: Option<&Path>, args: Vec<OsString>) -> Option<Restart> {
+        let bundle = exe
+            .filter(|e| is_installed_app(e))
+            .and_then(relaunch::bundle_path)?;
+        Some(Restart { bundle, args })
+    }
+
+    /// Leaves the command that opens the app once this process has gone. The caller quits then, and
+    /// must not when this failed.
+    pub fn start(&self) -> std::io::Result<()> {
+        relaunch::reopen_after_exit(&self.bundle, &self.args)
+    }
+}
+
 // ---- the network jobs -------------------------------------------------------------------------
 
 /// What the network jobs need: the config, the running app, and where staged builds go.
@@ -908,5 +934,31 @@ mod tests {
         ] {
             assert_eq!(failure_of(&error), want, "{error:?}");
         }
+    }
+
+    /// Restart now (#213): only an installed app can open itself again, with the arguments it had, and a
+    /// test world's copy opens the same copy (R9: nothing here names the real app).
+    #[test]
+    fn only_an_installed_app_can_open_itself_again() {
+        let args = || vec![OsString::from("--world"), OsString::from("t1")];
+        let of = |exe: &str| Restart::of(Some(Path::new(exe)), args());
+        assert_eq!(Restart::of(None, args()), None);
+        for exe in [
+            "/w/target/debug/emblem",
+            "/w/target/bundle/Emblem.app/Contents/MacOS/emblem",
+            "/usr/local/bin/emblem",
+        ] {
+            assert_eq!(of(exe), None, "{exe}");
+        }
+        // The bundle the platform names: `/x/Emblem.app` on the Mac, none on Windows, which has no
+        // updater yet (#26).
+        let app = "/x/Emblem.app/Contents/MacOS/emblem";
+        assert_eq!(
+            of(app),
+            relaunch::bundle_path(Path::new(app)).map(|bundle| Restart {
+                bundle,
+                args: args(),
+            })
+        );
     }
 }
