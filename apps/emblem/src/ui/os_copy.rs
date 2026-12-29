@@ -182,6 +182,9 @@ pub fn field_help(field: &'static FieldMeta, pc: bool) -> &'static str {
         "agent_confirm_hosts" => {
             "On these sites and their subdomains, Allow once for an agent's action also asks for Windows Hello or your Windows password. Type a site name only, such as mybank.example."
         }
+        "agent_full_access" => {
+            "Adds a Full access button when an agent asks to connect. One click, and it works on any site for hours without asking for each one. It still asks before it pays and before it types a password or a one-time code, and each bank, email and health site needs Windows Hello the first time. The banner, Stop and Agent Activity stay."
+        }
         _ => field.help,
     }
 }

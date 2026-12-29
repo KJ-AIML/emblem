@@ -124,6 +124,7 @@ impl Real {
             reply,
             approved: Some(mode),
             once: false,
+            full: false,
             spaces: spaces.to_vec(),
         })?;
         let answer = self.answer(reply).ok_or("no answer")??;

@@ -178,6 +178,10 @@ pub struct Settings {
     /// The person's own sites (host names, each covering its subdomains) where a held agent call
     /// needs Touch ID or the Mac's password too. Empty by default.
     pub agent_confirm_hosts: BTreeSet<String>,
+    /// May the person give an agent **Full access** (ADR-015): approve it once, and it works for
+    /// hours without asking for each site and each submit? Only then does the approval sheet offer
+    /// it. Off until turned on (R6).
+    pub agent_full_access: bool,
     /// Hosts whose tabs never sleep.
     pub keep_awake_hosts: BTreeSet<String>,
     /// How the sidebar changes when the person goes to another Space (`SpaceMotion`).
@@ -229,6 +233,7 @@ impl Default for Settings {
             agent_access: false,
             agent_confirm_builtin: true,
             agent_confirm_hosts: BTreeSet::new(),
+            agent_full_access: false,
             keep_awake_hosts: BTreeSet::new(),
             space_motion: SpaceMotion::default(),
             popup_sites: BTreeSet::new(),
@@ -405,6 +410,14 @@ impl Settings {
                 "On these sites and their subdomains, Allow once for an agent's action also asks for Touch ID or your password. Type a site name only, such as mybank.example.",
                 FieldKind::HostSet,
             ),
+            FieldMeta::new(
+                "agent_full_access",
+                Section::Advanced,
+                "Offer Full access to agents",
+                "Adds a Full access button when an agent asks to connect. One click, and it works on any site for hours without asking for each one. It still asks before it pays and before it types a password or a one-time code, and each bank, email and health site needs Touch ID the first time. The banner, Stop and Agent Activity stay.",
+                FieldKind::Bool,
+            )
+            .warns("With Full access, a page that tricks the agent can make it send, delete or post as you without asking."),
         ];
         FIELDS
     }
@@ -472,6 +485,8 @@ struct Stored {
     #[serde(deserialize_with = "tolerant")]
     agent_confirm_hosts: Option<BTreeSet<String>>,
     #[serde(deserialize_with = "tolerant")]
+    agent_full_access: Option<bool>,
+    #[serde(deserialize_with = "tolerant")]
     keep_awake_hosts: Option<BTreeSet<String>>,
     #[serde(deserialize_with = "tolerant")]
     space_motion: Option<SpaceMotion>,
@@ -518,6 +533,9 @@ impl From<Stored> for Settings {
             agent_confirm_hosts: stored
                 .agent_confirm_hosts
                 .unwrap_or(default.agent_confirm_hosts),
+            agent_full_access: stored
+                .agent_full_access
+                .unwrap_or(default.agent_full_access),
             keep_awake_hosts: stored.keep_awake_hosts.unwrap_or(default.keep_awake_hosts),
             space_motion: stored.space_motion.unwrap_or(default.space_motion),
             popup_sites: stored.popup_sites.unwrap_or(default.popup_sites),
@@ -586,6 +604,29 @@ mod tests {
         assert!(s.popup_sites.is_empty());
         assert!(s.agent_confirm_builtin);
         assert!(s.agent_confirm_hosts.is_empty());
+        assert!(!s.agent_full_access, "off until turned on (R6)");
+    }
+
+    /// ADR-015: Full access follows the Touch ID settings, says what still asks, and a bad stored
+    /// value never turns it on.
+    #[test]
+    fn full_access_is_off_and_says_what_it_risks() {
+        let keys: Vec<&str> = Settings::fields().iter().map(|f| f.key).collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert_eq!(at("agent_full_access"), at("agent_access") + 3);
+        let f = Settings::field("agent_full_access").unwrap();
+        assert_eq!((f.kind, f.section), (FieldKind::Bool, Section::Advanced));
+        assert!(!f.needs_restart, "read at each ask");
+        assert!(f.help.contains("still asks before it pays"), "{}", f.help);
+        assert!(f.warning.is_some());
+        for bad in [
+            r#"{"agent_full_access":"yes"}"#,
+            r#"{"agent_full_access":1}"#,
+            "{}",
+        ] {
+            let s: Settings = serde_json::from_str(bad).unwrap();
+            assert!(!s.agent_full_access, "{bad}");
+        }
     }
 
     /// MCP 3e-ii: the two Touch ID settings sit under Agent access, the switch on by default (a
@@ -910,6 +951,7 @@ mod tests {
             agent_access: true,
             agent_confirm_builtin: false,
             agent_confirm_hosts: BTreeSet::from(["mybank.example".to_owned()]),
+            agent_full_access: true,
             keep_awake_hosts: BTreeSet::from(["meet.example".to_owned()]),
             space_motion: SpaceMotion::Fade,
             popup_sites: BTreeSet::from(["popups.example".to_owned()]),
@@ -1408,7 +1450,7 @@ mod tests {
             "off until turned on (R6)"
         );
         // Nothing else is read only at launch but the sidebar flag (the sidebar starts folded
-        // when a window opens), and no other field warns.
+        // when a window opens), and no other field warns but Full access for agents (ADR-015).
         for other in
             Settings::every_field().filter(|o| o.key != "script_socket" && o.key != "agent_access")
         {
@@ -1418,7 +1460,12 @@ mod tests {
                 "{}",
                 other.key
             );
-            assert!(other.warning.is_none(), "{}", other.key);
+            assert_eq!(
+                other.warning.is_some(),
+                other.key == "agent_full_access",
+                "{}",
+                other.key
+            );
         }
     }
 

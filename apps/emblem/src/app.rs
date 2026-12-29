@@ -1191,6 +1191,13 @@ impl Browser {
         {
             self.agent_sessions_ended(ended, SessionEnd::AccessOff, cx);
         }
+        // ADR-015: the sheet offers Full access while Settings does; off, the sessions that had it
+        // go idle after 30 minutes again.
+        let offered = wiring::offers_full_access(self.engine.snapshot());
+        if self.agents.full_access(offered) {
+            self.arm_agent_idle(cx);
+            cx.notify();
+        }
         // F-G: the web engine mirrors the sites allowed to open pop-ups (**Always allow**, a
         // profile switch, settings), so such a page's `window.open` gets a live window, not nil.
         // A copy only when the list changed (`PageEngine::set_popup_sites`).
@@ -1347,10 +1354,11 @@ impl Browser {
             } else {
                 "denied"
             },
-            match (decision.approved, decision.once) {
-                (Some(mode), true) => format!("{} once", mode.as_str()),
-                (Some(mode), false) => mode.as_str().to_owned(),
-                (None, _) => "by the person".to_owned(),
+            match decision.approved {
+                Some(mode) if decision.full => format!("{} with full access", mode.as_str()),
+                Some(mode) if decision.once => format!("{} once", mode.as_str()),
+                Some(mode) => mode.as_str().to_owned(),
+                None => "by the person".to_owned(),
             }
         ));
         if !decision.spaces.is_empty() {
@@ -1364,6 +1372,7 @@ impl Browser {
                 reply: decision.reply,
                 approved: decision.approved,
                 once: decision.once,
+                full: decision.full,
                 spaces: decision.spaces,
             },
             cx,
@@ -1615,13 +1624,18 @@ impl Browser {
                     client,
                     mode,
                     once,
+                    full,
                 } => {
                     log(&format!(
-                        "agent session {session} began: {client} ({}{})",
+                        "agent session {session} began: {client} ({}{}{})",
                         mode.as_str(),
-                        if once { ", once" } else { "" }
+                        if once { ", once" } else { "" },
+                        if full { ", full access" } else { "" }
                     ));
                     self.agents.began(session, reply, client, mode, once, now);
+                    if full {
+                        self.agents.got_full(session);
+                    }
                 }
                 script::AgentNews::Called { session, touch } => {
                     let tab = match touch {

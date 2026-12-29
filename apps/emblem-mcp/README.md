@@ -96,6 +96,13 @@ true, and none of them can be done by the agent, an environment variable or a de
   queued), and at most 20 calls a second and 600 a minute.
 - **Touch ID** (or your Mac's password) on top of the confirmation on bank, email and health sites, and
   on any site you add in Settings › Advanced.
+- **Full access** (macOS, off unless you turn on Settings › Advanced › Offer Full access to agents): one
+  more button on the approval bar, when the mode is `act` or `dev`. In that session the site prompts and
+  most confirmations stop, and it may be idle for 8 hours. It still asks you before anything that pays,
+  before typing into a password, payment or one-time-code field, and before a file upload; and each bank,
+  email or health site asks for Touch ID at its first use, reading too. The banner says "full access".
+  A page that misleads the agent can then make it send, post, delete, download or carry data out as you
+  without a question (`docs/decisions/ADR-015-agent-full-access.md`): give it for work on sites you trust.
 - **The banner** on every tab the agent read or acted on, "Controlled by claude-code (act)", and the
   **toolbar indicator** while a session lives, each with **Stop**.
 - **Settings › Agent activity**: every call of every session, its decisions and why it ended, on this
@@ -107,7 +114,7 @@ true, and none of them can be done by the agent, an environment variable or a de
   answered, held ones are dropped, grants are forgotten, and the connection is closed. `emblem-mcp`
   then tells the agent the session ended and sends nothing more.
 - Turning **Agent access** off ends every session at once, the same way.
-- A session also ends after 30 minutes without a call, when the Mac sleeps or locks, when you switch
+- A session also ends after 30 minutes without a call (8 hours with Full access), when the Mac sleeps or locks, when you switch
   profiles, and when Emblem quits.
 - `emblem-mcp` never asks again by itself. The agent can ask for a new session only through its
   `request_session` tool, and you answer a new bar; after three denials in a row it stops asking until
@@ -121,7 +128,7 @@ true, and none of them can be done by the agent, an environment variable or a de
 - **Some data can still leave in addresses without a prompt, up to a bound.** Up to 1 KiB per site
   and 8 KiB in all go out unasked before Emblem asks, and the free bytes of ordinary addresses (64 of
   path and 24 of subdomain each) come from a 16 KiB pool per session: at most about 24 KiB per session
-  in all (ADR-011, ADR-012). Addresses with a user name (`https://<data>@site/`) are never opened for
+  in all (ADR-011, ADR-012). With Full access there is no such bound. Addresses with a user name (`https://<data>@site/`) are never opened for
   an agent. Keep the agent to tasks where what it read is not secret, and watch Agent activity.
 - **Don't also turn on Settings › Advanced › Script socket** while Agent access is on: that older
   switch (for `emblem-bench`) lets any program run by your user use the script commands (open, read

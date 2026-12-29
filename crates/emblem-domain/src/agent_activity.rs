@@ -111,7 +111,7 @@ impl Decision {
 pub enum SessionEnd {
     /// The person pressed **Stop**.
     Stop,
-    /// 30 minutes without a call.
+    /// 30 minutes without a call (8 hours with Full access, ADR-015).
     Idle,
     /// Its one call (**Allow once**) is done.
     OnceSpent,
@@ -161,7 +161,7 @@ impl SessionEnd {
     pub const fn words(self) -> &'static str {
         match self {
             SessionEnd::Stop => "the person pressed Stop",
-            SessionEnd::Idle => "30 minutes without a call",
+            SessionEnd::Idle => "too long without a call",
             SessionEnd::OnceSpent => "its one call (Allow once) is done",
             SessionEnd::Away => "the computer slept or its screen locked",
             SessionEnd::ProfileSwitch => "the profile changed",
@@ -497,6 +497,7 @@ pub fn confirm_args(ask: &ConfirmAsk) -> Args {
         Consequence::Upload => "upload",
         Consequence::Download => "download",
         Consequence::Permission => "permission",
+        Consequence::Site => "site",
         Consequence::Exfiltration {
             to,
             site: _,
@@ -680,6 +681,9 @@ pub fn describe(r: &ActivityRecord) -> String {
             let mut words = format!("session began ({}", r.mode);
             if r.args.get("once").and_then(Value::as_bool) == Some(true) {
                 words.push_str(", once");
+            }
+            if r.args.get("full").and_then(Value::as_bool) == Some(true) {
+                words.push_str(", full access");
             }
             words.push(')');
             if let Some(v) = arg(r, "version").filter(|v| !v.is_empty()) {
@@ -1174,7 +1178,7 @@ mod tests {
         assert_eq!(describe(&confirm), "allowed: submit a form on shop.example");
         let mut ended = record(ActivityKind::Ended);
         ended.outcome = Some(SessionEnd::Idle.code().to_owned());
-        assert_eq!(describe(&ended), "session ended: 30 minutes without a call");
+        assert_eq!(describe(&ended), "session ended: too long without a call");
         for why in SessionEnd::ALL {
             assert_eq!(SessionEnd::of_code(why.code()), Some(why));
         }

@@ -16,7 +16,7 @@
 //!   toolbar's indicator lists every live session (`live`).
 //! - **Lifetime.** A session ends when its connection closes, when the person presses **Stop**,
 //!   when its one call is done (**Allow once**), after `IDLE` without a call (`idle_expired`),
-//!   and when the Mac sleeps or locks, the profile changes, or Emblem quits (`end_all`), and when
+//!   (`FULL_IDLE` for one with Full access) and when the Mac sleeps or locks, the profile changes, or Emblem quits (`end_all`), and when
 //!   Settings › Agent access goes from on to off (`access`, which clears the whole bar too). "Allow
 //!   for this session" never outlives these.
 //!
@@ -45,13 +45,19 @@ use crate::wiring::{AgentAsk, HeldAsk, OriginAsk};
 /// A session with no call for this long ends (ADR-010 decision 3).
 pub const IDLE: Duration = Duration::from_secs(30 * 60);
 
-/// The three buttons of the approval sheet (Esc is `Deny`).
+/// The same for a session with **Full access** (ADR-015): long enough to be left at work.
+pub const FULL_IDLE: Duration = Duration::from_secs(8 * 60 * 60);
+
+/// The buttons of the approval sheet (Esc is `Deny`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     /// **Allow for this session**: until the connection closes, Stop, or the lifetime rules.
     AllowSession,
     /// **Allow once**: the session ends after its first completed tool call (the router).
     AllowOnce,
+    /// **Full access** (ADR-015): as `AllowSession`, and the session need not ask for each site and
+    /// each submit. Offered only while `AgentBoard::offers_full` says so.
+    FullAccess,
     /// **Deny** (or Esc).
     Deny,
 }
@@ -64,6 +70,8 @@ pub struct Decision {
     /// `Some(mode)`: approved in that mode (never above what was asked); `None`: denied.
     pub approved: Option<AgentMode>,
     pub once: bool,
+    /// The person chose **Full access** (ADR-015).
+    pub full: bool,
     /// The person's own spaces the person turned on for the session (MCP 3d-ii), besides the
     /// Agent Space, which is always in its scope. None for a denial.
     pub spaces: Vec<SpaceId>,
@@ -132,6 +140,8 @@ pub struct Live {
     pub client: String,
     pub mode: AgentMode,
     pub once: bool,
+    /// The engine gave it **Full access** (ADR-015).
+    pub full: bool,
     /// When its last call started (or when it began).
     last_call: Instant,
     /// The tabs its calls read or acted on: where its banner shows.
@@ -139,13 +149,22 @@ pub struct Live {
 }
 
 impl Live {
-    /// How the indicator and the banner name the session: "act", or "act, once".
+    /// How the indicator and the banner name the session: "act", "act, once", or "act, full
+    /// access".
     pub fn mode_words(&self) -> String {
-        if self.once {
+        if self.full {
+            format!("{}, full access", self.mode.as_str())
+        } else if self.once {
             format!("{}, once", self.mode.as_str())
         } else {
             self.mode.as_str().to_owned()
         }
+    }
+
+    /// When it goes idle, if it makes no more calls.
+    fn idle_at(&self) -> Instant {
+        let after = if self.full { FULL_IDLE } else { IDLE };
+        self.last_call.checked_add(after).unwrap_or(self.last_call)
     }
 }
 
@@ -158,6 +177,8 @@ pub struct AgentBoard {
     live: BTreeMap<u64, Live>,
     /// Settings › Agent access as the window last saw it (`access`).
     access_on: bool,
+    /// Settings › Offer Full access to agents as the window last saw it (`full_access`).
+    full_on: bool,
 }
 
 impl AgentBoard {
@@ -260,6 +281,7 @@ impl AgentBoard {
             return None;
         };
         let once = choice == Choice::AllowOnce;
+        let full = choice == Choice::FullAccess && self.full_on && chosen >= AgentMode::Act;
         let approved = (choice != Choice::Deny).then_some(chosen);
         if approved.is_some() {
             self.approved.insert(
@@ -268,6 +290,8 @@ impl AgentBoard {
                     client: ask.client,
                     mode: chosen,
                     once,
+                    // The engine's word counts (`got_full`), not the button's.
+                    full: false,
                     last_call: now,
                     touched: BTreeSet::new(),
                 },
@@ -282,8 +306,35 @@ impl AgentBoard {
             reply,
             approved,
             once,
+            full,
             spaces,
         })
+    }
+
+    /// May the shown session ask be given Full access (ADR-015)? Only while Settings offers it, and
+    /// only when the mode picked lets the session act: reading alone never asks.
+    pub fn offers_full(&self) -> bool {
+        self.full_on && self.shown().is_some_and(|a| a.chosen >= AgentMode::Act)
+    }
+
+    /// Settings › Offer Full access to agents is `on` now (the app says so after every call and
+    /// event). Off, no live session has it any more (the engine does the same), so the 30 idle
+    /// minutes count again: `true` when that changed a session.
+    pub fn full_access(&mut self, on: bool) -> bool {
+        self.full_on = on;
+        let mut changed = false;
+        for live in self.live.values_mut().filter(|l| !on && l.full) {
+            live.full = false;
+            changed = true;
+        }
+        changed
+    }
+
+    /// The engine gave the live session `session` Full access.
+    pub fn got_full(&mut self, session: u64) {
+        if let Some(live) = self.live.get_mut(&session) {
+            live.full = self.full_on;
+        }
     }
 
     /// The person answered the shown origin ask (`reply`): **Allow for this session** (`allow`) or
@@ -351,6 +402,7 @@ impl AgentBoard {
             client,
             mode,
             once,
+            full: false,
             last_call: now,
             touched: BTreeSet::new(),
         });
@@ -410,21 +462,18 @@ impl AgentBoard {
         self.live().find(|(_, live)| live.touched.contains(&tab))
     }
 
-    /// The sessions with no call for `IDLE` at `now`.
+    /// The sessions with no call for `IDLE` (`FULL_IDLE`) at `now`.
     pub fn idle_expired(&self, now: Instant) -> Vec<u64> {
         self.live
             .iter()
-            .filter(|(_, live)| now.saturating_duration_since(live.last_call) >= IDLE)
+            .filter(|(_, live)| now >= live.idle_at())
             .map(|(id, _)| *id)
             .collect()
     }
 
     /// When the next session would go idle: the one timer the app keeps while any is live.
     pub fn next_idle(&self) -> Option<Instant> {
-        self.live
-            .values()
-            .map(|live| live.last_call.checked_add(IDLE).unwrap_or(live.last_call))
-            .min()
+        self.live.values().map(Live::idle_at).min()
     }
 }
 
@@ -569,6 +618,7 @@ mod tests {
                 reply: ReplyId(1),
                 approved: None,
                 once: false,
+                full: false,
                 spaces: Vec::new(),
             })
         );
@@ -579,6 +629,7 @@ mod tests {
                 reply: ReplyId(2),
                 approved: Some(AgentMode::Dev),
                 once: true,
+                full: false,
                 spaces: Vec::new(),
             })
         );
@@ -588,6 +639,7 @@ mod tests {
                 reply: ReplyId(3),
                 approved: Some(AgentMode::Observe),
                 once: false,
+                full: false,
                 spaces: Vec::new(),
             })
         );
@@ -747,6 +799,75 @@ mod tests {
         assert_eq!(board.idle_expired(t0 + 50 * minute), [8]);
         board.ended(8);
         assert_eq!(board.next_idle(), None, "no session, no timer");
+    }
+
+    /// ADR-015: Full access is offered only while Settings says so and the picked mode may act; the
+    /// decision carries it; a session has it only once the engine said so, and then it may be idle
+    /// for 8 hours. Settings off takes it from a live session: its 30 minutes count again.
+    #[test]
+    fn full_access_is_offered_by_settings_and_lasts_eight_idle_hours() {
+        let t0 = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let mut board = AgentBoard::default();
+        assert!(!board.offers_full(), "no ask");
+        board.ask(ask(1, "a", AgentMode::Dev));
+        assert!(!board.offers_full(), "off by default");
+        let refused = board.decide(ReplyId(1), Choice::FullAccess, t0).unwrap();
+        assert_eq!(
+            (refused.approved, refused.full),
+            (Some(AgentMode::Dev), false)
+        );
+
+        assert!(!board.full_access(true));
+        board.ask(ask(2, "b", AgentMode::Dev));
+        assert!(board.offers_full());
+        board.lower(ReplyId(2), AgentMode::Observe);
+        assert!(!board.offers_full(), "reading alone never asks");
+        board.lower(ReplyId(2), AgentMode::Act);
+        assert!(board.offers_full());
+        let given = board.decide(ReplyId(2), Choice::FullAccess, t0).unwrap();
+        assert_eq!(
+            (given.approved, given.once, given.full),
+            (Some(AgentMode::Act), false, true)
+        );
+        board.ask(ask(3, "c", AgentMode::Act));
+        let plain = board.decide(ReplyId(3), Choice::AllowSession, t0).unwrap();
+        assert!(!plain.full, "another button never gives it");
+
+        board.began(
+            7,
+            Some(ReplyId(2)),
+            "b".to_owned(),
+            AgentMode::Act,
+            false,
+            t0,
+        );
+        board.began(
+            8,
+            Some(ReplyId(3)),
+            "c".to_owned(),
+            AgentMode::Act,
+            false,
+            t0,
+        );
+        let words = |b: &AgentBoard, n: usize| b.live().nth(n).unwrap().1.mode_words();
+        assert_eq!(words(&board, 0), "act", "not before the engine says so");
+        board.got_full(7);
+        assert_eq!(words(&board, 0), "act, full access");
+        assert_eq!(words(&board, 1), "act");
+        assert_eq!(board.next_idle(), Some(t0 + IDLE), "the other one's");
+        assert_eq!(board.idle_expired(t0 + 7 * hour), [8]);
+        board.ended(8);
+        assert_eq!(board.next_idle(), Some(t0 + 8 * hour));
+        assert_eq!(board.idle_expired(t0 + 8 * hour), [7]);
+
+        assert!(!board.full_access(true), "still on");
+        assert!(board.full_access(false));
+        assert_eq!(words(&board, 0), "act");
+        assert_eq!(board.next_idle(), Some(t0 + IDLE));
+        assert!(!board.full_access(false), "once");
+        board.got_full(7);
+        assert_eq!(words(&board, 0), "act", "Settings is off");
     }
 
     /// Sleep, a locked screen, a profile switch, quit: every live session ends at once.

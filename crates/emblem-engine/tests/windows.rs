@@ -870,6 +870,7 @@ fn an_agent_sessions_tabs_stay_in_one_window_whichever_is_in_front() -> Res<()> 
         reply: emblem_primitives::ReplyId(reply),
         approved: Some(AgentMode::Act),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     let agent = || Call::script_for_agent(AgentGrant::approved(1, AgentMode::Act));

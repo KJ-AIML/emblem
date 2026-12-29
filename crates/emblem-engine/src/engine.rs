@@ -604,6 +604,12 @@ impl Engine {
                 self.agent_running.insert(*reply, grant.session());
             }
         }
+        // ADR-015: Settings took Full access away: a session that had it asks like any other.
+        if !self.state.settings.agent_full_access {
+            for held in self.agent_origins.values_mut().filter(|o| o.full()) {
+                held.set_full(false);
+            }
+        }
         // Agent access turned off on the real profile ends what every session held.
         if !self.state.world_is_test && !self.state.settings.agent_access {
             self.drop_agent_origins(web, host);
@@ -2762,6 +2768,7 @@ impl Engine {
                 reply,
                 approved,
                 once,
+                full,
                 spaces,
             } => {
                 if let Some(Wait::AgentSession { mode: asked }) =
@@ -2772,19 +2779,34 @@ impl Engine {
                         Some(chosen) => {
                             let session = self.last_agent_session.saturating_add(1);
                             self.last_agent_session = session;
-                            let mode = (*chosen).min(asked).as_str();
+                            let chosen = (*chosen).min(asked);
+                            let mode = chosen.as_str();
+                            // ADR-015: only while Settings allows it, and only for a session that
+                            // lasts and may act.
+                            let full = *full
+                                && !*once
+                                && chosen >= crate::agent_access::AgentMode::Act
+                                && self.state.settings.agent_full_access;
                             self.scope_new_session(session, spaces, host)
                                 .and_then(|scope| {
+                                    if full {
+                                        self.agent_origins
+                                            .entry(session)
+                                            .or_default()
+                                            .set_full(true);
+                                    }
                                     began = Some((
                                         session,
                                         mode,
                                         *once,
+                                        full,
                                         scope.iter().map(|s| s.name.clone()).collect(),
                                     ));
                                     let answer = crate::cmds::AgentSessionAnswer {
                                         session,
                                         mode: mode.to_owned(),
                                         once: *once,
+                                        full,
                                         spaces: scope,
                                     };
                                     serde_json::to_value(answer).map_err(|e| {

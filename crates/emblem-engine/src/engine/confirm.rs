@@ -45,7 +45,12 @@
 //!    check of step 4. `Denied` (cancelled or failed) and the timer answer "the person declined:
 //!    …"; `NotPossible` answers "this site needs Touch ID or your password, and this Mac can't
 //!    ask: …". The bar's Allow alone never runs such a call.
-//! 6. The session's end answers a held call "session ended" (`Engine::end_agent_session`).
+//! 6. **Full access** (ADR-015), when the person gave the session that: an address is never held,
+//!    and of the rest only what `under_full_access` keeps (secrets, payment, files, permissions).
+//!    But the first call that uses the page of a high-risk site (`hold_for_site`), reads too, or
+//!    that acts in a frame of one, is held as `Consequence::Site`: **Allow** and Touch ID open that
+//!    site for the rest of the session, and the call is then judged from the start.
+//! 7. The session's end answers a held call "session ended" (`Engine::end_agent_session`).
 //!
 //! Every stage has a reply of its own (so a stage's timer can never answer another stage), and
 //! `Engine::relay` maps each to the outer reply the caller holds: whatever ends a stage (its
@@ -57,10 +62,10 @@ use std::collections::BTreeSet;
 use emblem_domain::agent_activity::{ConfirmOutcome, Decision};
 use emblem_domain::consequence::{
     AnswerWith, ConfirmAsk, Consequence, DataBudget, ElementFacts, Gesture, Navigation, Risk,
-    classify_element, classify_pick,
+    classify_element, classify_pick, money_word, under_full_access,
 };
 use emblem_domain::dialogs::{DialogKind, MAX_ANSWER};
-use emblem_domain::high_risk::risk_of;
+use emblem_domain::high_risk::{Category, risk_of};
 use emblem_primitives::{DialogId, ErrorCode, ReplyId, SiteUrl, TabId, WebOrigin};
 use serde_json::Value;
 
@@ -256,6 +261,88 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Does the session `grant` have Full access (ADR-015)?
+    fn full(&self, grant: &AgentGrant) -> bool {
+        self.agent_origins
+            .get(&grant.session())
+            .is_some_and(crate::agent_access::SessionOrigins::full)
+    }
+
+    /// The kind of high-risk site `origin` is, when the session `grant` has Full access and the
+    /// person has not allowed it that site yet (ADR-015).
+    fn unproved(&self, grant: &AgentGrant, origin: &WebOrigin) -> Option<Category> {
+        let held = self.agent_origins.get(&grant.session())?;
+        match risk_of(origin, &self.state.settings) {
+            Risk::High(c) if held.full() && !held.proved_site(origin, c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// ADR-015: the call `id` uses the page of a high-risk site the person has not allowed this
+    /// session with Full access: held until they do. `None` when there is nothing to ask.
+    fn hold_for_site(
+        &mut self,
+        id: &str,
+        params: &Value,
+        grant: AgentGrant,
+        outer: Option<ReplyId>,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) -> Option<Result<Outcome<Value>, EngineError>> {
+        if !self.full(&grant) || !crate::agent_access::uses_page(id) {
+            return None;
+        }
+        let tab = self.session_tab(&grant, tab_param(params).or(self.state.strip.selected)?)?;
+        let (tab, origin) = (tab.id, tab.url.as_ref().and_then(SiteUrl::web_origin)?);
+        self.unproved(&grant, &origin)?;
+        if self.ask_waiting(grant.session()) {
+            return Some(Err(ask_waiting_error()));
+        }
+        let outer = outer.unwrap_or_else(|| self.state.ids.next_reply());
+        let held = Held {
+            outer,
+            id: id.to_owned(),
+            params: params.clone(),
+            grant,
+            tab: Some(tab),
+            gesture: None,
+            refs: Vec::new(),
+            question: None,
+            stage: Stage::Resolving,
+        };
+        self.ask(held, Consequence::Site, None, Vec::new(), web, host);
+        Some(Ok(Outcome::Pending(outer)))
+    }
+
+    /// The person allowed `held` the high-risk site it asked for (ADR-015): the site is open to the
+    /// session, and the call is judged from the start, as if it came now.
+    fn site_allowed(
+        &mut self,
+        held: Held,
+        ask: &ConfirmAsk,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) {
+        if let Some(origin) = &ask.origin
+            && let Some(category) = self.unproved(&held.grant, origin)
+            && let Some(origins) = self.agent_origins.get_mut(&held.session())
+        {
+            origins.prove_site(origin, category);
+        }
+        match self.hold(
+            &held.id,
+            &held.params,
+            held.grant,
+            Some(held.outer),
+            web,
+            host,
+        ) {
+            Some(Ok(_)) => {}
+            Some(Err(refused)) => self.deliver(host, held.outer, Err(refused)),
+            None => self.run_held(held, web, host),
+        }
+    }
+
     /// An address the session `grant` opens unasked is sent (ADR-011): what it carries counts
     /// against its site and the session.
     fn charge(&mut self, grant: &AgentGrant, url: &SiteUrl) {
@@ -302,6 +389,23 @@ impl Engine {
         web: &mut dyn WebEngine,
         host: &mut dyn Host,
     ) -> Option<Result<Outcome<Value>, EngineError>> {
+        self.hold(id, params, grant, None, web, host)
+    }
+
+    /// `hold_if_consequential`, for a caller that holds the reply `outer` already (`site_allowed`).
+    fn hold(
+        &mut self,
+        id: &str,
+        params: &Value,
+        grant: AgentGrant,
+        outer: Option<ReplyId>,
+        web: &mut dyn WebEngine,
+        host: &mut dyn Host,
+    ) -> Option<Result<Outcome<Value>, EngineError>> {
+        if let Some(held) = self.hold_for_site(id, params, grant, outer, web, host) {
+            return Some(held);
+        }
+        let full = self.full(&grant);
         match plan(id, params) {
             Plan::Nothing => None,
             Plan::Elements { tab, refs, gesture } => {
@@ -309,7 +413,7 @@ impl Engine {
                 if !t.life.has_view() || !refs.iter().all(|r| crate::cmds::is_valid_ref(r)) {
                     return None;
                 }
-                let outer = self.state.ids.next_reply();
+                let outer = outer.unwrap_or_else(|| self.state.ids.next_reply());
                 let held = Held {
                     outer,
                     id: id.to_owned(),
@@ -335,6 +439,9 @@ impl Engine {
                 if url.has_credentials() {
                     return Some(Err(userinfo_error()));
                 }
+                if full {
+                    return None;
+                }
                 let (budget, granted) = self.budget_of(&grant);
                 let consequence = match budget.judge(&url, &granted) {
                     Navigation::Free => return None,
@@ -347,7 +454,7 @@ impl Engine {
                 if self.ask_waiting(grant.session()) {
                     return Some(Err(ask_waiting_error()));
                 }
-                let outer = self.state.ids.next_reply();
+                let outer = outer.unwrap_or_else(|| self.state.ids.next_reply());
                 let held = Held {
                     outer,
                     id: id.to_owned(),
@@ -391,10 +498,17 @@ impl Engine {
                         crate::cmds::frame_needs_grant(&origin),
                     )));
                 }
+                let consequence = if self.unproved(&grant, &origin).is_some() {
+                    Consequence::Site
+                } else if full && !asks_for_money(&consequence) {
+                    return None;
+                } else {
+                    consequence
+                };
                 if self.ask_waiting(grant.session()) {
                     return Some(Err(ask_waiting_error()));
                 }
-                let outer = self.state.ids.next_reply();
+                let outer = outer.unwrap_or_else(|| self.state.ids.next_reply());
                 let held = Held {
                     outer,
                     id: id.to_owned(),
@@ -607,18 +721,44 @@ impl Engine {
                     self.audit_decision(held.outer, Decision::Refused);
                     return self.deliver(host, held.outer, Err(userinfo_error()));
                 }
+                // ADR-015: a frame of a bank's, an email's or a health site asks as its page would.
+                let site = facts.iter().find(|f| {
+                    let origin = f.web_origin().ok().flatten();
+                    origin.is_some_and(|o| self.unproved(&held.grant, &o).is_some())
+                });
+                if let Some(about) = site.cloned() {
+                    if self.ask_waiting(held.session()) {
+                        self.audit_decision(held.outer, Decision::Refused);
+                        return self.deliver(host, held.outer, Err(ask_waiting_error()));
+                    }
+                    let about = Some((about, 0));
+                    return self.ask(held, Consequence::Site, about, facts, web, host);
+                }
+                let full = self.full(&held.grant);
+                let page = held
+                    .tab
+                    .and_then(|t| self.session_tab(&held.grant, t))
+                    .and_then(|t| t.url.clone());
                 let (budget, granted) = self.budget_of(&held.grant);
                 let mut found: Vec<(Consequence, ElementFacts)> = facts
                     .iter()
                     .enumerate()
                     .filter_map(|(i, f)| {
                         classify_element(gesture, f, &budget, &granted)
+                            .and_then(|c| {
+                                if full {
+                                    under_full_access(c, f, page.as_ref())
+                                } else {
+                                    Some(c)
+                                }
+                            })
                             .or_else(|| {
                                 // `fillForm` chooses in a combobox and types in the rest.
                                 let picks = gesture == Gesture::Pick
                                     || (held.id == "agent.fillForm" && f.role == "combobox");
-                                picks
-                                    .then(|| classify_pick(f, value_of(&held.params, i)))
+                                let value = value_of(&held.params, i);
+                                (picks && (!full || money_word(value)))
+                                    .then(|| classify_pick(f, value))
                                     .flatten()
                             })
                             .map(|c| (c, f.clone()))
@@ -645,7 +785,7 @@ impl Engine {
                 match found.pop() {
                     None => {
                         // A link it follows unasked is an address sent (ADR-011).
-                        if follows {
+                        if follows && !full {
                             for url in facts.iter().filter_map(ElementFacts::link_target) {
                                 self.charge(&held.grant, &url);
                             }
@@ -744,6 +884,9 @@ impl Engine {
     ) {
         if !self.still_asked(&held) {
             return self.page_changed(&held, &ask, host);
+        }
+        if ask.consequence == Consequence::Site {
+            return self.site_allowed(held, &ask, web, host);
         }
         if held.gesture.is_none() {
             self.allowed_out(&held, &ask);
@@ -893,6 +1036,11 @@ impl Engine {
             );
         }
     }
+}
+
+/// Does the page's question `consequence` speak of money (ADR-015)?
+fn asks_for_money(consequence: &Consequence) -> bool {
+    matches!(consequence, Consequence::Answer { message, .. } if money_word(message))
 }
 
 /// The longest error text a recheck note keeps, in characters.

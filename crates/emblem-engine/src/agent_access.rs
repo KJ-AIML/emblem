@@ -30,6 +30,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use emblem_domain::consequence::DataBudget;
+use emblem_domain::high_risk::{Category, site_of};
 use emblem_primitives::WebOrigin;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -221,18 +222,28 @@ pub const MAX_READ_ORIGINS: usize = 1_024;
 ///   origins are in it from the start. A `dev` grant covers `act`.
 /// - `budget`: the data its navigations, new tabs and link clicks carried out unasked, per site
 ///   and in all (ADR-011, `emblem_domain::consequence::DataBudget`).
+/// - `full`: the person gave the session **Full access** (ADR-015): every origin counts as granted
+///   at what its mode allows. `proved`: the high-risk sites it may use, each after Touch ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionOrigins {
     read: BTreeSet<WebOrigin>,
     act: BTreeSet<WebOrigin>,
     dev: BTreeSet<WebOrigin>,
     budget: DataBudget,
+    full: bool,
+    proved: BTreeSet<(String, &'static str)>,
 }
 
 impl SessionOrigins {
     /// Does a session in `mode` with these origins hold `level` on `origin`? `dev` needs a `dev`
     /// session; on one, the dev defaults count for both levels.
     pub fn allows(&self, mode: AgentMode, origin: &WebOrigin, level: OriginLevel) -> bool {
+        if self.full {
+            return match level {
+                OriginLevel::Dev => mode == AgentMode::Dev,
+                OriginLevel::Act => mode >= AgentMode::Act,
+            };
+        }
         let dev = mode == AgentMode::Dev && (self.dev.contains(origin) || dev_by_default(origin));
         match level {
             OriginLevel::Dev => dev,
@@ -268,6 +279,32 @@ impl SessionOrigins {
         self.act.union(&self.dev).cloned().collect()
     }
 
+    /// Does the session have Full access (ADR-015)?
+    pub fn full(&self) -> bool {
+        self.full
+    }
+
+    /// The person gave it Full access, or Settings took it away: then it asks as any other session
+    /// does, and what was proved counts for nothing.
+    pub fn set_full(&mut self, full: bool) {
+        self.full = full;
+        if !full {
+            self.proved.clear();
+        }
+    }
+
+    /// The person allowed the high-risk site of `origin`, of the kind `category`, with Touch ID
+    /// (ADR-015). It covers the site's other hosts of that kind: mail.google.com is not
+    /// pay.google.com.
+    pub fn prove_site(&mut self, origin: &WebOrigin, category: Category) {
+        self.proved.insert(site_key(origin, category));
+    }
+
+    /// May the session use the high-risk site of `origin` without another question?
+    pub fn proved_site(&self, origin: &WebOrigin, category: Category) -> bool {
+        self.proved.contains(&site_key(origin, category))
+    }
+
     /// The session's exfiltration budget (ADR-011).
     pub fn budget(&self) -> &DataBudget {
         &self.budget
@@ -275,6 +312,30 @@ impl SessionOrigins {
 
     pub fn budget_mut(&mut self) -> &mut DataBudget {
         &mut self.budget
+    }
+}
+
+/// A high-risk site as `SessionOrigins` keeps it: its registrable domain (or its host, when it has
+/// none) and the kind of site it is.
+fn site_key(origin: &WebOrigin, category: Category) -> (String, &'static str) {
+    (site_of(origin).to_owned(), category.site_words())
+}
+
+/// The commands that look into a page or act on it. Under Full access (ADR-015) the first of these on
+/// a bank's, an email's or a health site asks the person.
+pub fn uses_page(id: &str) -> bool {
+    match class_of(id) {
+        Some(AgentClass::Read) => !matches!(
+            id,
+            "agent.capabilities"
+                | "agent.requestSession"
+                | "agent.requestOrigin"
+                | "window.probe"
+                | "tab.wait"
+        ),
+        Some(AgentClass::Mutate) => PAGE_ACT_COMMANDS.contains(&id),
+        Some(AgentClass::Dev) => true,
+        None => false,
     }
 }
 

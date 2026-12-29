@@ -674,6 +674,8 @@ pub enum AgentNews {
         client: String,
         mode: AgentMode,
         once: bool,
+        /// The engine gave it Full access (ADR-015).
+        full: bool,
     },
     /// A call of `session` started (`Touch::Nothing`: the idle clock starts again) or finished
     /// having read or acted on a tab.
@@ -998,6 +1000,7 @@ impl Router {
             session,
             mode,
             once,
+            full,
             ..
         }) = serde_json::from_value::<AgentSessionAnswer>(value.clone())
         else {
@@ -1028,6 +1031,7 @@ impl Router {
             client,
             mode,
             once,
+            full,
         });
     }
 
@@ -1842,6 +1846,7 @@ mod tests {
                 client: "try-agent".to_owned(),
                 mode: AgentMode::Act,
                 once: true,
+                full: false,
             }]
         );
         let granted = Some(AgentGrant::approved(4, AgentMode::Act));
@@ -4300,6 +4305,7 @@ mod tests {
                         reply,
                         approved: Some(AgentMode::Observe),
                         once: false,
+                        full: false,
                         spaces: Vec::new(),
                     },
                     web,
@@ -4433,6 +4439,7 @@ mod tests {
                 approved: Some(AgentMode::Act),
                 once: false,
                 // Tab `a` is in Personal: the person turned it on (MCP 3d-ii).
+                full: false,
                 spaces: vec![emblem_primitives::SpaceId::FIRST],
             },
         );
@@ -4615,6 +4622,7 @@ mod tests {
                         reply,
                         approved: Some(AgentMode::Act),
                         once: false,
+                        full: false,
                         spaces: vec![emblem_primitives::SpaceId::FIRST],
                     },
                     web,
@@ -4632,6 +4640,7 @@ mod tests {
                 client,
                 mode,
                 once,
+                ..
             } = news
             {
                 board.began(session, reply, client, mode, once, now);

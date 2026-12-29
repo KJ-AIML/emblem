@@ -439,6 +439,7 @@ fn a_pin_an_agent_woke_in_a_space_not_shown_stays_awake_for_it() -> Res<()> {
         reply,
         approved: Some(AgentMode::Act),
         once: false,
+        full: false,
         spaces: vec![SpaceId::FIRST],
     });
     let answer = w.host.replies.iter().find(|(r, _)| *r == reply);

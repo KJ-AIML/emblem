@@ -100,6 +100,12 @@ pub fn matches_for(field: &'static FieldMeta, query: &str, pc: bool) -> bool {
         .all(|word| label.contains(word) || help.contains(word))
 }
 
+/// Does this OS have `field`? Full access for agents is macOS's only, for now (ADR-015, parity
+/// `G-05`): a switch that does nothing is worse than none.
+fn offered(field: &FieldMeta, pc: bool) -> bool {
+    !(pc && field.key == "agent_full_access")
+}
+
 /// The fields `query` keeps on macOS (`pc == false`) or Windows (`pc == true`), under their
 /// headings: the sections in the page's order (`Section::ALL`), the fields in the schema's order,
 /// and no heading without a field.
@@ -108,7 +114,7 @@ pub fn visible_for(query: &str, pc: bool) -> Vec<(Section, Vec<&'static FieldMet
         .into_iter()
         .filter_map(|section| {
             let fields: Vec<&'static FieldMeta> = Settings::every_field()
-                .filter(|f| f.section == section && matches_for(f, query, pc))
+                .filter(|f| f.section == section && offered(f, pc) && matches_for(f, query, pc))
                 .collect();
             (!fields.is_empty()).then_some((section, fields))
         })
@@ -2121,6 +2127,17 @@ mod tests {
 
     /// A short choice is its options side by side; a long one is a button that opens them. The
     /// search engine is the long one the page has.
+    /// ADR-015: the Full access switch is on macOS's page only, for now.
+    #[test]
+    fn the_full_access_switch_is_not_on_windows() {
+        let has = |pc: bool| {
+            visible_for("full access", pc)
+                .iter()
+                .any(|(_, fields)| fields.iter().any(|f| f.key == "agent_full_access"))
+        };
+        assert!(has(false) && !has(true));
+    }
+
     #[test]
     fn short_choices_are_segments_and_long_ones_open() {
         let mut long = Vec::new();
@@ -2507,10 +2524,19 @@ mod tests {
                 Note::Restart
             ]
         );
+        // Full access for agents (ADR-015) says what it risks, and is read at each ask.
+        assert!(matches!(
+            row(field("agent_full_access"), &json).notes.as_slice(),
+            [Note::Warning(_)]
+        ));
         // No other row carries a note.
-        for f in Settings::every_field().filter(|f| {
-            f.key != "script_socket" && f.key != "flags.sidebar_hides" && f.key != "agent_access"
-        }) {
+        let noted = [
+            "script_socket",
+            "flags.sidebar_hides",
+            "agent_access",
+            "agent_full_access",
+        ];
+        for f in Settings::every_field().filter(|f| !noted.contains(&f.key)) {
             assert!(row(f, &json).notes.is_empty(), "{}", f.key);
         }
     }
