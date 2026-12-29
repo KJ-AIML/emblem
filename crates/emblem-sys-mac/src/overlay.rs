@@ -41,7 +41,9 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 use objc2::rc::Retained;
-use objc2_app_kit::{NSPanel, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask};
+use objc2_app_kit::{
+    NSPanel, NSPopUpMenuWindowLevel, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+};
 use objc2_foundation::NSRect;
 
 use crate::host_view::{HostView, flipped_rect, native_of};
@@ -148,6 +150,12 @@ impl<V: 'static + Render> Overlay<V> {
         self.window.setHasShadow(false);
     }
 
+    /// The mouse goes through the overlay to what is under it, also when the app asks which window
+    /// that is (`window::under_pointer`): for a picture that follows the mouse.
+    pub fn lets_the_mouse_through(&self) {
+        self.window.setIgnoresMouseEvents(true);
+    }
+
     /// The screen rect `rect` (GPUI coordinates of the main window) covers now.
     pub fn screen_rect(&self, rect: Bounds<Pixels>) -> NSRect {
         let in_view = flipped_rect(&self.parent_view, rect);
@@ -183,6 +191,21 @@ impl<V: 'static + Render> Overlay<V> {
         }
         if !self.window.isVisible() {
             self.window.orderFront(None);
+        }
+    }
+
+    /// Shows the overlay over `rect` (as `show_at`), in front of every window of every app and with no
+    /// tie to the main one: for a picture that follows the mouse out of the window. As a child window
+    /// it would be behind a window of ours that is in front of its parent. [`Overlay::hide`] ends it;
+    /// [`Overlay::is_shown`] is about `show_at`.
+    pub fn show_over_all(&self, rect: Bounds<Pixels>) {
+        let frame = self.screen_rect(rect);
+        if self.window.frame() != frame {
+            self.window.setFrame_display(frame, true);
+        }
+        if !self.window.isVisible() {
+            self.window.setLevel(NSPopUpMenuWindowLevel);
+            self.window.orderFrontRegardless();
         }
     }
 

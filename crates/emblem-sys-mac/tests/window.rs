@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{
-    CloseTabTarget, HostView, Overlay, close_tab_target_of, pressure, trampoline,
+    CloseTabTarget, HostView, Overlay, close_tab_target_of, pressure, trampoline, window,
 };
 use gpui::{
     App, AppContext, AsyncApp, Bounds, Context, Div, FocusHandle, KeyBinding, KeyDownEvent,
@@ -868,6 +868,72 @@ async fn strip_checks(cx: &mut AsyncApp, mtm: MainThreadMarker, r: &mut Report) 
     }
     let _closed = handle.update(cx, |_, window, _| window.remove_window());
     wait(cx, 200).await;
+}
+
+/// What a tab dragged out of its window asks of AppKit: a picture over every window that the mouse goes
+/// through, and a window put where the mouse is.
+async fn dragged_out_checks(
+    cx: &mut AsyncApp,
+    handle: &WindowHandle<Root>,
+    host: &Host,
+    ns_window: &NSWindow,
+    r: &mut Report,
+) {
+    let opened = cx.update(|cx| {
+        let host = host.borrow();
+        Overlay::open(cx, host.as_ref()?, |_, cx| {
+            cx.new(|_| Painted {
+                renders: Rc::default(),
+                clicks: Rc::default(),
+            })
+        })
+        .ok()
+    });
+    let Some(ghost) = opened else {
+        r.check("show_over_all: an overlay", false, String::new());
+        return;
+    };
+    ghost.lets_the_mouse_through();
+    let panel: Retained<NSWindow> = Retained::from(ghost.ns_window());
+    // Outside the window, to the left of it.
+    let rect = Bounds::new(point(px(-60.0), px(40.0)), size(px(50.0), px(30.0)));
+    ghost.show_over_all(rect);
+    wait(cx, 100).await;
+    let expected = expected_screen(ns_window, rect);
+    r.check(
+        "show_over_all: on screen outside the window, above every window, tied to none",
+        panel.isVisible()
+            && panel.parentWindow().is_none()
+            && panel.level() > ns_window.level()
+            && panel.ignoresMouseEvents()
+            && close(panel.frame(), expected),
+        format!("level {}, {}", panel.level(), rect_str(panel.frame())),
+    );
+    ghost.hide();
+    r.check(
+        "hide: the picture is gone",
+        !panel.isVisible(),
+        String::new(),
+    );
+    cx.update(|cx| ghost.close(cx));
+
+    let was = ns_window.frame();
+    let placed = handle
+        .update(cx, |_, window, _| window::Placed::of(window))
+        .ok()
+        .flatten();
+    if let Some(placed) = &placed {
+        placed.hold_at(window::mouse(), (30.0, 20.0));
+    }
+    wait(cx, 100).await;
+    let pointer = window::pointer_in(ns_window);
+    let now = ns_window.frame();
+    r.check(
+        "Placed::hold_at: the window is under the mouse, as large as it was",
+        placed.is_some() && now.size == was.size && pointer.inside,
+        format!("{pointer:?} in {}", rect_str(now)),
+    );
+    ns_window.setFrame_display(was, true);
 }
 
 async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Report {
@@ -1818,6 +1884,9 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         !panel.isVisible() && panel.parentWindow().is_none(),
         String::new(),
     );
+
+    // ---- a tab dragged out of its window (#29) ----
+    dragged_out_checks(cx, &handle, &host, &ns_window, &mut r).await;
 
     // ---- the top strip's drag filler (P3c, H1) ----
     strip_checks(cx, mtm, &mut r).await;
