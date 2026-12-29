@@ -179,7 +179,9 @@ fn main() -> ExitCode {
                 opened,
             } => {
                 if opened {
-                    log(&format!("update {build} installed; opened the new Emblem"));
+                    log(&format!(
+                        "update {build} installed; the new Emblem opens when this one has gone"
+                    ));
                 } else {
                     log(&format!(
                         "update {build} installed, but the new Emblem could not be opened; open {} again",

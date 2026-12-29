@@ -28,7 +28,9 @@
 //! inside that Emblem) cannot overlap a swap either. With the lock held, `relaunch::apply_staged`
 //! checks a staged update again and exchanges it for the bundle; the lock is **released before**
 //! the new app is opened with the old arguments (`open -n`, or the new executable directly if `open`
-//! fails), because the new Emblem takes it first thing; then this process exits. A test world, a
+//! fails), because the new Emblem takes it first thing. This process exits, and a small command it
+//! leaves behind opens the new app then, not before: opened over a running copy, the new app gets a
+//! Dock icon of its own (#208, `relaunch::relaunch`). A test world, a
 //! debug build or an unbundled binary never gets here. It never restarts a running session. A launch
 //! with no staged build does nothing but list two folders, except when an interrupted swap left a
 //! private folder beside the app: then it takes the lock, sweeps it and lets go
@@ -319,7 +321,8 @@ pub fn launch_update(
     }
 }
 
-/// Opens the new bundle with `args` (the arguments this process was started with).
+/// Opens the new bundle with `args` (the arguments this process was started with) once this process
+/// has gone: the caller exits right after.
 pub fn relaunch_into(target: &Path, args: &[OsString]) -> std::io::Result<()> {
     relaunch::relaunch(target, args)
 }

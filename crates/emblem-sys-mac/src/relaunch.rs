@@ -44,6 +44,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
 use emblem_domain::update::{ArchiveRefusal, Running, Trust, UpdateFailure};
@@ -482,21 +483,87 @@ fn sticky_allows(folder_mode: u32, folder_owner: u32, bundle_owner: u32, user: u
     folder_mode & 0o1000 == 0 || user == 0 || user == folder_owner || user == bundle_owner
 }
 
-/// Opens the new app (`open -n <target> --args <args>`): a new instance, with the arguments the old
-/// one was started with (`--world`, flags). The caller exits right after, **having released the
+/// Opens the new app **once this process has gone** (`after_exit_command`), with the arguments the
+/// old one was started with (`--world`, flags). The caller exits right after, **having released the
 /// profile's lock first** (a new process that finds it held would only bring the exiting one to the
 /// front and start nothing: `updater::launch_update` orders it).
 ///
-/// If `open` cannot be started, or exits with a failure within a few seconds, the new app's own
-/// executable (`<target>/Contents/MacOS/<CFBundleExecutable>`, an absolute path, the same arguments,
-/// no shell) is started directly instead, so the person is never left with the old process gone and
-/// nothing started. Known limit of either way: a launch that came from opening a URL or a file (an
-/// Apple Event) does not carry it across the relaunch; the new app starts as if opened by hand.
+/// Why it waits: the Dock gives an app that is opened while another copy of it still runs an icon of
+/// its own. With Emblem pinned, the pinned icon belonged to the old process, so after an update there
+/// were two: the pinned one, not running, and the new app's (#208).
+///
+/// If the waiting command cannot be started, the new app is opened at once instead (`relaunch_via`):
+/// two icons are better than no Emblem. Known limit of either way: a launch that came from opening a
+/// URL or a file (an Apple Event) does not carry it across the relaunch; the new app starts as if
+/// opened by hand.
 pub fn relaunch(target: &Path, args: &[OsString]) -> io::Result<()> {
-    relaunch_via(target, args, &run_bounded)
+    relaunch_with(target, args, &|c| c.spawn().map(drop), &run_bounded)
 }
 
-/// `relaunch` with the way a command is run given: `run` returns `Ok(true)` when the command is
+/// `relaunch` with the way the waiting command is started (`start`: it must not wait for it, the
+/// command waits for this process) and the way the others are run (`run`, see `relaunch_via`).
+fn relaunch_with(
+    target: &Path,
+    args: &[OsString],
+    start: &dyn Fn(&mut std::process::Command) -> io::Result<()>,
+    run: &dyn Fn(&mut std::process::Command) -> io::Result<bool>,
+) -> io::Result<()> {
+    let started = executable_of(target).and_then(|exe| {
+        start(&mut after_exit_command(
+            std::process::id(),
+            Path::new(OPEN),
+            target,
+            &exe,
+            args,
+        ))
+    });
+    match started {
+        Ok(()) => Ok(()),
+        Err(_) => relaunch_via(target, args, run),
+    }
+}
+
+/// The system's `open`.
+const OPEN: &str = "/usr/bin/open";
+
+/// Waits until the process `$1` has gone, at most about ten seconds, then opens the app `$3` with
+/// `$2` (`open`) and the arguments after `$4`; if that fails it becomes the app's own executable
+/// `$4` with the same arguments. The second in between is for the Dock, which hears of the end a
+/// little later: with no pause, on a busy Mac, it still gave a second icon in 5 of 7 tries; with half
+/// a second in none of 7. A fixed text: every path and argument is a word of its own
+/// (`"$1"`, `"$@"`), never part of the script, so nothing in them is read as a command.
+const AFTER_EXIT: &str = r#"pid=$1 open=$2 app=$3 exe=$4; shift 4
+n=0; while [ "$n" -lt 200 ] && kill -0 "$pid" 2>/dev/null; do /bin/sleep 0.05; n=$((n+1)); done
+/bin/sleep 1
+if [ "$#" -gt 0 ]; then "$open" -n "$app" --args "$@"; else "$open" -n "$app"; fi || exec "$exe" "$@""#;
+
+/// The command that opens `target` with `args` once the process `pid` has gone (`AFTER_EXIT`), in a
+/// process group of its own, so that it outlives the app that starts it. No input and no output.
+fn after_exit_command(
+    pid: u32,
+    open: &Path,
+    target: &Path,
+    exe: &Path,
+    args: &[OsString],
+) -> std::process::Command {
+    let mut wait = std::process::Command::new("/bin/sh");
+    wait.arg("-c")
+        .arg(AFTER_EXIT)
+        .arg("emblem-reopen")
+        .arg(pid.to_string())
+        .args([open, target, exe])
+        .args(args)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    wait
+}
+
+/// Opens the new app at once, while this process still runs: `open -n`, and if that cannot be started
+/// or exits with a failure within a few seconds, the new app's own executable
+/// (`<target>/Contents/MacOS/<CFBundleExecutable>`, an absolute path, the same arguments, no shell), so
+/// the person is never left with the old process gone and nothing started. `run` returns `Ok(true)` when the command is
 /// launched (running after a short wait, or exited with success).
 pub fn relaunch_via(
     target: &Path,
@@ -558,10 +625,10 @@ pub fn direct_command(exe: &Path, args: &[OsString]) -> std::process::Command {
     direct
 }
 
-/// The command `relaunch` runs: `/usr/bin/open -n <target> [--args <args>...]`, with no input and
+/// The command `relaunch_via` runs first: `/usr/bin/open -n <target> [--args <args>...]`, with no input and
 /// no output.
 pub fn relaunch_command(target: &Path, args: &[OsString]) -> std::process::Command {
-    let mut open = std::process::Command::new("/usr/bin/open");
+    let mut open = std::process::Command::new(OPEN);
     open.arg("-n").arg(target);
     if !args.is_empty() {
         open.arg("--args").args(args);
@@ -1622,6 +1689,144 @@ mod tests {
         // A bundle with no readable plist has no executable to fall back to.
         let bare = home.apps.join("Bare.app");
         assert!(relaunch_via(&bare, &args, &|_| Ok(false)).is_err());
+    }
+
+    /// An executable file `name` in `dir` that runs `body` (a shell script).
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// #208: the new app is opened only when the old process has gone, because the Dock gives a second
+    /// copy an icon of its own. The real command with a process that ends and a stand-in for `open`.
+    #[test]
+    fn the_new_app_is_opened_only_after_the_old_process_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let mut old = std::process::Command::new("/bin/sleep")
+            .arg("2")
+            .spawn()
+            .unwrap();
+        let pid = old.id();
+        // Writes whether the old process was still there, then every word it was given.
+        let open = script(
+            dir.path(),
+            "open",
+            &format!(
+                "{{ kill -0 {pid} 2>/dev/null && echo there || echo gone; printf '%s\\n' \"$@\"; }} > '{}'",
+                out.display()
+            ),
+        );
+        // Words a shell would act on if they were part of the script.
+        let args: Vec<OsString> = ["--world", "a b", "$(touch x);\"'*", ""]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let target = Path::new("/no such/It's $HOME.app");
+        let mut wait = after_exit_command(pid, &open, target, Path::new("/no/exe"), &args)
+            .spawn()
+            .unwrap();
+        // A group of its own: what ends the old app's group does not end this.
+        let own = i32::try_from(wait.id()).unwrap();
+        // SAFETY: `getpgid` takes a number and touches no memory.
+        assert_eq!(unsafe { libc::getpgid(own) }, own);
+        // Longer than the pause after the end, so the pause alone does not pass for the wait.
+        std::thread::sleep(std::time::Duration::from_millis(1_600));
+        assert!(!out.exists(), "opened while the old process was running");
+        old.wait().unwrap();
+        // The Dock needs a moment to hear of it.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(!out.exists(), "opened with no pause after the end");
+        assert!(wait.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "gone\n-n\n/no such/It's $HOME.app\n--args\n--world\na b\n$(touch x);\"'*\n\n"
+        );
+    }
+
+    /// With no arguments there is no `--args`; if `open` fails the app's own executable is started
+    /// with the same arguments, as it is without the wait.
+    #[test]
+    fn a_failed_open_after_the_wait_starts_the_executable_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let say = |who: &str| format!("printf '%s|' {who} \"$@\" >> '{}'", out.display());
+        let open = script(dir.path(), "open", &format!("{}; exit 1", say("open")));
+        let exe = script(dir.path(), "exe", &say("exe"));
+        // A process that has already gone.
+        let mut gone = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        gone.wait().unwrap();
+        let target = Path::new("/A.app");
+        for (args, want) in [
+            (vec![], "open|-n|/A.app|exe|"),
+            (
+                vec![OsString::from("a b")],
+                "open|-n|/A.app|--args|a b|exe|a b|",
+            ),
+        ] {
+            let status = after_exit_command(gone.id(), &open, target, &exe, &args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), want);
+            std::fs::remove_file(&out).unwrap();
+        }
+    }
+
+    /// `relaunch` starts the waiting command for this very process and nothing else, without waiting
+    /// for it; only when it cannot be started is the new app opened at once.
+    #[test]
+    fn relaunch_waits_for_this_process_and_opens_at_once_only_if_it_cannot() {
+        let home = Home::new();
+        let words = |c: &std::process::Command| {
+            let mut all = vec![c.get_program().to_owned()];
+            all.extend(c.get_args().map(OsStr::to_owned));
+            all
+        };
+        let args = [OsString::from("--flag")];
+        let started = std::cell::RefCell::new(Vec::new());
+        let ran = std::cell::RefCell::new(Vec::new());
+        let run = |c: &mut std::process::Command| {
+            ran.borrow_mut().push(words(c));
+            Ok(true)
+        };
+        let ok = relaunch_with(
+            &home.target,
+            &args,
+            &|c| {
+                started.borrow_mut().push(words(c));
+                Ok(())
+            },
+            &run,
+        );
+        assert!(ok.is_ok());
+        assert!(ran.borrow().is_empty(), "opened over the running app");
+        let me = std::process::id().to_string();
+        let exe = home.target.join("Contents/MacOS/emblem");
+        let want: Vec<OsString> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            AFTER_EXIT.into(),
+            "emblem-reopen".into(),
+            me.into(),
+            "/usr/bin/open".into(),
+            home.target.clone().into(),
+            exe.into(),
+            "--flag".into(),
+        ];
+        assert_eq!(*started.borrow(), [want]);
+        // It cannot be started: at once, the way it was before.
+        let ok = relaunch_with(
+            &home.target,
+            &args,
+            &|_| Err(io::Error::other("no shell")),
+            &run,
+        );
+        assert!(ok.is_ok());
+        assert_eq!(ran.borrow().len(), 1);
+        assert_eq!(ran.borrow()[0][0], OsString::from("/usr/bin/open"));
     }
 
     #[test]
