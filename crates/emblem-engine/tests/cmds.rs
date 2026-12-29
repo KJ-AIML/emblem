@@ -16454,3 +16454,32 @@ fn turning_the_setting_off_takes_full_access_back() -> Res<()> {
     assert!(act(&mut w, tab, dev_call(s)).is_err());
     Ok(())
 }
+
+/// A page's own question: OK is given unasked, unless it speaks of money (each time), or a bank's
+/// frame asks it, which is that bank's first use.
+#[test]
+fn full_access_answers_a_pages_question_unless_it_is_about_money() -> Res<()> {
+    use emblem_domain::consequence::Consequence;
+    let site = "https://blog.example/";
+    let (mut w, s, tab) = full_world(false, site)?;
+    let ok = json!({ "id": tab.0, "accept": true });
+    page_asks(&mut w, tab, 1, asks_ok("Delete this post?"), site)?;
+    w.exec("agent.handleDialog", ok.clone(), dev_call(s))?;
+    assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Accept)]);
+    assert!(confirm_asks(&w).is_empty());
+    for (n, words) in [(2, "Pay $20 now?"), (3, "ยืนยันการโอนเงิน?")]
+    {
+        page_asks(&mut w, tab, n, asks_ok(words), site)?;
+        w.pending("agent.handleDialog", ok.clone(), dev_call(s))?;
+        assert_eq!(dialog_answers(&w).len(), usize::try_from(n)? - 1, "{words}");
+        decide_bar(&mut w, true)?;
+        assert_eq!(dialog_answers(&w).len(), usize::try_from(n)?, "{words}");
+    }
+    page_asks(&mut w, tab, 4, asks_ok("Go on?"), "https://www.paypal.com/")?;
+    w.pending("agent.handleDialog", ok, dev_call(s))?;
+    let ask = confirm_asks(&w).pop().ok_or("not held")?.4;
+    assert_eq!(ask.consequence, Consequence::Site);
+    assert!(ask.risk != emblem_domain::consequence::Risk::Normal);
+    assert_eq!(dialog_answers(&w).len(), 3);
+    Ok(())
+}

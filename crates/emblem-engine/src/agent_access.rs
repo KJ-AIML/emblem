@@ -430,6 +430,28 @@ pub fn permits(grant: &AgentGrant, id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// ADR-015: a proved site covers its other hosts of the same kind, no other kind of site under
+    /// the same domain, and no other domain; losing Full access forgets it.
+    #[test]
+    fn a_proved_site_is_one_domain_and_one_kind() {
+        let at = |s: &str| {
+            emblem_primitives::SiteUrl::parse(s)
+                .unwrap()
+                .web_origin()
+                .unwrap()
+        };
+        let mut held = SessionOrigins::default();
+        held.set_full(true);
+        held.prove_site(&at("https://mail.google.com/"), Category::Email);
+        assert!(held.proved_site(&at("https://mail.google.com/u/1"), Category::Email));
+        assert!(!held.proved_site(&at("https://pay.google.com/"), Category::Listed));
+        assert!(!held.proved_site(&at("https://mail.proton.me/"), Category::Email));
+        held.prove_site(&at("https://www.paypal.com/"), Category::Money);
+        assert!(held.proved_site(&at("https://checkout.paypal.com/"), Category::Money));
+        held.set_full(false);
+        assert!(!held.proved_site(&at("https://mail.google.com/"), Category::Email));
+    }
+
     /// ADR-011 decision 2: 20 calls in any second, 600 in any minute; a refused call does not
     /// count; the window slides; a clock that went back starts afresh.
     #[test]
