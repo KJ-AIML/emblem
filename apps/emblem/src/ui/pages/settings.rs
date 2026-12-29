@@ -8,9 +8,9 @@
 //!   date", "Version X is ready" with an Install button, "Downloading…", "Version X will be installed
 //!   the next time you open Emblem", or a short failure), a "Check now" button, and, for a build with
 //!   no update feed, "Updates are not set up in this build." Nothing in them is a word from the
-//!   network but the signed feed's version and notes, shown as plain text. There is no "restart now":
-//!   an update is installed the next time the person opens Emblem. The `auto_update` switch is a row
-//!   like any other.
+//!   network but the signed feed's version and notes, shown as plain text. A downloaded update has
+//!   **Restart now** (`Browser::restart`, the update bar's button) where this copy can open itself
+//!   again. The `auto_update` switch is a row like any other.
 //! - Each row has the control its kind needs: a switch (`Bool`), a picker (`Choice`), a stepper
 //!   (`Duration`) or a list of sites with a field to add one (`HostSet`). An open picker's options
 //!   hold the keyboard, and Esc closes them (`picker_after_key`), as Esc closes every popover.
@@ -509,6 +509,9 @@ pub struct UpdatesView {
     /// The Install button shows (there is an offer, nothing is in flight, and an update could be
     /// swapped in here).
     pub install: bool,
+    /// An update is downloaded: **Restart now** shows, where this copy can open itself again
+    /// (`Browser::can_restart`).
+    pub restart: bool,
     /// Why nothing can be installed here, in plain words, when updates are on but the app or the folder
     /// it is in cannot be changed by this user (`UpdateRuntime::apply_here`): it says what to do. Shown always, in
     /// the warning colour, so the person is never told an update "will be installed" that never is.
@@ -528,6 +531,7 @@ pub fn updates_view_for(rt: &UpdateRuntime, pc: bool) -> UpdatesView {
         detail: None,
         can_check: rt.config.is_some() && !rt.busy,
         install: false,
+        restart: false,
         cannot_apply: (rt.config.is_some() && !rt.apply_here)
             .then(|| emblem_domain::update::NOT_WRITABLE_SENTENCE.to_owned()),
     };
@@ -554,6 +558,7 @@ pub fn updates_view_for(rt: &UpdateRuntime, pc: bool) -> UpdatesView {
         }
         UpdateState::Downloading { .. } => "Downloading\u{2026}".to_owned(),
         UpdateState::Staged { version, .. } => {
+            view.restart = rt.apply_here;
             format!("Version {version} will be installed the next time you open Emblem")
         }
         UpdateState::Failed { step, why } => {
@@ -1413,6 +1418,24 @@ impl SettingsPage {
                 |this, cx| {
                     with_browser(&this.browser, cx, |b, cx| {
                         b.ui(crate::app::UPDATE_INSTALL, json!({}), cx)
+                    });
+                },
+            ));
+        }
+        if view.restart && self.browser.read(cx).can_restart() {
+            buttons = buttons.child(self.button(
+                ("settings-update-restart", 0),
+                crate::ui::update_bar::RESTART,
+                theme,
+                Look::Chosen,
+                cx,
+                |this, cx| {
+                    // Once this press is over: a quit ends the app the press is still in.
+                    let browser = this.browser.clone();
+                    cx.defer(move |cx| {
+                        crate::platform::sys::trampoline::guard(|| {
+                            crate::app::Browser::restart(&browser, cx);
+                        });
                     });
                 },
             ));
@@ -2756,6 +2779,24 @@ mod tests {
         let mut off = runtime(false, UpdateState::Idle, false);
         off.apply_here = false;
         assert_eq!(updates_view(&off).cannot_apply, None);
+    }
+
+    /// #213: a downloaded update can be installed at once, with a restart; nothing else has the button.
+    #[test]
+    fn restart_now_shows_only_for_a_downloaded_update() {
+        let staged = UpdateState::Staged {
+            version: "0.1.1".to_owned(),
+            build: 1001,
+        };
+        assert!(updates_view(&runtime(true, staged.clone(), false)).restart);
+        // A daily check while it waits changes nothing.
+        assert!(updates_view(&runtime(true, staged.clone(), true)).restart);
+        let mut fixed = runtime(true, staged, false);
+        fixed.apply_here = false;
+        assert!(!updates_view(&fixed).restart);
+        for state in [UpdateState::Idle, UpdateState::UpToDate, offer("")] {
+            assert!(!updates_view(&runtime(true, state, false)).restart);
+        }
     }
 
     #[test]

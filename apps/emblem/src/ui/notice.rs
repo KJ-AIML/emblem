@@ -743,7 +743,7 @@ pub fn announced(read_only: &BTreeSet<RecordKind>) -> BTreeSet<RecordKind> {
 }
 
 /// "tabs", "tabs and settings", "tabs, settings and bookmarks".
-fn list(words: &[&str]) -> String {
+pub(crate) fn list(words: &[&str]) -> String {
     match words {
         [] => String::new(),
         [one] => (*one).to_owned(),

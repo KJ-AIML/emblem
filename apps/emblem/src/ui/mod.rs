@@ -120,6 +120,7 @@ pub mod tab_row;
 pub mod text_input;
 pub mod theme;
 pub mod toolbar;
+pub mod update_bar;
 pub mod win_caption;
 pub mod win_menu;
 pub mod window;

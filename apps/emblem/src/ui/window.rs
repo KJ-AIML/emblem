@@ -97,6 +97,7 @@ use crate::ui::suggestions::{self, Line, Suggestions};
 use crate::ui::tab_row::{IconImages, TOP_HEIGHT, tab_row};
 use crate::ui::theme::{self, FrameColours, Theme};
 use crate::ui::toolbar;
+use crate::ui::update_bar;
 use crate::ui::win_menu::{self, MenuAction, WinMenuPanel};
 use crate::ui::windows;
 use crate::wiring::log;
@@ -2587,6 +2588,11 @@ impl WindowView {
             .read(cx)
             .notice()
             .map(|n| notice::bar(n, card_theme, &self.browser));
+        let update = self
+            .browser
+            .read(cx)
+            .update_bar()
+            .map(|shown| update_bar::bar(&shown, card_theme, &self.browser));
         let bookmarks_bar = bookmarks_bar::visible(state).then(|| self.bar.clone());
         let blocked = blocked_popups::bar(state, card_theme, &self.browser);
         // ADR-010: the selected tab's agent banner and the toolbar's indicator, in the chrome (never
@@ -2738,6 +2744,7 @@ impl WindowView {
                 })
                 .children(bar)
                 .children(agent_banner)
+                .children(update)
                 .children(notice)
                 .children(bookmarks_bar)
                 .children(blocked)
@@ -3030,6 +3037,7 @@ impl WindowView {
                 )
                 .child(toolbar)
                 .children(agent_banner)
+                .children(update)
                 .children(notice)
                 .children(bookmarks_bar)
                 .children(blocked)

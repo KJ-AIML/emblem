@@ -500,6 +500,30 @@ pub fn relaunch(target: &Path, args: &[OsString]) -> io::Result<()> {
     relaunch_with(target, args, &|c| c.spawn().map(drop), &run_bounded)
 }
 
+/// Opens `target` with `args` once this process has gone, for an Emblem that is running and about to
+/// quit. As `relaunch`, but an error when the waiting command cannot be started: opened at once, the new
+/// process would find the profile in use, bring this one to the front and end, and after the quit
+/// there would be none.
+pub fn reopen_after_exit(target: &Path, args: &[OsString]) -> io::Result<()> {
+    reopen_with(target, args, &|c| c.spawn().map(drop))
+}
+
+/// `reopen_after_exit` with the way the waiting command is started (`relaunch_with`'s `start`).
+fn reopen_with(
+    target: &Path,
+    args: &[OsString],
+    start: &dyn Fn(&mut std::process::Command) -> io::Result<()>,
+) -> io::Result<()> {
+    let exe = executable_of(target)?;
+    start(&mut after_exit_command(
+        std::process::id(),
+        Path::new(OPEN),
+        target,
+        &exe,
+        args,
+    ))
+}
+
 /// `relaunch` with the way the waiting command is started (`start`: it must not wait for it, the
 /// command waits for this process) and the way the others are run (`run`, see `relaunch_via`).
 fn relaunch_with(
@@ -508,16 +532,7 @@ fn relaunch_with(
     start: &dyn Fn(&mut std::process::Command) -> io::Result<()>,
     run: &dyn Fn(&mut std::process::Command) -> io::Result<bool>,
 ) -> io::Result<()> {
-    let started = executable_of(target).and_then(|exe| {
-        start(&mut after_exit_command(
-            std::process::id(),
-            Path::new(OPEN),
-            target,
-            &exe,
-            args,
-        ))
-    });
-    match started {
+    match reopen_with(target, args, start) {
         Ok(()) => Ok(()),
         Err(_) => relaunch_via(target, args, run),
     }
@@ -1827,6 +1842,25 @@ mod tests {
         assert!(ok.is_ok());
         assert_eq!(ran.borrow().len(), 1);
         assert_eq!(ran.borrow()[0][0], OsString::from("/usr/bin/open"));
+    }
+
+    /// Restart now (#213): the same waiting command, and an error when it cannot be started, so the
+    /// caller does not quit. Opened over the running app the new one would only end.
+    #[test]
+    fn a_restart_that_cannot_wait_is_an_error_and_opens_nothing() {
+        let home = Home::new();
+        let started = std::cell::Cell::new(0);
+        let ok = reopen_with(&home.target, &[], &|c| {
+            started.set(started.get() + 1);
+            assert_eq!(c.get_program(), "/bin/sh");
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert_eq!(started.get(), 1);
+        let no = reopen_with(&home.target, &[], &|_| Err(io::Error::other("no shell")));
+        assert!(no.is_err());
+        let gone = home.apps.join("Gone.app");
+        assert!(reopen_with(&gone, &[], &|_| panic!("no such app")).is_err());
     }
 
     #[test]
