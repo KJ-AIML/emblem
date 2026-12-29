@@ -76,6 +76,8 @@ pub struct Live {
     pub mode: Mode,
     /// **Allow once**: the session ends after its first call.
     pub once: bool,
+    /// **Full access** (ADR-015): no question for each site or submit.
+    pub full: bool,
     /// The names of the spaces it may use (the Agent Space first, as Emblem lists them).
     pub spaces: Vec<String>,
 }
@@ -99,6 +101,7 @@ pub fn approved(answer: &Value) -> Option<Live> {
         return None;
     }
     let once = answer.get("once").and_then(Value::as_bool).unwrap_or(false);
+    let full = answer.get("full").and_then(Value::as_bool).unwrap_or(false);
     let spaces = answer
         .get("spaces")
         .and_then(Value::as_array)
@@ -114,8 +117,36 @@ pub fn approved(answer: &Value) -> Option<Live> {
         session,
         mode,
         once,
+        full,
         spaces,
     })
+}
+
+/// The commands that look into a page and that Emblem holds for the person in a session with Full
+/// access, the first time on a bank's, an email's or a health site
+/// (`emblem_engine::agent_access::uses_page`).
+const FULL_ACCESS_HOLDS: [&str; 16] = [
+    "agent.snapshot",
+    "agent.findRefs",
+    "agent.waitFor",
+    "agent.pageInfo",
+    "agent.storage",
+    "agent.networkRequests",
+    "page.text",
+    "page.screenshot",
+    "page.find",
+    "page.findEnd",
+    "agent.act",
+    "agent.fillForm",
+    "agent.handleDialog",
+    "agent.consoleMessages",
+    "agent.networkRequest",
+    "agent.enableShim",
+];
+
+/// May Emblem hold `cmd` for the person in the session `live`?
+pub fn may_be_held(live: &Live, cmd: &str) -> bool {
+    live.full && FULL_ACCESS_HOLDS.contains(&cmd)
 }
 
 /// Does Emblem's refusal say the session is over (or that there is none any more)? The reason, in
@@ -130,7 +161,7 @@ pub fn ended_by(message: &str) -> Option<String> {
         || message.starts_with(STOPPED_WORKING)
         || message.starts_with(ORIGIN_SESSION_ENDED)
     {
-        "Emblem no longer holds this session (Stop, 30 minutes without a call, the computer slept or was locked, or Allow once was spent)"
+        "Emblem no longer holds this session (Stop, too long without a call, the computer slept or was locked, or Allow once was spent)"
     } else if message.starts_with(PROFILE_CHANGED) {
         "the person switched profiles in Emblem"
     } else {
@@ -231,6 +262,24 @@ mod tests {
         );
     }
 
+    /// ADR-015: Full access is read from the answer, and only then may a read be held: by exactly the
+    /// commands the engine holds.
+    #[test]
+    fn full_access_is_said_and_the_held_commands_are_the_engines() {
+        let live =
+            |full: bool| approved(&json!({ "session": 4, "mode": "dev", "full": full })).unwrap();
+        assert!(live(true).full && !live(false).full);
+        let all = emblem_engine::cmds::all();
+        for id in all.iter().flatten().map(|s| s.id()) {
+            assert_eq!(
+                may_be_held(&live(true), id),
+                emblem_engine::agent_access::uses_page(id),
+                "{id}"
+            );
+            assert!(!may_be_held(&live(false), id), "{id}");
+        }
+    }
+
     #[test]
     fn an_approval_is_a_real_session_in_a_real_mode() {
         assert_eq!(
@@ -239,6 +288,7 @@ mod tests {
                 session: 4,
                 mode: Mode::Act,
                 once: false,
+                full: false,
                 spaces: vec![],
             })
         );

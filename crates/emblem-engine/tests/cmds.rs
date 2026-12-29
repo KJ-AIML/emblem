@@ -4909,6 +4909,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: first,
         approved: Some(emblem_engine::agent_access::AgentMode::Observe),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     let got = w.answers(first);
@@ -4923,6 +4924,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: first,
         approved: None,
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     assert_eq!(w.answers(first).len(), 1);
@@ -4933,6 +4935,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: second,
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     let two = w.answers(second)[0]
@@ -4949,6 +4952,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: third,
         approved: None,
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     let err = w.answers(third)[0].clone().expect_err("denied");
@@ -4965,6 +4969,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: fourth,
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     assert_eq!(w.answers(fourth).len(), 1);
@@ -4975,6 +4980,7 @@ fn agent_session_waits_for_the_person_on_the_real_profile() -> Res<()> {
         reply: ReplyId(9_999),
         approved: Some(emblem_engine::agent_access::AgentMode::Dev),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     assert_eq!(w.host.replies.len(), replies);
@@ -5002,6 +5008,7 @@ fn allow_once_is_said_in_the_answer() -> Res<()> {
         reply,
         approved: Some(emblem_engine::agent_access::AgentMode::Act),
         once: true,
+        full: false,
         spaces: Vec::new(),
     })?;
     let got = w.answers(reply)[0]
@@ -5015,6 +5022,7 @@ fn allow_once_is_said_in_the_answer() -> Res<()> {
         reply,
         approved: Some(emblem_engine::agent_access::AgentMode::Act),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     let got = w.answers(reply)[0]
@@ -5048,6 +5056,7 @@ fn approval_in_a_test_world_asks_the_person() -> Res<()> {
         reply,
         approved: Some(emblem_engine::agent_access::AgentMode::Observe),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     let got = t.answers(reply)[0]
@@ -5253,6 +5262,7 @@ fn approve_with(
         reply,
         approved: Some(mode),
         once: false,
+        full: false,
         spaces: spaces.to_vec(),
     })?;
     let answer = (**w.answers(reply).first().ok_or("no answer")?).clone()?;
@@ -5771,6 +5781,7 @@ fn a_test_world_holds_approved_sessions_to_origins_and_leaves_plain_calls_alone(
         reply,
         approved: Some(AgentMode::Act),
         once: false,
+        full: false,
         spaces: vec![SpaceId::FIRST],
     })?;
     let id = t.answers(reply)[0].clone()?["session"]
@@ -5856,6 +5867,7 @@ fn the_agent_space_is_made_at_the_first_approval_only() -> Res<()> {
             reply: denied,
             approved: None,
             once: false,
+            full: false,
             spaces: vec![SpaceId::FIRST],
         })?;
         let timed_out = w.pending("agent.requestSession", ask.clone(), Call::script())?;
@@ -5928,6 +5940,7 @@ fn the_agent_space_is_made_at_the_first_approval_only() -> Res<()> {
         reply,
         approved: Some(AgentMode::Act),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     let err = w.answers(reply)[0].clone().expect_err("no room");
@@ -15624,6 +15637,7 @@ fn no_command_confirms_a_held_call() -> Res<()> {
                 reply,
                 approved: Some(emblem_engine::agent_access::AgentMode::Dev),
                 once: false,
+                full: false,
                 spaces: Vec::new(),
             },
             WebEvent::AgentOriginDecided {
@@ -16082,5 +16096,390 @@ fn the_touch_id_list_takes_site_names_only() -> Res<()> {
         ))?,
         ErrorCode::SurfaceDenied
     );
+    Ok(())
+}
+
+// ---- Full access (ADR-015) ---------------------------------------------------------------------
+
+/// The person answers the session ask `mode` with Full access (`once` too, for the case that must
+/// not count): the answer the agent got.
+fn approve_full(
+    w: &mut World,
+    mode: emblem_engine::agent_access::AgentMode,
+    once: bool,
+) -> Res<Value> {
+    let test_world = w.state().world_is_test;
+    let reply = w.pending(
+        "agent.requestSession",
+        json!({ "client": "claude-code", "mode": mode, "approval": test_world }),
+        Call::script(),
+    )?;
+    w.web_event(WebEvent::AgentSessionDecided {
+        reply,
+        approved: Some(mode),
+        once,
+        full: true,
+        spaces: vec![SpaceId::FIRST],
+    })?;
+    let answer = (**w.answers(reply).first().ok_or("no answer")?).clone()?;
+    Ok(answer)
+}
+
+/// Settings offers Full access, `url` is open, and a session in dev mode has it: `(world, session,
+/// tab)`. No origin was ever asked for.
+fn full_world(test_world: bool, url: &str) -> Res<(World, u64, TabId)> {
+    let mut w = if test_world {
+        origin_test_world()?
+    } else {
+        origin_world()?
+    };
+    offer_full(&mut w, true)?;
+    let tab = w.open(json!({ "url": url }))?;
+    let answer = approve_full(&mut w, emblem_engine::agent_access::AgentMode::Dev, false)?;
+    assert_eq!(answer["full"], true);
+    Ok((w, answer["session"].as_u64().ok_or("no session")?, tab))
+}
+
+fn offer_full(w: &mut World, on: bool) -> Res<()> {
+    w.ui(
+        "settings.set",
+        json!({ "key": "agent_full_access", "value": on }),
+    )?;
+    Ok(())
+}
+
+fn dev_call(s: u64) -> Call {
+    session(s, emblem_engine::agent_access::AgentMode::Dev)
+}
+
+/// The person's answer to the latest bar.
+fn decide_bar(w: &mut World, allowed: bool) -> Res<()> {
+    let reply = confirm_asks(w).last().ok_or("no ask")?.0;
+    w.web_event(WebEvent::AgentConfirmDecided { reply, allowed })?;
+    Ok(())
+}
+
+/// Full access is the person's to give and Settings' to offer: without the setting, with **Allow
+/// once**, or in `observe`, the session is a plain one. The agent is told, and Agent Activity says it.
+#[test]
+fn full_access_needs_the_setting_and_a_session_that_lasts_and_acts() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    for (on, mode, once, wanted) in [
+        (true, AgentMode::Dev, false, true),
+        (true, AgentMode::Act, false, true),
+        (false, AgentMode::Dev, false, false),
+        (true, AgentMode::Dev, true, false),
+        (true, AgentMode::Observe, false, false),
+    ] {
+        let mut w = origin_world()?;
+        offer_full(&mut w, on)?;
+        let answer = approve_full(&mut w, mode, once)?;
+        let what = format!("{on} {mode:?} {once}");
+        assert_eq!(answer.get("full").is_some(), wanted, "{what}");
+        assert_eq!(answer["mode"], mode.as_str(), "never above what was asked");
+        let s = answer["session"].as_u64().ok_or("no session")?;
+        let has = w.engine.agent_origins_of(s).is_some_and(|o| o.full());
+        assert_eq!(has, wanted, "{what}");
+    }
+    // An agent can't turn the setting on.
+    let mut w = origin_world()?;
+    assert!(
+        w.script(
+            "settings.set",
+            json!({ "key": "agent_full_access", "value": true })
+        )
+        .is_err()
+    );
+    assert!(!w.state().settings.agent_full_access);
+    Ok(())
+}
+
+/// The point of it: on a site nobody was asked about, a submit, dev tools and a long address run
+/// with no question; asking for the site is answered at once.
+#[test]
+fn full_access_acts_on_any_site_without_asking() -> Res<()> {
+    for test_world in [false, true] {
+        let (mut w, s, tab) = full_world(test_world, "https://blog.example/new")?;
+        act(&mut w, tab, dev_call(s))?;
+        let mut send = fact("button", "", "Send", true);
+        send["form"] = json!("https://blog.example/send");
+        answer_facts(&mut w, vec![send])?;
+        assert_eq!(acts_sent(&w).len(), 1, "a submit runs");
+        console(&mut w, tab, dev_call(s))?;
+        w.exec(
+            "agent.requestOrigin",
+            json!({ "id": tab.0, "level": "dev" }),
+            dev_call(s),
+        )?;
+        assert!(origin_asks(&w).is_empty());
+        // Data to another site, far over the budget of ADR-011.
+        let to = format!("https://other.example/c?d={}", "x".repeat(4_000));
+        w.exec(
+            "tab.navigate",
+            json!({ "id": tab.0, "url": to }),
+            dev_call(s),
+        )?;
+        assert!(confirm_asks(&w).is_empty(), "no question at all");
+        // A user name in an address stays refused (ADR-012).
+        let err = w.exec(
+            "tab.navigate",
+            json!({ "id": tab.0, "url": "https://me@other.example/" }),
+            dev_call(s),
+        );
+        assert!(err.is_err());
+    }
+    Ok(())
+}
+
+/// What still asks: paying (by the button, by where the form goes, by the page), a password, a code.
+/// Each time, and Deny is a no.
+#[test]
+fn full_access_still_asks_before_it_pays_or_types_a_secret() -> Res<()> {
+    let mut password = fact("input", "password", "Password", true);
+    password["form"] = json!("https://blog.example/login");
+    let mut code = fact("input", "text", "Code", false);
+    code["autocomplete"] = json!("one-time-code");
+    for (url, el) in [
+        (
+            "https://blog.example/new",
+            fact("button", "button", "Pay now", false),
+        ),
+        ("https://blog.example/new", fact("button", "", "Go", true)),
+        (
+            "https://shop.example/checkout",
+            fact("button", "button", "Confirm", false),
+        ),
+    ] {
+        let (mut w, s, tab) = full_world(false, url)?;
+        for n in 1..=2 {
+            let outer = act(&mut w, tab, dev_call(s))?;
+            answer_facts(&mut w, vec![el.clone()])?;
+            assert_eq!(confirm_asks(&w).len(), n, "{el}");
+            decide_bar(&mut w, false)?;
+            assert!(answer_of(&w, outer)?.is_some_and(|a| a.is_err()));
+        }
+        assert!(acts_sent(&w).is_empty());
+        // Allowed, it runs after the usual second look.
+        act(&mut w, tab, dev_call(s))?;
+        answer_facts(&mut w, vec![el.clone()])?;
+        decide_bar(&mut w, true)?;
+        answer_facts(&mut w, vec![el])?;
+        assert_eq!(acts_sent(&w).len(), 1);
+        assert!(proofs_asked(&w).is_empty());
+    }
+    for el in [password, code] {
+        let (mut w, s, tab) = full_world(false, "https://blog.example/login")?;
+        w.pending(
+            "agent.act",
+            json!({ "id": tab.0, "ref_id": "e1", "action": "fill", "value": "x" }),
+            dev_call(s),
+        )?;
+        answer_facts(&mut w, vec![el.clone()])?;
+        assert_eq!(confirm_asks(&w).len(), 1, "{el}");
+        assert!(acts_sent(&w).is_empty());
+    }
+    Ok(())
+}
+
+/// A bank, an email or a health site: the first use, a read too, needs Allow and Touch ID; then that
+/// site is open to the session, but for paying. Another such site asks again; so does a new session.
+#[test]
+fn full_access_proves_each_high_risk_site_once() -> Res<()> {
+    use emblem_domain::consequence::{Category, Consequence, Risk};
+    let mail = "https://mail.google.com/mail/u/0";
+    let (mut w, s, tab) = full_world(false, mail)?;
+    let text = |w: &World| {
+        w.web
+            .applied
+            .iter()
+            .filter(|e| matches!(e, Effect::Eval { .. }))
+            .count()
+    };
+    let before = text(&w);
+    // Reading: held.
+    let outer = w.pending("page.text", json!({ "id": tab.0 }), dev_call(s))?;
+    assert_eq!(text(&w), before, "nothing read yet");
+    let ask = confirm_asks(&w).last().cloned().ok_or("no ask")?.4;
+    assert_eq!(ask.consequence, Consequence::Site);
+    assert_eq!(ask.risk, Risk::High(Category::Email));
+    assert_eq!(
+        ask.title("c"),
+        "\u{201c}c\u{201d} wants to work freely on https://mail.google.com"
+    );
+    assert!(
+        ask.element.contains("until its session ends"),
+        "{}",
+        ask.element
+    );
+    // One question at a time.
+    assert!(
+        w.exec("page.text", json!({ "id": tab.0 }), dev_call(s))
+            .is_err()
+    );
+    // Allow is not enough; a failed Touch ID is a no.
+    decide_bar(&mut w, true)?;
+    assert_eq!(text(&w), before);
+    authenticate(&mut w, &emblem_testkit::FakeAuth::deny(), "c")?;
+    assert!(answer_of(&w, outer)?.is_some_and(|a| a.is_err()));
+    // Asked again, and proved: the same call goes on under the reply its caller holds.
+    let outer = w.pending("page.text", json!({ "id": tab.0 }), dev_call(s))?;
+    decide_bar(&mut w, true)?;
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    assert!(text(&w) > before, "read now");
+    assert_eq!(answer_of(&w, outer)?, None, "the page answers it");
+    // From here on the site is open: a submit runs, paying asks (with Touch ID, as ever).
+    let asked = confirm_asks(&w).len();
+    act(&mut w, tab, dev_call(s))?;
+    let mut send = fact("button", "", "Send", true);
+    send["form"] = json!("https://mail.google.com/send");
+    answer_facts(&mut w, vec![send])?;
+    assert_eq!((acts_sent(&w).len(), confirm_asks(&w).len()), (1, asked));
+    act(&mut w, tab, dev_call(s))?;
+    answer_facts(&mut w, vec![place_order()])?;
+    assert_eq!(confirm_asks(&w).len(), asked + 1);
+    decide_bar(&mut w, true)?;
+    assert_eq!(proofs_asked(&w).len(), 3);
+    authenticate(&mut w, &emblem_testkit::FakeAuth::deny(), "c")?;
+    // Another site of the kind asks for itself.
+    let bank = w.open(json!({ "url": BANK }))?;
+    act(&mut w, bank, dev_call(s))?;
+    let ask = confirm_asks(&w).last().cloned().ok_or("no ask")?.4;
+    assert_eq!(ask.consequence, Consequence::Site);
+    assert_eq!(ask.risk, Risk::High(Category::Money));
+    decide_bar(&mut w, false)?;
+    // A new session starts with none.
+    let answer = approve_full(&mut w, emblem_engine::agent_access::AgentMode::Dev, false)?;
+    let s2 = answer["session"].as_u64().ok_or("no session")?;
+    let asked = confirm_asks(&w).len();
+    w.pending("page.text", json!({ "id": tab.0 }), dev_call(s2))?;
+    assert_eq!(confirm_asks(&w).len(), asked + 1);
+    Ok(())
+}
+
+/// The first use may itself pay: the site is proved, then the call is judged from the start and asks
+/// for the payment too. A page that moved to another such site while the person was asked asks for
+/// that one: nobody opens a site they were not shown.
+#[test]
+fn a_call_is_judged_from_the_start_after_its_site_is_proved() -> Res<()> {
+    use emblem_domain::consequence::Consequence;
+    let (mut w, s, bank) = full_world(false, BANK)?;
+    let outer = act(&mut w, bank, dev_call(s))?;
+    assert!(facts_asked(&w).is_empty(), "the page is not even read");
+    decide_bar(&mut w, true)?;
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    assert_eq!(facts_asked(&w).len(), 1);
+    answer_facts(&mut w, vec![place_order()])?;
+    let ask = confirm_asks(&w).last().cloned().ok_or("no ask")?.4;
+    assert_eq!(ask.consequence, Consequence::Submit);
+    decide_bar(&mut w, true)?;
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    answer_facts(&mut w, vec![place_order()])?;
+    let sent = acts_sent(&w);
+    assert_eq!(sent.len(), 1);
+    w.web_event(WebEvent::EvalResult {
+        reply: sent[0].0,
+        value: Ok(act_payload("clicked")),
+    })?;
+    assert!(
+        answer_of(&w, outer)?.is_some_and(|a| a.is_ok()),
+        "one answer"
+    );
+
+    let (mut w, s, tab) = full_world(false, BANK)?;
+    act(&mut w, tab, dev_call(s))?;
+    w.web_event(WebEvent::Committed {
+        tab,
+        url: url("https://mail.google.com/mail")?,
+    })?;
+    decide_bar(&mut w, true)?;
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    let ask = confirm_asks(&w).last().cloned().ok_or("no ask")?.4;
+    assert_eq!(confirm_asks(&w).len(), 2);
+    assert_eq!(
+        ask.origin.map(|o| o.to_string()).as_deref(),
+        Some("https://mail.google.com")
+    );
+    assert!(facts_asked(&w).is_empty());
+    Ok(())
+}
+
+/// A bank's frame in another site's page asks as the bank does.
+#[test]
+fn full_access_asks_for_a_high_risk_frame() -> Res<()> {
+    use emblem_domain::consequence::Consequence;
+    let (mut w, s, tab) = full_world(false, "https://blog.example/new")?;
+    let in_frame = || {
+        let mut el = fact("button", "button", "Next", false);
+        el["ref"] = json!("f1:e1");
+        el["origin"] = json!("https://www.paypal.com");
+        el
+    };
+    w.pending(
+        "agent.act",
+        json!({ "id": tab.0, "ref_id": "f1:e1", "action": "click" }),
+        dev_call(s),
+    )?;
+    answer_facts(&mut w, vec![in_frame()])?;
+    let ask = confirm_asks(&w).last().cloned().ok_or("no ask")?.4;
+    assert_eq!(ask.consequence, Consequence::Site);
+    assert_eq!(
+        ask.origin.map(|o| o.to_string()).as_deref(),
+        Some("https://www.paypal.com")
+    );
+    decide_bar(&mut w, true)?;
+    assert!(acts_sent(&w).is_empty());
+    authenticate(&mut w, &emblem_testkit::FakeAuth::allow(), "c")?;
+    answer_facts(&mut w, vec![in_frame()])?;
+    assert_eq!(confirm_asks(&w).len(), 1);
+    assert_eq!(acts_sent(&w).len(), 1);
+    Ok(())
+}
+
+/// The setting off takes it from live sessions at once, and on again does not give it back; a
+/// private tab was never in reach.
+#[test]
+fn turning_the_setting_off_takes_full_access_back() -> Res<()> {
+    let (mut w, s, tab) = full_world(false, "https://blog.example/new")?;
+    let private = w.open(json!({ "url": "https://p.example/", "private": true }))?;
+    assert!(act(&mut w, private, dev_call(s)).is_err());
+    act(&mut w, tab, dev_call(s))?;
+    offer_full(&mut w, false)?;
+    let refused = act(&mut w, tab, dev_call(s)).expect_err("no grant");
+    assert!(
+        refused.message.contains("agent.requestOrigin"),
+        "{}",
+        refused.message
+    );
+    offer_full(&mut w, true)?;
+    assert!(act(&mut w, tab, dev_call(s)).is_err());
+    Ok(())
+}
+
+/// A page's own question: OK is given unasked, unless it speaks of money (each time), or a bank's
+/// frame asks it, which is that bank's first use.
+#[test]
+fn full_access_answers_a_pages_question_unless_it_is_about_money() -> Res<()> {
+    use emblem_domain::consequence::Consequence;
+    let site = "https://blog.example/";
+    let (mut w, s, tab) = full_world(false, site)?;
+    let ok = json!({ "id": tab.0, "accept": true });
+    page_asks(&mut w, tab, 1, asks_ok("Delete this post?"), site)?;
+    w.exec("agent.handleDialog", ok.clone(), dev_call(s))?;
+    assert_eq!(dialog_answers(&w), [(DialogId(1), DialogAnswer::Accept)]);
+    assert!(confirm_asks(&w).is_empty());
+    for (n, words) in [(2, "Pay $20 now?"), (3, "ยืนยันการโอนเงิน?")]
+    {
+        page_asks(&mut w, tab, n, asks_ok(words), site)?;
+        w.pending("agent.handleDialog", ok.clone(), dev_call(s))?;
+        assert_eq!(dialog_answers(&w).len(), usize::try_from(n)? - 1, "{words}");
+        decide_bar(&mut w, true)?;
+        assert_eq!(dialog_answers(&w).len(), usize::try_from(n)?, "{words}");
+    }
+    page_asks(&mut w, tab, 4, asks_ok("Go on?"), "https://www.paypal.com/")?;
+    w.pending("agent.handleDialog", ok, dev_call(s))?;
+    let ask = confirm_asks(&w).pop().ok_or("not held")?.4;
+    assert_eq!(ask.consequence, Consequence::Site);
+    assert!(ask.risk != emblem_domain::consequence::Risk::Normal);
+    assert_eq!(dialog_answers(&w).len(), 3);
     Ok(())
 }

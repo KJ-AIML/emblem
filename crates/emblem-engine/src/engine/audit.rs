@@ -174,11 +174,11 @@ impl Engine {
     pub(super) fn audit_decided(
         &mut self,
         reply: ReplyId,
-        approved: Option<(u64, &str, bool, Vec<String>)>,
+        approved: Option<(u64, &str, bool, bool, Vec<String>)>,
         host: &mut dyn Host,
     ) {
         let asked = self.audit.asks.remove(&reply);
-        let Some((session, mode, once, scope)) = approved else {
+        let Some((session, mode, once, full, scope)) = approved else {
             return;
         };
         let asked = asked.unwrap_or(Asked {
@@ -208,6 +208,9 @@ impl Engine {
             );
         }
         record.args.insert("once".to_owned(), Value::Bool(once));
+        if full {
+            record.args.insert("full".to_owned(), Value::Bool(true));
+        }
         record.args.insert(
             "scope".to_owned(),
             Value::Array(

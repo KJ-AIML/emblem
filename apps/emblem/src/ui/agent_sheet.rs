@@ -4,7 +4,9 @@
 //!   AgentBoard::shown`). It names the client and its version, the process on the other end of the
 //!   socket (pid, executable path, signature; "Unsigned binary" or "Unknown signature" in the
 //!   warning colour), the mode asked with one sentence of what it allows, and a picker to lower it.
-//!   Three buttons: **Deny**, **Allow once**, **Allow for this session**. Esc is Deny. Further asks
+//!   Three buttons: **Deny**, **Allow once**, **Allow for this session**. Esc is Deny. While Settings
+//!   offers it (ADR-015, off by default), a fourth, **Full access**, stands apart on the left, with a
+//!   line of what it allows. Further asks
 //!   wait ("2 more waiting"); the sheet closes when its ask times out.
 //!   Under the mode chips, **the "Spaces:" row** (ADR-010 decision 4, MCP 3d-ii): the Agent Space
 //!   as a fixed chip ("Agent (signed out)", always in the session's scope), then one toggle
@@ -33,6 +35,9 @@
 //! address bar; the banner and the indicator in the window's chrome, above the page slot. A page is a
 //! native view: it covers anything GPUI paints over it in the window, and it can paint nothing here.
 //!
+//! A whole high-risk site asked for in a session with Full access (ADR-015) has **Allow for this
+//! session** in the confirmation bar, not **Allow once**.
+//!
 //! **Options.** The approval sheet always shows who asks (name, signature, pid, path), the mode with
 //! its sentence, the spaces in scope, every warning and the three buttons (ADR-010 decision 3). The
 //! two pickers, for a lower mode and for more spaces, are behind **Options**.
@@ -50,6 +55,7 @@
 use std::time::Instant;
 
 use emblem_domain::Spaces;
+use emblem_domain::consequence::Consequence;
 use emblem_domain::spaces::AGENT_SPACE_NAME;
 use emblem_engine::agent_access::AgentMode;
 use emblem_primitives::{ReplyId, SpaceId, TabId};
@@ -106,6 +112,13 @@ pub const BUTTONS: [(&str, Choice); 3] = [
     ("Allow for this session", Choice::AllowSession),
 ];
 
+/// The button that gives a session Full access (ADR-015), shown only while `Look::full` is there. It
+/// stands apart from the three, on the left: it never moves them, and it is never the bright one.
+pub const FULL_BUTTON: (&str, Choice) = ("Full access", Choice::FullAccess);
+
+/// What Full access allows, in the sheet.
+const FULL_WORDS: &str = "Full access: works on any site for hours without asking for each one. It still asks before it pays or types a password or code.";
+
 /// The grant prompt's two buttons, left to right (ADR-010 decision 4): an origin grant lasts as
 /// long as its session, so there is no "once".
 pub const ORIGIN_BUTTONS: [(&str, bool); 2] = [("Deny", false), ("Allow for this session", true)];
@@ -113,6 +126,9 @@ pub const ORIGIN_BUTTONS: [(&str, bool); 2] = [("Deny", false), ("Allow for this
 /// The confirmation bar's two buttons, left to right (ADR-010 decision 5): one answer covers one
 /// call, so there is no "always".
 pub const CONFIRM_BUTTONS: [(&str, bool); 2] = [("Deny", false), ("Allow once", true)];
+
+/// The confirmation bar's **Allow** for a whole high-risk site (ADR-015): it lasts, and says so.
+const ALLOW_SITE: &str = "Allow for this session";
 
 /// What the confirmation bar says for the held call shown (pure: tested without a window).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +143,8 @@ pub struct ConfirmLook {
     /// A high-risk site (MCP 3e-ii): "🔒 Banking or payments site: Touch ID or your password is
     /// needed" (`Risk::line`). **Allow once** then asks for it before the call goes on.
     pub touch_id: Option<String>,
+    /// The strong button's words: "Allow once", or `ALLOW_SITE` for a whole site.
+    pub allow: &'static str,
     /// "2 more waiting".
     pub waiting: Option<String>,
 }
@@ -152,6 +170,10 @@ pub fn confirm_look(
             .risk
             .line()
             .map(|line| os_copy::proof_words(line, os_copy::IS_WINDOWS)),
+        allow: match held.ask.consequence {
+            Consequence::Site => ALLOW_SITE,
+            _ => CONFIRM_BUTTONS[1].0,
+        },
         waiting: match board.waiting() {
             0 => None,
             n => Some(format!("{n} more waiting")),
@@ -238,6 +260,8 @@ pub struct Look {
     /// While the `spaces` flag is off the window shows no spaces, but it shows the Agent Space's
     /// tabs after the person's, under "Agent" (`sidebar::aside`): the sheet says where.
     pub spaces_hint: Option<String>,
+    /// `FULL_WORDS`, when the person may give Full access (ADR-015); then its button shows too.
+    pub full: Option<&'static str>,
 }
 
 /// What the sheet says while the `spaces` flag is off, with the Agent Space's icon and name (or
@@ -292,6 +316,7 @@ pub fn look(board: &AgentBoard, spaces: &Spaces, spaces_on: bool) -> Option<Look
             .map(|s| format!("The agent can use your sign-ins in {}.", s.name))
             .collect(),
         spaces_hint: (!spaces_on).then(|| spaces_off_hint(spaces)),
+        full: board.offers_full().then_some(FULL_WORDS),
     })
 }
 
@@ -616,6 +641,14 @@ impl AgentSheet {
         for warning in look.space_warnings {
             words = words.child(div().text_color(theme.attention).child(warning));
         }
+        let full = look.full.map(|says| {
+            let (label, choice) = FULL_BUTTON;
+            let n = BUTTONS.len();
+            let button = self.button(n, label, Answer::Session(choice), theme, cx);
+            (says, button)
+        });
+        let (says, full) = full.unzip();
+        words = words.children(says.map(|says| dim(says, theme).pt(px(4.))));
         if self.options {
             let mut picker = div()
                 .flex()
@@ -645,6 +678,7 @@ impl AgentSheet {
         let mut buttons = div()
             .w_full()
             .child(self.options_button(theme, cx))
+            .children(full)
             .child(div().flex_1())
             .children(look.waiting.map(|waiting| dim(waiting, theme)));
         for (n, (label, choice)) in BUTTONS.iter().enumerate() {
@@ -732,6 +766,7 @@ impl AgentSheet {
             .children(look.waiting.map(|waiting| dim(waiting, theme)));
         let mut buttons = div();
         for (n, (label, allow)) in CONFIRM_BUTTONS.iter().enumerate() {
+            let label = if *allow { look.allow } else { label };
             buttons = buttons.child(self.button(n, label, Answer::Confirm(*allow), theme, cx));
         }
         ask_bar::layout(
@@ -915,6 +950,31 @@ mod tests {
         assert_eq!(
             BUTTONS.map(|(label, _)| label),
             ["Deny", "Allow once", "Allow for this session"]
+        );
+    }
+
+    /// ADR-015: the sheet offers Full access only while Settings does, says what it allows, never
+    /// draws it as the bright button, and takes it back when the mode is lowered to reading.
+    #[test]
+    fn the_sheet_offers_full_access_only_when_settings_does() {
+        let mut board = AgentBoard::default();
+        board.ask(ask(1, AgentMode::Dev, None));
+        let full = |b: &AgentBoard| look(b, &Spaces::default(), true).unwrap().full;
+        assert_eq!(full(&board), None, "off by default");
+        board.full_access(true);
+        let says = full(&board).unwrap();
+        assert!(
+            says.starts_with("Full access") && says.contains("still asks"),
+            "{says}"
+        );
+        board.lower(ReplyId(1), AgentMode::Observe);
+        assert_eq!(full(&board), None);
+        let (label, choice) = FULL_BUTTON;
+        assert_eq!((label, choice), ("Full access", Choice::FullAccess));
+        assert!(!Answer::Session(choice).strong());
+        assert!(
+            BUTTONS.iter().all(|(_, c)| *c != choice),
+            "apart from the three"
         );
     }
 
@@ -1145,6 +1205,7 @@ mod tests {
         );
         assert_eq!(l.waiting, None);
         assert_eq!(l.touch_id, None, "a normal site needs no Touch ID");
+        assert_eq!(l.allow, "Allow once");
         board.decide_confirm(ReplyId(2), false);
         let pw = facts("input", "password", "Password");
         let cases = [
@@ -1253,6 +1314,30 @@ mod tests {
             ["Deny", "Allow once"]
         );
         assert!(Answer::Confirm(true).strong() && !Answer::Confirm(false).strong());
+    }
+
+    /// ADR-015: the question about a whole high-risk site says how long the answer lasts, on its
+    /// button too, and that Touch ID is needed.
+    #[test]
+    fn a_whole_sites_question_says_it_lasts() {
+        use emblem_domain::consequence::{Category, ConfirmAsk, Risk};
+        let mut board = AgentBoard::default();
+        board.ask_confirm(crate::wiring::HeldAsk {
+            reply: ReplyId(1),
+            session: 3,
+            tab: Some(TabId(8)),
+            title: "Inbox".to_owned(),
+            ask: ConfirmAsk::new(Consequence::Site, None, None)
+                .with_risk(Risk::High(Category::Email)),
+        });
+        let l = confirm_look(&board, &emblem_domain::BrowserState::default()).unwrap();
+        assert_eq!(l.allow, "Allow for this session");
+        assert!(
+            l.element.contains("until its session ends"),
+            "{}",
+            l.element
+        );
+        assert!(l.touch_id.is_some());
     }
 
     #[test]

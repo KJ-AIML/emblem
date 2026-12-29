@@ -414,6 +414,10 @@ pub enum Consequence {
     Upload,
     /// (d) A click on a link with a `download` attribute.
     Download,
+    /// ADR-015: the first use of a bank's, an email's or a health site in a session with Full access.
+    /// Allowed, and proved with Touch ID, that site asks no more until the session ends (but for
+    /// what `under_full_access` keeps).
+    Site,
     /// (e) Answering a browser permission prompt (no agent command can yet: N/A in 3e-i).
     Permission,
     /// (f) Opening an address that carries `bytes` data bytes (`address_data`) to `to`, an origin
@@ -489,6 +493,7 @@ impl Consequence {
             Consequence::Upload => "upload a file".to_owned(),
             Consequence::Download => "download a file".to_owned(),
             Consequence::Permission => "answer a permission prompt".to_owned(),
+            Consequence::Site => "work freely".to_owned(),
             Consequence::Exfiltration { site, so_far, .. } => {
                 format!("open a link carrying data to {site} ({so_far} bytes so far this session)")
             }
@@ -539,6 +544,10 @@ pub struct ConfirmAsk {
     pub risk: Risk,
 }
 
+/// What allowing a high-risk site means in a session with Full access (ADR-015).
+const SITE_SAYS: &str =
+    "It reads and acts there until its session ends, and still asks before it pays";
+
 impl ConfirmAsk {
     /// The held call `consequence` on `origin`, described from `facts` (none for a navigation).
     pub fn new(
@@ -565,6 +574,10 @@ impl ConfirmAsk {
                         None => "with an empty answer".to_owned(),
                     }),
                 }
+            }
+            Consequence::Site => {
+                // A frame's facts say nothing here: the ask is for the whole site.
+                parts = vec![SITE_SAYS.to_owned()];
             }
             _ => {}
         }
@@ -646,18 +659,24 @@ fn reorders(c: char) -> bool {
 }
 
 /// The submit-like word that `name` holds, if any (the longest one when several do): one of
-/// `SUBMIT_WORDS` as whole words in any case, or one of `THAI_SUBMIT_WORDS` wherever it stands.
+/// `submit_words`.
 pub fn submit_word(name: &str) -> Option<&'static str> {
+    let mut best: Option<&'static str> = None;
+    for found in submit_words(name) {
+        if best.is_none_or(|b| found.chars().count() > b.chars().count()) {
+            best = Some(found);
+        }
+    }
+    best
+}
+
+/// Every submit-like word that `name` holds: of `SUBMIT_WORDS` as whole words in any case, and of
+/// `THAI_SUBMIT_WORDS` wherever it stands.
+fn submit_words(name: &str) -> Vec<&'static str> {
     let name = as_it_reads(name);
-    // Thai has no spaces, so an English word may stand right against it ("กดConfirm").
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric() || is_thai(c))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let english = SUBMIT_WORDS.into_iter().filter(|phrase| {
-        let wanted: Vec<&str> = phrase.split(' ').collect();
-        words.windows(wanted.len()).any(|w| w == wanted.as_slice())
-    });
+    let english = SUBMIT_WORDS
+        .into_iter()
+        .filter(|phrase| holds_phrase(&name, phrase));
     let whole = THAI_HARMLESS_NAMES.contains(&name.trim_matches(|c: char| !is_thai(c)));
     let thai = THAI_SENDS
         .iter()
@@ -668,13 +687,18 @@ pub fn submit_word(name: &str) -> Option<&'static str> {
     let thai = THAI_SUBMIT_WORDS
         .into_iter()
         .filter(|word| !whole && holds_thai(&thai, word));
-    let mut best: Option<&'static str> = None;
-    for found in english.chain(thai) {
-        if best.is_none_or(|b| found.chars().count() > b.chars().count()) {
-            best = Some(found);
-        }
-    }
-    best
+    english.chain(thai).collect()
+}
+
+/// Does `name`, as `as_it_reads` wrote it, hold the English `phrase` as whole words? Thai has no
+/// spaces, so an English word may stand right against it ("กดConfirm").
+fn holds_phrase(name: &str, phrase: &str) -> bool {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric() || is_thai(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let wanted: Vec<&str> = phrase.split(' ').collect();
+    words.windows(wanted.len()).any(|w| w == wanted.as_slice())
 }
 
 /// Does `text` hold the Thai `word` where a word can stand? A vowel or mark after it belongs to its
@@ -901,6 +925,108 @@ pub fn classify_navigation(
     match budget.judge(url, granted) {
         Navigation::Hold(c) => Some(c),
         Navigation::Free | Navigation::Pass(_) => None,
+    }
+}
+
+/// The words of `SUBMIT_WORDS` and `THAI_SUBMIT_WORDS` that spend or move money. They still ask under
+/// Full access (ADR-015).
+const MONEY_WORDS: [&str; 20] = [
+    "pay",
+    "buy",
+    "checkout",
+    "order",
+    "place order",
+    "purchase",
+    "transfer",
+    "ชำระ",
+    "จ่าย",
+    "ซื้อ",
+    "สั่ง",
+    "โอน",
+    "ถอน",
+    "เติมเงิน",
+    "เช็คเอาต์",
+    "เช็กเอาต์",
+    "เช็คเอาท์",
+    "เช็กเอาท์",
+    "เช็คเอ้าท์",
+    "เช็กเอ้าท์",
+];
+
+/// Parts of a form's address that say it takes money ("https://shop.example/checkout/confirm").
+const MONEY_PATHS: [&str; 9] = [
+    "pay", "payment", "payments", "checkout", "purchase", "buy", "order", "transfer", "billing",
+];
+
+/// More of them, that are not submit-like words of ADR-011: they count for what asks already (a
+/// form's button, a page's question).
+const MORE_MONEY_WORDS: [&str; 6] = [
+    "donate",
+    "withdraw",
+    "deposit",
+    "top up",
+    "add funds",
+    "send money",
+];
+
+/// "Donate" in Thai, as `MORE_MONEY_WORDS`.
+const THAI_DONATE: &str = "บริจาค";
+
+/// Does `text` (a button's name, a page's question) hold a word that spends or moves money?
+pub fn money_word(text: &str) -> bool {
+    let name = as_it_reads(text);
+    submit_words(text).iter().any(|w| MONEY_WORDS.contains(w))
+        || MORE_MONEY_WORDS.iter().any(|w| holds_phrase(&name, w))
+        || name.contains(THAI_DONATE)
+}
+
+/// Does the address `url` say it takes money: a whole word of its path, or of the part after `#`
+/// (where some pages keep their own path)? Never of its query: "?next=checkout" pays nothing.
+fn money_path(url: &str) -> bool {
+    let (before, after) = url.split_once('#').unwrap_or((url, ""));
+    let before = before.split('?').next().unwrap_or(before);
+    let before = before.split_once("://").map_or(before, |(_, rest)| rest);
+    let path = before.split_once('/').map_or("", |(_, path)| path);
+    let after = after.split('?').next().unwrap_or(after);
+    [path, after].iter().any(|part| {
+        part.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| MONEY_PATHS.contains(&word))
+    })
+}
+
+/// Does a submit or a click on the element `facts` pay: by its name, by the kind of field it is, by
+/// where its form goes, or by the `page` it is on ("Confirm" on a checkout page)?
+fn pays(facts: &ElementFacts, page: Option<&SiteUrl>) -> bool {
+    money_word(&facts.name)
+        || facts.sensitive() == Some(SensitiveField::Payment)
+        || facts.form.as_deref().is_some_and(money_path)
+        || page.is_some_and(|url| money_path(url.as_str()))
+}
+
+/// ADR-015: `consequence`, which the call has for the element `facts` on `page`, as far as it still
+/// asks in a session with Full access. A secret or payment field, a file and a permission always do;
+/// a submit and a click do when they pay. The rest runs.
+pub fn under_full_access(
+    consequence: Consequence,
+    facts: &ElementFacts,
+    page: Option<&SiteUrl>,
+) -> Option<Consequence> {
+    match consequence {
+        Consequence::Sensitive(_)
+        | Consequence::Upload
+        | Consequence::Permission
+        | Consequence::Site => Some(consequence),
+        Consequence::Submit | Consequence::EnterText | Consequence::Click { .. } => {
+            pays(facts, page).then_some(consequence)
+        }
+        // A link is judged by where it goes first: one named "Pay now" still pays.
+        Consequence::Download | Consequence::Exfiltration { .. } => {
+            money_word(&facts.name).then(|| Consequence::Click {
+                name: facts.name.clone(),
+            })
+        }
+        Consequence::Answer { ref message, .. } => money_word(message).then_some(consequence),
     }
 }
 
@@ -2062,5 +2188,138 @@ mod tests {
             free: 0,
         });
         assert_eq!(g.pool_left(), ALLOWANCE_POOL_BYTES);
+    }
+
+    /// ADR-015: what a page says of money, in both languages; words that only look like it.
+    #[test]
+    fn money_words_are_the_ones_that_pay() {
+        for yes in [
+            "Pay now",
+            "Buy now",
+            "Place order",
+            "Checkout",
+            "Transfer",
+            "Donate $5",
+            "Top up",
+            "Send money",
+            "ชำระเงิน",
+            "ยืนยันการสั่งซื้อ",
+            "โอนเงิน",
+            "บริจาค",
+            "กดBuy",
+        ] {
+            assert!(money_word(yes), "{yes}");
+        }
+        for no in [
+            "Send",
+            "Delete",
+            "Confirm",
+            "Post",
+            "Subscribe",
+            "Payload",
+            "Buyer",
+            "ส่ง",
+            "ลบ",
+            "ยืนยัน",
+            "",
+        ] {
+            assert!(!money_word(no), "{no}");
+        }
+        // Every money word that is a submit word is spelled as it is there.
+        for word in MONEY_WORDS {
+            assert!(
+                SUBMIT_WORDS.contains(&word) || THAI_SUBMIT_WORDS.contains(&word),
+                "{word}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkout_address_says_so_and_a_query_does_not() {
+        for yes in [
+            "https://shop.example/checkout",
+            "https://shop.example/en/Checkout/confirm?x=1",
+            "https://shop.example/app#/payment",
+            "https://shop.example/cart/place-order",
+            "https://shop.example/buy?item=3",
+        ] {
+            assert!(money_path(yes), "{yes}");
+        }
+        for no in [
+            "https://shop.example/",
+            "https://pay.example",
+            "https://shop.example/login?next=/checkout",
+            "https://shop.example/app#/home?back=payment",
+            "https://shop.example/orders",
+            "https://shop.example/payload",
+        ] {
+            assert!(!money_path(no), "{no}");
+        }
+    }
+
+    /// ADR-015's table: with Full access a submit, a click, a download and a link run, unless they
+    /// pay; a secret, a payment field, a file and a permission always ask.
+    #[test]
+    fn full_access_still_asks_for_money_secrets_and_files() {
+        let named = |name: &str, form: Option<&str>| ElementFacts {
+            tag: "button".to_owned(),
+            name: name.to_owned(),
+            form: form.map(str::to_owned),
+            ..ElementFacts::default()
+        };
+        let click = |name: &str| Consequence::Click {
+            name: name.to_owned(),
+        };
+        let blog = SiteUrl::parse("https://blog.example/new").unwrap();
+        let till = SiteUrl::parse("https://shop.example/checkout").unwrap();
+        let send = named("Send", Some("https://blog.example/send"));
+        for c in [Consequence::Submit, Consequence::EnterText, click("Send")] {
+            assert_eq!(under_full_access(c.clone(), &send, Some(&blog)), None);
+            // By its name, by its form's address, by the page it is on.
+            for (facts, page) in [
+                (named("Pay now", None), Some(&blog)),
+                (
+                    named("Continue", Some("https://shop.example/payment")),
+                    None,
+                ),
+                (named("Confirm", None), Some(&till)),
+            ] {
+                assert_eq!(
+                    under_full_access(c.clone(), &facts, page),
+                    Some(c.clone()),
+                    "{facts:?}"
+                );
+            }
+        }
+        for always in [
+            Consequence::Sensitive(SensitiveField::Password),
+            Consequence::Sensitive(SensitiveField::Payment),
+            Consequence::Sensitive(SensitiveField::OneTimeCode),
+            Consequence::Upload,
+            Consequence::Permission,
+            Consequence::Site,
+        ] {
+            assert_eq!(
+                under_full_access(always.clone(), &send, Some(&blog)),
+                Some(always)
+            );
+        }
+        // A download runs; a link that says it pays is held as the click it is.
+        assert_eq!(
+            under_full_access(Consequence::Download, &named("Report", None), None),
+            None
+        );
+        assert_eq!(
+            under_full_access(Consequence::Download, &named("Pay now", None), None),
+            Some(click("Pay now"))
+        );
+        let asks = |message: &str| Consequence::Answer {
+            message: message.to_owned(),
+            with: AnswerWith::Nothing,
+        };
+        let q = asks("Delete this post?");
+        assert_eq!(under_full_access(q, &send, None), None);
+        let q = asks("Pay $20 now?");
+        assert_eq!(under_full_access(q.clone(), &send, None), Some(q));
     }
 }

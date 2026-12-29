@@ -778,6 +778,12 @@ pub fn agent_access_now(
     Some(ended)
 }
 
+/// Does this computer offer Full access to agents (ADR-015)? While Settings does, and on macOS only:
+/// Windows gets it when its proof is tested there (parity `G-05`).
+pub fn offers_full_access(state: &emblem_domain::BrowserState) -> bool {
+    state.settings.agent_full_access && !crate::ui::os_copy::IS_WINDOWS
+}
+
 /// What the engine asked of the app about profiles (P5): enter a profile (`Effect::SwitchProfile`),
 /// or take one away (`Effect::DeleteProfile`). Deleting the current profile arrives as a switch to
 /// Personal and then the delete.
@@ -2165,6 +2171,7 @@ mod tests {
             reply: d.reply,
             approved: d.approved,
             once: d.once,
+            full: d.full,
             spaces: d.spaces,
         };
         engine
@@ -2207,6 +2214,46 @@ mod tests {
             .unwrap();
         assert_eq!(answer["mode"], "observe");
         assert_eq!(answer["once"], true);
+        assert!(answer.get("full").is_none());
+        // ADR-015: Settings offers Full access (on macOS), and the button's decision reaches the
+        // agent's answer.
+        let on = json_value(r#"{ "key": "agent_full_access", "value": true }"#);
+        engine
+            .execute("settings.set", on, Call::ui(), &mut web, &mut host)
+            .unwrap();
+        let offered = offers_full_access(engine.snapshot());
+        assert_eq!(offered, !crate::ui::os_copy::IS_WINDOWS);
+        board.full_access(offered);
+        let ask = json_value(r#"{ "client": "claude-code", "mode": "act" }"#);
+        let Outcome::Pending(third) = engine
+            .execute(
+                "agent.requestSession",
+                ask,
+                Call::script(),
+                &mut web,
+                &mut host,
+            )
+            .unwrap()
+        else {
+            panic!("expected Pending");
+        };
+        for ask in web.take_owed().agent_asks {
+            board.ask(ask);
+        }
+        let decided = board
+            .decide(third, crate::agent_session::Choice::FullAccess, now)
+            .unwrap();
+        engine
+            .on_web_event(event(decided), &mut web, &mut host)
+            .unwrap();
+        let answer = host
+            .replies
+            .iter()
+            .find(|(r, _)| *r == third)
+            .map(|(_, a)| a.clone().unwrap())
+            .unwrap();
+        assert_eq!(answer.get("full").is_some(), offered);
+        assert_eq!(answer["mode"], "act");
     }
 
     fn json_value(text: &str) -> Value {

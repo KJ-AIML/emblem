@@ -47,6 +47,8 @@ claude mcp add emblem -- /path/to/emblem-mcp --world mytest
 3. **Ask for the site** (sessions only; a plain `--world` has no such tool): `request_origin {tab}`
    before the first `act`, `fill_form` or `handle_dialog` on it. A grant is for one scheme, host and
    port, until the session ends.
+   Not needed when the first answer says the person gave **Full access**: then most things run without a
+   question, so you are the one who must not delete, send or post what the user did not ask for.
 4. **Do one thing:** `act {tab, ref_id, action}`, or `fill_form` for several fields at once. The answer
    carries a diff of what changed and a new `snapshot_id`. "(no changes)" is not a failure: many pages
    react a moment later, so go on to step 5.

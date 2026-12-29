@@ -411,6 +411,10 @@ pub enum WebEvent {
         approved: Option<crate::agent_access::AgentMode>,
         #[serde(default)]
         once: bool,
+        /// The person chose **Full access** (ADR-015). The engine gives it only while Settings
+        /// allows it, to a session that lasts and may act.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spaces: Vec<emblem_primitives::SpaceId>,
     },
@@ -691,12 +695,14 @@ mod tests {
                 reply: ReplyId(6),
                 approved: Some(crate::agent_access::AgentMode::Observe),
                 once: true,
+                full: false,
                 spaces: vec![emblem_primitives::SpaceId::FIRST],
             },
             WebEvent::AgentSessionDecided {
                 reply: ReplyId(6),
                 approved: None,
                 once: false,
+                full: false,
                 spaces: Vec::new(),
             },
             WebEvent::AgentOriginDecided {

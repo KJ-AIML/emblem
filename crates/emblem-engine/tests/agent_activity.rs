@@ -132,6 +132,7 @@ impl World {
             reply,
             approved: Some(mode),
             once: false,
+            full: false,
             spaces: vec![SpaceId::FIRST],
         })?;
         let answer = self.answer(reply).ok_or("no answer")??;
@@ -544,6 +545,7 @@ fn plain_calls_and_unapproved_sessions_record_nothing() -> Res<()> {
         reply,
         approved: None,
         once: false,
+        full: false,
         spaces: vec![],
     })?;
     assert!(w.host.activity.is_empty(), "{:?}", w.host.activity);
@@ -911,6 +913,7 @@ fn agent_access_off_ends_each_session_once_and_answers_the_sheets_ask() -> Res<(
         reply: waiting,
         approved: Some(AgentMode::Act),
         once: false,
+        full: false,
         spaces: Vec::new(),
     })?;
     assert!(w.take().is_empty());

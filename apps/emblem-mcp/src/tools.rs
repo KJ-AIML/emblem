@@ -387,7 +387,7 @@ pub fn definitions_for(access: Access) -> Value {
     }
     listed.push(json!({
         "name": "request_session",
-        "description": "Asks the person, in Emblem's window, for a new agent session after the last one was denied or ended (Stop, Agent access turned off, 30 minutes without a call, Allow once). The first tool call asks by itself; after that, nothing asks again unless you call this, and only call it if the user still needs the browser. It waits until the person answers (up to 2 minutes).",
+        "description": "Asks the person, in Emblem's window, for a new agent session after the last one was denied or ended (Stop, Agent access turned off, too long without a call, Allow once). The first tool call asks by itself; after that, nothing asks again unless you call this, and only call it if the user still needs the browser. It waits until the person answers (up to 2 minutes).",
         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
     }));
     Value::Array(listed)
@@ -1078,13 +1078,18 @@ impl Tools {
         } else {
             " until it ends"
         };
+        let full = if live.full {
+            " They gave it Full access: request_origin is not needed, and most actions run without a question. Emblem still asks them before anything that pays, before typing into a password, payment or one-time-code field, and the first time on each bank, email or health site; wait for the answer. Before you delete, send or post something the user did not clearly ask for, ask the user yourself."
+        } else {
+            ""
+        };
         let spaces = if live.spaces.is_empty() {
             String::new()
         } else {
             format!(" Spaces it may use: {}.", live.spaces.join(", "))
         };
         format!(
-            "[Emblem: the person approved this agent session in {} mode{lowered}{once}. New tabs open in the signed-out Agent Space.{spaces}]",
+            "[Emblem: the person approved this agent session in {} mode{lowered}{once}.{full} New tabs open in the signed-out Agent Space.{spaces}]",
             live.mode.as_str()
         )
     }
@@ -1137,13 +1142,20 @@ impl Tools {
                 State::NotAsked => {}
             }
         }
-        let deadline = overall.min(Instant::now() + within);
+        let mut deadline = overall.min(Instant::now() + within);
+        // With Full access a read may be the first use of a bank's, an email's or a health site,
+        // which the person allows with Touch ID.
+        if let State::Live(live) = &self.state
+            && session::may_be_held(live, cmd)
+        {
+            deadline = deadline.max(Instant::now() + self.limits.held);
+        }
         let out = self.link.call(cmd, params, deadline);
         if let (Access::Session(_), true) = (self.access, gated) {
             let ended = match &out {
                 Err(CallError::Engine { message, .. }) => session::ended_by(message),
                 Err(_) if self.link.lost() => Some(
-                    "Emblem closed the session's connection (Stop, Settings › Agent access turned off, 30 minutes without a call, the computer slept or was locked, or Emblem quit)"
+                    "Emblem closed the session's connection (Stop, Settings › Agent access turned off, too long without a call, the computer slept or was locked, or Emblem quit)"
                         .to_owned(),
                 ),
                 _ => None,
@@ -1661,7 +1673,7 @@ impl Tools {
                     json!({ "asked_mode": asked.as_str(), "state": "not asked yet: the first tool call asks the person" })
                 }
                 State::Live(live) => {
-                    json!({ "asked_mode": asked.as_str(), "state": "live", "mode": live.mode.as_str(), "once": live.once })
+                    json!({ "asked_mode": asked.as_str(), "state": "live", "mode": live.mode.as_str(), "once": live.once, "full_access": live.full })
                 }
                 State::Over(reason) => {
                     json!({ "asked_mode": asked.as_str(), "state": "ended", "why": reason })

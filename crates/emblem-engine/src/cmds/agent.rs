@@ -277,6 +277,9 @@ pub struct AgentSessionAnswer {
     pub mode: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// The person gave it **Full access** (ADR-015): it need not ask for each site.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<AgentSessionSpace>,
 }
@@ -356,6 +359,7 @@ impl Command for AgentRequestSession {
                 session: 0,
                 mode: "test".to_owned(),
                 once: false,
+                full: false,
                 spaces: Vec::new(),
             }));
         }

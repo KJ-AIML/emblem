@@ -146,6 +146,12 @@ pub fn risk_of(origin: &WebOrigin, settings: &Settings) -> Risk {
     risk_of_host(origin.host(), settings)
 }
 
+/// The site of `origin`: its registrable domain, or its host when it has none (`localhost`).
+pub fn site_of(origin: &WebOrigin) -> &str {
+    let host = origin.host();
+    psl::domain_str(host).unwrap_or(host)
+}
+
 /// The most characters of what the person typed an error repeats.
 const SHOWN_CHARS: usize = 60;
 
