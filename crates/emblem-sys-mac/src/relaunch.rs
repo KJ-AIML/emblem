@@ -318,6 +318,12 @@ fn apply(install: &Install<'_>, ops: &dyn Ops) -> Applied {
         remove_staged(&dir);
         return Applied::Nothing;
     }
+    // A download that Emblem was quit in the middle of: it was never staged, so it did not fail either.
+    // Marked as tried it would not be fetched by itself again.
+    if !staged::is_finished(&dir) {
+        remove_staged(&dir);
+        return Applied::Nothing;
+    }
     let Some(parent) = install.target.parent() else {
         return Applied::Nothing;
     };
@@ -755,6 +761,38 @@ mod tests {
         assert_eq!(
             apply_staged(&home.install(&release, &after), &Unsigned),
             Applied::Nothing
+        );
+    }
+
+    /// Emblem was quit while it downloaded: the build's folder has a part of the archive and nothing
+    /// that says it was verified. It never was an update that failed, so it is not marked as tried:
+    /// marked, `auto_update` would not fetch the build again and the person would have to know to press
+    /// Install. The part goes, and the next check starts over.
+    #[test]
+    fn a_download_cut_short_by_a_quit_is_not_an_update_that_failed() {
+        let home = Home::new();
+        let release = Release::good();
+        let staging =
+            staged::Staging::create(&home.updates, 1_001, staged::Replace::Never).unwrap();
+        std::fs::write(staging.archive_path(), b"PK, and not much more").unwrap();
+        assert_eq!(
+            apply_staged(&home.install(&release, &running()), &Unsigned),
+            Applied::Nothing
+        );
+        assert!(
+            !home.updates.join("1001").exists(),
+            "the part is still there"
+        );
+        assert_eq!(home.exe(), b"OLD");
+        assert_eq!(home.apps_listing(), ["Emblem.app"]);
+        // `auto_update` may fetch it again, and that one installs.
+        staged::Staging::create(&home.updates, 1_001, staged::Replace::Never)
+            .unwrap()
+            .discard();
+        release.stage(&home.updates);
+        assert_eq!(
+            apply_staged(&home.install(&release, &running()), &Unsigned),
+            Applied::Installed { build: 1_001 }
         );
     }
 
@@ -1402,9 +1440,10 @@ mod tests {
         std::fs::create_dir_all(home.updates.join("900")).unwrap();
         std::fs::create_dir_all(home.updates.join("1001")).unwrap();
         std::fs::set_permissions(&home.updates, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(home.updates.join("1001").join(staged::ARCHIVE_SIG), b"").unwrap();
         assert_eq!(
             apply_staged(&home.install(&release, &running()), &Unsigned),
-            // 1001 has none of the four files: it does not verify.
+            // 1001 was staged to the end (its last file is there) and does not verify.
             Applied::Refused {
                 build: 1_001,
                 why: UpdateFailure::Disk
