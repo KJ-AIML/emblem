@@ -625,6 +625,123 @@ fn a_page_of_a_pair_moves_alone_and_the_other_stays_on_screen() -> Res<()> {
     Ok(())
 }
 
+/// Dragged onto a row of the other window (`to`): it takes that row's place, a pin among the pins, and
+/// never comes between the two pages of a pair.
+#[test]
+fn a_tab_moves_to_a_place_in_the_other_window() -> Res<()> {
+    let mut w = W::two_windows()?;
+    let (a, b) = (w.id("a.test")?, w.id("b.test")?);
+    let to = |w: &mut W, tab, window: u64, to: usize| {
+        w.ui(
+            "tab.moveToWindow",
+            json!({ "tab": tab, "window": window, "to": to }),
+        )
+    };
+    to(&mut w, a, 2, 0)?;
+    assert_eq!(w.hosts(W2), ["a.test", "c.test", "d.test"]);
+    assert_eq!(
+        (w.windows().front(), w.selected(W2).as_deref()),
+        (W2, Some("a.test"))
+    );
+    // Past the end is the end.
+    let c = w.id("c.test")?;
+    to(&mut w, c, 1, 99)?;
+    assert_eq!(w.hosts(W1), ["b.test", "c.test"]);
+    // Between the pages of a pair: right after it.
+    w.ui("split.open", json!({ "tab": b }))?;
+    assert_eq!(w.hosts(W1), ["c.test", "b.test"]);
+    to(&mut w, a, 1, 1)?;
+    assert_eq!(w.hosts(W1), ["c.test", "b.test", "a.test"]);
+    assert!(w.state().strips().any(|s| s.splits.len() == 1));
+    // A pin goes among the pins, whatever row it is dropped on.
+    w.ui("tab.pin", json!({ "id": a, "pinned": true }))?;
+    to(&mut w, a, 2, 5)?;
+    assert_eq!(w.hosts(W2), ["a.test", "d.test"]);
+    assert!(w.tab("a.test")?.pinned);
+    Ok(())
+}
+
+/// The last tab of a window dropped on another one: the window it leaves has nothing left to show
+/// and closes. Nothing was lost, so there is nothing to reopen.
+#[test]
+fn a_windows_only_tab_moves_to_another_window_and_its_window_closes() -> Res<()> {
+    let mut w = W::two_windows()?;
+    let d = w.tab("d.test")?;
+    w.ui("tab.moveToWindow", json!({ "tab": d.id }))?;
+    let before = w.web.applied.len();
+    w.ui("tab.moveToWindow", json!({ "tab": d.id, "window": 2 }))?;
+    assert_eq!((w.windows().count(), w.windows().front()), (2, W2));
+    assert_eq!(w.hosts(W2), ["c.test", "d.test"]);
+    assert_eq!(w.selected(W2).as_deref(), Some("d.test"));
+    let now = w.tab("d.test")?;
+    assert_eq!((now.surface, now.life), (d.surface, Life::Active));
+    assert_eq!(
+        w.web.applied[before..],
+        [
+            Effect::FocusWindow { id: W2 },
+            Effect::CloseWindow { id: WindowId(3) }
+        ],
+        "no page was destroyed"
+    );
+    assert!(message(w.ui("window.reopen", json!({})))?.contains("no closed window"));
+    Ok(())
+}
+
+/// The window it leaves has tabs in another Space: it stays, with a blank tab here, as closing the
+/// last tab of a Space leaves one.
+#[test]
+fn a_window_with_tabs_in_another_space_stays_when_its_last_tab_here_leaves() -> Res<()> {
+    let mut w = W::two_windows()?;
+    for host in ["a.test", "b.test"] {
+        let tab = w.id(host)?;
+        w.ui("tab.moveToWindow", json!({ "tab": tab, "window": 2 }))?;
+    }
+    assert_eq!(w.hosts(W2), ["c.test", "d.test", "a.test", "b.test"]);
+    assert_eq!((w.windows().count(), w.windows().front()), (2, W2));
+    let left = w.state().window_view(W1).ok_or("window 1 is gone")?;
+    assert_eq!(left.strip.tabs.len(), 1);
+    assert!(left.strip.tabs[0].url.is_none());
+    assert_eq!(left.strip.selected, Some(left.strip.tabs[0].id));
+    assert!(
+        w.tab("w.test").is_ok(),
+        "the other space's tab is still there"
+    );
+    Ok(())
+}
+
+/// A pair dragged as one row (`pair`): both pages go, side by side as they were.
+#[test]
+fn a_pair_moves_to_another_window_whole() -> Res<()> {
+    let mut w = W::two_windows()?;
+    let (c, d) = (w.id("c.test")?, w.id("d.test")?);
+    w.ui("split.open", json!({ "tab": c }))?;
+    w.ui("split.resize", json!({ "permille": 300 }))?;
+    w.ui("split.rotate", json!({}))?;
+    let was = w.state().strip.splits.clone();
+    assert_eq!((was.len(), was[0].left), (1, d));
+    // They are all the window has: it has no window of its own to go to.
+    let got = w.ui("tab.moveToWindow", json!({ "tab": d, "pair": true }));
+    assert!(message(got)?.contains("only tabs"));
+    w.ui(
+        "tab.moveToWindow",
+        json!({ "tab": c, "window": 1, "pair": true, "to": 1 }),
+    )?;
+    assert_eq!(w.hosts(W1), ["a.test", "d.test", "c.test", "b.test"]);
+    assert_eq!(w.state().strip.splits, was, "the same share and direction");
+    assert!(w.state().on_screen(c) && w.state().on_screen(d));
+    assert_eq!((w.windows().count(), w.windows().front()), (1, W1));
+    // To a new window, from one that has more.
+    w.ui("tab.moveToWindow", json!({ "tab": c, "pair": true }))?;
+    assert_eq!(w.hosts(WindowId(3)), ["d.test", "c.test"]);
+    assert_eq!(w.state().strip.splits, was);
+    assert_eq!(w.hosts(W1), ["a.test", "b.test"]);
+    // `pair` for a tab in no pair is the tab.
+    let a = w.id("a.test")?;
+    w.ui("tab.moveToWindow", json!({ "tab": a, "pair": true }))?;
+    assert_eq!(w.hosts(WindowId(4)), ["a.test"]);
+    Ok(())
+}
+
 // ---- spaces, profiles and settings -------------------------------------------------------------------
 
 #[test]

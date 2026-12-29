@@ -20,10 +20,12 @@
 //!   its address field. A window has pins, a sidebar fold and a reopen list of its own.
 //! - **`window.close {id?}`** closes every tab of it, in all its spaces, as `tab.close` would. What a
 //!   session would keep of it (never a private tab, R4) can come back with `window.reopen`, this run.
-//! - **`tab.moveToWindow {tab?, window?}`** takes the tab with its live page: nothing reloads.
+//! - **`tab.moveToWindow {tab?, window?, to?, pair?}`** takes the tab with its live page: nothing
+//!   reloads. The window its last tab leaves closes, unless it has tabs in another space.
 
 use emblem_domain::browser_windows::{MAX_WINDOWS, WindowFrame};
-use emblem_domain::{BrowserState, Event, SessionWindow, Strip, Tab};
+use emblem_domain::tabs::SplitAxis;
+use emblem_domain::{BrowserState, Event, SessionWindow, Strip, Tab, TabOrigin};
 use emblem_primitives::{DisabledReason, ErrorCode, SpaceId, TabId, WindowId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,12 @@ pub(super) fn all() -> Vec<CommandSpec> {
 
 /// What `window.close` answers for the only window there is: the app quits instead.
 pub const LAST_WINDOW: &str = "This is the last window.";
+
+/// What `tab.moveToWindow` answers when there is nothing to gain by it, or no way: a window of its own
+/// for a window's only tab, or for the pair that is all it has, and a window that shows another space.
+pub const ONLY_TAB: &str = "This is the window's only tab.";
+pub const ONLY_TABS: &str = "These are the window's only tabs.";
+pub const OTHER_SPACE: &str = "That window is in another Space.";
 
 /// What a command that would leave another window with nothing true to show answers (a profile switch,
 /// Spaces or Several windows turned off).
@@ -455,10 +463,21 @@ pub(crate) struct MoveToWindowParams {
     /// The window it goes to, showing the same space; a new one when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowId>,
+    /// The place it takes among the tabs there, counted from 0; the end when left out. A pin stays
+    /// among the pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<usize>,
+    /// With split view on: the other page of its pair goes with it, and they stay a pair.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pair: bool,
 }
 
-/// `tab.moveToWindow {tab?, window?}`: Tabs > Move Tab to New Window. The tab is selected there, and
-/// that window comes to the front.
+/// `tab.moveToWindow {tab?, window?, to?, pair?}`: Tabs > Move Tab to New Window, and a tab dragged
+/// out of its window. The tab is selected there, and that window comes to the front.
+///
+/// The only tab of a window has nowhere new to go, but it may join another window: the one it leaves
+/// closes then (nothing of it is lost, so nothing is kept to reopen), or, with tabs in another space,
+/// stays with a blank tab, as after `tab.close`.
 pub(crate) struct TabMoveToWindow;
 
 impl Command for TabMoveToWindow {
@@ -489,22 +508,33 @@ impl Command for TabMoveToWindow {
         if strip.get(tab.id).is_none() {
             return Err(unavailable("This tab is not in the Space on screen."));
         }
-        if strip.tabs.len() == 1 {
-            return Err(unavailable("This is the window's only tab."));
-        }
+        let pair = strip
+            .pair_of(tab.id)
+            .filter(|_| p.pair && st.settings.flags.split_view)
+            .copied();
+        let going = pair.map_or(vec![tab.id], |pair| vec![pair.left, pair.right]);
+        let empties = strip.tabs.len() == going.len();
         let space = st.spaces.current();
+        let from = st.windows.current();
         let window = match p.window {
             Some(id) => {
                 let view = st
                     .window_view(known(st, id)?)
-                    .filter(|v| v.id != st.windows.current())
+                    .filter(|v| v.id != from)
                     .ok_or_else(|| unavailable("The tab is in that window already."))?;
                 // Its page lives on the data store of its space.
                 if view.space != space {
-                    return Err(unavailable("That window is in another Space."));
+                    return Err(unavailable(OTHER_SPACE));
+                }
+                if empties && st.parked.values().any(|s| !s.tabs.is_empty()) {
+                    leave_a_blank_tab(ctx);
                 }
                 id
             }
+            None if empties && pair.is_some() => {
+                return Err(unavailable(ONLY_TABS));
+            }
+            None if empties => return Err(unavailable(ONLY_TAB)),
             None => {
                 room_for_one(st)?;
                 let id = ctx.next_window_id();
@@ -517,22 +547,51 @@ impl Command for TabMoveToWindow {
                 id
             }
         };
-        ctx.emit(Event::TabMovedToWindow {
-            tab: tab.id,
-            window,
-        });
-        if strip.selected == Some(tab.id) {
-            show_the_next(ctx, strip, tab);
+        for tab in &going {
+            ctx.emit(Event::TabMovedToWindow { tab: *tab, window });
+        }
+        if strip.selected.is_some_and(|id| going.contains(&id)) {
+            show_the_next(ctx, strip, &going);
         }
         if p.window.is_some() {
             ctx.emit(Event::WindowFocused { id: window });
             ctx.effect(Effect::FocusWindow { id: window });
+            if empties && st.parked.values().all(|s| s.tabs.is_empty()) {
+                ctx.emit(Event::WindowClosed {
+                    id: from,
+                    kept: None,
+                });
+                ctx.effect(Effect::CloseWindow { id: from });
+            }
+        }
+        // From here the state's own strip is the one it went to.
+        if let Some(pair) = pair {
+            ctx.emit(Event::SplitMade {
+                left: pair.left,
+                right: pair.right,
+            });
+            ctx.emit(Event::SplitResized {
+                tab: pair.left,
+                permille: pair.permille,
+            });
+            if pair.axis != SplitAxis::Columns {
+                ctx.emit(Event::SplitRotated { tab: pair.left });
+            }
+        }
+        if let (Some(to), Some(first)) = (p.to, going.first()) {
+            ctx.emit(Event::TabMoved { id: *first, to });
         }
         ctx.emit(Event::TabSelected {
             id: tab.id,
             at: ctx.now(),
         });
         wake(ctx, None, tab);
+        if let Some(other) = pair
+            .and_then(|pair| pair.partner(tab.id))
+            .and_then(|id| strip.get(id))
+        {
+            wake(ctx, None, other);
+        }
         Ok(Outcome::Ready(WindowOpened {
             window,
             selected: (!(tab.private && script_on_real_world(ctx))).then_some(tab.id),
@@ -540,14 +599,27 @@ impl Command for TabMoveToWindow {
     }
 }
 
-/// `gone`, the selected tab of `strip`, left it: the other page of its pair, else its neighbour, is
-/// what that window shows, and is woken. As `tab.close` chooses.
-fn show_the_next(ctx: &mut Ctx<'_>, strip: &Strip, gone: &Tab) {
+/// The strip on screen is about to lose its last tab, and its window stays: a blank tab, shown.
+fn leave_a_blank_tab(ctx: &mut Ctx<'_>) {
+    let id = ctx.next_tab_id();
+    let mut tab = Tab::new(id, ctx.now());
+    if ctx.surface() == Surface::Script {
+        tab.origin = TabOrigin::Bench;
+    }
+    ctx.emit(Event::TabOpened(tab));
+    ctx.emit(Event::TabSelected { id, at: ctx.now() });
+}
+
+/// `gone`, the selected tab of `strip` among them, left it: the other page of its pair, else its
+/// neighbour, is what that window shows, and is woken. As `tab.close` chooses.
+fn show_the_next(ctx: &mut Ctx<'_>, strip: &Strip, gone: &[TabId]) {
     let partner = strip
         .on_screen(ctx.state().settings.flags.split_view)
         .partner;
     let mut after = strip.clone();
-    after.take(gone.id);
+    for id in gone {
+        after.take(*id);
+    }
     after.pairs_hold();
     let next = partner
         .and_then(|p| after.get(p))

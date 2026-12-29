@@ -191,7 +191,7 @@ pub use update::{
     CHECK_INTERVAL_MS, CHECK_TIMEOUT_MS, FIRST_CHECK_MS, INSTALL_TIMEOUT_MS, NO_UPDATE_MESSAGE,
 };
 pub(crate) use update::{Finished, UpdateReport};
-pub use windows::{CLOSE_OTHER_WINDOWS_FIRST, LAST_WINDOW};
+pub use windows::{CLOSE_OTHER_WINDOWS_FIRST, LAST_WINDOW, ONLY_TAB, ONLY_TABS, OTHER_SPACE};
 pub(crate) use zoom::level_for_new_view;
 
 use emblem_domain::tabs::lifecycle;
