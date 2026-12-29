@@ -51,6 +51,14 @@ pub const TRIED: &str = "tried";
 /// The dry-run folder, removed before `finish` returns.
 const CHECK_DIR: &str = "check";
 
+/// Did `Staging::finish` come to its end for the folder `dir`? It writes the signed files after the
+/// archive was verified, the archive's signature last, so a folder without that one is a download
+/// that was cut short (Emblem was quit, the Mac went off). It says nothing of whether the files are
+/// good: `verify_dir` does.
+pub fn is_finished(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(ARCHIVE_SIG)).is_ok()
+}
+
 /// `<profile>/Updates`: where staged builds live.
 pub fn updates_dir(profile_dir: &Path) -> PathBuf {
     profile_dir.join("Updates")
