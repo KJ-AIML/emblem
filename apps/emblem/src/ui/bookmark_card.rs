@@ -124,7 +124,7 @@ pub struct BookmarkCard {
     shown_at: Instant,
     /// `also_in`'s line, and the bookmarks' revision it was made for.
     also: Option<(u64, Option<String>)>,
-    width: f32,
+    room: ask_bar::Room,
 }
 
 impl BookmarkCard {
@@ -142,12 +142,12 @@ impl BookmarkCard {
             at: Stop::Name,
             shown_at: Instant::now(),
             also: None,
-            width: ask_bar::MAX_W,
+            room: ask_bar::Room::WIDEST,
         }
     }
 
-    pub fn set_width(&mut self, width: f32) {
-        self.width = width;
+    pub fn set_room(&mut self, room: ask_bar::Room) {
+        self.room = room;
     }
 
     /// The card comes on screen (new, or back from behind a question): its fields hold the draft,
@@ -393,7 +393,7 @@ impl BookmarkCard {
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .w(px(field_width(self.width)))
+            .w(px(field_width(self.room.w)))
             .h(px(24.))
             .px(px(8.))
             .rounded(px(5.))
@@ -480,7 +480,7 @@ impl Render for BookmarkCard {
             .map(|f| f.title.clone());
         let here = self.keys.is_focused(window).then_some(self.at);
 
-        let width = px(field_width(self.width));
+        let width = px(field_width(self.room.w));
         for input in [&self.name, &self.address] {
             input.update(cx, |input, _| input.set_width(width));
         }
@@ -539,6 +539,7 @@ impl Render for BookmarkCard {
                 words.into_any_element(),
                 buttons,
                 true,
+                self.room,
             ))
             .into_any_element()
     }

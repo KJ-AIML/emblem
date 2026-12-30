@@ -28,6 +28,12 @@
 //! it becomes visible. A shown overlay that is covered by another window is drawn once it is
 //! uncovered.
 //!
+//! **Drawn again after a resize.** The first frame after a size change can be drawn and never reach
+//! the screen, when it follows the frame before it at once (a card that measures itself, then grows).
+//! GPUI has nothing more to draw then, so the old picture stays, stretched to the new size: 9 of 9
+//! photographs of the camera question in a narrow window. So a new size asks for a second frame
+//! (`Redraw`).
+//!
 //! Placement is the P0 conversion: GPUI bounds in the main window, flipped into GPUIView, then
 //! `convertRect:toView:nil` and `convertRectToScreen:`. AppKit moves a child window with its parent
 //! but keeps its offset from the parent's *bottom-left* corner on a resize, so call
@@ -37,8 +43,9 @@
 #![allow(unsafe_code)]
 
 use gpui::{
-    App, Bounds, Entity, Pixels, Render, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, point, px, size,
+    App, AppContext, Bounds, Context, Entity, Pixels, Render, Size, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, point, px,
+    size,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -49,12 +56,42 @@ use objc2_foundation::NSRect;
 use crate::host_view::{HostView, flipped_rect, native_of};
 use crate::{SysError, trampoline};
 
+/// Watches an overlay's size: see "Drawn again after a resize" above. An entity of its own, not the
+/// root view: `Window::bounds_changed` may be called while the root view is being updated.
+struct Redraw {
+    size: Size<Pixels>,
+}
+
+impl Redraw {
+    fn new(window: &mut Window, cx: &mut Context<Redraw>) -> Redraw {
+        cx.observe_window_bounds(window, |this, window, _| {
+            trampoline::guard(|| {
+                let size = window.viewport_size();
+                if this.size != size {
+                    this.size = size;
+                    // A callback runs before its frame is drawn, so the second frame is asked for
+                    // from the first.
+                    window.on_next_frame(|window, _| {
+                        window.on_next_frame(|window, _| trampoline::guard(|| window.refresh()));
+                    });
+                }
+            });
+        })
+        .detach();
+        Redraw {
+            size: window.viewport_size(),
+        }
+    }
+}
+
 /// A GPUI window shown above the main window as its AppKit child window.
 pub struct Overlay<V: 'static> {
     handle: WindowHandle<V>,
     window: Retained<NSWindow>,
     /// The overlay's own GPUIView, which [`Overlay::make_key`] makes the first responder.
     view: Retained<NSView>,
+    /// Lives as long as the overlay does.
+    _redraw: Option<Entity<Redraw>>,
     parent_view: Retained<NSView>,
     parent_window: Retained<NSWindow>,
 }
@@ -87,6 +124,7 @@ impl<V: 'static + Render> Overlay<V> {
             ..WindowOptions::default()
         };
         let mut native = None;
+        let mut redraw = None;
         let handle = cx
             .open_window(options, |window, cx| {
                 native = Some(native_of(window));
@@ -100,6 +138,7 @@ impl<V: 'static + Render> Overlay<V> {
                         });
                     })
                     .detach();
+                redraw = Some(cx.new(|cx| Redraw::new(window, cx)));
                 build(window, cx)
             })
             .map_err(|e| SysError::Window(e.to_string()))?;
@@ -128,6 +167,7 @@ impl<V: 'static + Render> Overlay<V> {
             handle,
             window,
             view,
+            _redraw: redraw,
             parent_view: Retained::from(parent.gpui_view()),
             parent_window: Retained::from(parent.ns_window()),
         })

@@ -14,6 +14,8 @@
 //!   toolbar. Its top edge is on the toolbar in the first case, where no page can draw.
 //! - **How tall**: as its content is (`CONTENT_H`, measured in the overlay), at most
 //!   `MAX_H_SHARE` of the window.
+//! - **Every button is always in view** (`layout`): buttons that do not fit in one row go on to the
+//!   next, and where the pill can't be as tall as its content the words scroll above them.
 //! - **The address field wins.** While the person edits it the pill waits, and comes back when the
 //!   edit ends. A new agent ask ends the edit instead (it runs out by itself).
 //! - **No clickjacking.** The half second in which clicks do not count (`dialog_banner::CLICK_GUARD`)
@@ -65,8 +67,8 @@ const GAP: f32 = 8.;
 const FIELD_H: f32 = 26.;
 /// The pill is never taller than this share of the window.
 const MAX_H_SHARE: f32 = 0.7;
-/// The words of one ask are never taller than this: they scroll, and the buttons stay in view.
-pub const WORDS_MAX_H: f32 = 260.;
+/// The words of one ask are never taller than this, however tall the window is: they scroll.
+pub const WORDS_MAX_H: f32 = 320.;
 /// How long the pill takes to grow. Shorter than the click guard, so it is still when clicks count.
 const GROW: Duration = Duration::from_millis(160);
 
@@ -111,6 +113,31 @@ pub struct Bar {
     pub right: f32,
 }
 
+/// The tallest the pill gets in a window `window_h` high.
+fn tallest(window_h: f32) -> f32 {
+    (window_h * MAX_H_SHARE).max(MIN_H)
+}
+
+/// The room a view has in the pill: how wide the pill is, and the tallest it gets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Room {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Room {
+    /// A pill at its widest that nothing was placed for yet.
+    pub const WIDEST: Room = Room {
+        w: MAX_W,
+        h: WORDS_MAX_H,
+    };
+
+    /// Too narrow for the buttons beside the words: they go under them.
+    pub fn stacks(self) -> bool {
+        self.w < STACK_W
+    }
+}
+
 /// Where a pill `height` tall goes for `bar` in a window `window_h` high (the pill itself, without
 /// the overlay's ring). `None` for a toolbar with no room at all.
 pub fn place(bar: Bar, height: f32, window_h: f32) -> Option<Frame> {
@@ -130,12 +157,11 @@ pub fn place(bar: Bar, height: f32, window_h: f32) -> Option<Frame> {
         let w = all.min(MAX_W);
         (bar.x + (bar.w - w) / 2., bar.y + bar.h + 4., w)
     };
-    let most = (window_h * MAX_H_SHARE).max(MIN_H);
     Some(Frame {
         x,
         y,
         w,
-        h: height.max(MIN_H).min(most),
+        h: height.max(MIN_H).min(tallest(window_h)),
     })
 }
 
@@ -166,6 +192,8 @@ fn ease_out(t: f32) -> f32 {
 struct Want {
     ask: Ask,
     pill: Frame,
+    /// The tallest the pill gets in this window.
+    tallest: f32,
     /// The pill is in the address field's place (not under the toolbar).
     inline: bool,
 }
@@ -249,6 +277,7 @@ pub fn anchor(browser: &Entity<Browser>, host: &SharedHost, at: Anchor) -> impl 
                     place(bar, height, window_h).map(|pill| Want {
                         ask,
                         pill,
+                        tallest: tallest(window_h),
                         inline: pill.y < bar.y + bar.h,
                     })
                 });
@@ -372,6 +401,7 @@ fn apply(
             let keyboard = is_new && bar.ask_appeared(want.ask, window, cx);
             bar.width = want.pill.w;
             bar.height = want.pill.h;
+            bar.tallest = want.tallest;
             cx.notify();
             keyboard
         })
@@ -425,6 +455,8 @@ pub struct AskBar {
     asks: usize,
     width: f32,
     height: f32,
+    /// The tallest it gets in this window: past it the words scroll.
+    tallest: f32,
     still: bool,
 }
 
@@ -439,6 +471,7 @@ impl AskBar {
             asks: 0,
             width: MAX_W,
             height: MIN_H,
+            tallest: MIN_H,
             still: crate::platform::sys::os::reduce_motion(),
         }
     }
@@ -466,17 +499,21 @@ impl Render for AskBar {
             return div().into_any_element();
         };
         let (width, height) = (self.width, self.height);
+        let room = Room {
+            w: width,
+            h: self.tallest,
+        };
         let child: AnyElement = match ask {
             Ask::Agent(_) => {
-                self.agent.update(cx, |a, _| a.set_width(width));
+                self.agent.update(cx, |a, _| a.set_room(room));
                 self.agent.clone().into_any_element()
             }
             Ask::Dialog(_) => {
-                self.dialog.update(cx, |d, _| d.set_width(width));
+                self.dialog.update(cx, |d, _| d.set_room(room));
                 self.dialog.clone().into_any_element()
             }
             Ask::Bookmark(_) => {
-                self.bookmark.update(cx, |b, _| b.set_width(width));
+                self.bookmark.update(cx, |b, _| b.set_room(room));
                 self.bookmark.clone().into_any_element()
             }
         };
@@ -630,21 +667,23 @@ pub fn button(
 }
 
 /// The pill's inside: the icon and the words, then `buttons` after them, or under them when
-/// `stacked`.
-pub fn layout(badge: Div, words: AnyElement, buttons: Div, stacked: bool) -> Div {
+/// `stacked`. No button is ever cut: under the words they wrap, and it is the words that give way
+/// (they scroll) when all of it is taller than `room`.
+pub fn layout(badge: Div, words: AnyElement, buttons: Div, stacked: bool, room: Room) -> Div {
     let head = div()
         .flex()
         .flex_1()
         .min_w(px(0.))
+        // Under each other, the words are as tall as this row, or they would not scroll in it.
         .map(|d| {
             if stacked {
-                d.items_start()
+                d.items_stretch()
             } else {
                 d.items_center()
             }
         })
         .gap(px(10.))
-        .child(badge)
+        .child(if stacked { badge.self_start() } else { badge })
         .child(
             div()
                 .id("ask-words")
@@ -655,11 +694,13 @@ pub fn layout(badge: Div, words: AnyElement, buttons: Div, stacked: bool) -> Div
                 .child(words),
         );
     let buttons = buttons.flex().flex_none().items_center().gap(px(8.));
-    let all = div().flex().w_full().p(px(7.)).gap(px(10.));
+    // The pill's border is outside this.
+    let most = px((room.h - 2.).max(MIN_H - 2.));
+    let all = div().flex().w_full().max_h(most).p(px(7.)).gap(px(10.));
     if stacked {
         all.flex_col()
-            .child(head.flex_none().w_full().pr(px(10.)))
-            .child(buttons.justify_end())
+            .child(head.flex_initial().min_h(px(0.)).w_full().pr(px(10.)))
+            .child(buttons.w_full().flex_wrap().justify_end())
     } else {
         all.items_center().child(head).child(buttons)
     }
@@ -725,6 +766,21 @@ mod tests {
         // No room beside the buttons: it hangs under the toolbar.
         let narrow = place(Bar { w: 508., ..WIDE }, 48., 600.).unwrap();
         assert_eq!((narrow.y, narrow.w), (40., 492.));
+    }
+
+    /// What a view may use is what the pill gets: the words scroll before the pill cuts a button.
+    #[test]
+    fn a_view_never_has_more_room_than_the_pill() {
+        use crate::ui::layout::{WINDOW_MIN_H, WINDOW_MIN_W};
+        for window_h in [WINDOW_MIN_H, 500., 800., 1400.] {
+            let most = tallest(window_h);
+            assert_eq!(place(WIDE, 5000., window_h).unwrap().h, most);
+            // Three rows of buttons, the paddings, and still two lines of words.
+            assert!(most - 2. >= 3. * 32. + 2. * 8. + 2. * 7. + 10. + 2. * 18.);
+        }
+        let room = |w| Room { w, h: 300. };
+        assert!(room(WINDOW_MIN_W - 216.).stacks());
+        assert!(!room(MAX_W).stacks() && !room(INLINE_MIN_W).stacks());
     }
 
     #[test]
