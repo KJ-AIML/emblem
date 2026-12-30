@@ -1059,18 +1059,12 @@ pub(super) fn tab(
         return base
             .relative()
             .flex_none()
-            .w(px(30.))
+            // Room for the speaker beside the icon: over it, the two could not be told apart.
+            .w(px(if speaker_icon(t).is_some() { 50. } else { 30. }))
             .justify_center()
             .child(tile)
             .children(crate::ui::capture::dot(t, theme))
-            // No room for a button beside a press that selects: the mark alone.
-            .children(speaker_icon(t).map(|glyph| {
-                div().absolute().right(px(0.)).bottom(px(0.)).child(icon(
-                    glyph,
-                    px(10.),
-                    Hsla::from(theme.ink_dim),
-                ))
-            }))
+            .children(row_speaker(t, hands))
             .into_any_element();
     }
     // The top strip keeps its "×"; the sidebar's rows have the close icon, shown on hover.
