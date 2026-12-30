@@ -129,6 +129,8 @@ pub struct FakeWeb {
     pub reloaded_from_origin: Vec<TabId>,
     /// The tabs of the `PauseMedia` effects, in order (P3e).
     pub paused: Vec<TabId>,
+    /// The `SetMuted` effects, in order (#6).
+    pub muted: Vec<(TabId, bool)>,
     /// The tabs of the `StopCapture` effects, in order (#80).
     pub capture_stopped: Vec<TabId>,
     /// When `Some(bytes)`, each `SavePage` puts `WebEvent::PageSaved { Ok(bytes) }` for its reply in
@@ -201,6 +203,7 @@ impl FakeWeb {
             stopped: Vec::new(),
             reloaded_from_origin: Vec::new(),
             paused: Vec::new(),
+            muted: Vec::new(),
             capture_stopped: Vec::new(),
             save_bytes: None,
             answers: Vec::new(),
@@ -554,6 +557,10 @@ impl WebEngine for FakeWeb {
             }
             Effect::PauseMedia { tab } => {
                 self.paused.push(*tab);
+                None
+            }
+            Effect::SetMuted { tab, muted } => {
+                self.muted.push((*tab, *muted));
                 None
             }
             Effect::StopCapture { tab } => {

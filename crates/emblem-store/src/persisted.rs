@@ -186,8 +186,8 @@ impl Persisted<Record> {
     /// - `None` whenever `event.persistence(state)` is `Never` (R4). That covers `TabOpened` of a
     ///   private or bench tab and every later event about it.
     /// - A tab event that the session document shows (`TabOpened`, `TabClosed`, `TabSelected`,
-    ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`, `TabRenamed`, `TabMovedToSpace`) gives
-    ///   `Record::Session`: the session of the whole state, the tabs of every space
+    ///   `TabMoved`, `TabPinned`, `TabNavigated`, `TabTitle`, `TabRenamed`, `TabMuted`,
+    ///   `TabMovedToSpace`) gives `Record::Session`: the session of the whole state, the tabs of every space
     ///   (`SessionDoc::capture_all`), whichever space the tab is in. A private tab is not in it
     ///   (`capture` leaves it out) even while it is selected, in any space.
     /// - `Visited` and `VisitTitled` give `Record::Visit` from the history entry of that page
@@ -245,6 +245,7 @@ impl Persisted<Record> {
             | Event::TabNavigated { .. }
             | Event::TabTitle { .. }
             | Event::TabRenamed { .. }
+            | Event::TabMuted { .. }
             | Event::TabMovedToSpace { .. }
             | Event::TabMovedToWindow { .. }
             | Event::WindowOpened { .. }

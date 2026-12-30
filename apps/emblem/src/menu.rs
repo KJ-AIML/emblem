@@ -713,6 +713,7 @@ pub fn menus_for(model: &MenuModel) -> Vec<Menu> {
         MenuItem::action("Paste and Go", PasteAndGoMenu),
         MenuItem::separator(),
         command("Close Other Tabs", "tab.closeOthers"),
+        command("Mute or Unmute Tab", "tab.mute"),
         command("Stop Sound in Tab", "tab.stopSound"),
     ]);
     vec![
@@ -897,6 +898,8 @@ mod tests {
             // macOS apps leave Check for Updates… unbound, and an update is never installed by a
             // key press mid-session.
             Box::new(RunCommand::new(UPDATE_CHECK_NOW)),
+            // Mute Tab (#6): Search's has no key either.
+            Box::new(RunCommand::new("tab.mute")),
             // Welcome… (issue #4): Search's has no key either.
             Box::new(RunCommand {
                 id: "page.open",
@@ -1042,6 +1045,7 @@ mod tests {
         "Paste and Go = emblem::PasteAndGoMenu",
         "-",
         "Close Other Tabs = tab.closeOthers",
+        "Mute or Unmute Tab = tab.mute",
         "Stop Sound in Tab = tab.stopSound",
         "# Bookmarks",
         "Add This Page = bookmark.add",
@@ -1995,7 +1999,7 @@ mod tests {
         let tail: Vec<&str> = tabs
             .iter()
             .rev()
-            .take(10)
+            .take(11)
             .rev()
             .map(String::as_str)
             .collect();
@@ -2011,6 +2015,7 @@ mod tests {
                 "Paste and Go",
                 "-",
                 "Close Other Tabs",
+                "Mute or Unmute Tab",
                 "Stop Sound in Tab",
             ]
         );
@@ -2029,6 +2034,7 @@ mod tests {
                 Some("cmd-alt-shift-c"),
             ),
             ("Close Other Tabs", "tab.closeOthers", None),
+            ("Mute or Unmute Tab", "tab.mute", None),
         ] {
             let item = action_items()
                 .into_iter()

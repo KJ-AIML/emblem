@@ -29,6 +29,7 @@ pub(super) const TESTS: &[&str] = &[
     "live_work_a_video_the_page_floats_holds_a_tab_until_it_is_back",
     "live_work_a_pin_with_sound_outlives_leaving_its_space",
     "live_work_a_page_that_does_not_answer_is_held",
+    "live_work_a_muted_tab_plays_on_through_a_new_page_and_a_sleep",
 ];
 
 /// The pages, by path. `None`: not one of these.
@@ -340,6 +341,7 @@ pub(super) fn run(name: &str, port: u16, r: &mut Report) -> bool {
         "live_work_a_video_the_page_floats_holds_a_tab_until_it_is_back" => floated,
         "live_work_a_pin_with_sound_outlives_leaving_its_space" => pinned,
         "live_work_a_page_that_does_not_answer_is_held" => hangs,
+        "live_work_a_muted_tab_plays_on_through_a_new_page_and_a_sleep" => muted,
         _ => return false,
     };
     // Test pictures and tones instead of this PC's camera and microphone.
@@ -588,5 +590,57 @@ fn hangs(b: &mut Browser, r: &mut Report) -> Res<()> {
     b.pump_for(3_000);
     r.check(b.tab(a)?.hold.asking.is_some(), "no answer yet");
     r.check(b.awake_after_an_hour(a)?, "a page that hangs is held");
+    Ok(())
+}
+
+/// Mute Tab (#6). WebView2 says what it muted; that nothing is heard is for ears.
+fn muted(b: &mut Browser, r: &mut Report) -> Res<()> {
+    let id = b.open("/live/sound")?;
+    let was = b.h.engine.is_muted(id);
+    b.click(id, "window.start()");
+    b.until("the sound is told", |b| b.holds(id, Tab::plays_sound))?;
+    b.ui("tab.mute", json!({ "id": id }))?;
+    b.pump_for(1_500);
+    let now = b.h.engine.is_muted(id);
+    r.check(
+        was == Some(false) && now == Some(true),
+        &format!("muted: {was:?}, then {now:?}"),
+    );
+    let state = b.eval(id, "window.c.state")?;
+    let on = b.holds(id, Tab::plays_sound);
+    r.check(
+        state == "running" && on,
+        &format!("it plays on ({state}, still told as playing: {on})"),
+    );
+    b.ui("tab.mute", json!({ "id": id }))?;
+    r.check(b.h.engine.is_muted(id) == Some(false), "heard again");
+    b.ui("tab.mute", json!({ "id": id }))?;
+
+    // Another page, of another site, in the same tab.
+    b.said.clear();
+    let other = format!("http://localhost:{}/live/sound", b.port);
+    b.ui("tab.navigate", json!({ "id": id, "url": other }))?;
+    b.until("the other page loads", |b| {
+        b.said.contains(&format!("LoadFinished {{ tab: {id:?} }}"))
+    })?;
+    r.check(
+        b.h.engine.is_muted(id) == Some(true),
+        "still muted on another site's page",
+    );
+
+    // Asleep and awake again: a new view, muted before its page plays.
+    b.sound_over(id)?;
+    b.open("/live/plain")?;
+    b.answered(id)?;
+    r.check(!b.awake_after_an_hour(id)?, "it sleeps when nothing plays");
+    b.said.clear();
+    b.select(id)?;
+    b.until("it loads again", |b| {
+        b.said.contains(&format!("LoadFinished {{ tab: {id:?} }}"))
+    })?;
+    r.check(
+        b.h.engine.is_muted(id) == Some(true),
+        "its new view is muted",
+    );
     Ok(())
 }

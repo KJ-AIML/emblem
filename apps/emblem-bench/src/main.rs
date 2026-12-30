@@ -63,6 +63,7 @@ tab.navigate
 tab.reload
 tab.stop
 tab.rename
+tab.mute
 tab.back
 tab.forward
 tab.wait

@@ -3903,6 +3903,8 @@ mod tests {
         "page.savePage",
         "page.exportPdf",
         "tab.copyMarkdownLink",
+        // #6: nor for Mute Tab.
+        "tab.mute",
     ];
 
     #[test]

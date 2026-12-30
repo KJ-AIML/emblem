@@ -44,6 +44,7 @@
 //! | `StopLoading`          | `stopLoading`, and WebKit's cancel of the load in flight is its one `LoadFinished` (`page_tools`) |
 //! | `ReloadFromOrigin`     | `reloadFromOrigin`, a load like `Reload` (`page_tools`) |
 //! | `PauseMedia`           | `pauseAllMediaPlaybackWithCompletionHandler:` (`page_tools`) |
+//! | `SetMuted`             | `_setPageMuted:`, the sound bit only (`spi`, #6); a tab with no view does nothing |
 //! | `StopCapture`          | the view's camera, microphone and screen capture states are set to none (`live_work`) |
 //! | `ChooseSavePath`, `Share` | nothing: the app's (a save panel, the share picker), not the page's (`Ok(None)`) |
 //! | `SetFormsEnabled`      | the vault's forms script, its page-world passkey shim and its `emblemVault` handler (world `EmblemVault`) on every live view that is not private, or off every view with every hold dropped (`forms`, P4) |
@@ -209,6 +210,7 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         agent_console_native: false,
         // #114: sound, capture and floating videos from WebKit itself, text by asking the page.
         live_work: spi::has_live_work(),
+        mute: spi::can_mute(),
         clear_data: true,
     }
 }
@@ -1419,6 +1421,15 @@ impl WebEngine for WkEngine {
             Effect::StopLoading { tab } => self.stop_loading(*tab).map(|()| None),
             Effect::ReloadFromOrigin { tab } => self.reload_from_origin(*tab).map(|()| None),
             Effect::PauseMedia { tab } => self.pause_media(*tab).map(|()| None),
+            Effect::SetMuted { tab, muted } => {
+                // A tab with no view: its next one is muted when it is made.
+                if let Some(view) = self.views.get(tab)
+                    && !spi::set_muted(&view.web, *muted)
+                {
+                    return Err(WebError::new("this WebKit cannot mute a page"));
+                }
+                Ok(None)
+            }
             Effect::StopCapture { tab } => {
                 live_work::stop_capture(&self.view(*tab)?.web);
                 Ok(None)

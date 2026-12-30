@@ -816,6 +816,11 @@ impl BrowserState {
                     tab.name.clone_from(name);
                 }
             }
+            Event::TabMuted { id, muted } => {
+                if let Some(tab) = self.tab_mut(*id) {
+                    tab.muted = *muted;
+                }
+            }
             Event::TabLife { id, life, surface } => {
                 // Only the strip on screen has a selected tab that is `Active`: a parked strip
                 // remembers its selection, but its tabs are all `Background` when they have a view.

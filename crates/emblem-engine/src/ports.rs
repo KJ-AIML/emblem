@@ -91,6 +91,9 @@ pub struct Capabilities {
     /// `WebEvent::Capturing`, and answers `Effect::AskLiveWork`. Without it no page is asked and
     /// the sleeper goes by time alone, as before.
     pub live_work: bool,
+    /// A page can be silenced while it plays (`Effect::SetMuted`, #6: WebKit's SPI, found with
+    /// `respondsToSelector`). Without it `tab.mute` is `Unavailable`.
+    pub mute: bool,
     /// Cookies, site data and the cache of a store can be cleared (`Effect::ClearData`, #8). Without
     /// it `data.clear` is `Unavailable` and the window offers to clear the history only.
     pub clear_data: bool,

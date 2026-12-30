@@ -82,7 +82,6 @@ From `docs/emblem/search-menu-parity.md` and the P3e/P4 close-outs:
 | Gap | Issue |
 |---|---|
 | Tab groups (owner decision first) | [#5](https://github.com/KJ-AIML/emblem/issues/5) |
-| Mute Tab (real audio mute) | [#6](https://github.com/KJ-AIML/emblem/issues/6) |
 | Per-profile vault | [#10](https://github.com/KJ-AIML/emblem/issues/10) |
 | Same-origin iframe sign-ins | [#11](https://github.com/KJ-AIML/emblem/issues/11) |
 | Keyboard selection in the offer list | [#12](https://github.com/KJ-AIML/emblem/issues/12) |

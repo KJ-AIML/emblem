@@ -686,6 +686,14 @@ pub enum Effect {
     PauseMedia {
         tab: TabId,
     },
+    /// Whether `tab`'s page is heard (`tab.mute`, #6): muted, it plays on in silence. Only the
+    /// page's sound: its microphone is not touched. The engine sends it again for every new view of
+    /// a muted tab. No answer. A tab with no view does nothing. Only sent to a web engine with
+    /// `Capabilities::mute`.
+    SetMuted {
+        tab: TabId,
+        muted: bool,
+    },
     /// End what `tab`'s page captures now: the camera, the microphone and a shared screen
     /// (`tab.stopCapture`, #80). The page sees its tracks end; `WebEvent::InUse` follows. A tab with
     /// no view does nothing.

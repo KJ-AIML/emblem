@@ -1610,6 +1610,7 @@ impl Engine {
                     };
                     self.apply_event(&event, host);
                     self.zoom_a_new_view(*tab, web, host);
+                    self.mute_a_new_view(*tab, web, host);
                 }
                 // After the view, so the tab has one when it is marked: only a tab with a view
                 // is loading.
@@ -1679,6 +1680,17 @@ impl Engine {
         }
     }
 
+    /// A view was just made for `tab`, and a view is made heard: a muted tab's is silenced at once
+    /// (#6), before its page has loaded. Every path that makes a view comes through here, as for
+    /// `zoom_a_new_view`.
+    fn mute_a_new_view(&mut self, tab: TabId, web: &mut dyn WebEngine, host: &mut dyn Host) {
+        let holding = self.state.strip_holding(tab);
+        let muted = holding.and_then(|s| s.get(tab)).is_some_and(|t| t.muted);
+        if muted && web.capabilities().mute {
+            self.run_effect(&Effect::SetMuted { tab, muted }, web, host);
+        }
+    }
+
     /// `Some` (an `Internal` error whose message starts with `INTERNAL_PAGE_REFUSED`) for an
     /// effect that would make, restore or drive a web view for an internal page: a tab that is
     /// `Life::Internal` or whose URL is `emblem://…`, or a load of an `emblem://` URL. A reader tab
@@ -1711,6 +1723,7 @@ impl Engine {
             | Effect::Inspect { tab, .. }
             | Effect::StopLoading { tab }
             | Effect::PauseMedia { tab }
+            | Effect::SetMuted { tab, .. }
             | Effect::StopCapture { tab }
             | Effect::Back { tab }
             | Effect::Forward { tab }
