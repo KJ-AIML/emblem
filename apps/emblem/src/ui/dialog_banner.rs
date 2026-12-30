@@ -249,8 +249,8 @@ pub struct DialogBanner {
     _browser: Subscription,
     /// When the shown dialog came on screen (`click_counts`).
     shown_at: Instant,
-    /// The pill's width.
-    width: f32,
+    /// The pill's width, and the tallest it gets.
+    room: ask_bar::Room,
 }
 
 impl DialogBanner {
@@ -265,12 +265,12 @@ impl DialogBanner {
             _inputs: Vec::new(),
             _browser: observed,
             shown_at: Instant::now(),
-            width: ask_bar::MAX_W,
+            room: ask_bar::Room::WIDEST,
         }
     }
 
-    pub fn set_width(&mut self, width: f32) {
-        self.width = width;
+    pub fn set_room(&mut self, room: ask_bar::Room) {
+        self.room = room;
     }
 
     /// The dialog comes on screen (new, or back from behind an agent's ask): the click guard starts
@@ -456,7 +456,8 @@ impl Render for DialogBanner {
             ask_bar::badge(look.icon, tone, theme),
             words.into_any_element(),
             buttons,
-            has_fields || self.width < ask_bar::STACK_W,
+            has_fields || self.room.stacks(),
+            self.room,
         )
         .into_any_element()
     }

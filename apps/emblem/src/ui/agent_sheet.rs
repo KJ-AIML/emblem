@@ -377,8 +377,8 @@ pub struct AgentSheet {
     shown_kind: Kind,
     /// The person opened **Options** for the ask shown.
     options: bool,
-    /// The pill's width.
-    width: f32,
+    /// The pill's width, and the tallest it gets.
+    room: ask_bar::Room,
     _browser: Subscription,
 }
 
@@ -392,13 +392,13 @@ impl AgentSheet {
             shown_at: Instant::now(),
             shown_kind: Kind::Session,
             options: false,
-            width: ask_bar::MAX_W,
+            room: ask_bar::Room::WIDEST,
             _browser: observed,
         }
     }
 
-    pub fn set_width(&mut self, width: f32) {
-        self.width = width;
+    pub fn set_room(&mut self, room: ask_bar::Room) {
+        self.room = room;
     }
 
     /// The ask comes on screen: the click guard starts now. The sheet wants the keyboard (Esc
@@ -675,20 +675,32 @@ impl AgentSheet {
                 .child(space_row)
                 .children(look.spaces_hint.map(|hint| dim(hint, theme).pt(px(4.))));
         }
-        let mut buttons = div()
-            .w_full()
+        // Two groups, so that a narrow pill keeps the three answers together, under the other two.
+        let more = div()
+            .flex()
+            .flex_auto()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
             .child(self.options_button(theme, cx))
             .children(full)
-            .child(div().flex_1())
             .children(look.waiting.map(|waiting| dim(waiting, theme)));
+        let mut answers = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .max_w_full()
+            .gap(px(8.));
         for (n, (label, choice)) in BUTTONS.iter().enumerate() {
-            buttons = buttons.child(self.button(n, label, Answer::Session(*choice), theme, cx));
+            answers = answers.child(self.button(n, label, Answer::Session(*choice), theme, cx));
         }
+        let buttons = div().child(more).child(answers);
         ask_bar::layout(
             ask_bar::agent_badge(theme),
             words.into_any_element(),
             buttons,
             true,
+            self.room,
         )
         .into_any_element()
     }
@@ -743,7 +755,8 @@ impl AgentSheet {
             ask_bar::agent_badge(theme),
             words.into_any_element(),
             buttons,
-            self.width < ask_bar::STACK_W,
+            self.room.stacks(),
+            self.room,
         )
         .into_any_element()
     }
@@ -773,7 +786,8 @@ impl AgentSheet {
             ask_bar::agent_badge(theme),
             words.into_any_element(),
             buttons,
-            self.width < ask_bar::STACK_W,
+            self.room.stacks(),
+            self.room,
         )
         .into_any_element()
     }
