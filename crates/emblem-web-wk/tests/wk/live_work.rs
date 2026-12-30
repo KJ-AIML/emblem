@@ -11,7 +11,7 @@ use emblem_engine::cmds::{AgentAction, SnapshotMode};
 use emblem_engine::{Call, Capabilities, Engine, Outcome, Registry, WebError, cmds};
 use emblem_testkit::{FakeClock, FakeHost};
 use objc2::rc::{Weak, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol as _, Sel};
 use objc2::{msg_send, sel};
 use serde_json::{Value, json};
 
@@ -36,6 +36,7 @@ pub(super) const TESTS: &[&str] = &[
     "live_work_a_video_the_page_floats_holds_a_tab_until_it_is_back",
     "live_work_a_pin_with_sound_outlives_leaving_its_space",
     "live_work_a_page_that_does_not_answer_is_held",
+    "live_work_a_muted_tab_plays_on_through_a_new_page_and_a_sleep",
 ];
 
 /// The pages, by path. `None`: not one of these.
@@ -408,6 +409,7 @@ pub(super) fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) 
         "live_work_a_video_the_page_floats_holds_a_tab_until_it_is_back" => floated,
         "live_work_a_pin_with_sound_outlives_leaving_its_space" => pinned,
         "live_work_a_page_that_does_not_answer_is_held" => hangs,
+        "live_work_a_muted_tab_plays_on_through_a_new_page_and_a_sleep" => muted,
         _ => return false,
     };
     match Browser::new(mtm, port, r) {
@@ -788,5 +790,84 @@ fn floated(b: &mut Browser, r: &mut Report) -> Res<()> {
     b.pump_for(1_000);
     // The sleeper asks WebKit itself, so it knows at once.
     check(r, !b.awake_after_an_hour(a)?, "asleep once it is back");
+    Ok(())
+}
+
+/// What WebKit says is muted in the view of `id` (`_WKMediaMutedState`).
+fn muted_bits(b: &Browser, id: TabId) -> Res<usize> {
+    let web = b.h.web(id).ok_or("no view")?;
+    if !web.respondsToSelector(sel!(_mediaMutedState)) {
+        return Err("this WebKit does not say what is muted".to_owned());
+    }
+    // SAFETY: the view answers the selector (just asked): no argument, an `NSUInteger`.
+    Ok(unsafe { msg_send![&*web, _mediaMutedState] })
+}
+
+/// Mute Tab (#6). WebKit says what it silenced; that nothing is heard is for ears.
+fn muted(b: &mut Browser, r: &mut Report) -> Res<()> {
+    let id = b.open("/live/sound")?;
+    let was = muted_bits(b, id)?;
+    b.click(id, "window.start()");
+    b.until("the sound is told", |b| b.holds(id, Tab::plays_sound))?;
+    b.ui("tab.mute", json!({ "id": id }))?;
+    b.pump_for(1_500);
+    check(
+        r,
+        was == 0 && muted_bits(b, id)? == 1,
+        "muted: its sound, and nothing else",
+    );
+    let state = b.eval(id, "window.c.state")?;
+    let on = b.holds(id, Tab::plays_sound);
+    check(
+        r,
+        state == "running" && on,
+        &format!("it plays on ({state}, still told as playing: {on})"),
+    );
+
+    // The camera's bit, set by someone else, is left as it is.
+    let web = b.h.web(id).ok_or("no view")?;
+    // SAFETY: the view answers the selector (`Capabilities::mute`): one `NSUInteger`, no answer.
+    let () = unsafe { msg_send![&*web, _setPageMuted: 3usize] };
+    b.ui("tab.mute", json!({ "id": id }))?;
+    check(
+        r,
+        muted_bits(b, id)? == 2,
+        "heard again: only the sound's bit changes",
+    );
+    b.ui("tab.mute", json!({ "id": id }))?;
+
+    // Another page, of another site, in the same tab.
+    b.said.clear();
+    let other = format!("http://localhost:{}/live/sound", b.h.port);
+    b.ui("tab.navigate", json!({ "id": id, "url": other }))?;
+    b.until("the other page loads", |b| {
+        b.said.contains(&format!("LoadFinished {{ tab: {id:?} }}"))
+    })?;
+    check(
+        r,
+        muted_bits(b, id)? & 1 == 1,
+        "still muted on another site's page",
+    );
+
+    // Asleep and awake again: a new view, muted before its page plays.
+    b.sound_over(id)?;
+    b.open("/live/plain")?;
+    b.answered(id)?;
+    check(
+        r,
+        !b.awake_after_an_hour(id)?,
+        "it sleeps when nothing plays",
+    );
+    b.said.clear();
+    b.select(id)?;
+    check(
+        r,
+        muted_bits(b, id)? & 1 == 1,
+        "its new view is muted at once",
+    );
+    b.until("it loads again", |b| {
+        b.said.contains(&format!("LoadFinished {{ tab: {id:?} }}"))
+    })?;
+    check(r, muted_bits(b, id)? & 1 == 1, "and after its page loaded");
     Ok(())
 }

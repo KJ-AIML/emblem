@@ -259,6 +259,10 @@ pub(crate) struct ProbeTab {
     pub icon: bool,
     /// The tab's page floats a video (picture in picture, `Tab::pip`).
     pub pip: bool,
+    /// The tab's page plays sound now, muted or not (`Tab::plays_sound`).
+    pub sound: bool,
+    /// The person muted the tab (`Tab::muted`).
+    pub muted: bool,
     /// How many pop-ups the tab's page tried to open without a gesture and were blocked
     /// (`Tab::blocked`; the URLs are not shown).
     pub blocked: usize,
@@ -391,6 +395,8 @@ impl Command for WindowProbe {
                     .and_then(IconKey::of)
                     .is_some_and(|k| st.icons.contains_key(&k)),
                 pip: t.pip,
+                sound: t.plays_sound(),
+                muted: t.muted,
                 blocked: t.blocked.len(),
                 dialogs: t.dialogs.iter().map(|d| d.kind.name()).collect(),
                 space: agent.then_some(space),

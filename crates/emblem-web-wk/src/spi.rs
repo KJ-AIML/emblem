@@ -76,13 +76,18 @@
 //!   the camera's and the microphone's are public) and `-[WKWebView _frames:]`, the tree of the page's
 //!   frames, those of other sites too (`_WKFrameTreeNode`: `info`, `childFrames`). All three measured on
 //!   macOS 27.2. `Capabilities::live_work` is `WKWebView` answering the three.
+//! - **Mute Tab** (#6, `Effect::SetMuted`): `-[WKWebView _setPageMuted:]`, a set of bits
+//!   (`_WKMediaMutedState`: 1 the page's sound, 2 its camera and microphone, 4 a shared screen), and
+//!   `_mediaMutedState`, which reads it. Only the first bit is changed, the others are given back as
+//!   they were. WebKit keeps the bits with the view, from one page to the next. `Capabilities::mute`
+//!   is `WKWebView` answering both.
 //!
 #![allow(unsafe_code)]
 
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, Sel};
 use objc2::{ClassType, msg_send, sel};
-use objc2_foundation::{NSArray, NSInteger, NSString};
+use objc2_foundation::{NSArray, NSInteger, NSString, NSUInteger};
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKPreferences, WKUserContentController, WKWebView,
 };
@@ -181,6 +186,41 @@ pub(crate) fn plays_sound(web: &WKWebView) -> bool {
         let on: Bool = unsafe { msg_send![web, _isPlayingAudio] };
         on.as_bool()
     }
+}
+
+/// The bit of `_WKMediaMutedState` that silences a page.
+const SOUND_MUTED: NSUInteger = 1;
+
+/// Can this WebKit silence a page (`set_muted`)?
+pub(crate) fn can_mute() -> bool {
+    let class = WKWebView::class();
+    class.responds_to(sel!(_mediaMutedState)) && class.responds_to(sel!(_setPageMuted:))
+}
+
+/// What `web` has muted, as WebKit's bits. `None` when this WebKit cannot say.
+fn muted_bits(web: &WKWebView) -> Option<NSUInteger> {
+    web.respondsToSelector(sel!(_mediaMutedState)).then(|| {
+        // SAFETY: the object answers the selector (checked just above); it takes no argument and
+        // returns an `NSUInteger` option set, on the main thread like every WKWebView call.
+        unsafe { msg_send![web, _mediaMutedState] }
+    })
+}
+
+/// Silences `web`'s pages, or lets them be heard. `false` when this WebKit cannot (nothing is
+/// called).
+pub(crate) fn set_muted(web: &WKWebView, muted: bool) -> bool {
+    let Some(now) = muted_bits(web).filter(|_| web.respondsToSelector(sel!(_setPageMuted:))) else {
+        return false;
+    };
+    let bits = if muted {
+        now | SOUND_MUTED
+    } else {
+        now & !SOUND_MUTED
+    };
+    // SAFETY: the object answers the selector (checked above); it takes one `NSUInteger` option set
+    // and returns nothing, on the main thread.
+    let () = unsafe { msg_send![web, _setPageMuted: bits] };
+    true
 }
 
 /// Does `web`'s page share the screen or a window now?

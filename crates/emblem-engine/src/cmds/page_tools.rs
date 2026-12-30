@@ -9,13 +9,16 @@
 //!   inspector): `Effect::Inspect`. Never for a private tab or a reading view.
 //! - `tab.stop {id?}` (⌘., UI and SCRIPT): `Effect::StopLoading`.
 //! - `tab.stopSound {id?}` (⇧⌘M): `Effect::PauseMedia`.
+//! - `tab.mute {id?, muted?}` (#6, UI and SCRIPT): `Event::TabMuted`, `Effect::SetMuted`. The page
+//!   plays on and is not heard. Unlike the others it needs no web view: a sleeping tab is muted
+//!   without waking it.
 //!
 //! **What a page tool acts on.** A web page in a tab that has its web view: a blank tab, an
 //! internal page and a reading view answer `Unavailable` (the words of `tab_menu`: "this tab has
 //! no page yet", "this is not a web page"), and so does a tab whose view sleeps. A private tab may
 //! be printed, saved and shared (the person chose to; Safari does the same) but never inspected
 //! (R4: the inspector would read and keep the page). Every page tool is for the window only
-//! (`Surfaces::UI`), but `tab.stop`: a script has no printer, no panel and no share picker, and
+//! (`Surfaces::UI`), but `tab.stop` and `tab.mute`: a script has no printer, no panel and no share picker, and
 //! must never choose a path to write.
 //!
 //! **Paths.** `page.exportPdf` and `page.savePage` with a `path` take only an absolute path of at
@@ -27,7 +30,7 @@
 //! The web engine gives WebKit `SAVE_TIMEOUT_MS` to make the file and answers a reason after it;
 //! once it has answered (or the view is gone) it never writes the file (P3e F1, PT-3).
 
-use emblem_domain::{BrowserState, Tab};
+use emblem_domain::{BrowserState, Event, Tab};
 use emblem_primitives::{DisabledReason, ErrorCode, SiteUrl, TabId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -49,6 +52,7 @@ pub(super) fn all() -> Vec<CommandSpec> {
         spec::<PageInspect>(),
         spec::<TabStop>(),
         spec::<TabStopSound>(),
+        spec::<TabMute>(),
     ]
 }
 
@@ -500,6 +504,79 @@ impl Command for TabStopSound {
         let tab = web_page(target(ctx, p.id)?, "stop the sound")?;
         ctx.effect(Effect::PauseMedia { tab: tab.id });
         Ok(Outcome::Ready(()))
+    }
+}
+
+// ---- tab.mute (#6) ----------------------------------------------------------------------------
+
+/// What `tab.mute` says when the web engine cannot mute.
+pub const CANNOT_MUTE: &str = "this system's web engine cannot mute a tab";
+
+/// `{ id?, muted? }`: the tab (the selected one when left out), and whether it is muted (the
+/// opposite of now when left out).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MuteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<TabId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+}
+
+/// What `tab.mute` answers.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub(crate) struct Muted {
+    /// Is the tab muted now?
+    pub muted: bool,
+}
+
+/// `tab.mute {id?, muted?}`: see the module docs. The mute is the tab's (`Tab::muted`): it stays
+/// through navigations, sleep and a relaunch. A tab the window shows aside (the Agent Space's, or
+/// the first space's beside it) is muted where it is.
+pub(crate) struct TabMute;
+
+impl Command for TabMute {
+    const ID: &'static str = "tab.mute";
+    const KIND: Kind = Kind::Action;
+    const ACCESS: Access = Access::Open;
+    const SURFACES: Surfaces = Surfaces::UI.union(Surfaces::SCRIPT);
+    type Params = MuteParams;
+    type Output = Muted;
+
+    fn examples() -> Vec<Example<MuteParams>> {
+        vec![
+            Example::ok(
+                MuteParams::default(),
+                "mute the selected tab, or let it be heard again",
+            ),
+            Example::err(
+                MuteParams {
+                    id: Some(TabId(99)),
+                    muted: Some(true),
+                },
+                ErrorCode::NotFound,
+                "no such tab",
+            ),
+        ]
+    }
+
+    fn run(ctx: &mut Ctx<'_>, p: MuteParams) -> Result<Outcome<Muted>, CmdError> {
+        let tab = match super::aside_tab(ctx, p.id) {
+            Some((_, tab)) => tab,
+            None => target(ctx, p.id)?,
+        };
+        web_address(tab, "mute")?;
+        if !ctx.caps().mute {
+            return Err(CmdError::new(ErrorCode::Unavailable, CANNOT_MUTE));
+        }
+        let (id, muted) = (tab.id, p.muted.unwrap_or(!tab.muted));
+        if muted != tab.muted {
+            ctx.emit(Event::TabMuted { id, muted });
+            if tab.life.has_view() {
+                ctx.effect(Effect::SetMuted { tab: id, muted });
+            }
+        }
+        Ok(Outcome::Ready(Muted { muted }))
     }
 }
 

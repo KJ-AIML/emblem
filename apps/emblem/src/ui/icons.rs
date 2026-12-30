@@ -46,11 +46,15 @@ pub enum Icon {
     Alert,
     /// The card that edits a bookmark (the asking pill, issue #7).
     Bookmark,
+    /// A tab that plays sound; a press mutes it (`tab_row::speaker`, #6).
+    Speaker,
+    /// A muted tab.
+    SpeakerOff,
 }
 
 impl Icon {
     /// Every icon, in the order of the enum.
-    pub const ALL: [Icon; 22] = [
+    pub const ALL: [Icon; 24] = [
         Icon::Sidebar,
         Icon::Back,
         Icon::Forward,
@@ -73,6 +77,8 @@ impl Icon {
         Icon::Microphone,
         Icon::Alert,
         Icon::Bookmark,
+        Icon::Speaker,
+        Icon::SpeakerOff,
     ];
 
     /// The asset path GPUI loads the icon by (`Assets::load`).
@@ -100,6 +106,8 @@ impl Icon {
             Icon::Microphone => "icons/microphone.svg",
             Icon::Alert => "icons/alert.svg",
             Icon::Bookmark => "icons/bookmark.svg",
+            Icon::Speaker => "icons/speaker.svg",
+            Icon::SpeakerOff => "icons/speaker-off.svg",
         }
     }
 
@@ -128,6 +136,8 @@ impl Icon {
             Icon::Microphone => include_bytes!("../../assets/icons/microphone.svg"),
             Icon::Alert => include_bytes!("../../assets/icons/alert.svg"),
             Icon::Bookmark => include_bytes!("../../assets/icons/bookmark.svg"),
+            Icon::Speaker => include_bytes!("../../assets/icons/speaker.svg"),
+            Icon::SpeakerOff => include_bytes!("../../assets/icons/speaker-off.svg"),
         }
     }
 
@@ -177,7 +187,7 @@ mod tests {
 
     #[test]
     fn every_icon_has_an_svg_with_a_view_box_and_no_script() {
-        assert_eq!(Icon::ALL.len(), 22);
+        assert_eq!(Icon::ALL.len(), 24);
         for icon in Icon::ALL {
             let svg = text(icon);
             assert!(!svg.is_empty(), "{icon:?}: not UTF-8 or empty");
@@ -199,9 +209,9 @@ mod tests {
     #[test]
     fn each_icon_has_its_own_path_and_its_own_file() {
         let paths: BTreeSet<&str> = Icon::ALL.iter().map(|i| i.path()).collect();
-        assert_eq!(paths.len(), 22, "no path twice");
+        assert_eq!(paths.len(), 24, "no path twice");
         let sources: BTreeSet<&[u8]> = Icon::ALL.iter().map(|i| i.svg()).collect();
-        assert_eq!(sources.len(), 22, "no two icons draw the same");
+        assert_eq!(sources.len(), 24, "no two icons draw the same");
         for icon in Icon::ALL {
             assert!(icon.path().starts_with("icons/"), "{icon:?}");
             assert!(icon.path().ends_with(".svg"), "{icon:?}");
@@ -240,9 +250,9 @@ mod tests {
             }
         }
         let listed = |dir: &str| Assets.list(dir).map(|l| l.len()).unwrap_or(usize::MAX);
-        assert_eq!(listed("icons"), 22);
-        assert_eq!(listed("icons/"), 22);
-        assert_eq!(listed(""), 22);
+        assert_eq!(listed("icons"), 24);
+        assert_eq!(listed("icons/"), 24);
+        assert_eq!(listed(""), 24);
         assert_eq!(listed("icons/c"), 3, "camera, chevron-down, close");
         assert_eq!(listed("fonts"), 0);
     }

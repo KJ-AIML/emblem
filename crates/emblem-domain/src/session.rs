@@ -81,6 +81,10 @@ pub struct SessionTab {
     /// older document has no such field and loads with `None`; the format stamp is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The person muted the tab (#6). Written only when it is, so a document with no muted tab is
+    /// the one an older Emblem wrote.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 fn is_columns(axis: &crate::tabs::SplitAxis) -> bool {
@@ -276,6 +280,7 @@ impl SessionDoc {
                 title: tab.title.clone(),
                 pinned: tab.pinned,
                 name: tab.name.clone(),
+                muted: tab.muted,
             });
         }
         // A pair is written only when both its pages are (R4: a private pair never is), by their
@@ -538,6 +543,7 @@ fn restore_strip(
         tab.title = stored.title;
         tab.pinned = stored.pinned;
         tab.name = stored.name;
+        tab.muted = stored.muted;
         if selected_index == Some(index) {
             selected = Some(tab.id);
         }
@@ -801,11 +807,13 @@ fn read_tab(entry: Value) -> Option<SessionTab> {
         Some(Value::String(name)) => crate::tabs::clean_tab_name(&name),
         _ => None,
     };
+    let muted = matches!(fields.remove("muted"), Some(Value::Bool(true)));
     Some(SessionTab {
         url: url.as_ref().and_then(without_credentials),
         title,
         pinned,
         name,
+        muted,
     })
 }
 
@@ -1134,6 +1142,7 @@ mod tests {
                 title: String::new(),
                 pinned: false,
                 name: None,
+                muted: false,
             }],
             selected: None,
             ..SessionDoc::default()
@@ -1212,6 +1221,28 @@ mod tests {
         let picked = restored.selected_tab().unwrap();
         assert_eq!(picked.title, "News");
         assert_strip_rules(&restored);
+    }
+
+    #[test]
+    fn a_muted_tab_comes_back_muted_and_an_old_document_loads_with_none() {
+        let mut quiet = titled(with_url(tab(1, Life::Active, 0), "https://a.example/"), "A");
+        quiet.muted = true;
+        let heard = titled(with_url(tab(2, Life::Record, 0), "https://b.example/"), "B");
+        let json = serde_json::to_string(&SessionDoc::capture(&strip(vec![quiet, heard], Some(1))))
+            .unwrap();
+        // Written for the muted tab only.
+        assert_eq!(json.matches(r#""muted""#).count(), 1, "{json}");
+        let muted = |json: &str| -> Vec<bool> {
+            let doc = SessionDoc::from_json(json.as_bytes()).unwrap();
+            let strip = doc.restore(&mut IdGen::default(), Millis(0));
+            strip.tabs.iter().map(|t| t.muted).collect()
+        };
+        assert_eq!(muted(&json), [true, false]);
+        // No field, or one that is not `true`: heard.
+        let old = r#"{"version":1,"selected":0,"tabs":[
+            {"url":"https://a.example/","title":"A","pinned":false},
+            {"url":"https://b.example/","title":"B","pinned":false,"muted":"yes"}]}"#;
+        assert_eq!(muted(old), [false, false]);
     }
 
     #[test]
@@ -1328,6 +1359,7 @@ mod tests {
             title: String::new(),
             pinned,
             name: None,
+            muted: false,
         };
         let doc = SessionDoc {
             version: 1,
@@ -1362,6 +1394,7 @@ mod tests {
                     title: String::new(),
                     pinned: false,
                     name: None,
+                    muted: false,
                 };
                 2
             ],

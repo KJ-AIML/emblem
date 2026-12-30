@@ -305,6 +305,11 @@ pub fn rows_for_chrome(state: &BrowserState, chrome: Chrome) -> Vec<Row<MenuActi
                 "Rename Tab\u{2026}",
                 MenuAction::RenameTab(tab.id),
             ));
+            rows.push(item_row(
+                &km,
+                if tab.muted { "Unmute Tab" } else { "Mute Tab" },
+                MenuAction::cmd("tab.mute"),
+            ));
         }
         if state.strip.tabs.len() > 1 {
             rows.push(item_row(
@@ -1204,5 +1209,13 @@ mod tests {
             pinned: true,
         });
         assert!(windows_rows(&st).iter().any(|r| r.label == "Unpin Tab"));
+
+        // A muted one, Mute Tab to Unmute Tab (#6).
+        assert!(has("Mute Tab"));
+        st.apply(&Event::TabMuted {
+            id: TabId(1),
+            muted: true,
+        });
+        assert!(windows_rows(&st).iter().any(|r| r.label == "Unmute Tab"));
     }
 }

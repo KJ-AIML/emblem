@@ -180,6 +180,11 @@ pub struct Tab {
     /// session like the title; a duplicated tab starts without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The person muted the tab (`tab.mute`, #6): its page plays on and is not heard. The tab's, not
+    /// the page's: it stays through navigations and sleep, and every view made for the tab gets it.
+    /// Kept in the session like the name; a duplicated tab starts without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
     pub pinned: bool,
     pub origin: TabOrigin,
     /// A private tab keeps nothing on disk (R4).
@@ -264,6 +269,7 @@ impl Tab {
             url: None,
             title: String::new(),
             name: None,
+            muted: false,
             pinned: false,
             origin: TabOrigin::User,
             private: false,
@@ -306,6 +312,12 @@ impl Tab {
     /// `BrowserState::readers`. It is never `Life::Internal`.
     pub fn is_reader(&self) -> bool {
         self.reader_source().is_some()
+    }
+
+    /// Does the tab's page play sound at this moment, muted or not? Not in the gap after it stopped,
+    /// which only keeps the tab awake (`Hold::quiet`).
+    pub fn plays_sound(&self) -> bool {
+        self.hold.audio && self.hold.quiet.is_none()
     }
 
     /// `Never` for a private tab and for a bench tab (R4), else `Always`.

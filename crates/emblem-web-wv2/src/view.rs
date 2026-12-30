@@ -178,6 +178,8 @@ pub(crate) enum PendingOp {
         reply: ReplyId,
     },
     SetZoom(u16),
+    /// The page is heard or not (`Effect::SetMuted`, #6).
+    SetMuted(bool),
     Find {
         query: FindQuery,
         case: bool,
@@ -999,6 +1001,16 @@ impl View {
         webview
             .and_then(|wv| wv.cast::<ICoreWebView2_9>().ok())
             .is_some_and(|wv9| is_panel_open(&wv9))
+    }
+
+    /// Does WebView2 say this page is muted? `None`: no page yet, or no answer.
+    pub(crate) fn is_muted(&self) -> Option<bool> {
+        let webview = self.inner.borrow().webview.clone()?;
+        let wv8 = webview.cast::<ICoreWebView2_8>().ok()?;
+        let mut muted = BOOL(0);
+        // SAFETY: reads a flag of a live `ICoreWebView2_8` on the UI thread.
+        unsafe { wv8.IsMuted(&mut muted) }.ok()?;
+        Some(muted.as_bool())
     }
 
     /// Runs `script` via CDP `Runtime.evaluate` with `userGesture: true` (test worlds only, R9).
@@ -3180,6 +3192,12 @@ fn execute_op(rc: &Rc<RefCell<ViewInner>>, op: PendingOp) {
                 let factor = (f64::from(permille) / 1000.0).clamp(0.25, 5.0);
                 // SAFETY: sets zoom factor on live `ICoreWebView2Controller`.
                 let _ok = unsafe { ctrl.SetZoomFactor(factor) };
+            }
+        }
+        PendingOp::SetMuted(muted) => {
+            if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+                // SAFETY: sets a property of a live `ICoreWebView2_8` on the UI thread.
+                let _ok = unsafe { wv8.SetIsMuted(muted) };
             }
         }
         PendingOp::Find {

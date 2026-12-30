@@ -422,6 +422,8 @@ pub(crate) fn capabilities_for(world: &World) -> Capabilities {
         // #114: sound from WebView2 itself, a capture from its permission request, text and floating
         // videos by asking the page (`live_work`).
         live_work: true,
+        // #6: `ICoreWebView2_8::IsMuted`, the interface that also tells of sound.
+        mute: true,
         // #8: not built here yet (parity G-17).
         clear_data: false,
     }
@@ -843,6 +845,13 @@ impl WvEngine {
     #[doc(hidden)]
     pub fn download_panel_open(&self, tab: TabId) -> bool {
         self.views.borrow().get(&tab).is_some_and(View::panel_open)
+    }
+
+    /// Does WebView2 say the page of `tab` is muted? `None`: no view, or no answer. For the live
+    /// tests.
+    #[doc(hidden)]
+    pub fn is_muted(&self, tab: TabId) -> Option<bool> {
+        self.views.borrow().get(&tab).and_then(View::is_muted)
     }
 
     /// Password forms flag hook (no-op until W5; `Capabilities::sign_in_forms == false`).
@@ -1588,6 +1597,13 @@ impl WebEngine for WvEngine {
             Effect::SetPageZoom { tab, permille } => {
                 if let Some(view) = self.views.borrow().get(tab) {
                     view.run_or_queue(PendingOp::SetZoom(*permille));
+                }
+                Ok(None)
+            }
+            Effect::SetMuted { tab, muted } => {
+                // A tab with no view: its next one is muted when it is made.
+                if let Some(view) = self.views.borrow().get(tab) {
+                    view.run_or_queue(PendingOp::SetMuted(*muted));
                 }
                 Ok(None)
             }

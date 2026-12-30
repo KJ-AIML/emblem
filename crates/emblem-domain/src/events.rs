@@ -61,6 +61,12 @@ pub enum Event {
         id: TabId,
         name: Option<String>,
     },
+    /// The person muted the tab, or let it be heard again (`tab.mute`, #6). In whichever space the
+    /// tab is, and with its persistence, like `TabRenamed`.
+    TabMuted {
+        id: TabId,
+        muted: bool,
+    },
     /// The tab's life changed. `surface` is the web view the engine just created for it; with
     /// `None`, a tab that still has a view keeps its surface, and a tab that no longer has one
     /// loses it. A life with a view is normalised by the selection when applied: the selected
@@ -618,6 +624,7 @@ impl Event {
             | Event::TabNavigated { id, .. }
             | Event::TabTitle { id, .. }
             | Event::TabRenamed { id, .. }
+            | Event::TabMuted { id, .. }
             | Event::TabLife { id, .. }
             | Event::TabHold { id, .. }
             | Event::Visited { tab: id, .. }
@@ -688,6 +695,7 @@ mod tests {
                 id,
                 name: Some("n".to_owned()),
             },
+            Event::TabMuted { id, muted: true },
             Event::TabLife {
                 id,
                 life: Life::Sleeping,

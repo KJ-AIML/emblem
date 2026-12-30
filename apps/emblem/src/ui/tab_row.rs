@@ -10,6 +10,10 @@
 //! - The selected tab shows its site (`site_identity::of`): the registrable domain in strong ink,
 //!   the subdomain dimmed, and "Not secure" for a page that is not `https`.
 //!
+//! A tab that plays sound, or is muted, has a speaker between its tile and its title (`speaker`, #6):
+//! a press mutes the tab or lets it be heard again. Not at the row's end, where the × comes up under
+//! the pointer.
+//!
 //! A tab whose page had pop-ups blocked shows "⧉ N" beside its title (`blocked_popups::badge`).
 //!
 //! **Titlebar (P3c).** The window's titlebar is transparent: the traffic lights are drawn over the
@@ -31,8 +35,8 @@ use emblem_domain::{BrowserState, IconKey, Life, Tab, site_identity};
 use emblem_primitives::TabId;
 use gpui::{
     AnyElement, App, Background, BoxShadow, Context, Div, Entity, FontWeight, Hsla, Image,
-    ImageFormat, MouseButton, MouseDownEvent, ObjectFit, SharedString, WeakEntity, Window, div,
-    hsla, img, linear_color_stop, linear_gradient, prelude::*, px,
+    ImageFormat, MouseButton, MouseDownEvent, ObjectFit, SharedString, Stateful, WeakEntity,
+    Window, div, hsla, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use serde_json::{Value, json};
 
@@ -764,6 +768,70 @@ const fn row_pad_right(hovered: bool) -> f32 {
     }
 }
 
+/// The speaker of `t` (#6): crossed out for a muted tab, whether it plays or not; the plain one while
+/// its page plays; none for the others.
+fn speaker_icon(t: &Tab) -> Option<Icon> {
+    if t.muted {
+        Some(Icon::SpeakerOff)
+    } else {
+        t.plays_sound().then_some(Icon::Speaker)
+    }
+}
+
+/// The speaker's square and the glyph in it, in points.
+const SPEAKER_BOX: f32 = 18.;
+const SPEAKER_GLYPH: f32 = 12.;
+
+/// The speaker of `t` as a button: a press runs `tab.mute`, and does not select the tab.
+fn speaker(t: &Tab, hands: Hands<'_>) -> Option<Stateful<Div>> {
+    let glyph = speaker_icon(t)?;
+    let id = t.id;
+    let (browser, root) = (hands.browser.clone(), hands.root.clone());
+    let hover = hands.hover;
+    Some(
+        div()
+            .id(("speaker", id.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(SPEAKER_BOX))
+            .rounded(px(ICON_R + 1.))
+            .hover(move |s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                guard_hook(move |_: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    run(
+                        &browser,
+                        &root,
+                        "tab.mute",
+                        json!({ "id": id.0 }),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .child(icon(
+                glyph,
+                px(SPEAKER_GLYPH),
+                Hsla::from(hands.theme.ink_dim),
+            )),
+    )
+}
+
+/// The speaker in a row: its square reaches into the gaps beside it, so that the glyph is as far from
+/// the tile and the title as they are from each other.
+fn row_speaker(t: &Tab, hands: Hands<'_>) -> Option<Stateful<Div>> {
+    let reach = (SPEAKER_BOX - SPEAKER_GLYPH) / 2.;
+    speaker(t, hands).map(|s| s.mx(px(-reach)))
+}
+
+/// The speaker in the corner of a pinned tile, the one no dot is in.
+fn pin_speaker(t: &Tab, hands: Hands<'_>) -> Option<Stateful<Div>> {
+    speaker(t, hands).map(|s| s.absolute().right(px(1.)).bottom(px(1.)))
+}
+
 /// Is the tab drawn dimmed, as asleep: it has no web view and is not a tab that never has one for
 /// a reason other than sleep? An internal page has no web view either, but the window draws it; a
 /// blank tab has none until its first navigation (P6 F3: `Life::Record` with no address), and a
@@ -866,6 +934,12 @@ pub(super) fn tab(
     let side = matches!(look, Look::Side | Look::Pin);
     // A sidebar row (not a tile) has the close button laid over its end.
     let closes_over = look == Look::Side && !t.pinned;
+    let hands = Hands {
+        theme,
+        hover,
+        browser,
+        root,
+    };
     let group = SharedString::from(format!("tab-{}", id.0));
     let base = div()
         .id(("tab", id.0))
@@ -979,15 +1053,18 @@ pub(super) fn tab(
                     d.child(private_dot(theme))
                 })
                 .children(crate::ui::capture::dot(t, theme))
+                .children(pin_speaker(t, hands))
                 .into_any_element();
         }
         return base
             .relative()
             .flex_none()
-            .w(px(30.))
+            // Room for the speaker beside the icon: over it, the two could not be told apart.
+            .w(px(if speaker_icon(t).is_some() { 50. } else { 30. }))
             .justify_center()
             .child(tile)
             .children(crate::ui::capture::dot(t, theme))
+            .children(row_speaker(t, hands))
             .into_any_element();
     }
     // The top strip keeps its "×"; the sidebar's rows have the close icon, shown on hover.
@@ -1067,6 +1144,7 @@ pub(super) fn tab(
             grow_top_tab(d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
         })
         .child(tile)
+        .children(row_speaker(t, hands))
         .child(text)
         .when(mark(t, look) == Some(Mark::Word), |d| {
             d.child(
@@ -1274,9 +1352,9 @@ fn close_pair(
     }
 }
 
-/// What every part of a sidebar pair row draws and runs with.
+/// What a button of a row draws and runs with.
 #[derive(Clone, Copy)]
-struct PairHands<'a> {
+struct Hands<'a> {
     theme: Theme,
     hover: Hsla,
     browser: &'a Entity<Browser>,
@@ -1291,7 +1369,7 @@ fn pair_button(
     glyph: Icon,
     group: SharedString,
     command: (&'static str, Value),
-    hands: PairHands<'_>,
+    hands: Hands<'_>,
 ) -> AnyElement {
     let (browser, root) = (hands.browser.clone(), hands.root.clone());
     let (rest, raised) = close_opacity();
@@ -1333,7 +1411,7 @@ fn pair_half(
     look: Look,
     favicon: Option<Arc<Image>>,
     ink: gpui::Rgba,
-    hands: PairHands<'_>,
+    hands: Hands<'_>,
 ) -> AnyElement {
     let id = t.id;
     let group = SharedString::from(format!("pair-half-{}", id.0));
@@ -1393,6 +1471,7 @@ fn pair_half(
             }
         }))
         .child(tile(t, look, hands.theme, favicon, ink))
+        .children(row_speaker(t, hands))
         .child(
             div()
                 .flex_1()
@@ -1446,6 +1525,12 @@ pub(super) fn pair_tab(
     let tint = tints(look, theme);
     let hover = tint.hover;
     let side = look == Look::Side;
+    let hands = Hands {
+        theme,
+        hover,
+        browser,
+        root,
+    };
     let title: SharedString = crate::ui::split_view::pair_label(&title_of(l), &title_of(r)).into();
     let target = crate::ui::split_view::pair_click_target(l, r);
     let group = SharedString::from(format!("pair-{}", l.id.0));
@@ -1561,12 +1646,6 @@ pub(super) fn pair_tab(
             grow_top_tab(d.flex_1().min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)))
         })
         .when(side, |d| {
-            let hands = PairHands {
-                theme,
-                hover,
-                browser,
-                root,
-            };
             d.child(pair_half(
                 l,
                 r.id,
@@ -1611,7 +1690,9 @@ pub(super) fn pair_tab(
         })
         .when(!side, |d| {
             d.child(tile(l, look, theme, favicons.0.clone(), ink))
+                .children(row_speaker(l, hands))
                 .child(tile(r, look, theme, favicons.1.clone(), ink))
+                .children(row_speaker(r, hands))
                 .child(
                     div()
                         .flex()
@@ -1979,6 +2060,29 @@ mod tests {
         // The sidebar's rows use it, the strip keeps its ×.
         let row = squashed_fn("pub(super) fn tab(", "/// The mark of a private tab's tile");
         assert!(row.contains("close_button(id,group,theme,hover,browser,root)"));
+    }
+
+    /// #6: which speaker a tab has, and that it is a button of its own, before the title: the × comes
+    /// up at the row's end under the pointer, and a press meant for the speaker would close the tab.
+    #[test]
+    fn a_tab_that_plays_or_is_muted_has_a_speaker_before_its_title() {
+        let mut t = tab_at(Some("https://a.example/"), "A");
+        assert_eq!(speaker_icon(&t), None);
+        t.hold.audio = true;
+        assert_eq!(speaker_icon(&t), Some(Icon::Speaker));
+        t.muted = true;
+        assert_eq!(speaker_icon(&t), Some(Icon::SpeakerOff));
+        // It stopped, and is only kept awake for a while: muted it still says so, else nothing.
+        t.hold.quiet = Some(emblem_primitives::ReplyId(1));
+        assert_eq!(speaker_icon(&t), Some(Icon::SpeakerOff));
+        t.muted = false;
+        assert_eq!(speaker_icon(&t), None);
+
+        let button = squashed_fn("fn speaker(", "/// The speaker in a row");
+        assert!(button.contains("cx.stop_propagation()"), "{button}");
+        assert!(button.contains("\"tab.mute\""), "{button}");
+        let row = squashed_fn("pub(super) fn tab(", "/// The mark of a private tab's tile");
+        assert!(row.contains(".child(tile).children(row_speaker(t,hands)).child(text)"));
     }
 
     /// P6 tuning ruling: a long title uses the whole row at rest (it was cut 26 pt early because the

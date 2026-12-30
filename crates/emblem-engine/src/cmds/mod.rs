@@ -179,7 +179,7 @@ pub(crate) use live_work::can_be_asked;
 pub use live_work::{LIVE_WORK_SCRIPT, LIVE_WORK_WORD_UNITS, LiveWorkAnswer};
 pub(crate) use page::text_answer;
 pub use page::{EDITING_TIMEOUT_MS, MAX_PAGE_TEXT_UNITS, page_editing_script, page_text_script};
-pub use page_tools::{SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
+pub use page_tools::{CANNOT_MUTE, SAVE_BACKSTOP_MS, SAVE_TIMEOUT_MS, suggested_file_name};
 pub use pip::{NO_PIP_MESSAGE, NO_VIDEO_PAGE};
 pub use profiles::{CLOSE_PRIVATE_FIRST, DOWNLOADS_STOPPED, MAX_PROFILES};
 pub use reader::{NO_READER_MESSAGE, page_script as reader_page_script};

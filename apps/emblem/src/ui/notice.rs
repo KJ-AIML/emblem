@@ -131,6 +131,11 @@ pub const PIP_NO_VIDEO: &str = "No playing video on this page.";
 pub const NO_WEB_PAGE: &str = "This tab has no web page to copy.";
 /// Rename Tab… refused: the tab has no web page (an internal page, a blank tab).
 pub const NO_WEB_PAGE_TO_RENAME: &str = "This tab has no web page to rename.";
+/// Mute Tab refused: the tab has no web page.
+pub const NO_WEB_PAGE_TO_MUTE: &str = "This tab has no web page to mute.";
+/// Mute Tab refused: the system's web engine lost, or never had, what it takes (#6).
+pub const MUTE_MISSING: &str = "Mute Tab isn't available with this version of macOS.";
+pub const MUTE_MISSING_PC: &str = "Mute Tab isn't available with this version of WebView2.";
 
 /// What is said when Paste and Go finds no text on the clipboard.
 pub const PASTE_EMPTY: &str = "The clipboard has no address or search to open.";
@@ -483,6 +488,11 @@ pub fn error_text_for(command: &str, code: ErrorCode, message: &str, pc: bool) -
                 return Some(NO_WEB_PAGE.to_owned());
             }
             "tab.rename" => return Some(NO_WEB_PAGE_TO_RENAME.to_owned()),
+            "tab.mute" if message == emblem_engine::cmds::CANNOT_MUTE => {
+                let missing = if pc { MUTE_MISSING_PC } else { MUTE_MISSING };
+                return Some(missing.to_owned());
+            }
+            "tab.mute" => return Some(NO_WEB_PAGE_TO_MUTE.to_owned()),
             "tab.closeOthers" => return Some(NO_OTHER_TAB.to_owned()),
             _ => {}
         }
@@ -1869,6 +1879,18 @@ mod tests {
             .as_deref(),
             Some(NO_WEB_PAGE_TO_RENAME)
         );
+        // Mute Tab: the speaker shows it worked; what is refused is said, and why.
+        assert_eq!(say("tab.mute", &Ok(json!({ "muted": true }))), None);
+        let no_page = err(ErrorCode::Unavailable, "mute: this is not a web page");
+        assert_eq!(
+            say("tab.mute", &no_page).as_deref(),
+            Some(NO_WEB_PAGE_TO_MUTE)
+        );
+        let missing = err(ErrorCode::Unavailable, emblem_engine::cmds::CANNOT_MUTE);
+        for (pc, want) in [(false, MUTE_MISSING), (true, MUTE_MISSING_PC)] {
+            let said = for_result_for("tab.mute", &missing, pc).map(|n| n.text);
+            assert_eq!(said.as_deref(), Some(want));
+        }
         // Opening and closing say nothing when they work (the window changes), except that
         // Reopen Closed Tab keeps the last 20: more closed than that is said once.
         assert_eq!(say("tab.duplicate", &Ok(json!({ "id": 4 }))), None);

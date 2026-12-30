@@ -4545,6 +4545,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("page.inspect", &[Surface::Ui]),
     ("tab.stop", &[Surface::Ui, Surface::Script]),
     ("tab.stopSound", &[Surface::Ui]),
+    ("tab.mute", &[Surface::Ui, Surface::Script]),
     ("tab.copyMarkdownLink", &[Surface::Ui]),
     ("tab.rename", &[Surface::Ui, Surface::Script]),
     // P4: passwords, behind the `passwords` flag. Never on the script surface (R3): the window's,
@@ -4613,7 +4614,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
         assert_eq!(on, *surfaces, "{id}");
     }
     assert_eq!(registry.len(), EXPECTED.len());
-    assert_eq!(registry.len(), 167);
+    assert_eq!(registry.len(), 168);
     let probe = registry.get("window.probe").ok_or("no probe")?;
     assert_eq!(probe.kind(), emblem_engine::Kind::Query);
     Ok(())
@@ -7958,6 +7959,13 @@ fn example_world(id: &str) -> Res<World> {
             agent_frames: true,
             agent_js_input: true,
             agent_trusted_input: true,
+            ..Default::default()
+        });
+    }
+    if id == "tab.mute" {
+        // A web engine that can mute (#6).
+        w.web = FakeWeb::with_caps(emblem_engine::Capabilities {
+            mute: true,
             ..Default::default()
         });
     }
