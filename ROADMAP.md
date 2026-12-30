@@ -17,7 +17,7 @@ The live state is the pinned issue [#1 "Where we are: phase status"](https://git
 
 ## Released
 
-0.1.0 (2026-11-29) to **0.1.14** (2026-12-30) on the Mac; what each one brought is in its [release notes](https://github.com/KJ-AIML/emblem/releases) and in `log/devlog/*-release-*.md`. The last Windows build is the [preview of 0.1.6](https://github.com/KJ-AIML/emblem/releases/tag/v0.1.6-win-preview.1); Windows goes on with 0.1.9.
+0.1.0 (2026-11-29) to **0.1.15** (2026-12-30) on the Mac; what each one brought is in its [release notes](https://github.com/KJ-AIML/emblem/releases) and in `log/devlog/*-release-*.md`. The last Windows build is the [preview of 0.1.6](https://github.com/KJ-AIML/emblem/releases/tag/v0.1.6-win-preview.1); Windows goes on with 0.1.9.
 
 ## 0.1.0: the Mac browser (milestone `v0.1.0`)
 
