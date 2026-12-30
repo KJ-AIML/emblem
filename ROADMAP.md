@@ -40,7 +40,7 @@ Owner decisions and checks: [#16](https://github.com/KJ-AIML/emblem/issues/16).
 ## 0.2: several windows (milestone `v0.2.0`)
 
 - Updater polish (menu states, release notes in Settings).
-- P5b split view: done, behind the flag `split_view` ([#28](https://github.com/KJ-AIML/emblem/issues/28)); the hand checks left on Windows are [#102](https://github.com/KJ-AIML/emblem/issues/102).
+- P5b split view: done, on by default since 0.1.15 (ADR-016; [#28](https://github.com/KJ-AIML/emblem/issues/28)); the hand checks left on Windows are [#102](https://github.com/KJ-AIML/emblem/issues/102).
 - P5b several windows (`⌘N`, a tab dragged from one to another): done on macOS, behind the flag `several_windows` ([#29](https://github.com/KJ-AIML/emblem/issues/29)); Windows still draws one window (`G-18`).
 - Plan: `docs/plans/2026-11-24-emblem-p5b-split-windows-plan.md`.
 

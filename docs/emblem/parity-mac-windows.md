@@ -113,7 +113,7 @@ Legend: ✅ done and driven at least once · 🟡 done in code, not driven with 
 | Right-click menu of a page | ✅ (adjusted) | 🟡 (adjusted via `ContextMenuRequested`, drawn by Emblem; background tabs on `Ctrl`/middle-click) | G-09 |
 | Installer, uninstall, shortcuts | ✅ (a zip you drop in `/Applications`) | 🟡 (setup exe and zip, per user; SmartScreen warns) | D-17 |
 | Update notice from the daily check | ✅ (new in 0.1.1) | ⬜ | G-04 |
-| Split view (flag, off by default; #28, plan `docs/plans/2026-12-11-emblem-split-view-plan.md`) | ✅ (hand-tested by the owner; a split survives a relaunch) | 🟡 (same shared code; Ctrl+Alt+N, App Menu rows; clicks and element full screen with two pages work, #102; the keys are not yet checked by hand) | D-06 |
+| Split view (on by default since 0.1.15, ADR-016; #28, plan `docs/plans/2026-12-11-emblem-split-view-plan.md`) | ✅ (hand-tested by the owner; a split survives a relaunch) | 🟡 (same shared code; Ctrl+Alt+N, App Menu rows; clicks and element full screen with two pages work, #102; the keys are not yet checked by hand: #102, before a Windows build with the new default is released) | D-06 |
 | The window's look: Classic, Soft, Space Light, with a strength (Settings > Appearance) | ✅ (driven 2026-12-28) | 🟡 (same shared code, not run) | Shared code, no difference |
 | New Tab customisation (drawer, backgrounds, local wallpaper, pinned and hidden shortcuts) | ✅ (driven on the Mac 2026-12-02) | 🟡 (follow-ups from #42 resolved: classic 2×4 at rest, legible dark pill over photos, 8192×8192 header check) | Shared code, PR #60 |
 | New Tab shortcuts of each Space (with Spaces on; the look stays shared) | ✅ (driven 2026-12-28) | 🟡 (same shared code, not run) | Shared code, no difference |

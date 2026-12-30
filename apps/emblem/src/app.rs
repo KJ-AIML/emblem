@@ -3869,10 +3869,14 @@ mod tests {
                     // Emblem > Welcome… (issue #4) opens a page no key opens: Search has none.
                     let welcome = command.id == "page.open"
                         && command.params == Some(crate::menu::WELCOME_PARAMS);
+                    // Focus Other Page (#28): Left and Right have the keys.
+                    let other = command.id == "split.focus"
+                        && command.params == Some(crate::menu::FOCUS_OTHER_PARAMS);
                     assert!(
                         keymap.iter().any(|(_, c)| c == command)
                             || NO_SHORTCUT_BY_CONVENTION.contains(&command.id)
-                            || welcome,
+                            || welcome
+                            || other,
                         "{command:?} has no shortcut"
                     );
                 }
@@ -3905,6 +3909,11 @@ mod tests {
         "tab.copyMarkdownLink",
         // #6: nor for Mute Tab.
         "tab.mute",
+        // #28: nor for these four of split view.
+        "split.swap",
+        "split.rotate",
+        "split.separate",
+        "split.closeBoth",
     ];
 
     #[test]

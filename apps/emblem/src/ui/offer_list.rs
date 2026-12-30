@@ -793,6 +793,7 @@ mod tests {
             gpui::size(px(808.), px(600.)),
         );
         let whole = Frame::of(b);
+        state.settings.flags.split_view = false;
         assert_eq!(Frame::anchor(&state, b), whole, "flag off: the slot");
         state.settings.flags.split_view = true;
         let pane = split_view::panes(
