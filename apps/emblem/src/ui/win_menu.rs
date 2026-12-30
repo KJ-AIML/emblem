@@ -1019,6 +1019,7 @@ mod tests {
 
         let registry = Registry::build(cmds::all()).unwrap();
         let mut st = BrowserState::default();
+        st.settings.flags.split_view = false;
         let mut t1 = Tab::new(TabId(1), Millis(1));
         t1.url = SiteUrl::parse("https://example.com/").ok();
         st.apply(&Event::TabOpened(t1));

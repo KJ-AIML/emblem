@@ -371,9 +371,9 @@ mod tests {
     #[test]
     fn split_view_takes_ctrl_alt_n_and_never_ctrl_arrows() {
         let km = pc();
-        let off = Flags::default();
-        let on = Flags {
-            split_view: true,
+        let on = Flags::default();
+        let off = Flags {
+            split_view: false,
             ..Flags::default()
         };
         assert_eq!(

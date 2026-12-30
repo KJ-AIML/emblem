@@ -71,7 +71,7 @@
 //! - `vault` (P4, behind the `passwords` flag): the sixteen `vault.*` commands, UI or internal only
 //!   (R3: `Registry::build` refuses one on the script surface), and what the forms script reports
 //!   (`vault::on_web_event`, from `tab.webEvent`);
-//! - `split` (#28, behind the `split_view` flag): the six `split.*` commands (`split.open`,
+//! - `split` (#28, with the `split_view` flag, on by default): the six `split.*` commands (`split.open`,
 //!   `focus`, `swap`, `separate`, `closeBoth`, `resize`), UI and SCRIPT; two pages side by side;
 //! - `windows` (#29, behind the `several_windows` flag): `window.new`, `focus`, `close`, `reopen`,
 //!   `list`, `setFrame` and `tab.moveToWindow`; the windows themselves are the app's to draw.

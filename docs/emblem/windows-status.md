@@ -35,6 +35,10 @@ Based on `main`: `22c89e2` (PR #49 S0–S4 at `c43edd9`, PR #51 W4 downloads at 
 - Shared code only, no OS branch: `ui/theme.rs` (`Finish`, `frame_colours`, `chrome_theme`, `card_shadows`), `ui/window.rs`, `ui/tab_row.rs`, `ui/foot.rs`, `ui/field.rs`, `ui/pages/settings.rs`, and `window_style` and `tint_strength` in `emblem-blueprint`.
 - **Please check on Windows:** Classic looks as it did. In Soft and Space Light the shadow of the page's card shows around a web page (WebView2 must not cover it), its two bottom corners show no patch of another colour, and the caption buttons are readable on every colour. In Settings, Tab, Space, Return and Esc work as before.
 
+**Shared code, 2026-12-30; to check on Windows before the next release (Mac agent, `feat/split-view-default`, ADR-016, #102):** split view is on by default, in old profiles too (once).
+- **Please check first, with a real keyboard:** AltGr+N on a layout that types a letter with it (Polish: ń). `match_key` sees Ctrl+Alt+N and has no test for AltGr, so it may split the page in place of the letter. If it does, fix that before a Windows build goes out.
+- Then the other rows of #102: Ctrl+Alt+N splits, Ctrl+Left and Ctrl+Right still move by word in text boxes.
+
 **Done on the Mac 2026-12-30; built for Windows, not run there (Mac agent, `feat/mute-tab`, #6, G-19):** Mute Tab, and a speaker on a tab that plays.
 - `Effect::SetMuted` is `ICoreWebView2_8::SetIsMuted`, queued like the zoom while a view is being made (`PendingOp::SetMuted`). The Mac only type-checked it.
 - **Please check on Windows:** `live_work_a_muted_tab_plays_on_through_a_new_page_and_a_sleep`; then by ear, a playing video: Mute Tab in the tab's menu silences it and it plays on, the speaker on the row and on a pin does the same and neither selects nor closes the tab, a new page in the tab is silent from its first sound, and the mute is there after a relaunch.

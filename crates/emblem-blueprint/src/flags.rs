@@ -73,9 +73,9 @@ pub struct Flags {
     /// nothing gets the device until the person presses Allow.
     pub site_permissions: bool,
     /// Split view (#28): two pages side by side in one window, Tabs > Split Current Page (⌥⌘N).
-    /// Off by default (R6): with it off there is no menu item and no key (the chords reach the
-    /// page), and saved pairs are drawn as two plain tabs and kept; the split commands answer
-    /// `Unavailable`.
+    /// **On by default** since 0.1.15 (ADR-016: it graduated). With it off there is no menu item and
+    /// no key (the chords reach the page), and saved pairs are drawn as two plain tabs and kept; the
+    /// split commands answer `Unavailable`.
     pub split_view: bool,
     /// Several windows (#29): File > New Window (⌘N), each window with its own tabs and its own
     /// current Space. Off by default (R6): with it off there is no menu item and no key (⌘N reaches
@@ -108,7 +108,7 @@ impl<'de> Deserialize<'de> for Flags {
 /// The flags that graduated (ADR-013): on by default, and turned on once in a profile that was
 /// written before they graduated (`Settings::graduated` records it, so the person's later choice
 /// stands). Every other flag is off until turned on (R6).
-pub const GRADUATED: [&str; 1] = ["site_permissions"];
+pub const GRADUATED: [&str; 2] = ["site_permissions", "split_view"];
 
 impl Default for Flags {
     fn default() -> Self {
@@ -125,7 +125,7 @@ impl Default for Flags {
             tab_switching: false,
             passwords: false,
             site_permissions: true,
-            split_view: false,
+            split_view: true,
             several_windows: false,
         }
     }
@@ -134,8 +134,10 @@ impl Default for Flags {
 impl Flags {
     /// Turns the graduated flag `name` on (ADR-013); any other name changes nothing.
     pub fn graduate(&mut self, name: &str) {
-        if name == "site_permissions" {
-            self.site_permissions = true;
+        match name {
+            "site_permissions" => self.site_permissions = true,
+            "split_view" => self.split_view = true,
+            _ => {}
         }
     }
 }
@@ -376,12 +378,15 @@ mod tests {
                 .iter()
                 .find(|(n, _)| n == &name)
                 .expect("a graduated flag is a flag");
-            let mut off = Flags {
+            let mut flags = Flags {
                 site_permissions: false,
+                split_view: false,
                 ..Flags::default()
             };
-            off.graduate(name);
-            assert!(get(&off), "{name}");
+            flags.graduate(name);
+            assert!(get(&flags), "{name}");
+            let on = Flags::all().iter().filter(|(_, get)| get(&flags)).count();
+            assert_eq!(on, 1, "{name} and no other");
         }
     }
 
@@ -654,10 +659,10 @@ mod tests {
     }
 
     #[test]
-    fn split_view_defaults_false_with_its_settings_switch() {
-        // R6: split view is off until the person turns it on.
-        assert!(!Flags::default().split_view);
-        assert!(!crate::Settings::default().flags.split_view);
+    fn split_view_defaults_on_with_its_settings_switch() {
+        // ADR-016: it graduated. One tab looks as it did; a pair takes a drag, a key or a menu item.
+        assert!(Flags::default().split_view);
+        assert!(crate::Settings::default().flags.split_view);
         assert_eq!(Flags::all().len(), 14);
         for bad in [r#"{}"#, r#"{"split_view":"yes"}"#, r#"{"split_view":1}"#] {
             let flags: Flags = serde_json::from_str(bad).unwrap();
@@ -742,6 +747,7 @@ mod tests {
         // once is `Settings`' job (ADR-013, `Settings::graduated`).
         let all_off = Flags {
             site_permissions: false,
+            split_view: false,
             ..Flags::default()
         };
         let flags: Flags = serde_json::from_str(r#"{"future":true}"#).unwrap();

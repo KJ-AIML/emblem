@@ -1,4 +1,5 @@
-//! Split view (#28): two pages side by side in one window, behind the `split_view` flag (R6).
+//! Split view (#28): two pages side by side in one window, with the `split_view` flag (on by default,
+//! ADR-016).
 //!
 //! - **`split.open {tab?}`**: pairs the selected tab with `tab`, or, without `tab`, with a blank
 //!   tab of the same kind opened right of it (after any pair), which it selects and gives the
@@ -160,17 +161,15 @@ impl Command for SplitOpen {
 
     fn examples() -> Vec<Example<OpenParams>> {
         vec![
-            Example::err(
+            Example::ok(
                 OpenParams::default(),
-                ErrorCode::Unavailable,
-                "split view is off (it is by default). With it on: a blank tab of the same kind right of the selected one, paired with it, selected, the address field focused (⌥⌘N; Ctrl+Alt+N on a PC)",
+                "a blank tab of the same kind right of the selected one, paired with it, selected, the address field focused (⌥⌘N; Ctrl+Alt+N on a PC)",
             ),
-            Example::err(
+            Example::ok(
                 OpenParams {
                     tab: Some(TabId(2)),
                 },
-                ErrorCode::Unavailable,
-                "with split view on, the selected tab and tab 2 side by side",
+                "the selected tab and tab 2 side by side",
             ),
         ]
     }
@@ -240,23 +239,21 @@ impl Command for SplitJoin {
 
     fn examples() -> Vec<Example<JoinParams>> {
         vec![
-            Example::err(
+            Example::ok(
                 JoinParams {
                     tab: TabId(1),
                     with: TabId(2),
                     side: JoinSide::Right,
                 },
-                ErrorCode::Unavailable,
-                "split view is off. With it on: tab 1 moves right of tab 2, pairs with it, and is selected",
+                "tab 1 moves right of tab 2, pairs with it, and is selected",
             ),
-            Example::err(
+            Example::ok(
                 JoinParams {
                     tab: TabId(2),
                     with: TabId(1),
                     side: JoinSide::Left,
                 },
-                ErrorCode::Unavailable,
-                "with split view on: tab 2 moves left of tab 1, pairs with it, and is selected",
+                "tab 2 moves left of tab 1, pairs with it, and is selected",
             ),
         ]
     }
@@ -356,20 +353,17 @@ impl Command for SplitFocus {
 
     fn examples() -> Vec<Example<FocusParams>> {
         vec![
-            Example::err(
+            Example::ok(
                 FocusParams { side: Side::Left },
-                ErrorCode::Unavailable,
-                "split view is off. With it on and a pair on screen: the left page is selected (⌃←; no key on a PC)",
+                "with a pair on screen: the left page is selected (⌃←; no key on a PC)",
             ),
-            Example::err(
+            Example::ok(
                 FocusParams { side: Side::Right },
-                ErrorCode::Unavailable,
-                "with split view on: the right page (⌃→; no key on a PC)",
+                "the right page (⌃→; no key on a PC)",
             ),
-            Example::err(
+            Example::ok(
                 FocusParams { side: Side::Other },
-                ErrorCode::Unavailable,
-                "with split view on: the page that is not focused",
+                "the page that is not focused",
             ),
         ]
     }
@@ -416,17 +410,15 @@ impl Command for SplitSwap {
 
     fn examples() -> Vec<Example<SwapParams>> {
         vec![
-            Example::err(
+            Example::ok(
                 SwapParams::default(),
-                ErrorCode::Unavailable,
-                "split view is off. With it on and a pair on screen: the two pages change sides",
+                "with a pair on screen: the two pages change sides",
             ),
-            Example::err(
+            Example::ok(
                 SwapParams {
                     tab: Some(TabId(3)),
                 },
-                ErrorCode::Unavailable,
-                "split view is off. With it on: the pair tab 3 is in swaps sides, on screen or not",
+                "the pair tab 3 is in swaps sides, on screen or not",
             ),
         ]
     }
@@ -482,10 +474,9 @@ impl Command for SplitRotate {
     }
 
     fn examples() -> Vec<Example<NoParams>> {
-        vec![Example::err(
+        vec![Example::ok(
             NoParams {},
-            ErrorCode::Unavailable,
-            "split view is off. With it on and a pair on screen: flips between side-by-side (columns) and stacked (rows)",
+            "with a pair on screen: flips between side-by-side (columns) and stacked (rows)",
         )]
     }
 
@@ -523,17 +514,15 @@ impl Command for SplitSeparate {
 
     fn examples() -> Vec<Example<SeparateParams>> {
         vec![
-            Example::err(
+            Example::ok(
                 SeparateParams::default(),
-                ErrorCode::Unavailable,
-                "split view is off. With it on and a pair on screen: two plain tabs again, the focused one stays selected",
+                "with a pair on screen: two plain tabs again, the focused one stays selected",
             ),
-            Example::err(
+            Example::ok(
                 SeparateParams {
                     tab: Some(TabId(3)),
                 },
-                ErrorCode::Unavailable,
-                "split view is off. With it on: the pair tab 3 is in becomes two plain tabs, on screen or not",
+                "the pair tab 3 is in becomes two plain tabs, on screen or not",
             ),
         ]
     }
@@ -573,10 +562,9 @@ impl Command for SplitCloseBoth {
     }
 
     fn examples() -> Vec<Example<NoParams>> {
-        vec![Example::err(
+        vec![Example::ok(
             NoParams {},
-            ErrorCode::Unavailable,
-            "split view is off. With it on and a pair on screen: both pages close (two reopens bring them back)",
+            "with a pair on screen: both pages close (two reopens bring them back)",
         )]
     }
 
@@ -637,15 +625,13 @@ impl Command for SplitResize {
 
     fn examples() -> Vec<Example<ResizeParams>> {
         vec![
-            Example::err(
+            Example::ok(
                 ResizeParams { permille: 300 },
-                ErrorCode::Unavailable,
-                "split view is off. With it on and a pair on screen: the left page takes 30 % of the width",
+                "with a pair on screen: the left page takes 30 % of the width",
             ),
-            Example::err(
+            Example::ok(
                 ResizeParams { permille: 500 },
-                ErrorCode::Unavailable,
-                "with split view on: an even split (the divider's double-click)",
+                "an even split (the divider's double-click)",
             ),
         ]
     }

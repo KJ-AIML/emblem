@@ -85,7 +85,7 @@ To open the links you click in other apps in Emblem, make it your default browse
   </tr>
 </table>
 
-Also in it: `⌘K` to search your open tabs; find, picture in picture, print, export as PDF, save page, share, zoom and downloads; bookmarks with HTML import; history with clear by range; spaces and profiles (a flag, off by default); two pages side by side (split view, a flag, off by default); passwords in the system keychain with Touch ID (a flag, off by default; known defects are listed in the issues).
+Also in it: `⌘K` to search your open tabs; find, picture in picture, print, export as PDF, save page, share, zoom and downloads; bookmarks with HTML import; history with clear by range; spaces and profiles (a flag, off by default); two pages side by side (split view); passwords in the system keychain with Touch ID (a flag, off by default; known defects are listed in the issues).
 
 ## Performance
 
@@ -153,7 +153,7 @@ Every run from `target/`, and every run with `--world NAME`, uses a **test world
 
 | Version or track | Scope | State |
 | :--- | :--- | :--- |
-| **0.1** | The Mac browser, with passwords, spaces and split view behind flags | Released; [the latest](https://github.com/KJ-AIML/emblem/releases/latest) |
+| **0.1** | The Mac browser, with split view, and passwords and spaces behind flags | Released; [the latest](https://github.com/KJ-AIML/emblem/releases/latest) |
 | **0.2** | Several windows | On the Mac since 0.1.9, off by default; tabs can be dragged between them since 0.1.10; Windows planned |
 | **0.3** | Extensions | Planned |
 | **Windows** (WebView2) | The browser without ad blocking, saved passwords and automatic updates; [what is missing](docs/emblem/parity-mac-windows.md) | Early, last released with 0.1.5 |

@@ -4566,7 +4566,7 @@ const EXPECTED: &[(&str, &[Surface])] = &[
     ("vault.compared", &[Surface::Internal]),
     ("vault.imported", &[Surface::Internal]),
     ("vault.expire", &[Surface::Internal]),
-    // #28: split view, behind the `split_view` flag: the window and the script socket both.
+    // #28: split view, with the `split_view` flag: the window and the script socket both.
     ("split.open", &[Surface::Ui, Surface::Script]),
     ("split.join", &[Surface::Ui, Surface::Script]),
     ("split.focus", &[Surface::Ui, Surface::Script]),
@@ -4620,7 +4620,7 @@ fn the_registry_has_every_command_on_its_surfaces() -> Res<()> {
     Ok(())
 }
 
-/// #28 (R6): with the `split_view` flag off every split command answers `Unavailable` and says
+/// #28: with the `split_view` flag off every split command answers `Unavailable` and says
 /// where the switch is, and changes nothing; with it on each is past the flag: without a pair on
 /// screen every one but `split.open` says so, and `split.open` makes one. (The behaviour itself:
 /// `tests/split.rs`.)
@@ -4644,6 +4644,10 @@ fn split_commands_are_unavailable_until_the_flag_is_on() -> Res<()> {
     ];
     let mut w = World::test_world()?;
     w.restore(&unpinned(&pages(2)), Some(0))?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.split_view", "value": false }),
+    )?;
     let before = w.state().strip.clone();
     for (id, params) in &calls {
         for got in [w.ui(id, params.clone()), w.script(id, params.clone())] {
@@ -7975,6 +7979,10 @@ fn example_world(id: &str) -> Res<World> {
     let urls = pages(4);
     w.restore(&unpinned(&urls), Some(0))?;
     w.ui("tab.close", json!({ "id": 4 }))?;
+    if id.starts_with("split.") && !matches!(id, "split.open" | "split.join") {
+        // Tabs 1 and 3 are a pair on screen.
+        w.ui("split.join", json!({ "tab": 1, "with": 3, "side": "left" }))?;
+    }
     if id.starts_with("popup.") {
         // Tab 1 has a blocked pop-up.
         w.web_event(opened(TabId(1), 0, "https://ads.example/", false)?)?;

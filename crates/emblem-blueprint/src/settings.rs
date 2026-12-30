@@ -989,7 +989,7 @@ mod tests {
                 split_view: true,
                 several_windows: true,
             },
-            graduated: BTreeSet::from(["site_permissions".to_owned()]),
+            graduated: crate::flags::GRADUATED.map(str::to_owned).into(),
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -1062,6 +1062,22 @@ mod tests {
         let broken: Settings =
             serde_json::from_str(r#"{"flags":{"site_permissions":false},"graduated":7}"#).unwrap();
         assert!(broken.flags.site_permissions);
+    }
+
+    #[test]
+    fn split_view_is_turned_on_once_and_the_earlier_graduate_is_left_alone() {
+        // ADR-016: a 0.1.14 profile, whose person had turned the camera's switch off.
+        let old: Settings = serde_json::from_str(
+            r#"{"flags":{"site_permissions":false,"split_view":false},"graduated":["site_permissions"]}"#,
+        )
+        .unwrap();
+        assert!(old.flags.split_view, "turned on once");
+        assert!(!old.flags.site_permissions, "their choice from before");
+        let mut off = old.clone();
+        off.flags.split_view = false;
+        let again: Settings = serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
+        assert!(!again.flags.split_view, "the person's choice stands");
+        assert_eq!(again, off);
     }
 
     #[test]

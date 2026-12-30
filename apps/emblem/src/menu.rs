@@ -1142,6 +1142,13 @@ mod tests {
 
     /// A state with these spaces (ids 1, 2, ...; `current` is an index) and profiles (`personal`,
     /// `p2`, ...; `at` is the current one) and the spaces flag `on`.
+    /// A new state with split view off, which it is not by default (ADR-016): the bar without its items.
+    fn plain() -> BrowserState {
+        let mut state = BrowserState::default();
+        state.settings.flags.split_view = false;
+        state
+    }
+
     fn state(
         on: bool,
         spaces: &[&str],
@@ -1149,7 +1156,7 @@ mod tests {
         profiles: &[&str],
         at: usize,
     ) -> BrowserState {
-        let mut state = BrowserState::default();
+        let mut state = plain();
         state.settings.flags.spaces = on;
         let list: Vec<Space> = (1u64..)
             .zip(spaces)
@@ -1473,7 +1480,16 @@ mod tests {
             MenuModel::of(&state(false, &["A", "B"], 1, &["Personal", "Work"], 1)),
             off
         );
-        assert_eq!(MenuModel::of(&BrowserState::default()), off);
+        assert_eq!(MenuModel::of(&plain()), off);
+        // A new profile has split view (ADR-016), and nothing else that `off` has not.
+        let new = MenuModel::of(&BrowserState::default());
+        assert_eq!(
+            new,
+            MenuModel {
+                split_on: true,
+                ..off.clone()
+            }
+        );
         assert_eq!(MenuModel::default(), off);
     }
 
@@ -1491,7 +1507,7 @@ mod tests {
 
     /// A state whose selected tab is on `page`, with `kept` bookmarked.
     fn on_page(page: &str, kept: &str) -> BrowserState {
-        let mut st = BrowserState::default();
+        let mut st = plain();
         let mut tab = Tab::new(TabId(1), Millis(0));
         tab.url = Some(SiteUrl::parse(page).unwrap());
         st.strip.tabs.push(tab);
@@ -1616,7 +1632,7 @@ mod tests {
 
     #[test]
     fn the_view_menu_says_what_the_sidebar_and_tabs_keys_do_now() {
-        let mut st = BrowserState::default();
+        let mut st = plain();
         let first_two = |st: &BrowserState| menu_tree(st, "View")[..2].to_vec();
         assert_eq!(
             first_two(&st),
@@ -1647,7 +1663,7 @@ mod tests {
     fn show_bookmarks_bar_is_checked_by_the_flag_and_turns_it_the_other_way() {
         let registry = Registry::build(cmds::all()).unwrap();
         let set = registry.get("settings.set").unwrap();
-        let mut st = BrowserState::default();
+        let mut st = plain();
         for on in [false, true] {
             st.settings.flags.bookmarks_bar = on;
             let lines = menu_tree(&st, "Bookmarks");
@@ -1670,7 +1686,7 @@ mod tests {
 
     #[test]
     fn the_inspector_and_search_tabs_items_show_only_with_their_flags() {
-        let mut st = BrowserState::default();
+        let mut st = plain();
         let has = |st: &BrowserState, menu: &str, name: &str| {
             menu_tree(st, menu).iter().any(|l| l.starts_with(name))
         };
@@ -1706,7 +1722,7 @@ mod tests {
     #[test]
     fn the_window_items_show_only_with_several_windows() {
         let was: Vec<String> = TODAYS_MENUS.iter().map(|l| (*l).to_owned()).collect();
-        let mut on = BrowserState::default();
+        let mut on = plain();
         on.settings.flags.several_windows = true;
         assert_eq!(tree(&bar(&on)), was, "the app draws one window");
         assert!(!MenuModel::of(&on).key_flags().several_windows);
@@ -1733,7 +1749,7 @@ mod tests {
     /// of the bar changes.
     #[test]
     fn the_split_items_show_only_with_split_view() {
-        let off = BrowserState::default();
+        let off = plain();
         let was: Vec<String> = TODAYS_MENUS.iter().map(|l| (*l).to_owned()).collect();
         assert_eq!(tree(&bar(&off)), was);
         let mut on = off.clone();
@@ -1836,7 +1852,7 @@ mod tests {
 
     #[test]
     fn the_p3e_words_and_flags_rebuild_the_bar_and_nothing_else_does() {
-        let base = BrowserState::default();
+        let base = plain();
         let shown = MenuModel::of(&base);
         let mut busy = base.clone();
         busy.strip.tabs.push(Tab::new(TabId(7), Millis(0)));

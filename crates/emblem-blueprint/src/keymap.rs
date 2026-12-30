@@ -1113,14 +1113,15 @@ mod tests {
     #[test]
     fn the_split_keys_are_bound_only_with_split_view() {
         let keymap = Keymap::default();
-        let on = Flags {
-            split_view: true,
+        let on = Flags::default();
+        let off = Flags {
+            split_view: false,
             ..Flags::default()
         };
-        assert!(split_rows(&keymap, &Flags::default()).is_empty());
+        assert!(split_rows(&keymap, &off).is_empty());
         for chord in ["cmd-alt-n", "ctrl-left", "ctrl-right"] {
             assert!(
-                !keymap.accelerators_for(&Flags::default()).contains(&chord),
+                !keymap.accelerators_for(&off).contains(&chord),
                 "{chord} must reach the page with the flag off"
             );
             assert!(keymap.accelerators_for(&on).contains(&chord), "{chord}");
@@ -1171,12 +1172,13 @@ mod tests {
         // D-06: Split Current Page is Ctrl+Alt+N; Focus Left/Right Page have no key on a PC,
         // because Ctrl+Left/Right move by word in the field and in web text fields.
         let pc = Keymap::default().for_pc();
-        let on = Flags {
-            split_view: true,
+        let on = Flags::default();
+        assert_eq!(split_rows(&pc, &on), [("split.open", "ctrl-alt-n", None)]);
+        let off = Flags {
+            split_view: false,
             ..Flags::default()
         };
-        assert_eq!(split_rows(&pc, &on), [("split.open", "ctrl-alt-n", None)]);
-        assert!(split_rows(&pc, &Flags::default()).is_empty());
+        assert!(split_rows(&pc, &off).is_empty());
         assert_eq!(pc.command_for("ctrl-alt-n"), Some("split.open"));
         for flags in flag_combinations() {
             let bound = pc.accelerators_for(&flags);
