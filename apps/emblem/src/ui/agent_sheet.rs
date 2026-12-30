@@ -10,8 +10,8 @@
 //!   wait ("2 more waiting"); the sheet closes when its ask times out.
 //!   Under the mode chips, **the "Spaces:" row** (ADR-010 decision 4, MCP 3d-ii): the Agent Space
 //!   as a fixed chip ("Agent (signed out)", always in the session's scope), then one toggle
-//!   chip per other space of the profile (icon and name), all off. Turning one on shows "The agent
-//!   can use your sign-ins in <name>." under it. The chips take the same `PersonsClick` and click
+//!   chip per other space of the profile (icon and name), all off. Under the rows one sentence names
+//!   every space turned on ("The agent can use your sign-ins in <names>."): the rows stay in place. The chips take the same `PersonsClick` and click
 //!   guard as the buttons: only the person widens a session's scope, and only before it begins.
 //! - **The grant prompt** (the same `AgentSheet`, ADR-010 decision 4, MCP 3d-i): when the oldest
 //!   waiting ask is a session's ask for an origin (`agent_session::AgentBoard::shown_origin`),
@@ -255,8 +255,9 @@ pub struct Look {
     /// The "Spaces:" row: the Agent Space's fixed chip first, then the profile's other spaces in
     /// its order.
     pub spaces: Vec<SpaceChip>,
-    /// "The agent can use your sign-ins in Work." for each space turned on.
-    pub space_warnings: Vec<String>,
+    /// "The agent can use your sign-ins in Work and Home.": one sentence for all the spaces turned
+    /// on, so that turning on another one adds no line.
+    pub space_warning: Option<String>,
     /// While the `spaces` flag is off the window shows no spaces, but it shows the Agent Space's
     /// tabs after the person's, under "Agent" (`sidebar::aside`): the sheet says where.
     pub spaces_hint: Option<String>,
@@ -309,12 +310,14 @@ pub fn look(board: &AgentBoard, spaces: &Spaces, spaces_on: bool) -> Option<Look
         asked: (shown.chosen != ask.mode).then(|| format!("Asked for {}.", ask.mode.as_str())),
         waiting,
         spaces: space_chips(&shown.spaces, spaces),
-        space_warnings: spaces
-            .list()
-            .iter()
-            .filter(|s| !s.agent && shown.spaces.contains(&s.id))
-            .map(|s| format!("The agent can use your sign-ins in {}.", s.name))
-            .collect(),
+        space_warning: sign_ins_words(
+            &spaces
+                .list()
+                .iter()
+                .filter(|s| !s.agent && shown.spaces.contains(&s.id))
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+        ),
         spaces_hint: (!spaces_on).then(|| spaces_off_hint(spaces)),
         full: board.offers_full().then_some(FULL_WORDS),
     })
@@ -635,20 +638,8 @@ impl AgentSheet {
                     })
                     .child(look.signing),
             )
-            .child(dim(look.process, theme))
-            .child(div().pt(px(4.)).child(scope))
-            .child(dim(look.allows, theme));
-        for warning in look.space_warnings {
-            words = words.child(div().text_color(theme.attention).child(warning));
-        }
-        let full = look.full.map(|says| {
-            let (label, choice) = FULL_BUTTON;
-            let n = BUTTONS.len();
-            let button = self.button(n, label, Answer::Session(choice), theme, cx);
-            (says, button)
-        });
-        let (says, full) = full.unzip();
-        words = words.children(says.map(|says| dim(says, theme).pt(px(4.))));
+            .child(dim(look.process, theme));
+        // Before all that a choice changes: a chip stays under the pointer that turned it on.
         if self.options {
             let mut picker = div()
                 .flex()
@@ -675,6 +666,21 @@ impl AgentSheet {
                 .child(space_row)
                 .children(look.spaces_hint.map(|hint| dim(hint, theme).pt(px(4.))));
         }
+        words = words
+            .child(div().pt(px(4.)).child(scope))
+            .children(
+                look.space_warning
+                    .map(|w| div().text_color(theme.attention).child(w)),
+            )
+            .child(dim(look.allows, theme));
+        let full = look.full.map(|says| {
+            let (label, choice) = FULL_BUTTON;
+            let n = BUTTONS.len();
+            let button = self.button(n, label, Answer::Session(choice), theme, cx);
+            (says, button)
+        });
+        let (says, full) = full.unzip();
+        words = words.children(says.map(|says| dim(says, theme).pt(px(4.))));
         // Two groups, so that a narrow pill keeps the three answers together, under the other two.
         let more = div()
             .flex()
@@ -791,6 +797,16 @@ impl AgentSheet {
         )
         .into_any_element()
     }
+}
+
+/// "The agent can use your sign-ins in Work, Home and Side."; nothing for no space.
+fn sign_ins_words(names: &[&str]) -> Option<String> {
+    let names = match names {
+        [] => return None,
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    Some(format!("The agent can use your sign-ins in {names}."))
 }
 
 /// "Act in Agent (signed out), 💼 Work": the chosen mode and every space in scope.
@@ -992,6 +1008,20 @@ mod tests {
         );
     }
 
+    /// However many spaces are turned on, the warning is one sentence and names each of them.
+    #[test]
+    fn the_sign_ins_warning_is_one_sentence_that_names_every_space() {
+        assert_eq!(sign_ins_words(&[]), None);
+        assert_eq!(
+            sign_ins_words(&["SC", "KJ"]).unwrap(),
+            "The agent can use your sign-ins in SC and KJ."
+        );
+        assert_eq!(
+            sign_ins_words(&["SC", "KJ", "EVH"]).unwrap(),
+            "The agent can use your sign-ins in SC, KJ and EVH."
+        );
+    }
+
     /// MCP 3d-ii: the "Spaces:" row. The Agent Space is a fixed chip, always on (named Agent
     /// before Emblem made it, then as the space is called); every other space of the profile is a
     /// chip, off until the person turns it on, and each one on says what it allows. While the
@@ -1038,15 +1068,15 @@ mod tests {
                 },
             ]
         );
-        assert!(l.space_warnings.is_empty());
+        assert_eq!(l.space_warning, None);
         assert_eq!(l.spaces_hint, None);
         board.toggle_space(ReplyId(1), SpaceId::from_raw(2));
         let l = look(&board, &no_agent, true).unwrap();
         assert!(l.spaces[2].on && !l.spaces[1].on);
         assert_eq!(scope_words(&l), "Act in Agent (signed out), \u{1F4BC} Work");
         assert_eq!(
-            l.space_warnings,
-            ["The agent can use your sign-ins in Work.".to_owned()]
+            l.space_warning.as_deref(),
+            Some("The agent can use your sign-ins in Work.")
         );
         // Once made (and renamed by the person), the Agent Space is the fixed chip, never a toggle.
         let with_agent = Spaces::from_parts(
