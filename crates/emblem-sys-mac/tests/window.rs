@@ -1363,6 +1363,8 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         }
     }
     let typed = |cx: &mut AsyncApp| handle.update(cx, |root, _, _| root.keys.len()).unwrap_or(0);
+    // The click above gave the page the keyboard.
+    let on_gpui = host.borrow().as_ref().is_some_and(HostView::focus_gpui);
     let start = typed(cx);
     press(mtm, &ns_window, "b", NSEventModifierFlags::empty(), 11);
     wait(cx, 100).await;
@@ -1380,6 +1382,7 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         *seen.borrow() == vec![KeyAt::Chrome, KeyAt::Chrome, KeyAt::Page(PAGE)]
             && passed == start + 1
             && stopped == passed
+            && on_gpui
             && on_page,
         format!("{:?}, keys {start} {passed} {stopped}", seen.borrow()),
     );
