@@ -1771,6 +1771,9 @@ impl Browser {
 
     /// What the script router said about its agent sessions (`script::AgentNews`), into the board.
     fn agent_news(&mut self, news: Vec<script::AgentNews>, cx: &mut Context<Browser>) {
+        // A call may have begun to wait for the person: the timer that frees it runs, also when their
+        // last click came before there was an agent to look out for (`person_used`).
+        self.watch_person(cx);
         if news.is_empty() {
             return;
         }
@@ -2944,6 +2947,17 @@ mod tests {
                 .unwrap_or_else(|| panic!("{step}: {settle}"))
         });
         assert!(steps.is_sorted(), "{settle}");
+    }
+
+    /// A session's call that waits for the person is freed by a timer. The person's click starts it
+    /// only while an agent is about, so the script's side starts it too, whatever the news.
+    #[test]
+    fn a_call_that_waits_for_the_person_always_has_a_timer() {
+        let app = include_str!("app.rs");
+        let news = &app[app.find("    fn agent_news(").unwrap()..];
+        let news = &news[..news.find("\n    }\n").unwrap()];
+        let watch = news.find("self.watch_person(cx);").unwrap();
+        assert!(watch < news.find("if news.is_empty()").unwrap(), "{news}");
     }
 
     #[test]
