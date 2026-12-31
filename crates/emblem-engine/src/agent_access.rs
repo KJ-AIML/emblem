@@ -27,11 +27,13 @@
 //! (`cmds::hidden_from_script`, `cmds::target`, `Engine::check_origin`). A session the engine holds
 //! no scope for may use no space.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use emblem_blueprint::Settings;
+use emblem_domain::Pressure;
 use emblem_domain::consequence::DataBudget;
 use emblem_domain::high_risk::{Category, site_of};
-use emblem_primitives::WebOrigin;
+use emblem_primitives::{Millis, TabId, WebOrigin};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -426,9 +428,121 @@ pub fn permits(grant: &AgentGrant, id: &str) -> Result<(), String> {
     }
 }
 
+/// How long a tab a live session worked in stays awake after the session's last call there: as long
+/// as a session may go without a call. An agent thinks between two calls, and a tab that slept
+/// meanwhile has lost its page.
+pub const AT_WORK_MS: u64 = 30 * MINUTE_MS;
+
+/// The same under a memory warning, and when memory is critical: then only a tab that is being
+/// worked in right now.
+pub const AT_WORK_WARNING_MS: u64 = 5 * MINUTE_MS;
+pub const AT_WORK_CRITICAL_MS: u64 = MINUTE_MS;
+
+/// When a session last worked in a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Worked {
+    session: u64,
+    /// The session has not ended.
+    live: bool,
+    at: Millis,
+}
+
+/// The tabs agent sessions work in. A session's call is use of the tab, as the person's own is
+/// (`Tab::last_used`, which only the person's side sets): the sleeper leaves such a tab alone, also
+/// when the person goes to another tab or space. In memory only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentTabs(BTreeMap<TabId, Worked>);
+
+impl AgentTabs {
+    /// `session` read or acted on `tab` at `now`.
+    pub fn worked(&mut self, session: u64, tab: TabId, now: Millis) {
+        self.0.insert(
+            tab,
+            Worked {
+                session,
+                live: true,
+                at: now,
+            },
+        );
+    }
+
+    /// `session` is over: its tabs count as used until its last call there, and no longer than any
+    /// other tab does.
+    pub fn ended(&mut self, session: u64) {
+        for worked in self.0.values_mut().filter(|w| w.session == session) {
+            worked.live = false;
+        }
+    }
+
+    /// Forgets the tabs that `open` says are gone.
+    pub fn keep(&mut self, open: impl Fn(TabId) -> bool) {
+        self.0.retain(|tab, _| open(*tab));
+    }
+
+    /// Every tab is forgotten (another profile).
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Must `tab` stay awake at `now` for the agent that works in it?
+    pub fn keeps_awake(&self, tab: TabId, now: Millis, s: &Settings, pressure: Pressure) -> bool {
+        let Some(worked) = self.0.get(&tab) else {
+            return false;
+        };
+        let own = match pressure {
+            Pressure::Normal => s.sleep_after_ms,
+            Pressure::Warning => s.pressure_warning_ms.min(s.sleep_after_ms),
+            Pressure::Critical => 0,
+        };
+        let within = match pressure {
+            _ if !worked.live => own,
+            Pressure::Normal => own.max(AT_WORK_MS),
+            Pressure::Warning => own.max(AT_WORK_WARNING_MS),
+            Pressure::Critical => AT_WORK_CRITICAL_MS,
+        };
+        // A clock that went back says nothing about how long ago it was.
+        now.0
+            .checked_sub(worked.at.0)
+            .is_none_or(|ago| ago < within)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tab a session works in stays awake between its calls, less long when memory is tight, and
+    /// like any other tab once the session is over.
+    #[test]
+    fn a_tab_an_agent_works_in_stays_awake_between_its_calls() {
+        let s = Settings::default();
+        let (tab, other) = (TabId(7), TabId(8));
+        let mut tabs = AgentTabs::default();
+        tabs.worked(3, tab, Millis(1_000));
+        let awake = |tabs: &AgentTabs, after: u64, pressure| {
+            tabs.keeps_awake(tab, Millis(1_000 + after), &s, pressure)
+        };
+        for (pressure, within) in [
+            (Pressure::Normal, AT_WORK_MS),
+            (Pressure::Warning, AT_WORK_WARNING_MS),
+            (Pressure::Critical, AT_WORK_CRITICAL_MS),
+        ] {
+            assert!(awake(&tabs, within - 1, pressure), "{pressure:?}");
+            assert!(!awake(&tabs, within, pressure), "{pressure:?}");
+        }
+        assert!(!tabs.keeps_awake(other, Millis(1_000), &s, Pressure::Normal));
+        // Another session's end changes nothing.
+        tabs.ended(9);
+        assert!(awake(&tabs, s.sleep_after_ms, Pressure::Normal));
+        // Its own: the page it left stays as long as one the person left.
+        tabs.ended(3);
+        assert!(awake(&tabs, s.sleep_after_ms - 1, Pressure::Normal));
+        assert!(!awake(&tabs, s.sleep_after_ms, Pressure::Normal));
+        assert!(!awake(&tabs, 0, Pressure::Critical));
+        // Closed: forgotten.
+        tabs.keep(|t| t != tab);
+        assert_eq!(tabs, AgentTabs::default());
+    }
 
     /// ADR-015: a proved site covers its other hosts of the same kind, no other kind of site under
     /// the same domain, and no other domain; losing Full access forgets it.

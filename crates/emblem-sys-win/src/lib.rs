@@ -47,7 +47,7 @@ pub use app::{
 };
 pub use dock::{Dock, reveal_in_finder};
 pub use error::SysError;
-pub use host_view::HostView;
+pub use host_view::{HostView, KeyAt, KeyDown};
 pub use overlay::Overlay;
 pub use pressure::PressureSubscription;
 pub use user_temp::user_temp_dir;

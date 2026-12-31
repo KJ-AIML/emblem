@@ -160,7 +160,8 @@ pub struct Limits {
     /// What `page.findEnd` may take, after a find.
     pub close: Duration,
     /// A session's call that Emblem may hold for the person (a consequential action): the
-    /// confirmation bar's 120 s, Touch ID's 120 s, two reads of the page, and some.
+    /// confirmation bar's 120 s, Touch ID's 120 s, two reads of the page, and some; and before that
+    /// 60 s, looked at every 10 s, for the person to be done with the tab.
     pub held: Duration,
     /// An ask the person answers (`agent.requestSession`, `agent.requestOrigin`): Emblem's 120 s,
     /// and some.
@@ -174,7 +175,7 @@ impl Default for Limits {
             page: Duration::from_secs(15),
             slack: Duration::from_secs(5),
             close: Duration::from_secs(5),
-            held: Duration::from_secs(270),
+            held: Duration::from_secs(340),
             ask: Duration::from_secs(130),
         }
     }
@@ -1629,9 +1630,11 @@ impl Tools {
     fn close_tab(&mut self, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
         only(args, &["tab"])?;
         let tab = required_number(args, "tab")?;
-        let end = Instant::now() + self.limits.quick;
+        // Emblem waits while the person uses the tab.
+        let within = self.holdable(self.limits.quick);
+        let end = Instant::now() + within;
         Ok(
-            match self.rpc("tab.close", json!({ "id": tab }), self.limits.quick, end) {
+            match self.rpc("tab.close", json!({ "id": tab }), within, end) {
                 Ok(_) => success(format!("Closed tab {tab}.")),
                 Err(e) => self.fail(&e),
             },

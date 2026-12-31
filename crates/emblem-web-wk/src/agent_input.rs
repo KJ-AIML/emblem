@@ -11,7 +11,8 @@
 //! `scroll`, `focus`), zero-area elements, unrecognized key names, and subframe refs
 //! (`f<M>:e<N>`) fall back cleanly to the isolated-world JS path (`is_trusted: false`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::time::Duration;
 
@@ -291,6 +292,42 @@ fn ascii_key_code(ch: char) -> Option<(u16, &'static str, &'static str, bool)> {
     Some((entry.0, entry.1, entry.2, shift))
 }
 
+/// How many of the agent's last keys are remembered. WebKit hands an unused key back within
+/// milliseconds.
+const KEYS_KEPT: usize = 32;
+
+thread_local! {
+    /// The times of the last keys `dispatch_key` made, newest last.
+    static KEYS_SENT: RefCell<VecDeque<f64>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Remembers the time of a key an agent pressed.
+fn sent(time: f64) {
+    KEYS_SENT.with(|keys| {
+        if let Ok(mut keys) = keys.try_borrow_mut() {
+            if keys.len() >= KEYS_KEPT {
+                keys.pop_front();
+            }
+            keys.push_back(time);
+        }
+    });
+}
+
+/// Is the key event of time `time` one that an agent pressed in a page (main thread)?
+///
+/// `dispatch_key` calls the page's view, so the app does not see the key on its way in. But WebKit
+/// sends a key the page made no use of (Esc on most pages) to the app again, for its menus and its
+/// first responder, as it does with a person's. The first responder is what the *person* has open:
+/// an agent's Esc in a tab at the back would close a dialog in the page they are reading. So the
+/// app asks this of every key and stops the agent's (`HostView::on_key_down`). An event keeps its
+/// time when it is sent again, and no two have the same one (nanoseconds).
+pub fn is_agent_key(time: f64) -> bool {
+    KEYS_SENT.with(|keys| {
+        keys.try_borrow()
+            .is_ok_and(|keys| keys.iter().any(|t| t.to_bits() == time.to_bits()))
+    })
+}
+
 /// Dispatches native trusted key down + key up events to `web` for `keys`.
 pub(crate) fn dispatch_key(web: &WKWebView, keys: &str) -> bool {
     let Some(chord) = parse_key_chord(keys) else {
@@ -318,6 +355,7 @@ pub(crate) fn dispatch_key(web: &WKWebView, keys: &str) -> bool {
     else {
         return false;
     };
+    sent(down.timestamp());
     web.keyDown(&down);
     web.keyUp(&up);
     true
@@ -358,6 +396,21 @@ mod tests {
         assert!(!can_use_native(AgentAction::Check, "e1"));
         assert!(!can_use_native(AgentAction::Scroll, "e1"));
         assert!(!can_use_native(AgentAction::Focus, "e1"));
+    }
+
+    /// The app stops an agent's key when WebKit hands it back, and no key of the person's.
+    #[test]
+    fn an_agents_key_is_known_by_its_time() {
+        assert!(!is_agent_key(12.5));
+        sent(12.5);
+        assert!(is_agent_key(12.5), "also when it comes back twice");
+        assert!(is_agent_key(12.5));
+        assert!(!is_agent_key(12.500_000_001));
+        for i in 0..u8::try_from(KEYS_KEPT).unwrap() {
+            sent(100.0 + f64::from(i));
+        }
+        assert!(!is_agent_key(12.5), "only the last ones are kept");
+        assert!(is_agent_key(100.0));
     }
 
     /// ADR-010 decision 3: a native event is made only for a point inside the page; outside it

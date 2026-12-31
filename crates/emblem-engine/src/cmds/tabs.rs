@@ -7,6 +7,8 @@
 //!
 //! It does so for every window (#29): what each has on screen stays awake.
 //!
+//! A tab an agent session works in stays awake too, on screen or not (`Ctx::agent_keeps_awake`).
+//!
 //! It walks the spaces that are not shown too (P5, `BrowserState::parked`): their tabs sleep by the
 //! same rule and the same exemptions, and the tab a parked space remembers as selected is just a
 //! tab there (`lifecycle::tick_parked`). Their pins already went to sleep when the space was left.
@@ -49,7 +51,9 @@ fn sleep_due(ctx: &mut Ctx<'_>, pressure: Pressure) -> Slept {
     }
     let mut slept = Vec::new();
     for t in due {
-        if let Transition::Sleep(id) = t {
+        if let Transition::Sleep(id) = t
+            && !ctx.agent_keeps_awake(id, pressure)
+        {
             ctx.emit(Event::TabLife {
                 id,
                 life: Life::Sleeping,

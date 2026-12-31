@@ -112,6 +112,7 @@ use objc2_app_kit::{NSImage, NSView};
 use objc2_foundation::{NSError, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKContentRuleListStore, WKContentWorld, WKWebView, WKWebsiteDataStore};
 
+pub use crate::agent_input::is_agent_key;
 use crate::curtain::{Curtain, CurtainHandler};
 use crate::dialog::Desk;
 pub use crate::download::DownloadSetup;

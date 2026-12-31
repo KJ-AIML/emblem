@@ -51,7 +51,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::platform::sys::{HostView, Overlay, Pointer, trampoline};
+use crate::platform::sys::{HostView, KeyAt, Overlay, Pointer, trampoline};
 use emblem_blueprint::{SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, TabsPosition};
 use emblem_domain::{BrowserState, Life};
 use emblem_engine::Call;
@@ -1284,6 +1284,28 @@ impl WindowView {
         if let Ok(mut host) = self.host.try_borrow_mut()
             && let Some(host) = host.as_mut()
         {
+            let (person, keys) = (self.browser.downgrade(), window.to_async(cx));
+            host.on_key_down(move |key| {
+                // A key an agent pressed in its own page, which the page made no use of: WebKit hands
+                // it to the app, where it would go to what the person has open.
+                if crate::platform::is_agent_key(key.time) {
+                    return false;
+                }
+                let surface = match key.at {
+                    KeyAt::Page(surface) => Some(surface),
+                    KeyAt::Chrome => None,
+                    KeyAt::Elsewhere => return true,
+                };
+                let person = person.clone();
+                // Deferred: the key can arrive inside a GPUI update.
+                keys.spawn(async move |cx: &mut AsyncWindowContext| {
+                    trampoline::guard(|| {
+                        let _gone = person.update(cx, |b, cx| b.person_used(surface, cx));
+                    });
+                })
+                .detach();
+                true
+            });
             host.on_page_click(move |surface| {
                 let weak = weak.clone();
                 // Deferred: the click can arrive inside a GPUI update.
@@ -1657,6 +1679,7 @@ impl WindowView {
         self.close_win_menu(false, None, cx);
         self.leave_field(cx);
         window.focus(&self.slot_focus, cx);
+        with_browser(&self.browser, cx, |b, cx| b.person_used(Some(surface), cx));
         let state = self.browser.read(cx).state();
         if let Some((id, params)) = crate::ui::split_view::click_command(
             &state.strip,
@@ -2449,10 +2472,12 @@ impl WindowView {
         }
 
         // The asking pill waits while the address is being edited; a new agent ask, which runs out by
-        // itself, ends the edit instead (once).
+        // itself, ends the edit instead (once), as soon as the person has stopped typing.
         let ask = ask_bar::current(self.browser.read(cx));
         let editing = self.field.read(cx).is_editing();
-        if matches!(ask, Some(ask_bar::Ask::Agent(_))) && ask != self.agent_ask && editing {
+        let new_ask = matches!(ask, Some(ask_bar::Ask::Agent(_))) && ask != self.agent_ask;
+        let typing = new_ask && editing && self.browser.read(cx).person_busy();
+        if new_ask && editing && !typing {
             cx.defer_in(window, |this, window, cx| {
                 trampoline::guard(|| {
                     this.leave_field(cx);
@@ -2460,7 +2485,9 @@ impl WindowView {
                 });
             });
         }
-        self.agent_ask = ask;
+        if !typing {
+            self.agent_ask = ask;
+        }
 
         // The bottom bar of the sidebar (P6): this window's view of it, made before the frame reads
         // the state (it needs the app mutably). It exists on every left-tabs window, with the flag
@@ -2598,8 +2625,17 @@ impl WindowView {
         // ADR-010: the selected tab's agent banner and the toolbar's indicator, in the chrome (never
         // in the page). The asks themselves are in the asking pill (`ask_bar`), below.
         let agents = self.browser.read(cx).agents();
-        let agent_banner =
-            agent_sheet::banner(state.strip.selected, card_theme, &self.browser, agents);
+        let person = state
+            .strip
+            .selected
+            .is_some_and(|tab| self.browser.read(cx).person_uses(tab));
+        let agent_banner = agent_sheet::banner(
+            state.strip.selected,
+            card_theme,
+            &self.browser,
+            agents,
+            person,
+        );
         let agent_indicator = agent_sheet::indicator(theme, &self.browser, agents);
         // What captures now (#80), before the agents' indicator: both have a **Stop**.
         let capturing = capture::indicator(state, theme, &self.browser);

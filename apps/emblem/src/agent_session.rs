@@ -232,6 +232,26 @@ impl AgentBoard {
         }
     }
 
+    /// No session is live and nothing is asked: there is no agent to work around.
+    pub fn is_idle(&self) -> bool {
+        self.live.is_empty() && self.asks.is_empty()
+    }
+
+    /// Does the shown ask (`reply`) want the keyboard when it comes up? A session that wants to start
+    /// is about the whole of Emblem: yes. A live session's question is about one tab: only where
+    /// that tab is on screen (`shown`), else the person is at something else and it waits for them
+    /// to look.
+    pub fn takes_keyboard(&self, reply: ReplyId, shown: impl Fn(TabId) -> bool) -> bool {
+        match self.asks.front() {
+            Some(front) if front.reply() == reply => match front {
+                Waiting::Session(_) => true,
+                Waiting::Origin(ask) => shown(ask.tab),
+                Waiting::Confirm(ask) => ask.tab.is_some_and(shown),
+            },
+            _ => false,
+        }
+    }
+
     /// How many asks wait behind the shown one.
     pub fn waiting(&self) -> usize {
         self.asks.len().saturating_sub(1)
@@ -1020,6 +1040,38 @@ mod tests {
             title: "Shop".to_owned(),
             ask: ConfirmAsk::new(Consequence::Submit, None, None),
         }
+    }
+
+    /// A live session's question takes the keyboard only over the tab it is about; one from a program
+    /// that wants to start a session has no tab.
+    #[test]
+    fn a_question_about_another_tab_leaves_the_keyboard_alone() {
+        let on = |tab: u64| move |t: TabId| t == TabId(tab);
+        let mut board = AgentBoard::default();
+        assert!(board.is_idle());
+        let about = origin_ask(1, 5, "https://a.example");
+        let tab = about.tab.0;
+        board.ask_origin(about);
+        assert!(!board.is_idle());
+        assert!(board.takes_keyboard(ReplyId(1), on(tab)));
+        assert!(!board.takes_keyboard(ReplyId(1), on(tab + 1)));
+        assert!(
+            !board.takes_keyboard(ReplyId(2), on(tab)),
+            "not the one shown"
+        );
+        board.forget_asks();
+        board.ask_confirm(held_ask(3, 5));
+        assert!(board.takes_keyboard(ReplyId(3), on(2)));
+        assert!(!board.takes_keyboard(ReplyId(3), on(9)));
+        board.forget_asks();
+        board.ask(AgentAsk {
+            reply: ReplyId(4),
+            client: "claude-code".to_owned(),
+            version: "1".to_owned(),
+            mode: AgentMode::Act,
+            peer: None,
+        });
+        assert!(board.takes_keyboard(ReplyId(4), on(9)));
     }
 
     /// MCP 3e-i: a held call waits in the same queue as approval and grant asks, oldest first;

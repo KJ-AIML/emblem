@@ -233,8 +233,12 @@ so.
   server never reconnects while it holds one: a closed connection is the session's end. A call that
   times out keeps the connection (its late answer is skipped).
 - **Held calls wait.** `open_tab`, `navigate`, `act` and `fill_form` may be held for the person (the bar
-  and Touch ID take up to 2 minutes each): they get 270 s, and `request_origin` / `request_session`
+  and Touch ID take up to 2 minutes each): they get 340 s, and `request_origin` / `request_session`
   130 s.
+- **The person comes first in a tab.** They may look at a tab the session works in at any time. While
+  they click or type in it, `act`, `fill_form`, `handle_dialog`, `navigate` and `close_tab` there wait
+  until they have been quiet for 10 s or are at another tab; after a minute the call says that the
+  person is using the tab and that nothing was done. Reading, and other tabs, go on.
 - **The end.** Stop, Agent access off, idle, sleep, a profile switch, quit, or Allow once spent: the
   tool that finds out says so, and every later tool answers that the session ended, without sending
   anything. Only `request_session` asks the person again.

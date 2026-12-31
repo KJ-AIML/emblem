@@ -501,6 +501,73 @@ fn tick_destroys_views_for_sleeping() -> Res<()> {
     Ok(())
 }
 
+/// A session's call is use of the tab: it stays awake while the session works, though the person
+/// never looks at it. A plain script's calls, and the session's end, leave it to the normal timer.
+#[test]
+fn a_tab_an_agent_session_works_in_does_not_sleep() -> Res<()> {
+    use emblem_engine::agent_access::{AT_WORK_MS, AgentMode};
+    let mut w = origin_world()?;
+    w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    let c = w.open(json!({ "url": "https://c.example/", "background": true }))?;
+    let id = approve(&mut w)?;
+    let s = || session(id, AgentMode::Dev);
+    // The session reads b long after it was opened, and c not at all.
+    w.clock.set(SLEEP_AFTER - 1);
+    w.pending("page.text", json!({ "id": b.0 }), s())?;
+    w.clock.set(2 * SLEEP_AFTER - 2);
+    let out = w.internal("tabs.tick", json!({}))?;
+    assert_eq!(out, json!({ "slept": [c.0] }));
+    assert_eq!(w.life(b)?, Life::Background);
+    // It thinks for longer than the timer: still there.
+    w.clock.set(SLEEP_AFTER - 1 + AT_WORK_MS - 1);
+    w.internal("tabs.tick", json!({}))?;
+    assert_eq!(w.life(b)?, Life::Background);
+    // Over: as if the person had left it when the session last worked there.
+    w.engine.end_agent_session(
+        id,
+        emblem_domain::agent_activity::SessionEnd::Stop,
+        &mut w.web,
+        &mut w.host,
+    );
+    let out = w.internal("tabs.tick", json!({}))?;
+    assert_eq!(out, json!({ "slept": [b.0] }));
+    Ok(())
+}
+
+/// The person leaves the space: its pins sleep at once, but not the one a session works in.
+#[test]
+fn a_pin_an_agent_session_works_in_stays_awake_when_its_space_is_left() -> Res<()> {
+    use emblem_engine::agent_access::AgentMode;
+    let mut w = origin_world()?;
+    w.ui(
+        "settings.set",
+        json!({ "key": "flags.spaces", "value": true }),
+    )?;
+    let a = w.open(json!({ "url": "https://a.example/" }))?;
+    let b = w.open(json!({ "url": "https://b.example/", "background": true }))?;
+    w.open(json!({ "url": "https://c.example/" }))?;
+    for tab in [a, b] {
+        w.ui("tab.pin", json!({ "id": tab.0, "pinned": true }))?;
+    }
+    let id = approve(&mut w)?;
+    w.pending(
+        "page.text",
+        json!({ "id": b.0 }),
+        session(id, AgentMode::Act),
+    )?;
+    let agents = agent_space_of(&w).ok_or("no Agent Space")?.id;
+    w.ui("space.enter", json!({ "space": agents }))?;
+    // Both are in the space that was left.
+    let life = |tab: TabId| {
+        let strip = w.state().strip_holding(tab);
+        strip.and_then(|s| s.get(tab)).map(|t| t.life)
+    };
+    assert_eq!(life(a), Some(Life::Sleeping));
+    assert_eq!(life(b), Some(Life::Background));
+    Ok(())
+}
+
 #[test]
 fn select_sleeping_restores_view() -> Res<()> {
     let mut w = World::new()?;

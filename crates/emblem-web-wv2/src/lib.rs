@@ -90,6 +90,13 @@ pub(crate) type FullscreenSlot = Rc<RefCell<Option<FullscreenHandler>>>;
 pub type ContextMenuHandler = Box<dyn Fn(context_menu::PageMenu)>;
 pub(crate) type ContextMenuSlot = Rc<RefCell<Option<ContextMenuHandler>>>;
 
+/// Is the key event of time `time` one that an agent pressed (mirrors `emblem_web_wk::is_agent_key`)?
+/// Never here: an agent's keys go to the page through the DevTools protocol and do not come back to
+/// the app.
+pub fn is_agent_key(_time: f64) -> bool {
+    false
+}
+
 /// Download setup handed in at launch (mirrors `emblem_web_wk::DownloadSetup`).
 #[derive(Debug, Clone)]
 pub struct DownloadSetup {

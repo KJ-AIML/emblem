@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use emblem_domain::reader::{Budget, Unlimited};
-use emblem_domain::{BrowserState, Event};
+use emblem_domain::{BrowserState, Event, Pressure};
 use emblem_primitives::{DialogId, IdGen, Millis, PopupId, ReplyId, SpaceId, TabId};
 
 use crate::command::Surface;
@@ -35,6 +35,8 @@ pub struct Ctx<'a> {
     /// The spaces the call's agent session may use (ADR-010 decision 4, MCP 3d-ii): `None` when
     /// the engine holds no scope for it, which is no space at all.
     agent_scope: Option<&'a BTreeSet<SpaceId>>,
+    /// The tabs agent sessions work in, whoever makes this call.
+    agent_tabs: Option<&'a crate::agent_access::AgentTabs>,
 }
 
 /// Everything a command collected, in order, for the engine to apply: events first (to the state,
@@ -73,6 +75,7 @@ impl<'a> Ctx<'a> {
             agent: None,
             agent_origins: None,
             agent_scope: None,
+            agent_tabs: None,
         }
     }
 
@@ -89,6 +92,19 @@ impl<'a> Ctx<'a> {
         self.agent_origins = origins;
         self.agent_scope = scope;
         self
+    }
+
+    /// The tabs agent sessions work in (`agent_keeps_awake`).
+    pub(crate) fn with_agent_tabs(mut self, tabs: &'a crate::agent_access::AgentTabs) -> Self {
+        self.agent_tabs = Some(tabs);
+        self
+    }
+
+    /// Must `tab` stay awake under `pressure` for the agent session that works in it? Every place
+    /// that puts a tab to sleep by itself asks.
+    pub(crate) fn agent_keeps_awake(&self, tab: TabId, pressure: Pressure) -> bool {
+        self.agent_tabs
+            .is_some_and(|t| t.keeps_awake(tab, self.now, &self.state.settings, pressure))
     }
 
     /// May the call see and use the tabs of `space`? Always, but for an agent session (MCP
