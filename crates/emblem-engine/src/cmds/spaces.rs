@@ -182,7 +182,9 @@ fn arrive(ctx: &mut Ctx<'_>, space: &Space, sleep_pins: bool, pick: Pick) -> Opt
     if sleep_pins {
         for t in lifecycle::sleep_on_leave(&st.strip, &st.settings) {
             // A pin that is on screen until now is asked first (`live_work`).
+            // One an agent works in goes on, and sleeps by the normal timer after it.
             if let Transition::Sleep(id) = t
+                && !ctx.agent_keeps_awake(id, st.pressure)
                 && !st
                     .strip
                     .get(id)
@@ -989,7 +991,9 @@ impl Command for TabMoveToSpace {
                 tabs: vec![tab.clone()],
                 ..Strip::default()
             };
-            if !lifecycle::sleep_on_leave(&alone, &st.settings).is_empty() {
+            if !lifecycle::sleep_on_leave(&alone, &st.settings).is_empty()
+                && !ctx.agent_keeps_awake(tab.id, st.pressure)
+            {
                 ctx.emit(Event::TabLife {
                     id: tab.id,
                     life: Life::Sleeping,

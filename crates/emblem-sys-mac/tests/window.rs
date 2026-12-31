@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use emblem_primitives::SurfaceId;
 use emblem_sys_mac::{
-    CloseTabTarget, HostView, Overlay, close_tab_target_of, pressure, trampoline, window,
+    CloseTabTarget, HostView, KeyAt, Overlay, close_tab_target_of, pressure, trampoline, window,
 };
 use gpui::{
     App, AppContext, AsyncApp, Bounds, Context, Div, FocusHandle, KeyBinding, KeyDownEvent,
@@ -1347,6 +1347,43 @@ async fn run(handle: WindowHandle<Root>, host: Host, cx: &mut AsyncApp) -> Repor
         *clicked.borrow() == vec![PAGE],
         format!("{:?}", clicked.borrow()),
     );
+
+    // ---- on_key_down ----
+    // GPUI has the keyboard: the key is the window's own. Stopped, it reaches nothing (how an agent's
+    // key that WebKit hands back is kept from the person's page). With a page: that page's.
+    let seen: Rc<RefCell<Vec<KeyAt>>> = Rc::default();
+    let pass = Rc::new(Cell::new(true));
+    {
+        let (seen, pass) = (seen.clone(), pass.clone());
+        if let Some(h) = host.borrow_mut().as_mut() {
+            h.on_key_down(move |key| {
+                seen.borrow_mut().push(key.at);
+                pass.get()
+            });
+        }
+    }
+    let typed = |cx: &mut AsyncApp| handle.update(cx, |root, _, _| root.keys.len()).unwrap_or(0);
+    let start = typed(cx);
+    press(mtm, &ns_window, "b", NSEventModifierFlags::empty(), 11);
+    wait(cx, 100).await;
+    let passed = typed(cx);
+    pass.set(false);
+    press(mtm, &ns_window, "c", NSEventModifierFlags::empty(), 8);
+    wait(cx, 100).await;
+    let stopped = typed(cx);
+    pass.set(true);
+    let on_page = host.borrow().as_ref().is_some_and(|h| h.focus_page(PAGE));
+    press(mtm, &ns_window, "d", NSEventModifierFlags::empty(), 2);
+    wait(cx, 100).await;
+    r.check(
+        "on_key_down: says whose key it is, and a key it stops reaches nothing",
+        *seen.borrow() == vec![KeyAt::Chrome, KeyAt::Chrome, KeyAt::Page(PAGE)]
+            && passed == start + 1
+            && stopped == passed
+            && on_page,
+        format!("{:?}, keys {start} {passed} {stopped}", seen.borrow()),
+    );
+    let _back = host.borrow().as_ref().is_some_and(HostView::focus_gpui);
 
     // ---- agent input never reaches Emblem's own UI (ADR-010 decision 3) ----
     // `emblem_web_wk::agent_input` delivers an agent's click as `mouseDown:`/`mouseUp:` called on

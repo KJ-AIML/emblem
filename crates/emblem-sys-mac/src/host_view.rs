@@ -118,6 +118,28 @@ pub struct HostView {
     click_monitor: Option<Retained<AnyObject>>,
     /// The local event monitor of `on_pointer_move`, removed on drop.
     move_monitor: Option<Retained<AnyObject>>,
+    /// The local event monitor of `on_key_down`, removed on drop.
+    key_monitor: Option<Retained<AnyObject>>,
+}
+
+/// A key going down in the app, before AppKit hands it on ([`HostView::on_key_down`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyDown {
+    pub at: KeyAt,
+    /// The event's own time, in seconds since the system started. An event that is sent again has
+    /// the time it had.
+    pub time: f64,
+}
+
+/// Which view a key is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAt {
+    /// This page has the keyboard.
+    Page(SurfaceId),
+    /// Something else in this window has it: the address field, a page GPUI draws.
+    Chrome,
+    /// The key is another window's, or no window's.
+    Elsewhere,
 }
 
 /// GPUI's AppKit view (GPUIView) and its NSWindow, from a GPUI window.
@@ -191,6 +213,7 @@ impl HostView {
             round_top: true,
             click_monitor: None,
             move_monitor: None,
+            key_monitor: None,
         })
     }
 
@@ -363,13 +386,7 @@ impl HostView {
 
     /// The page that has the keyboard: the first responder is its view or inside it.
     pub fn page_has_focus(&self) -> Option<SurfaceId> {
-        let responder = self.window.firstResponder()?;
-        let view = responder.downcast::<NSView>().ok()?;
-        self.pages
-            .borrow()
-            .iter()
-            .find(|(_, page)| view.isDescendantOf(&page.container))
-            .map(|(surface, _)| *surface)
+        focused_page(&self.pages, &self.window)
     }
 
     /// Calls `on(surface)` when a mouse button goes down over a visible page in this window,
@@ -429,6 +446,49 @@ impl HostView {
         };
     }
 
+    /// Calls `on` for every key that goes down in the app, before AppKit hands it on. `false` stops
+    /// the key there: neither a page, nor GPUI, nor the menu bar gets it. The callback runs inside
+    /// `sendEvent:`, maybe inside a GPUI update: it should defer anything but its answer. A second
+    /// call replaces the first callback; dropping the host removes it.
+    ///
+    /// WebKit sends a key its page did not use to the app once more (`-[NSApp sendEvent:]`), so such
+    /// a key comes here twice, and one that was given to a page's view directly comes here once.
+    pub fn on_key_down(&mut self, on: impl Fn(KeyDown) -> bool + 'static) {
+        self.remove_key_monitor();
+        let pages = self.pages.clone();
+        let window = self.window.clone();
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            let stop = trampoline::guard(|| {
+                // SAFETY: AppKit passes a valid NSEvent that lives for the whole call.
+                let event = unsafe { event.as_ref() };
+                !on(KeyDown {
+                    at: key_at(&pages, &window, event),
+                    time: event.timestamp(),
+                })
+            });
+            // Stopped: nil swallows the event. Else (a panic too) it goes on unchanged.
+            if stop {
+                std::ptr::null_mut()
+            } else {
+                event.as_ptr()
+            }
+        });
+        // SAFETY: the handler returns the event it was given or nil, which the method allows (nil
+        // swallows the event). As for `on_page_click`, AppKit runs local monitors on the main
+        // thread only, and the block is `'static` with a guarded body.
+        self.key_monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
+        };
+    }
+
+    fn remove_key_monitor(&mut self) {
+        if let Some(monitor) = self.key_monitor.take() {
+            // SAFETY: `monitor` is the object `addLocalMonitorForEventsMatchingMask:handler:`
+            // returned, removed once (it was taken out of the field).
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+
     fn remove_move_monitor(&mut self) {
         if let Some(monitor) = self.move_monitor.take() {
             // SAFETY: `monitor` is the object `addLocalMonitorForEventsMatchingMask:handler:`
@@ -455,6 +515,28 @@ fn event_in_window_or_child(event: &NSEvent, window: &NSWindow) -> bool {
         || target
             .parentWindow()
             .is_some_and(|parent| std::ptr::eq(&*parent, window))
+}
+
+/// The page of `window` that has the keyboard, if one does.
+fn focused_page(pages: &Pages, window: &NSWindow) -> Option<SurfaceId> {
+    let responder = window.firstResponder()?;
+    let view = responder.downcast::<NSView>().ok()?;
+    let pages = pages.try_borrow().ok()?;
+    pages
+        .iter()
+        .find(|(_, page)| view.isDescendantOf(&page.container))
+        .map(|(surface, _)| *surface)
+}
+
+/// What the key `event` is for, as `window` sees it.
+fn key_at(pages: &Pages, window: &NSWindow, event: &NSEvent) -> KeyAt {
+    let ours = event
+        .window(window.mtm())
+        .is_some_and(|of| std::ptr::eq(&*of, window));
+    if !ours {
+        return KeyAt::Elsewhere;
+    }
+    focused_page(pages, window).map_or(KeyAt::Chrome, KeyAt::Page)
 }
 
 /// The visible page under a mouse-down in `window`, if any.
@@ -547,6 +629,7 @@ impl Drop for HostView {
     fn drop(&mut self) {
         self.remove_click_monitor();
         self.remove_move_monitor();
+        self.remove_key_monitor();
         let pages = std::mem::take(&mut *self.pages.borrow_mut());
         for page in pages.values() {
             take_out(page);

@@ -258,6 +258,25 @@ struct Page {
 
 type Pages = Rc<RefCell<BTreeMap<SurfaceId, Page>>>;
 
+/// A key going down in the app (mirrors `emblem-sys-mac::KeyDown`; see `HostView::on_key_down`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyDown {
+    pub at: KeyAt,
+    /// The event's own time, in seconds since the system started.
+    pub time: f64,
+}
+
+/// Which view a key is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAt {
+    /// This page has the keyboard.
+    Page(SurfaceId),
+    /// Something else in this window has it.
+    Chrome,
+    /// The key is another window's, or no window's.
+    Elsewhere,
+}
+
 /// GPUI's Win32 main window and the WebView2 container child windows placed inside it.
 pub struct HostView {
     hwnd: HWND,
@@ -786,6 +805,13 @@ impl HostView {
     /// Registers a callback invoked when the user clicks/focuses a placed page.
     pub fn on_page_click(&mut self, on: impl Fn(SurfaceId) + 'static) {
         *self.on_click.borrow_mut() = Some(Box::new(on));
+    }
+
+    /// The Mac calls `on` for every key that goes down in the app. A key typed in a page goes to
+    /// WebView2's own process here and the app never hears of it, so nothing is called: the parity
+    /// registry has the gap (`docs/emblem/parity-mac-windows.md`, G-20).
+    pub fn on_key_down(&mut self, on: impl Fn(KeyDown) -> bool + 'static) {
+        drop(on);
     }
 
     /// Called by the app when WebView2 reports `GotFocus` for `surface` (Plan Decision 8).

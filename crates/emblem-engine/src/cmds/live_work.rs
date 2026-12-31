@@ -333,7 +333,9 @@ fn change(ctx: &mut Ctx<'_>, tab: &Tab, hold: Hold, pip: bool) {
         }],
         ..Strip::default()
     };
-    if !lifecycle::sleep_on_leave(&alone, &st.settings).is_empty() {
+    if !lifecycle::sleep_on_leave(&alone, &st.settings).is_empty()
+        && !ctx.agent_keeps_awake(tab.id, st.pressure)
+    {
         ctx.emit(Event::TabLife {
             id: tab.id,
             life: Life::Sleeping,

@@ -620,6 +620,27 @@ pub const AGENT_SESSION_STOPPED: &str = "the person stopped this agent session";
 /// off (ADR-010 decision 3): the cause, not "the person stopped it".
 pub const AGENT_ACCESS_OFF: &str = emblem_engine::cmds::AGENT_ACCESS_OFF;
 
+/// What a session's call is answered when the person used its tab for all of `PERSON_WAIT`: nothing
+/// was done. (One that finds the tab free again meanwhile just runs.)
+pub const PERSON_IN_TAB: &str = "the person is using this tab, so nothing was done. Work in another tab, or wait and take a new snapshot before you try again";
+
+/// How long a session's call waits for the person to be done with its tab. `emblem-mcp` allows for
+/// it on top of the asks a call may lead to (`Limits::held`).
+pub const PERSON_WAIT: Duration = Duration::from_secs(60);
+
+/// The calls of an agent session that wait while the person uses the tab: those that would change
+/// the page under their hands, or take it away. Reading goes on.
+const WAITS_FOR_PERSON: [&str; 8] = [
+    "agent.act",
+    "agent.fillForm",
+    "agent.handleDialog",
+    "tab.navigate",
+    "tab.back",
+    "tab.forward",
+    "tab.reload",
+    "tab.close",
+];
+
 /// Which tab a call of an agent session read or acted on, for its banner (ADR-010 decision 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Touch {
@@ -732,6 +753,11 @@ pub trait Target {
         params: Value,
         grant: Option<AgentGrant>,
     ) -> Result<Outcome<Value>, EngineError>;
+    /// Does the person use the page of `tab` now (`person::Person`)? What a session would do there
+    /// waits.
+    fn person_uses(&self, _tab: TabId) -> bool {
+        false
+    }
 }
 
 /// What the app's browser gives the router (`app::ScriptRun`), apart from the window: run a command as
@@ -750,6 +776,10 @@ pub trait Runs {
     ) -> Result<Outcome<Value>, EngineError>;
     /// The host the engine's answers land in.
     fn host(&mut self) -> &mut AppHost;
+    /// Does the person use the page of `tab` now?
+    fn person_uses(&self, _tab: TabId) -> bool {
+        false
+    }
 }
 
 /// The router's `Target` over anything that `Runs`: the command runs, then a `Pending` id is claimed in
@@ -771,6 +801,10 @@ impl<R: Runs> Target for Hosted<R> {
         let out = self.0.run(cmd, params, grant);
         self.0.host().claim_outcome(out)
     }
+
+    fn person_uses(&self, tab: TabId) -> bool {
+        self.0.person_uses(tab)
+    }
 }
 
 /// A request waiting for its answer.
@@ -783,6 +817,16 @@ struct Parked {
     /// The agent session this call ran under, what it touches, and whether it is that session's
     /// one call (**Allow once**).
     call: Option<SessionCall>,
+}
+
+/// A session's call that has not run: the person uses its tab (`WAITS_FOR_PERSON`).
+struct Waits {
+    conn: ConnId,
+    tab: TabId,
+    cmd: String,
+    params: Value,
+    reply: Responder,
+    since: Instant,
 }
 
 /// A call that ran under an agent session (`Router::handle`).
@@ -814,6 +858,8 @@ pub struct Router {
     /// ends (`closed`) or the session is stopped (`revoke`). Every request on the connection runs
     /// with it (`Target::execute`'s `grant`).
     sessions: HashMap<ConnId, Session>,
+    /// The calls that wait for the person to be done with their tab, in the order they came.
+    waits: Vec<Waits>,
     /// What happened to the sessions since the app last looked (`take_news`).
     news: Vec<AgentNews>,
     /// The requests whose connection closed, by reply id, with when: their command still runs in
@@ -836,6 +882,7 @@ impl Router {
         Router {
             parked: HashMap::new(),
             sessions: HashMap::new(),
+            waits: Vec::new(),
             news: Vec::new(),
             orphans: HashMap::new(),
             orphan_ttl,
@@ -896,8 +943,71 @@ impl Router {
                 .trim()
                 .to_owned()
         });
-        let (grant, call) = self.grant_for(conn, &cmd, &params);
-        let out = target.execute(&cmd, params, grant);
+        if let Some(tab) = self.waits_for_person(conn, &cmd, &params, target) {
+            self.waits.push(Waits {
+                conn,
+                tab,
+                cmd,
+                params,
+                reply,
+                since: Instant::now(),
+            });
+            return;
+        }
+        self.run(conn, &cmd, params, binds, reply, target);
+    }
+
+    /// The tab `cmd` on `conn` waits for: the person uses it, or an earlier call of the connection
+    /// waits for it already (they run in the order they came).
+    fn waits_for_person(
+        &self,
+        conn: ConnId,
+        cmd: &str,
+        params: &Value,
+        target: &dyn Target,
+    ) -> Option<TabId> {
+        if !WAITS_FOR_PERSON.contains(&cmd) || self.sessions.get(&conn).is_none_or(|s| s.spent) {
+            return None;
+        }
+        let Touch::Tab(tab) = touch_of(cmd, params) else {
+            return None;
+        };
+        let behind = || self.waits.iter().any(|w| w.conn == conn && w.tab == tab);
+        (target.person_uses(tab) || behind()).then_some(tab)
+    }
+
+    /// The person may be done with a tab (they were quiet for a while, went to another one, or a
+    /// while has passed): each call that waited for one now runs, goes on waiting, or, after
+    /// `PERSON_WAIT`, is answered `PERSON_IN_TAB`.
+    pub fn person_moved(&mut self, target: &mut dyn Target) {
+        self.person_moved_at(Instant::now(), target);
+    }
+
+    fn person_moved_at(&mut self, now: Instant, target: &mut dyn Target) {
+        for w in std::mem::take(&mut self.waits) {
+            if !target.person_uses(w.tab) {
+                self.run(w.conn, &w.cmd, w.params, None, w.reply, target);
+            } else if now.saturating_duration_since(w.since) < PERSON_WAIT {
+                self.waits.push(w);
+            } else {
+                w.reply
+                    .answer(Err(EngineError::new(ErrorCode::Unavailable, PERSON_IN_TAB)));
+            }
+        }
+    }
+
+    /// Runs a request whose turn it is (`handle`).
+    fn run(
+        &mut self,
+        conn: ConnId,
+        cmd: &str,
+        params: Value,
+        binds: Option<String>,
+        reply: Responder,
+        target: &mut dyn Target,
+    ) {
+        let (grant, call) = self.grant_for(conn, cmd, &params);
+        let out = target.execute(cmd, params, grant);
         match out {
             Ok(Outcome::Pending(id)) => {
                 self.parked.insert(
@@ -1070,7 +1180,13 @@ impl Router {
                 .map(|(id, _)| *id)
                 .collect();
             let now = Instant::now();
+            // The ones that wait for the person have not run: nothing of them is left to come.
             let mut last = None;
+            for w in self.waits.extract_if(.., |w| w.conn == conn) {
+                if let Some(before) = last.replace(w.reply) {
+                    stopped(before, why, false);
+                }
+            }
             for id in waiting {
                 if let Some(parked) = self.parked.remove(&id) {
                     // The last one closes the connection after it is written; the others go first.
@@ -1142,6 +1258,9 @@ impl Router {
                 why: SessionEnd::Closed,
             });
         }
+        for w in self.waits.extract_if(.., |w| w.conn == conn) {
+            w.reply.abandon();
+        }
         let gone: Vec<ReplyId> = self
             .parked
             .iter()
@@ -1160,16 +1279,18 @@ impl Router {
         }
     }
 
-    /// How many requests count toward `MAX_PARKED`: those waiting and those orphaned. Orphans past
+    /// How many requests count toward `MAX_PARKED`: those waiting (for an answer, or for the
+    /// person) and those orphaned. Orphans past
     /// their time are forgotten first, when the count is at the cap (so the common case is O(1)).
     fn waiting(&mut self) -> usize {
-        let count = self.parked.len().saturating_add(self.orphans.len());
+        let held = self.parked.len().saturating_add(self.waits.len());
+        let count = held.saturating_add(self.orphans.len());
         if count < MAX_PARKED {
             return count;
         }
         let ttl = self.orphan_ttl;
         self.orphans.retain(|_, since| since.elapsed() < ttl);
-        self.parked.len().saturating_add(self.orphans.len())
+        held.saturating_add(self.orphans.len())
     }
 
     /// How many params trees `handle` has built: one for each request that ran, none for one that
@@ -1618,11 +1739,20 @@ mod tests {
         grants: Vec<(String, Option<AgentGrant>)>,
         /// The params of each `agent.requestSession`, as the target got them.
         asks: Vec<Value>,
+        /// The tab whose page the person uses.
+        person: Option<TabId>,
     }
 
     impl Target for Fake {
         fn knows(&self, cmd: &str) -> bool {
-            matches!(cmd, "echo" | "big" | "later" | "tab.new" | REQUEST_SESSION)
+            matches!(
+                cmd,
+                "echo" | "big" | "later" | "tab.new" | "tab.reload" | "agent.act" | REQUEST_SESSION
+            )
+        }
+
+        fn person_uses(&self, tab: TabId) -> bool {
+            self.person == Some(tab)
         }
 
         fn execute(
@@ -1654,10 +1784,11 @@ mod tests {
                         .and_then(|n| usize::try_from(n).ok());
                     Ok(Outcome::Ready(Value::String("x".repeat(n.unwrap_or(0)))))
                 }
-                "later" => {
+                "later" | "agent.act" => {
                     self.next += 1;
                     Ok(Outcome::Pending(ReplyId(self.next)))
                 }
+                "tab.reload" => Ok(Outcome::Ready(json!({}))),
                 _ => Err(EngineError::new(
                     ErrorCode::NotFound,
                     format!("no command `{cmd}`"),
@@ -1904,6 +2035,95 @@ mod tests {
                 Some(AgentGrant::approved(5, AgentMode::Act))
             );
         }
+    }
+
+    /// A session's click in the tab the person uses waits until they are done, and so does what the
+    /// session sent after it for that tab. Reading there, and working in another tab, goes on; so
+    /// does a plain script call.
+    #[test]
+    fn a_sessions_click_waits_while_the_person_uses_the_tab() {
+        let mut fake = Fake {
+            person: Some(TabId(3)),
+            ..Fake::default()
+        };
+        let mut router = Router::default();
+        let state = ConnState::detached();
+        let session = json!({ "session": 7, "mode": "act" });
+        approve(&mut router, &mut fake, CONN, &state, session);
+        fake.ran.clear();
+        let send = |router: &mut Router, fake: &mut Fake, id, cmd, tab: u64| {
+            let (req, rx) = request_with(CONN, &state, id, cmd, json!({ "id": tab }));
+            router.handle(req, fake);
+            rx
+        };
+        let click = send(&mut router, &mut fake, 1, "agent.act", 3);
+        let reload = send(&mut router, &mut fake, 2, "tab.reload", 3);
+        assert!(fake.ran.is_empty(), "{:?}", fake.ran);
+        let _read = send(&mut router, &mut fake, 3, "echo", 3);
+        let _other = send(&mut router, &mut fake, 4, "agent.act", 4);
+        let (plain, _rx) = request_on(ConnId(9), 5, "agent.act");
+        router.handle(plain, &mut fake);
+        assert_eq!(fake.ran, ["echo", "agent.act", "agent.act"]);
+        assert_eq!(router.waiting(), 4, "the two that wait count");
+
+        // Still there: they go on waiting.
+        router.person_moved(&mut fake);
+        assert_eq!(fake.ran.len(), 3);
+        // Done: both run, in order, under the session's grant.
+        fake.person = None;
+        router.person_moved(&mut fake);
+        assert_eq!(fake.ran[3..], ["agent.act", "tab.reload"]);
+        assert_eq!(
+            last_grant(&fake),
+            Some(AgentGrant::approved(7, AgentMode::Act))
+        );
+        assert_eq!(line(&reload)["ok"], json!({}));
+        router.deliver(ReplyId(fake.next), Ok(json!("clicked")));
+        assert_eq!(line(&click)["ok"], "clicked");
+    }
+
+    /// The person stays: the agent is told after `PERSON_WAIT`, and nothing was done. **Stop** and a
+    /// closed connection take a call that waits with them.
+    #[test]
+    fn a_click_that_waited_too_long_is_answered_and_never_runs() {
+        let mut fake = Fake {
+            person: Some(TabId(3)),
+            ..Fake::default()
+        };
+        let mut router = Router::default();
+        let state = ConnState::detached();
+        let session = json!({ "session": 7, "mode": "act" });
+        approve(&mut router, &mut fake, CONN, &state, session);
+        fake.ran.clear();
+        let send = |router: &mut Router, fake: &mut Fake, id| {
+            let (req, rx) = request_with(CONN, &state, id, "agent.act", json!({ "id": 3 }));
+            router.handle(req, fake);
+            rx
+        };
+        let late = send(&mut router, &mut fake, 1);
+        let now = Instant::now();
+        router.person_moved_at(now + PERSON_WAIT / 2, &mut fake);
+        assert!(late.try_recv().is_err());
+        router.person_moved_at(now + PERSON_WAIT, &mut fake);
+        let answer = line(&late);
+        assert_eq!(answer["err"]["code"], "unavailable");
+        assert_eq!(answer["err"]["message"], PERSON_IN_TAB);
+
+        let ended = send(&mut router, &mut fake, 2);
+        router.stop(7, SessionEnd::Stop);
+        let queued = ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(queued.line.contains(AGENT_SESSION_STOPPED));
+        assert!(closes_after(&queued));
+
+        let session = json!({ "session": 8, "mode": "act" });
+        approve(&mut router, &mut fake, CONN, &state, session);
+        let gone = send(&mut router, &mut fake, 3);
+        router.closed(CONN);
+        assert!(gone.try_recv().is_err());
+        assert_eq!(router.waiting(), 0);
+        fake.person = None;
+        router.person_moved(&mut fake);
+        assert!(!fake.ran.iter().any(|c| c == "agent.act"), "{:?}", fake.ran);
     }
 
     /// Whether the writer closes the connection after this line.

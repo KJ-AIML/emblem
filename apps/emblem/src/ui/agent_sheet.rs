@@ -347,13 +347,19 @@ fn space_chips(on: &std::collections::BTreeSet<SpaceId>, spaces: &Spaces) -> Vec
 }
 
 /// "Controlled by claude-code (act)" for the tab `tab`, with the session to stop, if any session
-/// read or acted on it.
-pub fn banner_words(board: &AgentBoard, tab: TabId) -> Option<(u64, String)> {
+/// read or acted on it. While the person uses the page themselves (`person`) it says that the agent
+/// waits, which it does (`script::Router`): the page is not changed under their hands.
+pub fn banner_words(board: &AgentBoard, tab: TabId, person: bool) -> Option<(u64, String)> {
     let (session, live) = board.banner_for(tab)?;
-    Some((
-        session,
-        format!("Controlled by {} ({})", live.client, live.mode_words()),
-    ))
+    let words = if person {
+        format!(
+            "You\u{2019}re using this tab. {} waits until you stop.",
+            live.client
+        )
+    } else {
+        format!("Controlled by {} ({})", live.client, live.mode_words())
+    };
+    Some((session, words))
 }
 
 /// "claude-code · act" for each live session, with the session to stop: the toolbar's indicator.
@@ -405,7 +411,7 @@ impl AgentSheet {
     }
 
     /// The ask comes on screen: the click guard starts now. The sheet wants the keyboard (Esc
-    /// denies).
+    /// denies) where `Browser::ask_takes_keyboard` says so.
     pub fn appeared(&mut self, cx: &mut Context<Self>) -> FocusHandle {
         self.sync(cx);
         self.shown_at = Instant::now();
@@ -862,8 +868,9 @@ pub fn banner(
     theme: Theme,
     browser: &Entity<Browser>,
     board: &AgentBoard,
+    person: bool,
 ) -> Option<AnyElement> {
-    let (session, words) = banner_words(board, tab?)?;
+    let (session, words) = banner_words(board, tab?, person)?;
     Some(
         div()
             .flex()
@@ -1400,10 +1407,16 @@ mod tests {
         board.began(4, None, "cursor".to_owned(), AgentMode::Observe, true, now);
         board.called(3, Some(TabId(8)), now);
         assert_eq!(
-            banner_words(&board, TabId(8)),
+            banner_words(&board, TabId(8), false),
             Some((3, "Controlled by claude-code (act)".to_owned()))
         );
-        assert_eq!(banner_words(&board, TabId(9)), None);
+        let waits = "You\u{2019}re using this tab. claude-code waits until you stop.";
+        assert_eq!(
+            banner_words(&board, TabId(8), true),
+            Some((3, waits.to_owned()))
+        );
+        assert_eq!(banner_words(&board, TabId(9), false), None);
+        assert_eq!(banner_words(&board, TabId(9), true), None);
         assert_eq!(
             indicator_words(&board),
             [

@@ -259,6 +259,8 @@ pub struct Engine {
     /// Each live agent session's call rate (ADR-011 decision 2), by session id: memory only,
     /// dropped with the session's origins.
     agent_rates: BTreeMap<u64, crate::agent_access::CallRate>,
+    /// The tabs agent sessions work in, so that the sleeper leaves them alone.
+    agent_tabs: crate::agent_access::AgentTabs,
     /// The calls of agent sessions that may still be changing a page, and whose they are: a fill
     /// takes seconds. The session's end stops them (ADR-010 decision 3).
     agent_running: BTreeMap<ReplyId, u64>,
@@ -305,6 +307,7 @@ impl Engine {
             agent_origins: BTreeMap::new(),
             agent_scopes: BTreeMap::new(),
             agent_rates: BTreeMap::new(),
+            agent_tabs: crate::agent_access::AgentTabs::default(),
             agent_running: BTreeMap::new(),
             origin_asks: BTreeMap::new(),
             held: BTreeMap::new(),
@@ -517,7 +520,7 @@ impl Engine {
         self.sync_floating(id, &params, now, web, host);
         let spec = self.registry.get(id).ok_or_else(not_found)?;
 
-        // An agent session's call keeps its params for `saw_origin`, after the run took them.
+        // An agent session's call keeps its params for `saw_tab`, after the run took them.
         let agent_params = call.agent().is_some().then(|| params.clone());
         stage.set("run");
         let ran = catch_unwind(AssertUnwindSafe(
@@ -526,6 +529,7 @@ impl Engine {
                     .with_stopwatch(self.stopwatch.clone())
                     .with_caps(web.capabilities())
                     .with_agent_diag(&self.agent_diag)
+                    .with_agent_tabs(&self.agent_tabs)
                     .with_agent(
                         call.agent().copied(),
                         call.agent()
@@ -592,7 +596,7 @@ impl Engine {
         self.ask_what_left_the_screen(&on_screen, web, host);
         self.float_what_was_left(before, web, host);
         if let (Some(grant), Some(params)) = (call.agent(), agent_params.as_ref()) {
-            self.saw_origin(grant, id, params, &outcome);
+            self.saw_tab(grant, id, params, &outcome, now);
         }
         if let (Some(grant), Outcome::Pending(reply)) = (call.agent(), &outcome) {
             let waits = &self.waits;
@@ -760,13 +764,15 @@ impl Engine {
     /// ADR-010 decision 4: the session `grant` read or navigated: the origin of the tab its call
     /// named (`id`; the selected tab when it names none), or opened (`tab.new`'s answer), goes in
     /// its `read` set. Asking for an origin is not reading it. Recorded after the
-    /// call went through; a private tab never is. Gates nothing in 3d-i.
-    fn saw_origin(
+    /// call went through; a private tab never is. Gates nothing in 3d-i. The tab itself is one the
+    /// session works in from now on (`AgentTabs`).
+    fn saw_tab(
         &mut self,
         grant: &AgentGrant,
         id: &str,
         params: &Value,
         outcome: &Outcome<Value>,
+        now: Millis,
     ) {
         if matches!(
             id,
@@ -788,11 +794,14 @@ impl Engine {
                 .selected
                 .and_then(|t| self.session_tab(grant, t)),
         };
-        let Some(origin) = tab
-            .filter(|t| !t.private)
-            .and_then(|t| t.url.as_ref())
-            .and_then(SiteUrl::web_origin)
-        else {
+        let Some(tab) = tab.filter(|t| !t.private) else {
+            return;
+        };
+        let (tab, origin) = (tab.id, tab.url.as_ref().and_then(SiteUrl::web_origin));
+        self.agent_tabs.worked(grant.session(), tab, now);
+        let state = &self.state;
+        self.agent_tabs.keep(|t| state.strip_holding(t).is_some());
+        let Some(origin) = origin else {
             return;
         };
         self.agent_origins
@@ -817,6 +826,7 @@ impl Engine {
         self.agent_origins.remove(&session);
         self.agent_scopes.remove(&session);
         self.agent_rates.remove(&session);
+        self.agent_tabs.ended(session);
         // ADR-010 decision 5: a call of it still held is answered "session ended".
         self.end_held_of(session, host);
         self.stop_running_of(session, web, host);
@@ -1398,6 +1408,7 @@ impl Engine {
         self.agent_origins.clear();
         self.agent_scopes.clear();
         self.agent_rates.clear();
+        self.agent_tabs.clear();
         self.agent_running.clear();
         self.origin_asks.clear();
         // Every held call's stage was failed above (and answered its caller); nothing is left.

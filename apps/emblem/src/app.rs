@@ -75,7 +75,7 @@ use emblem_blueprint::{Flags, Keymap, WindowAction};
 use emblem_domain::agent_activity::SessionEnd;
 use emblem_domain::{BrowserState, FindStatus, FindStep, Pressure};
 use emblem_engine::{Call, Engine, EngineError, Outcome, Proof, SaveKind, WebEvent};
-use emblem_primitives::{BookmarkId, Clock, DownloadId, ReplyId, TabId, WindowId};
+use emblem_primitives::{BookmarkId, Clock, DownloadId, ReplyId, SurfaceId, TabId, WindowId};
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
@@ -87,6 +87,7 @@ use serde_json::{Value, json};
 use crate::agent_session::{AgentBoard, Choice};
 use crate::menu::{CardKind, Change, KeptPage, MenuModel};
 use crate::net::NetBridge;
+use crate::person::Person;
 use crate::platform::sys::{Edit, PressureSubscription, pressure, trampoline};
 use crate::platform::{self, PageEngine};
 use crate::script::{self, Router};
@@ -220,6 +221,12 @@ pub struct Browser {
     /// Into the script socket's task: stop a session (`Some(id)`) or every one (`None`). Set by
     /// `serve_script`; `None` where there is no socket.
     agent_stops: Option<futures::channel::mpsc::UnboundedSender<(Option<u64>, SessionEnd)>>,
+    /// What the person does with the pages now: a session's work in the tab they use waits.
+    person: Person,
+    /// Due when the person may be done (`person::QUIET`); it exists only while agents are about.
+    person_quiet: Option<Task<()>>,
+    /// Into the script socket's task: the person may be done with a tab. Set with `agent_stops`.
+    person_moves: Option<futures::channel::mpsc::UnboundedSender<()>>,
     /// The one timer that ends an idle session: it exists only while a session is live.
     agent_idle: Option<Task<()>>,
     /// The sleep and screen-lock observers (`platform::watch_away`).
@@ -287,6 +294,9 @@ impl Browser {
             vault: None,
             agents: AgentBoard::default(),
             agent_stops: None,
+            person: Person::default(),
+            person_quiet: None,
+            person_moves: None,
             agent_idle: None,
             away: None,
         }
@@ -1210,6 +1220,12 @@ impl Browser {
             ));
             self.agents.ask_confirm(ask);
         }
+        // A question that came while the person types waits for its moment (`ask_takes_keyboard`,
+        // the address field): the window looks again when they stop.
+        if self.agents.front().is_some() {
+            self.watch_person(cx);
+        }
+        self.follow_person(cx);
         // MCP 3e-ii: the person allowed a held call on a high-risk site: Touch ID or the Mac's
         // password, through the vault's authenticator, before it goes on.
         for ask in owed.proofs {
@@ -1645,6 +1661,96 @@ impl Browser {
         self.arm_agent_idle(cx);
     }
 
+    /// The person clicked in the page of `surface`, typed in it, or (`None`) typed elsewhere in
+    /// Emblem (`person`). Called for every key: it costs a note, and a redraw only when an agent's
+    /// banner changes.
+    pub fn person_used(&mut self, surface: Option<SurfaceId>, cx: &mut Context<Browser>) {
+        let now = Instant::now();
+        let tab = surface.and_then(|surface| {
+            self.engine
+                .snapshot()
+                .strips()
+                .flat_map(|strip| &strip.tabs)
+                .find(|tab| tab.surface == Some(surface))
+                .map(|tab| tab.id)
+        });
+        let before = self.person.tab(now);
+        self.person.used(tab, now);
+        if self.agents.is_idle() {
+            return;
+        }
+        if self.person.tab(now) != before {
+            // The page they used before is free, and the banners say so.
+            self.tell_person_moved();
+            cx.notify();
+        }
+        self.watch_person(cx);
+    }
+
+    /// Is the person clicking or typing now, anywhere in Emblem?
+    pub fn person_busy(&self) -> bool {
+        self.person.busy(Instant::now())
+    }
+
+    /// Does the person use the page of `tab` now?
+    pub fn person_uses(&self, tab: TabId) -> bool {
+        self.person.tab(Instant::now()) == Some(tab)
+    }
+
+    /// The keyboard goes to the agent's question `reply` when it comes up: not while the person
+    /// types, and a session's only over the tab it is about.
+    pub fn ask_takes_keyboard(&self, reply: ReplyId) -> bool {
+        let state = self.engine.snapshot();
+        !self.person_busy()
+            && self
+                .agents
+                .takes_keyboard(reply, |tab| state.on_screen(tab))
+    }
+
+    /// Looks again when the person has been quiet for long enough. One timer: a key pressed
+    /// meanwhile does not start another, the one that runs out waits for the rest.
+    fn watch_person(&mut self, cx: &mut Context<Browser>) {
+        if self.person_quiet.is_some() {
+            return;
+        }
+        let Some(wait) = self.person.quiet_in(Instant::now()) else {
+            return;
+        };
+        self.person_quiet = Some(cx.spawn(
+            async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(wait).await;
+                with_weak_browser(&this, cx, |browser, cx| {
+                    if let Some(timer) = browser.person_quiet.take() {
+                        timer.detach();
+                    }
+                    // Also while they are still at it: a call may have waited long enough.
+                    browser.tell_person_moved();
+                    browser.watch_person(cx);
+                    cx.notify();
+                });
+            },
+        ));
+    }
+
+    /// The person's page may have gone off the screen (after every call and event): it is free.
+    fn follow_person(&mut self, cx: &mut Context<Browser>) {
+        let Some(tab) = self.person.tab(Instant::now()) else {
+            return;
+        };
+        if !self.engine.snapshot().on_screen(tab) {
+            self.person.left();
+            self.tell_person_moved();
+            cx.notify();
+        }
+    }
+
+    /// The script socket's task looks at the calls that wait for the person.
+    fn tell_person_moved(&self) {
+        if let Some(moves) = &self.person_moves {
+            let _gone = moves.unbounded_send(());
+        }
+    }
+
     /// Ends every agent session when the Mac is about to sleep or its screen locks.
     pub fn watch_away(&mut self, cx: &mut Context<Browser>) {
         let this = cx.weak_entity();
@@ -1730,6 +1836,8 @@ impl Browser {
         self.host.deliver_claimed_replies(answers_in);
         let (stops_in, stops) = futures::channel::mpsc::unbounded();
         self.agent_stops = Some(stops_in);
+        let (moves_in, moves) = futures::channel::mpsc::unbounded();
+        self.person_moves = Some(moves_in);
         self.script = Some(server);
         cx.spawn(async move |this: WeakEntity<Browser>, cx: &mut AsyncApp| {
             let mut wakes = futures::stream::select(
@@ -1737,7 +1845,7 @@ impl Browser {
                     events.map(Wake::Event),
                     answers.map(|(id, answer)| Wake::Answer(id, answer)),
                 ),
-                stops.map(Wake::Stop),
+                futures::stream::select(stops.map(Wake::Stop), moves.map(|()| Wake::PersonMoved)),
             );
             let mut router = Router::default();
             while let Some(wake) = wakes.next().await {
@@ -1756,6 +1864,13 @@ impl Browser {
                         // ADR-010: Stop, an idle session, sleep, a profile switch, quit.
                         Wake::Stop((Some(session), why)) => router.stop(session, why),
                         Wake::Stop((None, why)) => router.stop_all(why),
+                        Wake::PersonMoved => {
+                            let mut target = script::Hosted(ScriptRun {
+                                browser: &mut *browser,
+                                cx: &mut *cx,
+                            });
+                            router.person_moved(&mut target);
+                        }
                     }
                     browser.agent_news(router.take_news(), cx);
                 });
@@ -2096,6 +2211,8 @@ enum Wake {
     /// Stop an agent session (`Some(id)`) or every one (`None`), from the window (ADR-010), and
     /// why.
     Stop((Option<u64>, SessionEnd)),
+    /// The person may be done with the tab they used (`person`).
+    PersonMoved,
 }
 
 /// The browser as the script router sees it (`script::Runs`): a command runs as `Browser::run` with
@@ -2132,6 +2249,10 @@ impl script::Runs for ScriptRun<'_, '_> {
 
     fn host(&mut self) -> &mut AppHost {
         &mut self.browser.host
+    }
+
+    fn person_uses(&self, tab: TabId) -> bool {
+        self.browser.person_uses(tab)
     }
 }
 

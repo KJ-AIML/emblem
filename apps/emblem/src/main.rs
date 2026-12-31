@@ -57,6 +57,8 @@ mod net;
 #[cfg(any(target_os = "macos", windows))]
 mod page_tools;
 #[cfg(any(target_os = "macos", windows))]
+mod person;
+#[cfg(any(target_os = "macos", windows))]
 mod platform;
 #[cfg(test)]
 #[cfg(any(target_os = "macos", windows))]

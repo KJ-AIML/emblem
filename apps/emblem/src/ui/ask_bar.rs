@@ -17,12 +17,14 @@
 //! - **Every button is always in view** (`layout`): buttons that do not fit in one row go on to the
 //!   next, and where the pill can't be as tall as its content the words scroll above them.
 //! - **The address field wins.** While the person edits it the pill waits, and comes back when the
-//!   edit ends. A new agent ask ends the edit instead (it runs out by itself).
+//!   edit ends. A new agent ask, which runs out by itself, ends the edit once they have stopped typing.
 //! - **No clickjacking.** The half second in which clicks do not count (`dialog_banner::CLICK_GUARD`)
 //!   starts when an ask comes on screen, again when it comes back from behind another
 //!   (`DialogBanner::appeared`, `AgentSheet::appeared`), never when it began to wait.
 //! - **The keyboard** goes to the pill for an agent's ask (Esc denies), for a dialog with a field
-//!   and for the bookmark card; it goes back to the page when the pill leaves.
+//!   and for the bookmark card; it goes back to the page when the pill leaves. An agent's ask comes up
+//!   without it while the person types, or when it is about a tab they are not at
+//!   (`Browser::ask_takes_keyboard`): the letter they were typing must not answer it.
 //!
 //! Shared code: both systems have `Overlay` and draw the same pill.
 
@@ -481,7 +483,13 @@ impl AskBar {
         self.ask = Some(ask);
         self.asks = self.asks.wrapping_add(1);
         let focus = match ask {
-            Ask::Agent(_) => Some(self.agent.update(cx, |a, cx| a.appeared(cx))),
+            Ask::Agent(reply) => {
+                let focus = self.agent.update(cx, |a, cx| a.appeared(cx));
+                self.browser
+                    .read(cx)
+                    .ask_takes_keyboard(reply)
+                    .then_some(focus)
+            }
             Ask::Dialog(_) => self.dialog.update(cx, |d, cx| d.appeared(window, cx)),
             Ask::Bookmark(_) => self.bookmark.update(cx, |b, cx| b.appeared(window, cx)),
         };
