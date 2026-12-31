@@ -458,20 +458,17 @@ impl HostView {
         let pages = self.pages.clone();
         let window = self.window.clone();
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            let stop = trampoline::guard(|| {
+            trampoline::guard(|| {
                 // SAFETY: AppKit passes a valid NSEvent that lives for the whole call.
                 let event = unsafe { event.as_ref() };
                 !on(KeyDown {
                     at: key_at(&pages, &window, event),
                     time: event.timestamp(),
                 })
-            });
+            })
             // Stopped: nil swallows the event. Else (a panic too) it goes on unchanged.
-            if stop {
-                std::ptr::null_mut()
-            } else {
-                event.as_ptr()
-            }
+            .then(std::ptr::null_mut)
+            .unwrap_or_else(|| event.as_ptr())
         });
         // SAFETY: the handler returns the event it was given or nil, which the method allows (nil
         // swallows the event). As for `on_page_click`, AppKit runs local monitors on the main
