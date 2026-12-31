@@ -51,7 +51,8 @@
 //! | `VaultCheckSignIn`     | `hasPassword()` in the `EmblemVault` world (`callAsyncJavaScript`); `WebEvent::SignInChecked`, an error or no view counting as a password box still there (`forms`) |
 //! | the other `Vault*`     | nothing: the app's (`Ok(None)`); it calls `vault_fill`, `vault_with_hold` and `vault_drop_hold` |
 //!
-//! No page dialog, sign-in or certificate question is shown here, and none blocks: each becomes
+//! A page's request for a file is the one window shown here: the system's own, as a sheet (`files`).
+//! No page dialog, sign-in or certificate question is, and none blocks: each becomes
 //! `WebEvent::Dialog` and waits for `AnswerDialog` (`dialog`).
 //!
 //! Every page view is a `context_menu::PageView` (a `WKWebView` that adjusts WebKit's context
@@ -82,6 +83,7 @@ mod dialog;
 pub mod download;
 pub mod erase;
 pub mod eval;
+mod files;
 pub mod find;
 pub mod forms;
 pub mod gesture;

@@ -427,6 +427,7 @@ pub(crate) fn act_on_tab(
     req: ActRequest<'_>,
     events: crate::Events,
 ) {
+    delegate.agent_acts(req.action);
     if crate::agent_input::can_use_native(req.action, req.ref_id) {
         act_native_with_fallback(web, delegate, world, req, events);
         return;
@@ -524,6 +525,8 @@ fn act_native_with_fallback(
                     summary,
                     url_before,
                 } => {
+                    // Again: a busy page may have taken its time to say where the element is.
+                    ctx.delegate.agent_acts(action);
                     let dispatched = match action {
                         AgentAction::Press => keys_owned
                             .as_deref()
