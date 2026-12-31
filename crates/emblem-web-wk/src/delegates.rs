@@ -20,6 +20,7 @@
 //! | `webView:runJavaScript{Alert,Confirm,TextInput}Panel…` (UI) | `Dialog` (`Alert`, `Confirm`, `Prompt`): the handler is kept (`dialog::Desk`), the delegate returns at once |
 //! | `webView:didReceiveAuthenticationChallenge:completionHandler:` | HTTP Basic or Digest: `Dialog {BasicAuth}`; a server trust: let through (this machine, a site let through this run), default handling (trusted), or `Dialog {CertError}` (`dialog`); anything else: default handling |
 //! | camera, microphone (UI) | `Dialog {Permission}` (#80): the handler is kept (`dialog::Desk`); the engine refuses at once while `flags.site_permissions` is off, grants an allowed site, else asks the person |
+//! | `webView:runOpenPanelWithParameters:…` (UI) | nothing: the system's file window, as a sheet (`files`) |
 //! | location (UI) | nothing: the delegate denies |
 //!
 //! **Camera and microphone (#80).** `webView:requestMediaCapturePermissionForOrigin:
@@ -109,6 +110,7 @@ use emblem_domain::dialogs::{self, cert_excused};
 use emblem_domain::popups::GESTURE_WINDOW_MS;
 use emblem_domain::{Capture, DialogKind, InUse, LoadFailure};
 use emblem_engine::WebEvent;
+use emblem_engine::cmds::AgentAction;
 use emblem_primitives::SurfaceId;
 use emblem_primitives::{SiteUrl, TabId};
 use objc2::rc::Retained;
@@ -116,7 +118,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSView};
 use objc2_foundation::{
-    NSDictionary, NSError, NSHTTPURLResponse, NSInteger, NSKeyValueObservingOptions,
+    NSArray, NSDictionary, NSError, NSHTTPURLResponse, NSInteger, NSKeyValueObservingOptions,
     NSObjectNSKeyValueObserverRegistration, NSString, NSURL, NSURLAuthenticationChallenge,
     NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLCredential,
     NSURLErrorCallIsActive, NSURLErrorCancelled, NSURLErrorCannotConnectToHost,
@@ -130,13 +132,14 @@ use objc2_foundation::{
 use objc2_web_kit::{
     WKDownload, WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKPermissionDecision, WKSecurityOrigin,
-    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKPermissionDecision,
+    WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
 use crate::context_menu;
 use crate::curtain::{self, Answer, Curtain, Slot};
 use crate::dialog::{Desk, Handler, Once};
+use crate::files::{Answer as FilesAnswer, Picker, Wanted};
 use crate::gesture::{Ledger, MenuChoice, WindowPlan, window_plan};
 use crate::live_work;
 use crate::popup::Popups;
@@ -590,6 +593,8 @@ pub(crate) struct Ivars {
     reader: bool,
     /// What a reading view lets through (`Gate`).
     gate: RefCell<Gate>,
+    /// The system's file window, for a page that asks for a file (`files`).
+    files: Picker,
     /// What the engine told us to hide (`curtain`), and the sheet this view has on its controller.
     curtain: Weak<Curtain>,
     slot: RefCell<Slot>,
@@ -1023,6 +1028,30 @@ define_class!(
             });
         }
 
+        // SAFETY: `- webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:` as
+        // objc2-web-kit declares it. The handler is copied first, into an `Answer` that calls it
+        // exactly once whatever goes wrong below.
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn open_panel(
+            &self,
+            web: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            done: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            let answer = FilesAnswer::new(done.copy());
+            wk::guard(|| {
+                // SAFETY: property reads of WebKit's live parameters on the main thread.
+                let wanted = unsafe {
+                    Wanted {
+                        several: parameters.allowsMultipleSelection(),
+                        folders: parameters.allowsDirectories(),
+                    }
+                };
+                self.ivars().files.ask(web, wanted, answer);
+            });
+        }
+
         // SAFETY: `- webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:`.
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn alert(
@@ -1216,6 +1245,7 @@ impl Delegate {
             page: RefCell::new(None),
             reader,
             gate: RefCell::new(Gate::expecting_first()),
+            files: Picker::default(),
             curtain,
             slot: RefCell::new(Slot::default()),
             agent_diag: agent_diag && !private && !reader,
@@ -1439,8 +1469,14 @@ impl Delegate {
         }
     }
 
-    /// Answers every dialog of this view with a cancel (`Desk::answer_all_of`).
+    /// An agent is about to do `action` in the page: a file it asks for now is the agent's wish.
+    pub(crate) fn agent_acts(&self, action: AgentAction) {
+        self.ivars().files.agent_acts(action);
+    }
+
+    /// Answers every dialog of this view with a cancel (`Desk::answer_all_of`), its file window too.
     fn answer_dialogs(&self) {
+        self.ivars().files.close();
         if let Some(desk) = self.ivars().desk.upgrade() {
             desk.answer_all_of(self.ivars().surface);
         }

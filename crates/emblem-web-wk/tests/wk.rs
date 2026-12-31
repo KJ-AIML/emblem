@@ -46,6 +46,8 @@ use objc2_web_kit::{
 
 #[path = "wk/clear_data.rs"]
 mod clear_data;
+#[path = "wk/files.rs"]
+mod files;
 #[path = "wk/live_work.rs"]
 mod live_work;
 
@@ -568,6 +570,9 @@ fn answer(mut stream: TcpStream) {
     }
     if path.starts_with("/slow") {
         std::thread::sleep(Duration::from_millis(2500));
+    }
+    if let Some(page) = files::page(&path) {
+        return reply(&mut stream, page);
     }
     if let Some(page) = live_work::page(&path, stream.local_addr().map_or(0, |a| a.port())) {
         return reply(&mut stream, &page);
@@ -5429,6 +5434,7 @@ fn run(name: &str, mtm: MainThreadMarker, port: u16, r: &mut Report) {
         }
         _ if live_work::run(name, mtm, port, r) => {}
         _ if clear_data::run(name, mtm, port, r) => {}
+        _ if files::run(name, mtm, port, r) => {}
         _ => r.check(name, false, "unknown test"),
     }
 }
@@ -14274,6 +14280,7 @@ fn main() {
         .iter()
         .chain(live_work::TESTS)
         .chain(clear_data::TESTS)
+        .chain(files::TESTS)
         .copied()
         .filter(|t| filter.is_empty() || filter.iter().any(|f| t.contains(f.as_str())))
         .collect();
